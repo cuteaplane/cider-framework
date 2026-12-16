@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Cider Framework Phase 1A upstream lock.
+# Downstream development baseline recorded from the read-only upstream checkout.
+
+[upstream]
+repository = /home/cuteaplane/.gemini/antigravity/scratch/weishu-idroid-ikernel/iDroid
+remote = upstream
+baseline_ref = main
+baseline_sha = b8ea48182cfe902732d334400d9440bcad430fc5
+
+[contract]
+protocol_version = 1
+api_version = 1
+cxx_standard = 20
+
+[toolchain]
+cmake = 4.2.3
+gcc = 15.2.0
+clang = 21.1.8
+
+[gpu]
+sources_lock = gpu/sources.lock
+sources_lock_sha256 = 24dd4f8f5bd017b31a49263d0f0fc2551f2fe64f0c8c04a518b749782156ed5f
+reims_vgpu = 35ae0d81e4ed4563c852cbee201f7913cca32817
+metal2vulkan = 13d88d6e636b3b8052906604d8ec29a11eb212ec
+libadrenotools = 8fae8ce254dfc1344527e05301e43f37dea2df80
+mesa = fe24cbaefe403aad62f8f4705612a68cbf68cc9a

@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Cider Framework Phase 1A ports build entry point.
+# Downstream baseline command:
+#   cmake -S ports -B build/ports
+#   cmake --build build/ports
+#   ctest --test-dir build/ports --output-on-failure
+
+cmake_minimum_required(VERSION 3.22)
+project(cider_ports LANGUAGES CXX ASM)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+get_filename_component(CIDER_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(CIDER_PORTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# Versioned Phase 1A public contracts: #include "api/exec.h" etc.
+add_library(cider_ports_api INTERFACE)
+target_include_directories(cider_ports_api INTERFACE "${CIDER_PORTS_DIR}")
+target_compile_features(cider_ports_api INTERFACE cxx_std_20)
+
+# Optional mount point for concurrent A1-A7 (and later phase) components.
+# A component that has not landed yet has no CMakeLists.txt and is skipped
+# without error; workers own their local build manifests and do not edit this
+# file.
+function(cider_add_optional_subdirectory relative_dir)
+  set(base_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+  if(EXISTS "${base_dir}/${relative_dir}/CMakeLists.txt")
+    add_subdirectory("${base_dir}/${relative_dir}" "${CMAKE_BINARY_DIR}/${relative_dir}")
+    message(STATUS "Cider: mounted optional component ${relative_dir}")
+  endif()
+endfunction()
+
+set(CIDER_OPTIONAL_COMPONENT_DIRS
+  arch/arm64
+  arch/x86_64/entry
+  arch/x86_64/trap
+  arch/x86_64/image
+  arch/x86_64/tsd
+  arch/x86_64/cache
+  arch/x86_64/threads
+  arch/x86_64/machine
+  arch/x86_64/fast
+  host/linux/sud
+  host/linux/vm
+  bridge/minimal
+  bridge/darwin
+  runner
+  gpu/bundle
+  gpu/bundle/probe
+  gpu/host
+  desktop/panel
+  desktop/input
+  desktop/audio
+  desktop/present
+)
+
+foreach(component_dir IN LISTS CIDER_OPTIONAL_COMPONENT_DIRS)
+  cider_add_optional_subdirectory("${component_dir}")
+endforeach()
+
+enable_testing()
+
+option(CIDER_BUILD_TESTS "Build Cider ports contract and component tests" ON)
+if(CIDER_BUILD_TESTS)
+  if(EXISTS "${CIDER_REPO_ROOT}/tests/ports/CMakeLists.txt")
+    add_subdirectory("${CIDER_REPO_ROOT}/tests/ports" "${CMAKE_BINARY_DIR}/tests/ports")
+  else()
+    message(FATAL_ERROR "Cider tests/ports/CMakeLists.txt is missing")
+  endif()
+endif()
