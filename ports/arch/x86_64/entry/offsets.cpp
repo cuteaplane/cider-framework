@@ -38,7 +38,7 @@ static_assert(offsetof(HostEntryFrame, state_ptr) == 576);
 static_assert(sizeof(HostEntryFrame) == 592);
 
 static_assert(alignof(EntryCallState) == 16);
-static_assert(sizeof(EntryCallState) == 128);
+static_assert(sizeof(EntryCallState) == 144);
 static_assert(offsetof(EntryCallState, entry_rip) == 0);
 static_assert(offsetof(EntryCallState, stack_pointer) == 8);
 static_assert(offsetof(EntryCallState, status_flags) == 16);
@@ -48,6 +48,7 @@ static_assert(offsetof(EntryCallState, guest_rdx) == 96);
 static_assert(offsetof(EntryCallState, guest_rflags) == 104);
 static_assert(offsetof(EntryCallState, guest_rsp) == 112);
 static_assert(offsetof(EntryCallState, host_frame) == 120);
+static_assert(offsetof(EntryCallState, entry_mode) == 128);
 
 static_assert(kGuestStatusFlagsMask == (0x800u | 0x80u | 0x40u | 0x10u | 0x4u | 0x1u | 0x2u));
 
@@ -85,12 +86,18 @@ EntryLayoutMetrics entry_layout_metrics() noexcept {
   m.state_guest_rflags_offset = static_cast<uint32_t>(offsetof(EntryCallState, guest_rflags));
   m.state_guest_rsp_offset = static_cast<uint32_t>(offsetof(EntryCallState, guest_rsp));
   m.state_host_frame_offset = static_cast<uint32_t>(offsetof(EntryCallState, host_frame));
+  m.state_entry_mode_offset = static_cast<uint32_t>(offsetof(EntryCallState, entry_mode));
   return m;
+}
+
+uint64_t guest_return_stub_address() noexcept {
+  return reinterpret_cast<uint64_t>(&cider_x86_64_guest_return_stub);
 }
 
 api::ExecStatus enter_guest(const api::EnterRequest& request,
                             GuestExit& out,
-                            api::ExecError& error) noexcept {
+                            api::ExecError& error,
+                            EntryMode mode) noexcept {
   out = GuestExit{};
   error = api::ExecError{};
 
@@ -100,6 +107,9 @@ api::ExecStatus enter_guest(const api::EnterRequest& request,
     return status;
   };
 
+  if (mode != EntryMode::call_frame && mode != EntryMode::process_start) {
+    return fail(api::ExecStatus::invalid_argument, 7);
+  }
   if (request.contract_version != api::kExecContractVersion) {
     return fail(api::ExecStatus::invalid_argument, 1);
   }
@@ -128,6 +138,7 @@ api::ExecStatus enter_guest(const api::EnterRequest& request,
   state.stack_pointer = request.stack_pointer;
   state.status_flags = request.status_flags;
   state.args = request.args;
+  state.entry_mode = static_cast<uint64_t>(mode);
 
   EntryCallState* const previous = cider_entry_active_state;
   cider_entry_active_state = &state;
@@ -205,6 +216,9 @@ int main(int argc, char** argv) {
   emit_symbol(out, "ENTRY_STATE_OFF_GUEST_RFLAGS", offsetof(EntryCallState, guest_rflags));
   emit_symbol(out, "ENTRY_STATE_OFF_GUEST_RSP", offsetof(EntryCallState, guest_rsp));
   emit_symbol(out, "ENTRY_STATE_OFF_HOST_FRAME", offsetof(EntryCallState, host_frame));
+  emit_symbol(out, "ENTRY_STATE_OFF_ENTRY_MODE", offsetof(EntryCallState, entry_mode));
+  emit_symbol(out, "ENTRY_MODE_CALL_FRAME", static_cast<uint64_t>(EntryMode::call_frame));
+  emit_symbol(out, "ENTRY_MODE_PROCESS_START", static_cast<uint64_t>(EntryMode::process_start));
 
   emit_symbol(out, "ENTRY_GUEST_FRAME_RESERVE", kGuestFrameReserve);
   emit_symbol(out, "ENTRY_GUEST_RET_SLOT_OFFSET", kGuestReturnSlotOffset);

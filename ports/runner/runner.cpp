@@ -151,9 +151,7 @@ struct TrapLoopContext {
   GuestMemory* memory = nullptr;
   bridge::minimal::MinimalBridge* bridge = nullptr;
   uint64_t initial_stack_pointer = 0;
-  uint64_t return_slot_address = 0;
   uint64_t return_stub = 0;
-  bool return_stub_valid = false;
   bool exit_requested = false;
   int32_t exit_code = 0;
   bool rejected = false;
@@ -172,36 +170,20 @@ bool guest_stack_read(void* context, uint64_t guest_address, void* host_dst,
   return memory->copy_in(host_dst, guest_address, length, vm_error) == VmStatus::ok;
 }
 
-bool guest_read_u64(GuestMemory& memory, uint64_t guest_address, uint64_t& out) noexcept {
-  out = 0;
-  VmError vm_error{};
-  return memory.copy_in(&out, guest_address, sizeof(out), vm_error) == VmStatus::ok;
-}
-
-void cache_return_stub(TrapLoopContext& ctx) noexcept {
-  if (ctx.return_stub_valid || ctx.memory == nullptr) {
-    return;
-  }
-  uint64_t stub = 0;
-  if (guest_read_u64(*ctx.memory, ctx.return_slot_address, stub) && stub != 0) {
-    ctx.return_stub = stub;
-    ctx.return_stub_valid = true;
-  }
-}
-
-// Redirects the saved SUD signal frame to A1's guest return stub so that
+// Redirects the saved SUD signal frame to the global A1 return stub so that
 // enter_guest unwinds cleanly to the host with host callee-saved/FP state
-// restored. This emulates a guest `ret` from the original guest call frame.
+// restored. In process_start mode the guest entered with rsp == initial_rsp
+// (with [rsp] == argc); no return slot was written onto the guest stack, so the
+// stub address comes directly from A1 and rsp is restored to initial_rsp.
 bool redirect_to_return_stub(TrapLoopContext& ctx,
                              cider::sud::SyscallFrame& frame) noexcept {
-  cache_return_stub(ctx);
-  if (!ctx.return_stub_valid) {
+  if (ctx.return_stub == 0) {
     ctx.rejected = true;
     ctx.reject_status = static_cast<int32_t>(VmStatus::host_error);
     return false;
   }
   frame.rip = ctx.return_stub;
-  frame.rsp = ctx.return_slot_address + sizeof(uint64_t);
+  frame.rsp = ctx.initial_stack_pointer;
   return true;
 }
 
@@ -225,7 +207,6 @@ void cider_sud_trap_handler(cider::sud::SyscallFrame& frame, void* user_data) no
     return;
   }
   ++ctx->trap_count;
-  cache_return_stub(*ctx);
 
   cider::arch::x86_64::Registers regs{};
   regs.rax = frame.rax;
@@ -714,8 +695,8 @@ int execute_loaded(LoadedImage& loaded) {
   context.memory = loaded.memory.get();
   context.bridge = &bridge;
   context.initial_stack_pointer = loaded.plan.stack.initial_rsp;
-  context.return_slot_address =
-      (loaded.plan.stack.initial_rsp & ~uint64_t{15}) - 24;
+  context.return_stub =
+      cider::arch::x86_64::entry::guest_return_stub_address();
 
   // 3. A2: install per-thread SUD selector, altstack and SIGSYS handler.
   cider::sud::ThreadOptions sud_options{};
@@ -759,8 +740,9 @@ int execute_loaded(LoadedImage& loaded) {
   cider::arch::x86_64::entry::GuestExit guest_exit{};
   api::ExecError enter_error{};
   const api::ExecStatus enter_status =
-      cider::arch::x86_64::entry::enter_guest(enter_request, guest_exit,
-                                              enter_error);
+      cider::arch::x86_64::entry::enter_guest(
+          enter_request, guest_exit, enter_error,
+          cider::arch::x86_64::entry::EntryMode::process_start);
   // Control is back in host code (normal guest `ret` or exit redirect through
   // A1's return stub). Immediately allow host syscalls before any stdio or VM
   // teardown work.

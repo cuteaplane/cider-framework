@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import shlex
 import shutil
 import subprocess
@@ -41,6 +42,7 @@ class Case:
     expected_stdout: bytes
     expected_exit: int | None  # None => any non-zero exit code
     description: str
+    dynamic_stdout: str = ""  # e.g. "process_start" derives argv0 from the fixture path
 
 
 CASES: dict[str, Case] = {
@@ -71,6 +73,14 @@ CASES: dict[str, Case] = {
         b"6regs ok\n",
         0,
         "6-register mmap(0,4096,3,0x1002,-1,0) succeeds and prints from mapped memory",
+    ),
+    "process_start": Case(
+        "process_start",
+        "process_start.macho",
+        b"",
+        0,
+        "process-start ABI: reads [rsp]=argc and [rsp+8]=argv[0], writes argc/argv0, exit(0)",
+        dynamic_stdout="process_start",
     ),
     "truncated": Case(
         "truncated",
@@ -386,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--case",
         default="hello",
-        help="Preset case: hello, errno_ret, unknown_syscall, six_regs, "
+        help="Preset case: hello, errno_ret, unknown_syscall, six_regs, process_start, "
         "truncated, arm64, dylinker, non_exec_entry, bounds_violation, negative, all (default: hello)",
     )
     parser.add_argument("--macho", help="Explicit Mach-O path (overrides --case fixture)")
@@ -489,7 +499,14 @@ def main(argv: list[str] | None = None) -> int:
 
     all_passed = True
     for case, macho_path in resolved:
-        expected_stdout = override_stdout if override_stdout is not None else case.expected_stdout
+        if override_stdout is not None:
+            expected_stdout = override_stdout
+        elif case.dynamic_stdout == "process_start":
+            expected_stdout = (
+                b"argc=1\nargv0=" + os.fsencode(str(macho_path)) + b"\n"
+            )
+        else:
+            expected_stdout = case.expected_stdout
         if override_exit_provided:
             expected_exit = override_exit
         else:

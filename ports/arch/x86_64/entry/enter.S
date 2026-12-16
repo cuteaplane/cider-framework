@@ -10,20 +10,27 @@
 //     entry by skipping it before allocating the host save frame.
 //   - Saves host RFLAGS, callee-saved GPRs and full FXSAVE64 state (XMM0-15,
 //     x87, MXCSR, x87 control word) in a 16-byte aligned HostEntryFrame.
-//   - Builds a fresh 16-byte aligned guest call frame below
-//     state->stack_pointer: return stub at [rsp], arg6 at [rsp+8], arg7 at
-//     [rsp+16], guest entry rsp % 16 == 8, leaving [rsp-128, rsp) as the
-//     guest red zone.
+//   - Selects guest stack convention from state->entry_mode:
+//       ENTRY_MODE_CALL_FRAME (0): builds a fresh 16-byte aligned guest call
+//         frame below state->stack_pointer: return stub at [rsp], arg6 at
+//         [rsp+8], arg7 at [rsp+16], guest entry rsp % 16 == 8, leaving
+//         [rsp-128, rsp) as the guest red zone.
+//       ENTRY_MODE_PROCESS_START (1): Darwin _start ABI; guest rsp is exactly
+//         state->stack_pointer (16-byte aligned), [rsp] == argc,
+//         [rsp+8] == argv[0]; A1 never writes the guest stack.
 //   - Loads SysV argument registers from state->args, mirrors arg3 into r10
 //     (Darwin syscall register convention), installs masked status flags and
 //     jumps to state->entry_rip.
 //
 // exit:
-//   - The guest returns with `ret` to the return stub installed on its stack.
-//   - The stub resolves the active EntryCallState via a host TLS slot (never
-//     trusting guest registers), captures RAX/RDX/RFLAGS/RSP, switches back
-//     to the host frame, restores FXSAVE64 state, RFLAGS and callee-saved
-//     GPRs, restores the host RSP and returns 0 in RAX.
+//   - call_frame guests return with `ret` to the return stub installed on
+//     their stack; process_start guests exit via SYS_exit and the backend
+//     redirects RIP to the global return stub with rsp == initial_rsp.
+//   - The global return stub cider_x86_64_guest_return_stub resolves the
+//     active EntryCallState via a host TLS slot (never trusting guest
+//     registers), captures RAX/RDX/RFLAGS/RSP, switches back to the host
+//     frame, restores FXSAVE64 state, RFLAGS and callee-saved GPRs, restores
+//     the host RSP and returns 0 in RAX.
 
 #include "entry_offsets.inc"
 
@@ -78,20 +85,32 @@ cider_x86_64_enter_asm:
 
     // Publish the host frame for the return stub.
     movq %rsp, ENTRY_STATE_OFF_HOST_FRAME(%rdi)
-
-    // Build the aligned guest call frame below state->stack_pointer.
     movq %rdi, %r11
+
+    // Select guest stack convention from state->entry_mode.
+    cmpq $ENTRY_MODE_CALL_FRAME, ENTRY_STATE_OFF_ENTRY_MODE(%r11)
+    jne .Lcider_process_start_entry
+
+    // call_frame: build the aligned guest call frame below state->stack_pointer.
     movq ENTRY_STATE_OFF_STACK_POINTER(%r11), %rax
     andq $-16, %rax
     subq $ENTRY_GUEST_FRAME_RESERVE, %rax
-    leaq .Lcider_guest_return(%rip), %rdx
+    leaq cider_x86_64_guest_return_stub(%rip), %rdx
     movq %rdx, ENTRY_GUEST_RET_SLOT_OFFSET(%rax)
     movq ENTRY_STATE_OFF_ARG6(%r11), %rdx
     movq %rdx, ENTRY_GUEST_ARG6_SLOT_OFFSET(%rax)
     movq ENTRY_STATE_OFF_ARG7(%r11), %rdx
     movq %rdx, ENTRY_GUEST_ARG7_SLOT_OFFSET(%rax)
     movq %rax, %rbx
+    jmp .Lcider_guest_enter_common
 
+.Lcider_process_start_entry:
+    // process_start: Darwin _start stack ABI. Enter with rsp == initial_rsp
+    // (16-byte aligned), [rsp] == argc, [rsp+8] == argv[0]. Do not modify the
+    // guest stack before jumping to entry_rip.
+    movq ENTRY_STATE_OFF_STACK_POINTER(%r11), %rbx
+
+.Lcider_guest_enter_common:
     // Load guest argument registers (SysV + Darwin r10 alias for arg3).
     movq ENTRY_STATE_OFF_ARG0(%r11), %rdi
     movq ENTRY_STATE_OFF_ARG1(%r11), %rsi
@@ -117,10 +136,12 @@ cider_x86_64_enter_asm:
 .size cider_x86_64_enter_asm, .-cider_x86_64_enter_asm
 
 .p2align 4
-.type .Lcider_guest_return, @function
+.globl cider_x86_64_guest_return_stub
+.type cider_x86_64_guest_return_stub, @function
+cider_x86_64_guest_return_stub:
 .Lcider_guest_return:
-    // Entered via guest `ret`: rsp = guest stack_pointer (16-byte aligned).
-    // Resolve the active EntryCallState* through the host TLS slot.
+    // Entered via guest `ret` (call_frame) or via backend RIP redirection
+    // (process_start SYS_exit). Resolves active EntryCallState via host TLS.
     movq cider_entry_active_state@gottpoff(%rip), %rcx
     movq %fs:(%rcx), %rcx
 
@@ -151,6 +172,6 @@ cider_x86_64_enter_asm:
     movq ENTRY_FRAME_OFF_HOST_RSP(%rsp), %rsp
     movl $0, %eax
     ret
-.size .Lcider_guest_return, .-.Lcider_guest_return
+.size cider_x86_64_guest_return_stub, .-cider_x86_64_guest_return_stub
 
 .section .note.GNU-stack,"",@progbits

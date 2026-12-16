@@ -64,15 +64,17 @@ python3 tests/ports/A7/expect.py --runner build/ports/runner/cider --case unknow
 | `errno_ret.macho` | 运行时错误返回 | 空 | `9` | `write(-1, msg, 13)` 触发 BSD CF 错误约定（`CF=1`，`rax=EBADF=9`），随后按返回值 `exit(rax)`。若编码器未设置 CF（误判成功），走标记分支退出 `125`，且可能污染 stdout。 |
 | `unknown_syscall.macho` | 未知调用 | 空 | `78` | 调用未分配的 BSD 类系统调用 `0x2000fff`，期望 `CF=1`、`rax=ENOSYS=78`，随后 `exit(rax)`；`CF=0` 时退出 `125`。 |
 | `six_regs.macho` | 六寄存器参数校验 | `6regs ok\n` | `0` | 调用 6 参数 Darwin BSD `mmap`（`rax=0x20000c5`）：`rdi=0`（addr）、`rsi=4096`（len）、`rdx=3`（PROT_READ\|PROT_WRITE）、`r10=0x1002`（MAP_PRIVATE\|MAP_ANON，Darwin）、`r8=-1`（fd）、`r9=0`（offset）。成功后向映射页写入 `6regs ok\n` 并以 `write(1, mapped, 9)` 输出、`exit(0)`；若 `CF=1`，退出 `rax & 0xff`（例如仅实现 `write/exit` 的最小桥接返回 `ENOSYS=78`）。 |
+| `process_start.macho` | 进程启动栈 ABI | `argc=1\nargv0=<夹具路径>\n` | `0` | 严格以 Darwin `_start` 约定进入（`rsp == initial_rsp`、`[rsp] == argc`、`[rsp+8] == argv[0]`）：读取 `[rsp]` 的 `argc` 与 `[rsp+8]` 的 `argv[0]` 字符串，经 BSD `write(1, ...)` 输出 `argc=1\nargv0=<argv0>\n` 后 `exit(0)`。`expect.py` 按传入夹具路径动态推导期望 stdout。 |
 | `truncated.macho` | 非法镜像 | 空 | 非零 | `hello_cider.macho` 截断至 64 字节（header 声明的 `sizeofcmds` 超出文件），应被拒绝为 `truncated`。 |
 | `arm64.macho` | 非法镜像 | 空 | 非零 | 结构合法的 arm64 Mach-O（`CPU_TYPE_ARM64=0x0100000c`、`ARM_THREAD_STATE64` flavor 6/count 68），应被拒绝为 `unsupported_arch`/`unsupported_slice`。 |
 | `dylinker.macho` | 非法镜像 | 空 | 非零 | 在有效 x86_64 静态镜像上附加 `LC_LOAD_DYLINKER`（`/usr/lib/dyld`），应被拒绝为 `unsupported_interpreter`。 |
 | `non_exec_entry.macho` | 非法镜像 | 空 | 非零 | `__TEXT` 的 `initprot/maxprot=VM_PROT_READ`（无可执行权限），入口 rip 指向其中，应被拒绝为 `non_executable_entry`。 |
 | `bounds_violation.macho` | 非法镜像 | 空 | 非零 | `__TEXT` 声明 `filesize=0x1000` 超过实际文件长度，应被拒绝为 `bounds_violation`。 |
 
-> 说明：`six_regs.macho` 依赖 6 参数 BSD `mmap(197)` 适配。在仅实现 `write/exit` 的
-> Phase 1A 最小桥接阶段，它走 `CF=1` 路径并按 `errno & 0xff` 退出（如 `78`），可用于验证
-> 六寄存器解码与占位错误路径；完整桥接实现 `mmap` 后应输出 `6regs ok\n` 并以 `0` 退出。
+> 说明：`process_start.macho` 验证真实 Darwin 进程启动栈 ABI（入口 `%rsp == initial_rsp`，
+> `[%rsp] == argc`、`[%rsp+8] == argv[0]`），对应的纯汇编源码在 `process_start.S`；`make_macho.py`
+> 同时支持 `--backend as` 与 `--backend python` 且两者产物逐字节一致。
+> `six_regs.macho` 依赖 6 参数 BSD `mmap(197)` 适配，已由 `ports/bridge/minimal/` 提供最小匿名映射实现。
 > `errno_ret.macho` 要求 `write` 对非法 fd `-1` 按 Darwin ABI 返回 `EBADF=9` 且置 `CF=1`；
 > 若最小桥接错误地把任意 fd 当作成功写入，该样例会以退出码 `125` 与污染 stdout 明确失败。
 
@@ -102,9 +104,7 @@ python3 tests/ports/A7/expect.py --runner build/ports/runner/cider --case unknow
 
 ## 未覆盖项 / 边界
 
-- 本目录只生成夹具并做结构自检，不实现或运行 `cider` runner；实际客户代码执行需待
-  A1–A6 与集成人接通后由 `expect.py` 验收。
-- `six_regs.macho` 的完整成功路径需要运行器桥接实现 6 参数 BSD `mmap(197)`；当前
-  Phase 1A 最小桥接仅保证 `write/exit`。
+- 本目录只生成夹具并做结构自检，不实现或运行 `cider` runner；实际客户代码执行通过
+  `expect.py --runner build/ports/runner/cider` 验收。
 - 负例的 runner 拒绝退出码/错误文本契约尚未固定，`expect.py --case negative` 仅断言
-  非零退出且 stdout 为空；具体 `ImageStatus` 值由 `make_macho.py` 自检及后续 A5/集成测试核对。
+  非零退出且 stdout 为空；具体 `ImageStatus` 值由 `make_macho.py` 自检及 A5/集成测试核对。

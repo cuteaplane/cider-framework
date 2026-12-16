@@ -93,6 +93,28 @@ cider_test_guest_compute:
     ret
 .size cider_test_guest_compute, .-cider_test_guest_compute
 
+// Darwin process-start ABI sample: entered with rsp == initial_rsp (16-byte
+// aligned), [rsp] == argc, [rsp+8] == argv[0]. Records the observed values and
+// unwinds through the A1 global return stub.
+.p2align 4
+.globl cider_test_guest_process_start
+.type cider_test_guest_process_start, @function
+cider_test_guest_process_start:
+    movq %rsp, cider_test_guest_process_rsp(%rip)
+    movq (%rsp), %rax
+    movq %rax, cider_test_guest_process_argc(%rip)
+    movq 8(%rsp), %rax
+    movq %rax, cider_test_guest_process_argv0(%rip)
+
+    movabsq $0x1122334455667788, %rax
+    movabsq $0x99AABBCCDDEEFF00, %rdx
+
+    // Step below the 128-byte guest red zone before jumping to the return
+    // stub so its pushfq/popq never touches [entry_rsp-128, entry_rsp).
+    subq $136, %rsp
+    jmp cider_x86_64_guest_return_stub
+.size cider_test_guest_process_start, .-cider_test_guest_process_start
+
 .bss
 .align 8
 .globl cider_test_guest_rsp
@@ -100,6 +122,27 @@ cider_test_guest_compute:
 cider_test_guest_rsp:
     .zero 8
 .size cider_test_guest_rsp, 8
+
+.align 8
+.globl cider_test_guest_process_rsp
+.type cider_test_guest_process_rsp, @object
+cider_test_guest_process_rsp:
+    .zero 8
+.size cider_test_guest_process_rsp, 8
+
+.align 8
+.globl cider_test_guest_process_argc
+.type cider_test_guest_process_argc, @object
+cider_test_guest_process_argc:
+    .zero 8
+.size cider_test_guest_process_argc, 8
+
+.align 8
+.globl cider_test_guest_process_argv0
+.type cider_test_guest_process_argv0, @object
+cider_test_guest_process_argv0:
+    .zero 8
+.size cider_test_guest_process_argv0, 8
 
 .section .rodata
 .align 4

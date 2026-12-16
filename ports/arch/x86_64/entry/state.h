@@ -41,6 +41,19 @@ inline constexpr uint64_t kGuestArg7SlotOffset = 16;
 // and the reserved bit 1). DF/TF/IF/IOPL and system bits are masked out.
 inline constexpr uint64_t kGuestStatusFlagsMask = 0x8D7ull;
 
+// Entry stack convention selected per invocation:
+//   call_frame:    original function-call style entry below stack_pointer
+//                  (return stub + stack args 6/7 installed at rsp = aligned-24;
+//                  guest returns via `ret` to the A1 return stub).
+//   process_start: Darwin x86_64 process/_start ABI: rsp == stack_pointer
+//                  (16-byte aligned), [rsp] == argc, [rsp+8] == argv[0], and
+//                  A1 never writes to the guest stack. Guest exits through
+//                  SYS_exit; the backend redirects to the A1 return stub.
+enum class EntryMode : uint64_t {
+  call_frame = 0,
+  process_start = 1,
+};
+
 // Guest entry/exit captures.
 struct GuestExit {
   uint64_t v0 = 0;            // guest RAX on return
@@ -83,22 +96,33 @@ struct alignas(16) EntryCallState {
   uint64_t guest_rflags = 0;   // offset 104
   uint64_t guest_rsp = 0;      // offset 112
   uint64_t host_frame = 0;     // offset 120 (HostEntryFrame*)
+  uint64_t entry_mode = 0;     // offset 128 (EntryMode raw value)
 };
 
 static_assert(sizeof(EntryCallState::args) == 8 * sizeof(uint64_t));
 static_assert(sizeof(HostEntryFrame) % 16 == 0,
               "HostEntryFrame must keep 16-byte alignment for FXSAVE64");
 static_assert(alignof(HostEntryFrame) == 16);
-static_assert(sizeof(EntryCallState) == 128, "EntryCallState layout changed");
+static_assert(sizeof(EntryCallState) == 144, "EntryCallState layout changed");
+static_assert(offsetof(EntryCallState, entry_mode) == 128,
+              "EntryCallState entry_mode offset changed");
 static_assert(kGuestFrameReserve % 16 == 8,
               "guest entry frame reserve must yield rsp % 16 == 8");
 static_assert(kHostRedZoneBytes == 128, "System V AMD64 red zone is 128 bytes");
 
 // Assembly entry point implemented in enter.S.  Saves the host context,
-// switches to a freshly constructed aligned guest stack frame, enters guest
-// code and returns once the guest executes `ret` (returning to the stub
-// installed on the guest stack).
+// switches to the guest stack/frame per EntryCallState::entry_mode, enters
+// guest code and returns once the guest returns to the A1 return stub.
 extern "C" void cider_x86_64_enter_asm(EntryCallState* state) noexcept;
+
+// Global assembly return stub used by SUD/exit backends to unwind a
+// process_start guest back into enter_guest(), capturing RAX/RDX/RFLAGS/RSP
+// before restoring the host context.
+extern "C" void cider_x86_64_guest_return_stub() noexcept;
+
+// Numeric address of cider_x86_64_guest_return_stub (for signal-frame RIP
+// redirection from the runner without embedding assembly symbols).
+uint64_t guest_return_stub_address() noexcept;
 
 // Host TLS slot holding the innermost active EntryCallState* for this thread.
 // enter_guest() publishes/restores it with nesting support; enter.S reads it
@@ -108,12 +132,17 @@ extern thread_local EntryCallState* cider_entry_active_state;
 }
 
 // Public entry API: validate request, run guest code synchronously and
-// capture the guest return register state into `out`.  Does not touch FS/GS
-// (TSD setup belongs to A6).  On failure `error.status` matches the returned
-// ExecStatus and `out` is zeroed.
+// capture the guest return register state into `out`.
+//   mode == call_frame (default): original function-call style entry; guest
+//     returns via `ret` to the A1 return stub.
+//   mode == process_start: Darwin _start ABI (rsp == request.stack_pointer,
+//     [rsp] == argc, [rsp+8] == argv[0]); guest exits via SYS_exit/backend.
+// Does not touch FS/GS (TSD setup belongs to A6). On failure `error.status`
+// matches the returned ExecStatus and `out` is zeroed.
 api::ExecStatus enter_guest(const api::EnterRequest& request,
                             GuestExit& out,
-                            api::ExecError& error) noexcept;
+                            api::ExecError& error,
+                            EntryMode mode = EntryMode::call_frame) noexcept;
 
 // Layout metrics exported for tests and diagnostics (derived with
 // offsetof/sizeof in offsets.cpp).
@@ -138,6 +167,7 @@ struct EntryLayoutMetrics {
   uint32_t state_guest_rflags_offset = 0;
   uint32_t state_guest_rsp_offset = 0;
   uint32_t state_host_frame_offset = 0;
+  uint32_t state_entry_mode_offset = 0;
 };
 
 EntryLayoutMetrics entry_layout_metrics() noexcept;

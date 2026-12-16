@@ -35,6 +35,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[2]
 DEFAULT_OUT_DIR = REPO_ROOT / "build" / "a7"
 HELLO_PATH = SCRIPT_DIR / "hello.S"
+PROCESS_START_PATH = SCRIPT_DIR / "process_start.S"
 
 PAGE_SIZE = 4096
 TEXT_BASE = 0x100000000
@@ -93,6 +94,7 @@ BSD_MMAP = 0x20000C5  # 197
 
 HELLO_BYTES = b"Hello, Cider\n"
 SIX_REGS_BYTES = b"6regs ok\n"
+PROCESS_START_CONST = b"argc=\nargv0=\n"
 
 
 def align_up(value: int, alignment: int) -> int:
@@ -295,12 +297,15 @@ class CodeBuilder:
         self.buf = bytearray()
         self.labels: dict[str, int] = {}
         self.jcc_fixups: list[tuple[int, str]] = []
-        self.lea_fixups: list[tuple[int, int]] = []
+        self.lea_fixups: list[tuple[int, int, int]] = []
 
     def label(self, name: str) -> None:
         if name in self.labels:
             raise ValueError(f"duplicate label {name}")
         self.labels[name] = len(self.buf)
+
+    def raw(self, data: bytes) -> None:
+        self.buf += data
 
     def mov_r64_imm32(self, reg: str, imm: int) -> None:
         r = REG64[reg]
@@ -336,6 +341,15 @@ class CodeBuilder:
             mod, disp_bytes = 1, b"\x00"
         return mod, disp_bytes
 
+    def _modrm_mem(self, base_reg: int, disp: int) -> tuple[int, bytes, bytes]:
+        mod, disp_bytes = self._modrm_disp(base_reg, disp)
+        rm = base_reg & 7
+        sib = b""
+        if rm == 4:
+            # rsp/r12 base requires SIB: scale=0, index=none(4), base=4 (+REX.B)
+            sib = bytes([0x24])
+        return mod, sib, disp_bytes
+
     def mov_rm32_imm32(self, base: str, disp: int, imm: int) -> None:
         b = REG64[base]
         mod, disp_bytes = self._modrm_disp(b, disp)
@@ -356,22 +370,76 @@ class CodeBuilder:
         self.buf.append((mod << 6) | (b & 7))
         self.buf += disp_bytes + bytes([imm & 0xFF])
 
-    def lea_rip(self, reg: str) -> None:
+    def mov_r64_from_mem(self, dst: str, base: str, disp: int = 0) -> None:
+        d, b = REG64[dst], REG64[base]
+        mod, sib, disp_bytes = self._modrm_mem(b, disp)
+        rex = _rex(True, d, 0, b)
+        self.buf.append(rex)
+        self.buf.append(0x8B)
+        self.buf.append((mod << 6) | ((d & 7) << 3) | (b & 7))
+        self.buf += sib + disp_bytes
+
+    def mov_mem8_from_r64_low(self, base: str, disp: int, src: str) -> None:
+        s, b = REG64[src], REG64[base]
+        mod, sib, disp_bytes = self._modrm_mem(b, disp)
+        rex = _rex(False, s, 0, b)
+        if rex != 0x40:
+            self.buf.append(rex)
+        self.buf.append(0x88)
+        self.buf.append((mod << 6) | ((s & 7) << 3) | (b & 7))
+        self.buf += sib + disp_bytes
+
+    def add_r64_imm8(self, reg: str, imm8: int) -> None:
+        r = REG64[reg]
+        self.buf.append(_rex(True, 0, 0, r))
+        self.buf.append(0x83)
+        self.buf.append(0xC0 | (r & 7))
+        self.buf.append(imm8 & 0xFF)
+
+    def lea_mem(self, dst: str, base: str, disp: int = 0) -> None:
+        d, b = REG64[dst], REG64[base]
+        mod, sib, disp_bytes = self._modrm_mem(b, disp)
+        self.buf.append(_rex(True, d, 0, b))
+        self.buf.append(0x8D)
+        self.buf.append((mod << 6) | ((d & 7) << 3) | (b & 7))
+        self.buf += sib + disp_bytes
+
+    def movzx_r32_from_mem8(self, dst32: str, base: str, disp: int = 0) -> None:
+        d, b = REG32[dst32], REG64[base]
+        mod, sib, disp_bytes = self._modrm_mem(b, disp)
+        rex = _rex(False, d, 0, b)
+        if rex != 0x40:
+            self.buf.append(rex)
+        self.buf += bytes([0x0F, 0xB6])
+        self.buf.append((mod << 6) | ((d & 7) << 3) | (b & 7))
+        self.buf += sib + disp_bytes
+
+    def test_r32_self(self, reg32: str) -> None:
+        r = REG32[reg32]
+        rex = _rex(False, r, 0, r)
+        if rex != 0x40:
+            self.buf.append(rex)
+        self.buf += bytes([0x85, 0xC0 | ((r & 7) << 3) | (r & 7)])
+
+    def lea_rip(self, reg: str, data_offset: int = 0) -> None:
         r = REG64[reg]
         self.buf += bytes([_rex(True, r, 0, 0), 0x8D, ((r & 7) << 3) | 5])
         disp_off = len(self.buf)
         self.buf += b"\x00\x00\x00\x00"
-        self.lea_fixups.append((disp_off, len(self.buf)))
+        self.lea_fixups.append((disp_off, len(self.buf), data_offset))
 
     def syscall(self) -> None:
         self.buf += b"\x0f\x05"
 
     def jcc(self, cc: str, label: str) -> None:
-        opcodes = {"jc": 0x72, "jnc": 0x73}
+        opcodes = {"jc": 0x72, "jnc": 0x73, "je": 0x74, "jz": 0x74, "jne": 0x75, "jmp": 0xEB}
         if cc not in opcodes:
             raise ValueError(f"unsupported condition code: {cc}")
         self.buf += bytes([opcodes[cc], 0])
         self.jcc_fixups.append((len(self.buf) - 1, label))
+
+    def jmp(self, label: str) -> None:
+        self.jcc("jmp", label)
 
     def finish(self, data: bytes = b"") -> tuple[bytes, bytes]:
         for pos, label in self.jcc_fixups:
@@ -382,8 +450,8 @@ class CodeBuilder:
                 raise ValueError(f"jcc to {label} out of rel8 range: {rel}")
             struct.pack_into("<b", self.buf, pos, rel)
         data_off = len(self.buf)
-        for disp_off, next_ip in self.lea_fixups:
-            rel = data_off - next_ip
+        for disp_off, next_ip, extra in self.lea_fixups:
+            rel = data_off + extra - next_ip
             struct.pack_into("<i", self.buf, disp_off, rel)
         return bytes(self.buf), data
 
@@ -399,6 +467,61 @@ def build_hello_python() -> tuple[bytes, bytes]:
     cb.xor_r32_self("edi")
     cb.syscall()
     return cb.finish(HELLO_BYTES)
+
+
+def build_process_start_python() -> tuple[bytes, bytes]:
+    # Reads Darwin process-start ABI values: [rsp] = argc, [rsp+8] = argv[0].
+    # Outputs "argc=<digit>\nargv0=<argv0 string>\n" via BSD write, then exit(0).
+    cb = CodeBuilder()
+    cb.mov_r64_from_mem("rax", "rsp", 0)       # argc
+    cb.add_r64_imm8("rax", 0x30)               # ASCII digit for argc 0..9
+    cb.mov_mem8_from_r64_low("rsp", -8, "rax") # store digit in red zone
+    # write(1, "argc=", 5)
+    cb.mov_r64_imm32("rax", BSD_WRITE)
+    cb.mov_r64_imm32("rdi", 1)
+    cb.lea_rip("rsi", 0)
+    cb.mov_r64_imm32("rdx", 5)
+    cb.syscall()
+    # write(1, &argc_digit, 1)
+    cb.mov_r64_imm32("rax", BSD_WRITE)
+    cb.mov_r64_imm32("rdi", 1)
+    cb.lea_mem("rsi", "rsp", -8)
+    cb.mov_r64_imm32("rdx", 1)
+    cb.syscall()
+    # write(1, "\nargv0=", 7)
+    cb.mov_r64_imm32("rax", BSD_WRITE)
+    cb.mov_r64_imm32("rdi", 1)
+    cb.lea_rip("rsi", 5)
+    cb.mov_r64_imm32("rdx", 7)
+    cb.syscall()
+    # strlen(argv[0])
+    cb.mov_r64_from_mem("r12", "rsp", 8)
+    cb.xor_r32_self("r13d")
+    cb.label("strlen_loop")
+    cb.movzx_r32_from_mem8("eax", "r12", 0)
+    cb.test_r32_self("eax")
+    cb.jcc("je", "strlen_done")
+    cb.add_r64_imm8("r12", 1)
+    cb.add_r64_imm8("r13", 1)
+    cb.jmp("strlen_loop")
+    cb.label("strlen_done")
+    # write(1, argv[0], len)
+    cb.mov_r64_imm32("rax", BSD_WRITE)
+    cb.mov_r64_imm32("rdi", 1)
+    cb.mov_r64_from_mem("rsi", "rsp", 8)
+    cb.mov_r64_r64("rdx", "r13")
+    cb.syscall()
+    # write(1, "\n", 1)
+    cb.mov_r64_imm32("rax", BSD_WRITE)
+    cb.mov_r64_imm32("rdi", 1)
+    cb.lea_rip("rsi", 12)
+    cb.mov_r64_imm32("rdx", 1)
+    cb.syscall()
+    # exit(0)
+    cb.mov_r64_imm32("rax", BSD_EXIT)
+    cb.xor_r32_self("edi")
+    cb.syscall()
+    return cb.finish(PROCESS_START_CONST)
 
 
 def build_errno_ret_python() -> tuple[bytes, bytes]:
@@ -481,7 +604,13 @@ def build_six_regs_python() -> tuple[bytes, bytes]:
 # Host GNU as -> ELF64 object extraction for hello.S
 # ---------------------------------------------------------------------------
 
-def extract_hello_sections_from_elf(obj: bytes) -> tuple[bytes, bytes]:
+def extract_sections_from_elf(
+    obj: bytes,
+    *,
+    const_symbol: str,
+    expected_const: bytes,
+    source_name: str,
+) -> tuple[bytes, bytes]:
     if len(obj) < 64 or obj[:4] != b"\x7fELF":
         raise ValueError("not an ELF object")
     if obj[4] != 2 or obj[5] != 1:
@@ -525,13 +654,13 @@ def extract_hello_sections_from_elf(obj: bytes) -> tuple[bytes, bytes]:
 
     for sec in secs:
         if sec["name"] in (".rela.text", ".rel.text") and sec["size"] != 0:
-            raise ValueError(f"hello.S produced relocations ({sec['name']}); expected none")
+            raise ValueError(f"{source_name} produced relocations ({sec['name']}); expected none")
     text_sec = next((s for s in secs if s["name"] == ".text"), None)
     if text_sec is None:
-        raise ValueError("ELF object has no .text section")
+        raise ValueError(f"ELF object has no .text section ({source_name})")
     text = obj[text_sec["offset"]: text_sec["offset"] + text_sec["size"]]
 
-    msg_off: int | None = None
+    const_off: int | None = None
     symtab = next((s for s in secs if s["type"] == 2), None)  # SHT_SYMTAB
     if symtab is not None and symtab["link"] < len(secs):
         strtab_sec = secs[symtab["link"]]
@@ -547,30 +676,49 @@ def extract_hello_sections_from_elf(obj: bytes) -> tuple[bytes, bytes]:
             if end < 0:
                 end = len(strtab)
             name = strtab[st_name:end].decode("ascii", errors="replace")
-            if name == "msg" and st_shndx == text_sec["index"]:
-                msg_off = st_value
+            if name == const_symbol and st_shndx == text_sec["index"]:
+                const_off = st_value
                 break
-    if msg_off is None:
-        found = text.find(HELLO_BYTES)
+    if const_off is None:
+        found = text.find(expected_const)
         if found < 0:
-            raise ValueError("could not locate msg symbol or string in assembled .text")
-        msg_off = found
-    code = text[:msg_off]
-    const = text[msg_off:]
+            raise ValueError(
+                f"could not locate {const_symbol} symbol or string in assembled {source_name}"
+            )
+        const_off = found
+    code = text[:const_off]
+    const = text[const_off:]
     if not code:
-        raise ValueError("empty code before msg in assembled .text")
-    if const != HELLO_BYTES:
-        raise ValueError(f"unexpected assembled msg bytes: {const!r}")
+        raise ValueError(f"empty code before {const_symbol} in assembled {source_name}")
+    if const != expected_const:
+        raise ValueError(f"unexpected assembled {const_symbol} bytes: {const!r}")
     return code, const
 
 
-def assemble_hello_with_as(as_path: str, hello_s: Path) -> tuple[bytes, bytes]:
-    if not hello_s.exists():
-        raise FileNotFoundError(f"missing assembly source: {hello_s}")
-    with tempfile.TemporaryDirectory(prefix="cider_a7_") as tmpdir:
-        obj_path = Path(tmpdir) / "hello.o"
+def extract_hello_sections_from_elf(obj: bytes) -> tuple[bytes, bytes]:
+    return extract_sections_from_elf(
+        obj,
+        const_symbol="msg",
+        expected_const=HELLO_BYTES,
+        source_name="hello.S",
+    )
+
+
+def assemble_with_as(
+    as_path: str,
+    source_path: Path,
+    *,
+    const_symbol: str,
+    expected_const: bytes,
+    source_name: str,
+    tmp_prefix: str,
+) -> tuple[bytes, bytes]:
+    if not source_path.exists():
+        raise FileNotFoundError(f"missing assembly source: {source_path}")
+    with tempfile.TemporaryDirectory(prefix=tmp_prefix) as tmpdir:
+        obj_path = Path(tmpdir) / (source_path.stem + ".o")
         proc = subprocess.run(
-            [as_path, "--64", "-o", str(obj_path), str(hello_s)],
+            [as_path, "--64", "-o", str(obj_path), str(source_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
@@ -578,7 +726,59 @@ def assemble_hello_with_as(as_path: str, hello_s: Path) -> tuple[bytes, bytes]:
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace")
             raise RuntimeError(f"GNU as failed (exit {proc.returncode}): {stderr.strip()}")
-        return extract_hello_sections_from_elf(obj_path.read_bytes())
+        return extract_sections_from_elf(
+            obj_path.read_bytes(),
+            const_symbol=const_symbol,
+            expected_const=expected_const,
+            source_name=source_name,
+        )
+
+
+def assemble_hello_with_as(as_path: str, hello_s: Path) -> tuple[bytes, bytes]:
+    return assemble_with_as(
+        as_path,
+        hello_s,
+        const_symbol="msg",
+        expected_const=HELLO_BYTES,
+        source_name="hello.S",
+        tmp_prefix="cider_a7_",
+    )
+
+
+def assemble_process_start_with_as(as_path: str, source: Path) -> tuple[bytes, bytes]:
+    return assemble_with_as(
+        as_path,
+        source,
+        const_symbol="process_start_const",
+        expected_const=PROCESS_START_CONST,
+        source_name="process_start.S",
+        tmp_prefix="cider_a7_ps_",
+    )
+
+
+def load_process_start_code(backend: str) -> tuple[bytes, bytes, str]:
+    if backend == "python":
+        code, const = build_process_start_python()
+        return code, const, "python"
+    if backend in ("auto", "as"):
+        as_path = shutil.which("as")
+        if as_path:
+            try:
+                code, const = assemble_process_start_with_as(as_path, PROCESS_START_PATH)
+                return code, const, "as"
+            except Exception as exc:
+                if backend == "as":
+                    raise
+                print(
+                    f"warning: host as failed for process_start.S ({exc}); "
+                    "falling back to pure-Python encoder",
+                    file=sys.stderr,
+                )
+        elif backend == "as":
+            raise RuntimeError("GNU as not found in PATH")
+        code, const = build_process_start_python()
+        return code, const, "python"
+    raise ValueError(f"unknown backend: {backend}")
 
 
 def load_hello_code(backend: str) -> tuple[bytes, bytes, str]:
@@ -934,6 +1134,13 @@ FIXTURE_SPECS = [
         expected_syscalls=(BSD_MMAP, BSD_WRITE, BSD_EXIT),
     ),
     FixtureSpec(
+        "process_start.macho",
+        "ok",
+        'process-start ABI: reads [rsp]=argc and [rsp+8]=argv[0], writes "argc=<digit>\\nargv0=<argv0>\\n", exit(0)',
+        expected_syscalls=(BSD_WRITE, BSD_EXIT),
+        expected_const=PROCESS_START_CONST,
+    ),
+    FixtureSpec(
         "truncated.macho",
         "truncated",
         "hello_cider.macho truncated to 64 bytes",
@@ -967,6 +1174,7 @@ def build_all_fixtures(backend: str) -> tuple[dict[str, bytes], str]:
     errno_code, errno_const = build_errno_ret_python()
     unknown_code, unknown_const = build_unknown_syscall_python()
     six_code, six_const = build_six_regs_python()
+    process_code, process_const, _ = load_process_start_code(backend)
 
     arm64_code = struct.pack(
         "<3I",
@@ -980,6 +1188,7 @@ def build_all_fixtures(backend: str) -> tuple[dict[str, bytes], str]:
     built["errno_ret.macho"] = build_macho(errno_code, errno_const)
     built["unknown_syscall.macho"] = build_macho(unknown_code, unknown_const)
     built["six_regs.macho"] = build_macho(six_code, six_const)
+    built["process_start.macho"] = build_macho(process_code, process_const)
     built["dylinker.macho"] = build_macho(
         hello_code, hello_const, MachOOptions(extra_commands=[make_dylinker_command()])
     )

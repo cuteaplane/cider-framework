@@ -20,7 +20,11 @@ namespace api = cider::api;
 
 extern "C" {
 void cider_test_guest_compute();
+void cider_test_guest_process_start();
 extern uint64_t cider_test_guest_rsp;
+extern uint64_t cider_test_guest_process_rsp;
+extern uint64_t cider_test_guest_process_argc;
+extern uint64_t cider_test_guest_process_argv0;
 void run_with_host_sentinels(entry::EntryCallState* state, void* report);
 }
 
@@ -139,13 +143,14 @@ void test_layout() {
   check(m.host_r14_offset == 560, "host_r14 offset");
   check(m.host_r15_offset == 568, "host_r15 offset");
   check(m.state_ptr_offset == 576, "frame state_ptr offset");
-  check(m.state_size == 128, "EntryCallState size");
+  check(m.state_size == 144, "EntryCallState size");
   check(m.state_args_offset == 24, "state args offset");
   check(m.state_guest_rax_offset == 88, "state guest_rax offset");
   check(m.state_guest_rdx_offset == 96, "state guest_rdx offset");
   check(m.state_guest_rflags_offset == 104, "state guest_rflags offset");
   check(m.state_guest_rsp_offset == 112, "state guest_rsp offset");
   check(m.state_host_frame_offset == 120, "state host_frame offset");
+  check(m.state_entry_mode_offset == 128, "state entry_mode offset");
 }
 
 void test_guest_compute_and_stack() {
@@ -227,6 +232,73 @@ void test_guest_compute_and_stack() {
         "round2 guest stack below red zone preserved");
   check_eq_u64(*reinterpret_cast<const uint64_t*>(expected_entry_rsp + 8),
                req.args[6], "round2 arg6 stack slot");
+}
+
+void test_process_start_mode() {
+  StackMapping stack;
+  check(stack.allocate(64 * 1024), "mmap process_start stack");
+  if (!stack.ok) {
+    return;
+  }
+  std::memset(stack.base, 0xA5, stack.size);
+  const uint64_t initial_rsp = stack.top_aligned(0x200);
+  check((initial_rsp & 0xFull) == 0, "process_start initial_rsp 16-byte aligned");
+
+  const char* const argv0 = "cider_process_start_argv0";
+  const char* const argv1 = "arg1";
+  const char* const argv2 = "arg2";
+  uint64_t* table = reinterpret_cast<uint64_t*>(initial_rsp);
+  table[0] = 3;  // argc
+  table[1] = reinterpret_cast<uint64_t>(argv0);
+  table[2] = reinterpret_cast<uint64_t>(argv1);
+  table[3] = reinterpret_cast<uint64_t>(argv2);
+  table[4] = 0;  // argv NULL
+  table[5] = 0;  // envp NULL
+  table[6] = 0;  // apple NULL
+
+  cider_test_guest_process_rsp = 0;
+  cider_test_guest_process_argc = 0;
+  cider_test_guest_process_argv0 = 0;
+
+  api::EnterRequest req{};
+  req.contract_version = api::kExecContractVersion;
+  req.arch_slice = api::ArchSlice::x86_64;
+  req.flags = api::kEnterFlagNone;
+  req.entry_rip = reinterpret_cast<uint64_t>(&cider_test_guest_process_start);
+  req.stack_pointer = initial_rsp;
+  req.status_flags = 0x2ull;
+  req.args = {1, 2, 3, 4, 5, 6, 7, 8};
+
+  entry::GuestExit out{};
+  api::ExecError err{};
+  const api::ExecStatus st = entry::enter_guest(
+      req, out, err, entry::EntryMode::process_start);
+  check(st == api::ExecStatus::ok, "process_start enter_guest ok");
+  check(err.status == api::ExecStatus::ok, "process_start error.status ok");
+  check_eq_u64(cider_test_guest_process_rsp, initial_rsp,
+               "process_start guest entry rsp == initial_rsp");
+  check_eq_u64(cider_test_guest_process_argc, 3,
+               "process_start guest read [rsp] argc");
+  check_eq_u64(cider_test_guest_process_argv0,
+               reinterpret_cast<uint64_t>(argv0),
+               "process_start guest read [rsp+8] argv0 pointer");
+  check_eq_u64(*reinterpret_cast<uint64_t*>(initial_rsp), 3,
+               "process_start [initial_rsp] argc preserved");
+  check_eq_u64(*reinterpret_cast<uint64_t*>(initial_rsp + 8),
+               reinterpret_cast<uint64_t>(argv0),
+               "process_start [initial_rsp+8] argv0 preserved");
+  check_eq_u64(out.v0, 0x1122334455667788ull, "process_start guest rax captured");
+  check_eq_u64(out.v1, 0x99AABBCCDDEEFF00ull, "process_start guest rdx captured");
+  check_eq_u64(out.guest_rsp, initial_rsp - 136, "process_start exit rsp captured");
+  check(region_is_pattern(
+            reinterpret_cast<const uint8_t*>(initial_rsp - 128), 128, 0xA5),
+        "process_start guest red zone preserved");
+
+  // Invalid mode values are rejected before touching the guest.
+  const api::ExecStatus bad_mode = entry::enter_guest(
+      req, out, err, static_cast<entry::EntryMode>(99));
+  check(bad_mode == api::ExecStatus::invalid_argument,
+        "process_start invalid entry mode rejected");
 }
 
 void test_validation() {
@@ -377,6 +449,7 @@ void test_host_sentinels() {
 int main() {
   test_layout();
   test_guest_compute_and_stack();
+  test_process_start_mode();
   test_validation();
   test_host_sentinels();
 
@@ -384,6 +457,6 @@ int main() {
     std::fprintf(stderr, "A1 entry test FAILED (%d failures)\n", g_failures);
     return 1;
   }
-  std::printf("A1 entry test PASSED: layout, guest compute/stack, validation, host sentinels\n");
+  std::printf("A1 entry test PASSED: layout, call_frame compute/stack, process_start ABI, validation, host sentinels\n");
   return 0;
 }

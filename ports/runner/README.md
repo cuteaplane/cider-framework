@@ -26,8 +26,11 @@ Phase 1A 运行器（集成人唯一写入），构建产物 `build/ports/runner
    退出后 `unbind_guest_tsd` 恢复原 `%gs`。
 4. **A2**：`ports/host/linux/sud/` `prepare_thread` 安装每线程 selector、64 KiB 备用信号栈与
    `SIGSYS` handler/restorer；执行前 `set_selector(block)` 启用拦截。
-5. **A1**：`ports/arch/x86_64/entry/` `enter_guest` 保存宿主 callee-saved/XMM/rflags、构建对齐客户调用帧、
-   保护双方 red zone 后跳入客体 `rip`。
+5. **A1**：`ports/arch/x86_64/entry/` `enter_guest(..., EntryMode::process_start)` 保存宿主
+   callee-saved/XMM/rflags 后，严格以 `rsp == initial_rsp`（16B 对齐）、`[rsp] == argc`、
+   `[rsp+8] == argv[0]` 进入客体 `rip`，不写入客体栈；客体经 `SYS_exit` 退出后，SUD 回调把
+   信号帧 `rip` 重定向到 A1 全局返回桩 `cider_x86_64_guest_return_stub`（`rsp` 复位到
+   `initial_rsp`），干净返回宿主。A1 同时保留 `EntryMode::call_frame` 用于纯计算方法式返回测试。
 6. **A3 + `ports/bridge/minimal/`**：SUD 捕获客体 `syscall` → A3 `decode`（支持 6 寄存器参数与受检栈参数）
    → `MinimalBridge::dispatch` → A3 `encode` 写回（BSD 错误 CF/errno、rax/rdx、restart/restore）。
    - BSD `SYS_write (0x2000004)`：A4 受检 `copy_in` 读取客体缓冲区写入宿主 stdout/stderr；
