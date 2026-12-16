@@ -20,6 +20,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME api_contract_test COMMAND api_contract_test)
 
+add_executable(banner_test banner_test.cpp)
+target_link_libraries(banner_test PRIVATE cider_ports_api)
+target_compile_features(banner_test PRIVATE cxx_std_20)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(banner_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME banner_test COMMAND banner_test)
+set_tests_properties(banner_test PROPERTIES
+  TIMEOUT 10
+  PASS_REGULAR_EXPRESSION "Welcome to Cider Framework Environment alpha 0\\.1\\.${CIDER_GIT_HASH} !"
+)
+
 file(GLOB CIDER_OPTIONAL_TEST_SUBDIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/*")
 list(SORT CIDER_OPTIONAL_TEST_SUBDIRS)
 foreach(test_subdir IN LISTS CIDER_OPTIONAL_TEST_SUBDIRS)

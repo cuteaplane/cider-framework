@@ -13,6 +13,10 @@ Phase 1A 最小运行器边界（由集成人唯一写入）。
      交回执行后端；`TrapAction::Exit` 时以客户退出码结束。
 - Phase 1A 验收样例的 stdout 必须由客户代码产生，精确为 `Hello, Cider\n`，退出码 0。
 
+- 启动时调用 `ports/runner/banner.h` 的 `print_banner()` 输出官方三行欢迎语：
+  `ALL Drivers OK!` / `Hooray!` / `Welcome to Cider Framework Environment alpha 0.1.<CIDER_GIT_HASH> !`；
+  `CIDER_GIT_HASH` 由 `ports/CMakeLists.txt` 通过 `git rev-parse --short HEAD` 自动读取并注入编译宏（无提交时回退 `dev`）。
+
 ## 接口边界
 
 - 只依赖 `ports/api/{exec,trap,vm,image,cpu}.h`，不包含宿主信号帧或 ARM 寄存器定义。

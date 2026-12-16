@@ -16,6 +16,29 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 get_filename_component(CIDER_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(CIDER_PORTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
+# Dynamic downstream git short hash -> compile macro CIDER_GIT_HASH.
+# Reads `git rev-parse --short HEAD` from the downstream repository and falls
+# back to `dev` when git or a commit is unavailable.
+set(CIDER_GIT_HASH "dev")
+find_package(Git QUIET)
+if(Git_FOUND)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" -C "${CIDER_REPO_ROOT}" rev-parse --short HEAD
+    OUTPUT_VARIABLE _cider_git_hash_out
+    ERROR_VARIABLE _cider_git_hash_err
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _cider_git_hash_result
+  )
+  if(_cider_git_hash_result EQUAL 0)
+    string(STRIP "${_cider_git_hash_out}" _cider_git_hash)
+    if(_cider_git_hash MATCHES "^[0-9a-fA-F]+$")
+      set(CIDER_GIT_HASH "${_cider_git_hash}")
+    endif()
+  endif()
+endif()
+message(STATUS "Cider: CIDER_GIT_HASH=${CIDER_GIT_HASH}")
+add_compile_definitions("CIDER_GIT_HASH=\"${CIDER_GIT_HASH}\"")
+
 # Versioned Phase 1A public contracts: #include "api/exec.h" etc.
 add_library(cider_ports_api INTERFACE)
 target_include_directories(cider_ports_api INTERFACE "${CIDER_PORTS_DIR}")
