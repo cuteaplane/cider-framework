@@ -32,12 +32,23 @@ set_tests_properties(banner_test PROPERTIES
   PASS_REGULAR_EXPRESSION "Welcome to Cider Framework Environment alpha 0\\.1\\.${CIDER_GIT_HASH} !"
 )
 
-file(GLOB CIDER_OPTIONAL_TEST_SUBDIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/*")
-list(SORT CIDER_OPTIONAL_TEST_SUBDIRS)
-foreach(test_subdir IN LISTS CIDER_OPTIONAL_TEST_SUBDIRS)
-  if(IS_DIRECTORY "${test_subdir}" AND EXISTS "${test_subdir}/CMakeLists.txt")
-    get_filename_component(test_dir_name "${test_subdir}" NAME)
-    add_subdirectory("${test_dir_name}" "${CMAKE_CURRENT_BINARY_DIR}/${test_dir_name}")
-    message(STATUS "Cider tests: mounted optional test ${test_dir_name}")
+# Verified Phase 1A component tests mounted by the integrator (A1-A6).
+# A7 is a Python-only fixture directory without a CMakeLists.txt and is driven
+# by tests/ports/A7/expect.py against the built `cider` runner.
+set(CIDER_VERIFIED_TEST_DIRS
+  A1
+  A2
+  A3
+  A4
+  A5
+  A6
+)
+
+foreach(test_dir IN LISTS CIDER_VERIFIED_TEST_DIRS)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${test_dir}/CMakeLists.txt")
+    add_subdirectory("${test_dir}" "${CMAKE_CURRENT_BINARY_DIR}/${test_dir}")
+    message(STATUS "Cider tests: mounted verified test ${test_dir}")
+  else()
+    message(FATAL_ERROR "Cider verified test directory is missing: ${test_dir}")
   endif()
 endforeach()

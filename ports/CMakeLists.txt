@@ -56,31 +56,21 @@ function(cider_add_optional_subdirectory relative_dir)
   endif()
 endfunction()
 
-set(CIDER_OPTIONAL_COMPONENT_DIRS
-  arch/arm64
-  arch/x86_64/entry
-  arch/x86_64/trap
-  arch/x86_64/image
-  arch/x86_64/tsd
-  arch/x86_64/cache
-  arch/x86_64/threads
-  arch/x86_64/machine
-  arch/x86_64/fast
-  host/linux/sud
+# Verified Phase 1A components mounted by the integrator (A1-A7 all approved).
+# Order respects link dependencies: VM/image/bridge/TSD/SUD/trap/entry then
+# the `cider` runner that drives them end to end.
+set(CIDER_VERIFIED_COMPONENT_DIRS
   host/linux/vm
+  arch/x86_64/image
   bridge/minimal
-  bridge/darwin
+  arch/x86_64/tsd
+  host/linux/sud
+  arch/x86_64/trap
+  arch/x86_64/entry
   runner
-  gpu/bundle
-  gpu/bundle/probe
-  gpu/host
-  desktop/panel
-  desktop/input
-  desktop/audio
-  desktop/present
 )
 
-foreach(component_dir IN LISTS CIDER_OPTIONAL_COMPONENT_DIRS)
+foreach(component_dir IN LISTS CIDER_VERIFIED_COMPONENT_DIRS)
   cider_add_optional_subdirectory("${component_dir}")
 endforeach()
 
