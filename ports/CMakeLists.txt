@@ -56,12 +56,13 @@ function(cider_add_optional_subdirectory relative_dir)
   endif()
 endfunction()
 
-# Verified Phase 1A components mounted by the integrator (A1-A7 all approved).
-# Order respects link dependencies: VM/image/bridge/TSD/SUD/trap/entry then
-# the `cider` runner that drives them end to end.
+# Verified Phase 1B components mounted by the integrator (B1/B2/B3 approved).
+# Phase 1A components remain mounted. Order respects link dependencies.
 set(CIDER_VERIFIED_COMPONENT_DIRS
   host/linux/vm
   arch/x86_64/image
+  arch/x86_64/cache
+  arch/x86_64/machine
   bridge/minimal
   arch/x86_64/tsd
   host/linux/sud

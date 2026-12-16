@@ -7,6 +7,8 @@ add_library(cider_image STATIC
   macho.cpp
   plan.cpp
   stack.cpp
+  fat.cpp
+  dyld_load.cpp
 )
 target_link_libraries(cider_image PUBLIC cider_ports_api)
 target_compile_features(cider_image PUBLIC cxx_std_20)
