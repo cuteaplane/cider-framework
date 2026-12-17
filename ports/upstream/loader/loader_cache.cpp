@@ -37,6 +37,8 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "slide_info.h"
+#include "upstream/machine/machine_abi.h"
 #include "vm.h"
 
 namespace idroid::trap {
@@ -54,10 +56,6 @@ constexpr uint64_t kGuestLimit = 1ull << 47;
 constexpr uint32_t kProtRead = 1u;
 constexpr uint32_t kProtWrite = 2u;
 constexpr uint32_t kProtExec = 4u;
-
-constexpr uint32_t kSlidePageAttrNoRebase = 0x4000u;
-constexpr uint32_t kSlidePageAttrExtra = 0x8000u;
-constexpr uint32_t kSlideEntriesMask = 0x3FFFu;
 
 inline uint64_t page_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline bool guest_range_ok(uint64_t addr, uint64_t len) {
@@ -147,8 +145,10 @@ void reset_cache_state() {
 }
 
 bool host_prefers_x86_64h() {
-  __builtin_cpu_init();
-  return __builtin_cpu_supports("avx2") != 0;
+  // Single source of truth for the x86_64h decision: the full Haswell feature
+  // set (FMA, MOVBE, OSXSAVE, AVX, BMI1/2, AVX2, LZCNT) with XCR0 XMM/YMM
+  // state, so the cache slice and the reported guest CPU subtype agree.
+  return idroid::machine::host_is_haswell();
 }
 
 std::string join_guest(const char* dir, const char* name) {
@@ -232,35 +232,16 @@ int apply_slide_mapping(const SlideMap& sm, uint64_t slide, uint32_t* rebased) {
   close(fd);
   if (rr != 0) return 5;  // EIO
 
-  uint32_t version = 0, page_size = 0, starts_off = 0, starts_count = 0;
-  uint32_t extras_off = 0, extras_count = 0;
-  uint64_t delta_mask = 0, value_add = 0;
-  std::memcpy(&version, blob.data() + 0, 4);
-  std::memcpy(&page_size, blob.data() + 4, 4);
-  std::memcpy(&starts_off, blob.data() + 8, 4);
-  std::memcpy(&starts_count, blob.data() + 12, 4);
-  std::memcpy(&extras_off, blob.data() + 16, 4);
-  std::memcpy(&extras_count, blob.data() + 20, 4);
-  std::memcpy(&delta_mask, blob.data() + 24, 8);
-  std::memcpy(&value_add, blob.data() + 32, 8);
-  (void)extras_off;
-  if (version != 2 || page_size == 0 || (page_size & (page_size - 1)) != 0 ||
-      extras_count != 0 || delta_mask == 0) {
-    ILOG(kLoad, "slide %#llx: unsupported version %u page %u extras %u delta %#llx",
-         static_cast<unsigned long long>(sm.vm_addr), version, page_size, extras_count,
-         static_cast<unsigned long long>(delta_mask));
+  slide::SlideInfoV2 info;
+  if (!slide::parse_v2(blob.data(), blob.size(), info)) {
+    ILOG(kLoad, "slide %#llx: malformed slide_info v2 blob (%zu bytes)",
+         static_cast<unsigned long long>(sm.vm_addr), blob.size());
     return 22;
   }
-  if (starts_off > blob.size() ||
-      static_cast<uint64_t>(starts_count) * 2u > blob.size() - starts_off) {
-    ILOG(kLoad, "slide %#llx: starts table out of bounds off %u count %u", 
-         static_cast<unsigned long long>(sm.vm_addr), starts_off, starts_count);
-    return 22;
-  }
-  if (sm.vm_size != static_cast<uint64_t>(starts_count) * page_size) {
-    ILOG(kLoad, "slide %#llx: size %#llx != %u pages of %u", 
-         static_cast<unsigned long long>(sm.vm_addr), static_cast<unsigned long long>(sm.vm_size),
-         starts_count, page_size);
+  if (static_cast<uint64_t>(info.starts_count) * info.page_size != sm.vm_size) {
+    ILOG(kLoad, "slide %#llx: size %#llx != %u pages of %u",
+         static_cast<unsigned long long>(sm.vm_addr),
+         static_cast<unsigned long long>(sm.vm_size), info.starts_count, info.page_size);
     return 22;
   }
 
@@ -273,45 +254,17 @@ int apply_slide_mapping(const SlideMap& sm, uint64_t slide, uint32_t* rebased) {
       return darwin::err(errno);
   }
 
-  const unsigned shift = static_cast<unsigned>(__builtin_ctzll(delta_mask));
-  const uint8_t* starts = blob.data() + starts_off;
-  uint8_t* base = reinterpret_cast<uint8_t*>(sm.vm_addr);
-  int result = 0;
-  for (uint32_t i = 0; i < starts_count; ++i) {
-    uint16_t entry = 0;
-    std::memcpy(&entry, starts + static_cast<size_t>(i) * 2u, 2);
-    if ((entry & kSlidePageAttrNoRebase) != 0) continue;
-    if ((entry & kSlidePageAttrExtra) != 0) {
-      ILOG(kLoad, "slide %#llx: page_extras entry %#x unsupported",
-           static_cast<unsigned long long>(sm.vm_addr), entry);
-      result = 22;
-      break;
-    }
-    uint8_t* page = base + static_cast<uint64_t>(i) * page_size;
-    uint64_t offset = static_cast<uint64_t>(entry & kSlideEntriesMask) * 4u;
-    const uint32_t max_steps = page_size / 4u + 2u;
-    bool chain_ok = false;
-    for (uint32_t step = 0; step < max_steps; ++step) {
-      if (offset + 8 > page_size) break;
-      uint64_t raw = 0;
-      std::memcpy(&raw, page + offset, 8);
-      const uint64_t delta = (raw & delta_mask) >> shift;
-      uint64_t value = raw & ~delta_mask;
-      if (value != 0) value += value_add + slide;
-      if (value != raw) std::memcpy(page + offset, &value, 8);
-      ++*rebased;
-      if (delta == 0) {
-        chain_ok = true;
-        break;
-      }
-      offset += delta * 4u;
-    }
-    if (!chain_ok) {
-      ILOG(kLoad, "slide %#llx: chain did not terminate on page %u entry %#x",
-           static_cast<unsigned long long>(sm.vm_addr), i, entry);
-      result = 22;
-      break;
-    }
+  // Walk the page-starts / page-extras chains on the private mapping.  Handles
+  // no-rebase pages, single chains and multi-chain (page_extras) pages; a
+  // malformed chain (page escape, missing terminator, out-of-range extras
+  // index or arithmetic overflow) fails the whole mapping.
+  const slide::Status st = slide::apply_v2(
+      reinterpret_cast<uint8_t*>(sm.vm_addr), static_cast<size_t>(sm.vm_size),
+      blob.data(), blob.size(), slide, rebased);
+  int result = (st == slide::Status::ok) ? 0 : 22;
+  if (result != 0) {
+    ILOG(kLoad, "slide %#llx: rebase chain rejected (status %d)",
+         static_cast<unsigned long long>(sm.vm_addr), static_cast<int>(st));
   }
   if (restore_prot) {
     if (mprotect(mapped, sm.vm_size, prot) != 0 && result == 0)

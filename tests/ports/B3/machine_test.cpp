@@ -556,6 +556,67 @@ int main() {
   check(cpufamily_field == info.cpufamily && cpufamily_field != 0,
         "CommPage CPUFAMILY matches MachineInfo");
 
+  // ---------------- 3b. NEWTIMEOFDAY wall-clock snapshot (0xD0-0xF0) ------
+  const uint64_t ntod_tick =
+      read_commpage<uint64_t>(page, machine::kOffsetNewTimeOfDayTick);
+  const uint64_t ntod_sec =
+      read_commpage<uint64_t>(page, machine::kOffsetNewTimeOfDaySec);
+  const uint64_t ntod_frac =
+      read_commpage<uint64_t>(page, machine::kOffsetNewTimeOfDayFrac);
+  const uint64_t ntod_scale =
+      read_commpage<uint64_t>(page, machine::kOffsetNewTimeOfDayScale);
+  const uint64_t ntod_valid =
+      read_commpage<uint64_t>(page, machine::kOffsetNewTimeOfDayValid);
+
+  check(machine::kOffsetNewTimeOfDayTick == 0xD0 &&
+            machine::kOffsetNewTimeOfDaySec == 0xD8 &&
+            machine::kOffsetNewTimeOfDayFrac == 0xE0 &&
+            machine::kOffsetNewTimeOfDayScale == 0xE8 &&
+            machine::kOffsetNewTimeOfDayValid == 0xF0,
+        "NEWTIMEOFDAY field offsets are 0xd0/d8/e0/e8/f0");
+  check(ntod_scale == machine::kNewTimeOfDayScale && ntod_scale == 18446744073ull,
+        "NEWTIMEOFDAY Ticks_scale == 2^64/1e9");
+  check(ntod_valid == machine::kNewTimeOfDayValidTicks && ntod_valid != 0 &&
+            ntod_valid != ~0ull && ntod_valid <= 10ull * 1000000000ull,
+        "NEWTIMEOFDAY validity window is finite (not never-expire)");
+  check(ntod_tick != 0, "NEWTIMEOFDAY tick is set");
+  check(ntod_sec > 1500000000ull,
+        "NEWTIMEOFDAY seconds look like a real wall-clock epoch");
+  check(ntod_scale != 0 && (ntod_frac / ntod_scale) < 1000000000ull,
+        "NEWTIMEOFDAY fraction encodes less than one second");
+
+  // Wall-clock consistency: extrapolate the stamp to now (seconds:fraction =
+  // stamp + scale*(now - tick)) and compare to CLOCK_REALTIME.
+  const uint64_t now_tick = machine::clock_now_ns();
+  const uint64_t delta_tick = now_tick >= ntod_tick ? now_tick - ntod_tick : 0;
+  const u128 total_frac = static_cast<u128>(ntod_frac) +
+                          static_cast<u128>(delta_tick) * ntod_scale;
+  const uint64_t extra_sec = static_cast<uint64_t>(total_frac >> 64);
+  const u128 frac_low = total_frac & ((static_cast<u128>(1) << 64) - 1);
+  const uint64_t recon_nsec =
+      static_cast<uint64_t>((frac_low * 1000000000ull) >> 64);
+  const uint64_t recon_sec = ntod_sec + extra_sec;
+  struct timespec wall {};
+  const bool wall_ok = clock_gettime(CLOCK_REALTIME, &wall) == 0;
+  int64_t wall_diff_ms = 0;
+  if (wall_ok) {
+    const int64_t recon_ms = static_cast<int64_t>(recon_sec) * 1000 +
+                             static_cast<int64_t>(recon_nsec / 1000000ull);
+    const int64_t real_ms = static_cast<int64_t>(wall.tv_sec) * 1000 +
+                            static_cast<int64_t>(wall.tv_nsec / 1000000ull);
+    wall_diff_ms = recon_ms - real_ms;
+    if (wall_diff_ms < 0) wall_diff_ms = -wall_diff_ms;
+  }
+  check(wall_ok && wall_diff_ms <= 200,
+        "NEWTIMEOFDAY extrapolation agrees with CLOCK_REALTIME (<=200ms)");
+
+  // Monotonic agreement: the tick shares the monotonic nanosecond timebase.
+  const uint64_t mono_now = machine::monotonic_raw_now_ns();
+  check(ntod_tick <= mono_now + 1000000ull &&
+            mono_now <= ntod_tick + 2000000000ull,
+        "NEWTIMEOFDAY tick is on the monotonic nanosecond timebase");
+
+
   // ---------------- 4. Timebase fields and clock calibration ---------------
   const uint64_t nt_tsc_base =
       read_commpage<uint64_t>(page, machine::kOffsetNtTscBase);
@@ -655,6 +716,11 @@ int main() {
             value.type == machine::SysctlType::int32 &&
             value.as_i32() == 0x01000007,
         "sysctl hw.cputype == 0x01000007");
+  check(machine::sysctlbyname("hw.cpusubtype", value) &&
+            value.type == machine::SysctlType::int32 &&
+            static_cast<uint32_t>(value.as_i32()) == info.cpusubtype &&
+            (info.cpusubtype == 3u || info.cpusubtype == 8u),
+        "sysctl hw.cpusubtype matches MachineInfo (baseline 3 or haswell 8)");
   check(machine::sysctlbyname("hw.pagesize", value) &&
             value.type == machine::SysctlType::int32 &&
             value.as_i32() == 4096,

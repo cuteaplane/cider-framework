@@ -24,6 +24,15 @@ inline constexpr uint32_t kCommpageSignatureLength = 16;
 inline constexpr uint8_t kCommpagePageShift = 12;
 inline constexpr uint32_t kCommpagePageSize = 1u << kCommpagePageShift;
 
+// _COMM_PAGE_NEWTIMEOFDAY_DATA (0xD0): a wall-clock snapshot that lets
+// __commpage_gettimeofday compute seconds:fraction = stamp + scale*(now - tick)
+// without a syscall.  A tick is one nanosecond, so Ticks_scale is 2^64 / 1e9.
+inline constexpr uint64_t kNewTimeOfDayScale = 18446744073ull;  // 2^64 / 1e9
+// Validity window in ticks (1 tick == 1 ns).  Deliberately FINITE (one second),
+// not ~0: a bounded stamp falls back to the real syscall after a second so a
+// later host clock correction is not masked forever by a stale snapshot.
+inline constexpr uint64_t kNewTimeOfDayValidTicks = 1000000000ull;
+
 // Offsets from the start of the 64-bit Commpage.
 enum CommpageOffset : uint32_t {
   kOffsetSignature = 0x000,
@@ -58,6 +67,11 @@ enum CommpageOffset : uint32_t {
   kOffsetContTimebase = 0x0C0,
   kOffsetBoottimeUsec = 0x0C8,
   kOffsetNewTimeOfDayData = 0x0D0,
+  kOffsetNewTimeOfDayTick = 0x0D0,   // TimeStamp_tick: absolute time of the stamp
+  kOffsetNewTimeOfDaySec = 0x0D8,    // TimeStamp_sec: whole seconds
+  kOffsetNewTimeOfDayFrac = 0x0E0,   // TimeStamp_frac: fraction of a second (2^64)
+  kOffsetNewTimeOfDayScale = 0x0E8,  // Ticks_scale: (fraction of a second)/tick
+  kOffsetNewTimeOfDayValid = 0x0F0,  // Ticks_per_sec: stamp validity window (ticks)
   kOffsetDyldFlags = 0x100,
   kOffsetCpuToCluster = 0x108,
 };

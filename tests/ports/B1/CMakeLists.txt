@@ -55,3 +55,14 @@ endif()
 enable_testing()
 add_test(NAME b1_cache_test COMMAND b1_cache_test)
 set_tests_properties(b1_cache_test PROPERTIES TIMEOUT 30)
+
+# dyld_cache_slide_info v2 rebase decoder (single / no-rebase / multi-chain
+# page_extras) — header-only core shared with loader_cache.cpp.
+add_executable(b1_slide_info_test b1_slide_info_test.cpp)
+target_link_libraries(b1_slide_info_test PRIVATE cider_ports_api)
+target_compile_features(b1_slide_info_test PRIVATE cxx_std_20)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(b1_slide_info_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME b1_slide_info_test COMMAND b1_slide_info_test)
+set_tests_properties(b1_slide_info_test PROPERTIES TIMEOUT 30)

@@ -219,7 +219,50 @@ std::vector<uint8_t> make_slide_v2(uint32_t pages, uint64_t value_add,
   return blob;
 }
 
-CacheFixture build_cache_fixture(bool mismatch_sub_uuid) {
+// Slide info v2 with a page_extras (multi-chain) table.
+std::vector<uint8_t> make_slide_v2_extras(uint32_t pages, uint64_t value_add,
+                                          const std::vector<uint16_t>& starts,
+                                          const std::vector<uint16_t>& extras) {
+  std::vector<uint8_t> blob(0x100, 0);
+  put_u32(blob, 0, 2);
+  put_u32(blob, 4, 0x1000);
+  put_u32(blob, 8, 40);
+  put_u32(blob, 12, pages);
+  const uint32_t extras_off = 40 + static_cast<uint32_t>(starts.size()) * 2u;
+  put_u32(blob, 16, extras_off);
+  put_u32(blob, 20, static_cast<uint32_t>(extras.size()));
+  put_u64(blob, 24, 0xffff0000000000ull);
+  put_u64(blob, 32, value_add);
+  for (size_t i = 0; i < starts.size(); ++i) {
+    uint16_t e = starts[i];
+    std::memcpy(blob.data() + 40 + i * 2, &e, 2);
+  }
+  for (size_t i = 0; i < extras.size(); ++i) {
+    uint16_t e = extras[i];
+    std::memcpy(blob.data() + extras_off + i * 2, &e, 2);
+  }
+  return blob;
+}
+
+// FNV-1a over a file's bytes: proves a private mapping + rebase never mutates
+// the on-disk shared-cache file.
+uint64_t hash_file(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return 0;
+  uint64_t h = 1469598103934665603ull;
+  char buf[4096];
+  while (f) {
+    f.read(buf, sizeof buf);
+    const std::streamsize n = f.gcount();
+    for (std::streamsize i = 0; i < n; ++i) {
+      h ^= static_cast<uint8_t>(buf[i]);
+      h *= 1099511628211ull;
+    }
+  }
+  return h;
+}
+
+CacheFixture build_cache_fixture(bool mismatch_sub_uuid, bool extras = false) {
   CacheFixture f;
   make_uuid(f.main_uuid, 0x11);
   make_uuid(f.sub_uuid, 0x22);
@@ -230,13 +273,24 @@ CacheFixture build_cache_fixture(bool mismatch_sub_uuid) {
   f.sub_text = make_payload(0x64, 0x2000);
 
   // Slide info v2 on __DATA_CONST (two-page mapping) and __DATA (one page).
-  auto slide1 = make_slide_v2(2, kCacheBase, {0x40, 0x4000});
+  // In the extras variant page 0 carries two chains via page_extras; page 1 is
+  // NO_REBASE. delta_mask is 0xffff0000000000 (bits 40..55): delta in 4-byte
+  // units lives at bit 40.
+  std::vector<uint8_t> slide1 =
+      extras ? make_slide_v2_extras(2, kCacheBase, {0x8000, 0x4000}, {0x40, 0x8080})
+             : make_slide_v2(2, kCacheBase, {0x40, 0x4000});
   auto slide2 = make_slide_v2(1, kCacheBase, {0x20});
-  // __DATA_CONST page 0: chain at +0x100 -> +0x108, terminated by delta 0.
-  // delta_mask is 0xffff0000000000 (bits 40..55): delta lives at bit 40.
-  put_u64(f.main_data_const, 0x100, (2ull << 40) | 0x1234ull);
-  put_u64(f.main_data_const, 0x108, (0ull << 40) | 0x5678ull);
-  put_u64(f.main_data_const, 0x110, 0ull);
+  if (!extras) {
+    // __DATA_CONST page 0: chain at +0x100 -> +0x108, terminated by delta 0.
+    put_u64(f.main_data_const, 0x100, (2ull << 40) | 0x1234ull);
+    put_u64(f.main_data_const, 0x108, (0ull << 40) | 0x5678ull);
+    put_u64(f.main_data_const, 0x110, 0ull);
+  } else {
+    // Two chains on page 0: 0x100 -> 0x108 and a lone 0x200.
+    put_u64(f.main_data_const, 0x100, (2ull << 40) | 0x1234ull);
+    put_u64(f.main_data_const, 0x108, (0ull << 40) | 0x5678ull);
+    put_u64(f.main_data_const, 0x200, (0ull << 40) | 0x9999ull);
+  }
   // Page 1 is NO_REBASE: this raw value must stay untouched.
   put_u64(f.main_data_const, 0x1000, (5ull << 40) | 0x777ull);
   // __DATA single pointer at +0x80.
@@ -696,6 +750,7 @@ int main() {
     std::fprintf(stderr, "cannot write cache fixtures\n");
     return 1;
   }
+  const uint64_t main_file_hash = hash_file(cache_main);
   auto exe_bytes = build_executable(kExeBase, 1);
   auto fat_exe_bytes = build_executable(kFatExeBase, 1);
   auto dyld_bytes = build_dyld();
@@ -864,6 +919,8 @@ int main() {
   CHECK(idroid::loader::known_path(dyld.dev, dyld.ino) == nullptr);
   CHECK(idroid::loader::known_path(idroid::loader::g_cache.dev,
                                    idroid::loader::g_cache.ino) != nullptr);
+  // Rebasing the private mapping must not touch the on-disk cache file.
+  CHECK_EQ(hash_file(cache_main), main_file_hash);
 
   // Map images again after the second exec.
   idroid::loader::Image img2{};
@@ -885,6 +942,44 @@ int main() {
   CHECK_EQ(diag.rebased_pointers, 3u);
   CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x100), kCacheBase + 0x1234);
   CHECK(perms_of(kExeBase).empty());
+
+  // --- Multi-chain (page_extras) slide_info v2 mapping ---
+  {
+    const std::string extras_dir = dir.path + "/ExtrasCache";
+    const std::string extras_main = extras_dir + "/dyld_shared_cache_x86_64";
+    CacheFixture extras = build_cache_fixture(false, /*extras=*/true);
+    if (!write_file(extras_main, extras.main_bytes) ||
+        !write_file(extras_main + ".01", extras.sub_bytes)) {
+      std::fprintf(stderr, "cannot write extras cache fixture\n");
+      return 1;
+    }
+    const uint64_t extras_hash = hash_file(extras_main);
+
+    idroid::loader::reset_and_map_shared_cache("/ExtrasCache");
+    diag = idroid::loader::cache_diagnostics();
+    CHECK(diag.ready);
+    CHECK_EQ(idroid::loader::g_cache.base, kCacheBase);
+    CHECK_EQ(diag.rebased_pointers, 4u);  // page 0 two chains (3) + __DATA (1)
+    CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x100), kCacheBase + 0x1234);
+    CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x108), kCacheBase + 0x5678);
+    CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x200), kCacheBase + 0x9999);
+    // Page 1 is NO_REBASE: raw encoded value must be untouched.
+    CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x1000), (5ull << 40) | 0x777ull);
+    CHECK_EQ(read_u64(kCacheBase + 0x4000 + 0x80), kCacheBase + 0xabc0);
+    CHECK(perms_of(kCacheBase + 0x2000).rfind("r--", 0) == 0);
+    CHECK(perms_of(kCacheBase + 0x4000).rfind("rw", 0) == 0);
+    CHECK_EQ(hash_file(extras_main), extras_hash);
+
+    // Re-exec: fresh writable pages rebased again, original file unchanged.
+    idroid::loader::reset_and_map_shared_cache("/ExtrasCache");
+    diag = idroid::loader::cache_diagnostics();
+    CHECK(diag.ready);
+    CHECK_EQ(diag.rebased_pointers, 8u);
+    CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x100), kCacheBase + 0x1234);
+    CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x200), kCacheBase + 0x9999);
+    CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x1000), (5ull << 40) | 0x777ull);
+    CHECK_EQ(hash_file(extras_main), extras_hash);
+  }
 
   // --- codesign_parse FAT slice selection ---
   CHECK(test_codesign_slice(dir.path));

@@ -32,6 +32,13 @@ void test_machine_abi() {
   using namespace idroid::machine;
   check(kCpuType == 0x01000007u, "CPU_TYPE_X86_64");
   check(kCpuSubtype == 3u, "CPU_SUBTYPE_X86_64_ALL");
+  check(kCpuSubtypeX86_64All == 3u && kCpuSubtypeX86_64H == 8u,
+        "x86_64 subtype constants 3 / 8");
+  check(guest_cpu_subtype() == (host_is_haswell() ? kCpuSubtypeX86_64H
+                                                   : kCpuSubtypeX86_64All),
+        "guest_cpu_subtype derives from host_is_haswell");
+  check(guest_cpu_subtype() == 3u || guest_cpu_subtype() == 8u,
+        "guest_cpu_subtype is 3 or 8");
   check(kGuestPageSize == 4096u, "guest page size 4096");
   check(kGuestPageShift == 12u, "guest page shift 12");
   check(kKibPerGuestPage == 4u, "KiB per guest page 4");
@@ -118,8 +125,9 @@ void test_sysctl_bridge() {
   }
   {
     const SysctlResult r = sysctlbyname("hw.cpusubtype");
-    check(r.kind == SysctlKind::kI32 && r.number == 3,
-          "bridge hw.cpusubtype == 3");
+    check(r.kind == SysctlKind::kI32 &&
+              static_cast<uint32_t>(r.number) == idroid::machine::guest_cpu_subtype(),
+          "bridge hw.cpusubtype == guest_cpu_subtype()");
   }
   {
     const SysctlResult r = sysctlbyname("hw.pagesize");

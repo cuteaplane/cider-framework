@@ -32,6 +32,8 @@
 #include <set>
 #include <thread>
 
+#include "upstream/machine/machine_abi.h"
+
 namespace cider::arch::x86_64::machine {
 namespace {
 
@@ -693,6 +695,9 @@ MachineInfo build_machine_info() noexcept {
   info.l2_cache_size = detect_sysconf_size(_SC_LEVEL2_CACHE_SIZE);
   info.l3_cache_size = detect_sysconf_size(_SC_LEVEL3_CACHE_SIZE);
   info.cpufamily = intel_cpu_family(info.family, info.model);
+  // Single multi-feature probe decides the reported x86_64 subtype (8 vs 3),
+  // the same decision loader_cache uses for the shared-cache slice.
+  info.cpusubtype = idroid::machine::guest_cpu_subtype();
   fill_hostname(info.hostname);
 
   info.clock = calibrate_clock_impl(info.features.invariant_tsc,
@@ -711,6 +716,16 @@ uint8_t clamp_u8(uint32_t value) noexcept {
     return 1;
   }
   return value > 0xFFu ? 0xFFu : static_cast<uint8_t>(value);
+}
+
+// Guest "mach_absolute_time" in nanoseconds for the NEWTIMEOFDAY snapshot:
+// identical timebase to clock_now_ns() (TSC-converted when reliable, else
+// CLOCK_MONOTONIC_RAW), so the stamp agrees with what the guest reads back.
+uint64_t commpage_tick_now(const MachineInfo& info) noexcept {
+  if (info.clock.tsc_reliable && info.clock.nt_scale != 0) {
+    return convert_tsc_to_ns(info.clock, rdtsc_ordered());
+  }
+  return monotonic_raw_now_ns();
 }
 
 void fill_commpage(uint8_t* page, const MachineInfo& info) noexcept {
@@ -762,6 +777,31 @@ void fill_commpage(uint8_t* page, const MachineInfo& info) noexcept {
     const uint64_t boot_us =
         now_wall_us >= now_mono_us ? now_wall_us - now_mono_us : 0;
     put_value<uint64_t>(page, kOffsetBoottimeUsec, boot_us);
+  }
+
+  // _COMM_PAGE_NEWTIMEOFDAY_DATA (0xD0-0xF8): a wall-clock snapshot the guest
+  // can extrapolate with mach_absolute_time instead of trapping.  tick is in
+  // the guest nanotime base; sec/frac are the wall clock at that tick; scale
+  // converts ticks to a 2^64 fraction of a second; valid is a FINITE window so
+  // the fast path expires and later host clock corrections are observed.
+  {
+    const uint64_t scale = kNewTimeOfDayScale;
+    const uint64_t tick0 = commpage_tick_now(info);
+    struct timespec rt {};
+    const bool rt_ok = clock_gettime(CLOCK_REALTIME, &rt) == 0;
+    const uint64_t tick1 = commpage_tick_now(info);
+    const uint64_t tick = tick0 + (tick1 >= tick0 ? (tick1 - tick0) / 2ULL : 0ULL);
+    uint64_t sec = 0;
+    uint64_t frac = 0;
+    if (rt_ok && rt.tv_sec >= 0 && rt.tv_nsec >= 0) {
+      sec = static_cast<uint64_t>(rt.tv_sec);
+      frac = static_cast<uint64_t>(rt.tv_nsec) * scale;
+    }
+    put_value<uint64_t>(page, kOffsetNewTimeOfDayTick, tick);
+    put_value<uint64_t>(page, kOffsetNewTimeOfDaySec, sec);
+    put_value<uint64_t>(page, kOffsetNewTimeOfDayFrac, frac);
+    put_value<uint64_t>(page, kOffsetNewTimeOfDayScale, scale);
+    put_value<uint64_t>(page, kOffsetNewTimeOfDayValid, kNewTimeOfDayValidTicks);
   }
 }
 
