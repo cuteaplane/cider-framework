@@ -209,6 +209,169 @@ void test_bsd(idroid::trap::Ctx& ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. sysctl KERN_PROC: kern.proc.all / .pid / .pgrp / .uid / .ruid.
+//
+// The Darwin `ps` reads the process table this way: `ps aux` and `ps -ef` walk
+// kern.proc.all, one 648-byte x86_64 kinfo_proc per live process. These checks
+// drive the real sysctl(2) path (idroid::trap::bsd -> idroid::trap::sysctl) over
+// the shared process table, using the in-process test hooks to stand up a named
+// process with known credentials.
+// ---------------------------------------------------------------------------
+
+void test_kern_proc(idroid::trap::Ctx& ctx, int32_t self_pid) {
+  const int32_t kPid = 1234, kUid = 501, kGid = 20;
+  const char* kPath = "/usr/sbin/foo";
+  const int32_t placed =
+      idroid::proc::test_emplace_process(kPid, self_pid, kUid, kGid, kPath);
+  check(placed == kPid, "kern.proc: test process emplaced in the process table");
+
+  constexpr int CTL_KERN = 1, KERN_PROC = 14;
+  constexpr uint64_t kSize = 648;  // sizeof(struct kinfo_proc), LP64 x86_64
+
+  auto capacity = [&](int* mib, unsigned n, uint64_t* out_len) {
+    uint64_t a[8] = {reinterpret_cast<uint64_t>(mib), n, 0,
+                     reinterpret_cast<uint64_t>(out_len), 0, 0};
+    return idroid::trap::bsd(ctx, idroid::gen::B_sysctl, a);
+  };
+  auto read_into = [&](int* mib, unsigned n, void* buf, uint64_t* cap) {
+    uint64_t a[8] = {reinterpret_cast<uint64_t>(mib), n,
+                     reinterpret_cast<uint64_t>(buf),
+                     reinterpret_cast<uint64_t>(cap), 0, 0};
+    return idroid::trap::bsd(ctx, idroid::gen::B_sysctl, a);
+  };
+
+  // --- KERN_PROC_PID: capacity probe, full record, and the key field offsets ---
+  {
+    int mib[4] = {CTL_KERN, KERN_PROC, 1 /*KERN_PROC_PID*/, kPid};
+    uint64_t len = 0;
+    idroid::trap::Sys r = capacity(mib, 4, &len);
+    check(r.err == 0 && len == kSize, "kern.proc.pid length probe == 648");
+
+    uint8_t rec[kSize] = {};
+    uint64_t cap = kSize;
+    r = read_into(mib, 4, rec, &cap);
+    int32_t p_pid = 0, e_ppid = 0;
+    uint32_t e_uid = 0;
+    std::memcpy(&p_pid, rec + 40, 4);    // extern_proc.p_pid
+    std::memcpy(&e_ppid, rec + 560, 4);  // eproc.e_ppid
+    std::memcpy(&e_uid, rec + 420, 4);   // eproc.e_ucred.cr_uid
+    check(r.err == 0 && cap == kSize, "kern.proc.pid full read returns 648 bytes");
+    check(p_pid == kPid, "kinfo_proc p_pid at offset 40");
+    check(e_ppid == self_pid, "kinfo_proc e_ppid at offset 560");
+    check(e_uid == static_cast<uint32_t>(kUid),
+          "kinfo_proc e_ucred.cr_uid at offset 420");
+    check(std::strcmp(reinterpret_cast<char*>(rec + 243), "foo") == 0,
+          "kinfo_proc p_comm at offset 243 == executable name");
+    check(rec[36] == 2, "kinfo_proc p_stat at offset 36 == SRUN");
+
+    // A pid not in the table reads as no process: length 0.
+    int mib_missing[4] = {CTL_KERN, KERN_PROC, 1, 999999};
+    uint64_t mlen = 123;
+    r = capacity(mib_missing, 4, &mlen);
+    check(r.err == 0 && mlen == 0, "kern.proc.pid unknown pid -> length 0");
+  }
+
+  // --- KERN_PROC_ALL: capacity probe (whole records), full read, short buffer ENOMEM ---
+  {
+    int mib[3] = {CTL_KERN, KERN_PROC, 0 /*KERN_PROC_ALL*/};
+    uint64_t len = 0;
+    idroid::trap::Sys r = capacity(mib, 3, &len);
+    check(r.err == 0 && len > 0 && len % kSize == 0,
+          "kern.proc.all capacity probe is a whole number of 648-byte records");
+
+    uint8_t buf[64 * 648] = {};
+    uint64_t cap = sizeof buf;
+    r = read_into(mib, 3, buf, &cap);
+    int32_t first_pid = 0;
+    std::memcpy(&first_pid, buf + 40, 4);
+    check(r.err == 0 && cap >= kSize && cap % kSize == 0,
+          "kern.proc.all full read returns whole records");
+    check(first_pid == self_pid,
+          "kern.proc.all lists at least the live self process");
+
+    uint8_t tiny[600] = {};
+    uint64_t small_cap = sizeof tiny;
+    r = read_into(mib, 3, tiny, &small_cap);
+    check(r.err == idroid::darwin::ENOMEM_,
+          "kern.proc.all short buffer returns Darwin ENOMEM");
+
+    // The classic BSD `ps` calls KERN_PROC_ALL with a trailing 0 in the MIB
+    // ({CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0}, namelen 4): it must behave the
+    // same as the 3-element form.
+    int mib4[4] = {CTL_KERN, KERN_PROC, 0, 0};
+    uint64_t len4 = 0;
+    r = capacity(mib4, 4, &len4);
+    check(r.err == 0 && len4 > 0 && len4 % kSize == 0,
+          "kern.proc.all (namelen 4, classic ps form) capacity probe succeeds");
+    uint64_t cap4 = sizeof buf;
+    r = read_into(mib4, 4, buf, &cap4);
+    int32_t first_pid4 = 0;
+    std::memcpy(&first_pid4, buf + 40, 4);
+    check(r.err == 0 && cap4 >= kSize && first_pid4 == self_pid,
+          "kern.proc.all (namelen 4) lists the live self process");
+  }
+
+  // --- KERN_PROC_UID / RUID: self is uid 0 (root); an unused uid selects nothing ---
+  {
+    uint8_t buf[64 * 648] = {};
+    int32_t p_pid = 0;
+
+    int mib_uid[4] = {CTL_KERN, KERN_PROC, 5 /*KERN_PROC_UID*/, 0};
+    uint64_t cap = sizeof buf;
+    idroid::trap::Sys r = read_into(mib_uid, 4, buf, &cap);
+    std::memcpy(&p_pid, buf + 40, 4);
+    check(r.err == 0 && cap == kSize && p_pid == self_pid,
+          "kern.proc.uid(0) selects the root self process");
+
+    int mib_uid_none[4] = {CTL_KERN, KERN_PROC, 5, 4242};
+    uint64_t ncap = sizeof buf;
+    r = read_into(mib_uid_none, 4, buf, &ncap);
+    check(r.err == 0 && ncap == 0, "kern.proc.uid(4242) selects nothing");
+
+    int mib_ruid[4] = {CTL_KERN, KERN_PROC, 6 /*KERN_PROC_RUID*/, 0};
+    uint64_t rcap = sizeof buf;
+    r = read_into(mib_ruid, 4, buf, &rcap);
+    std::memcpy(&p_pid, buf + 40, 4);
+    check(r.err == 0 && rcap == kSize && p_pid == self_pid,
+          "kern.proc.ruid(0) selects the root self process");
+  }
+
+  // --- KERN_PROC_PGRP: the self process's own group, then a group nobody is in ---
+  {
+    uint8_t buf[64 * 648] = {};
+    int32_t p_pid = 0;
+
+    int mib_pgrp[4] = {CTL_KERN, KERN_PROC, 2 /*KERN_PROC_PGRP*/, self_pid};
+    uint64_t cap = sizeof buf;
+    idroid::trap::Sys r = read_into(mib_pgrp, 4, buf, &cap);
+    std::memcpy(&p_pid, buf + 40, 4);
+    check(r.err == 0 && cap == kSize && p_pid == self_pid,
+          "kern.proc.pgrp(self) selects the self process");
+
+    int mib_pgrp_none[4] = {CTL_KERN, KERN_PROC, 2, 9999};
+    uint64_t ncap = sizeof buf;
+    r = read_into(mib_pgrp_none, 4, buf, &ncap);
+    check(r.err == 0 && ncap == 0, "kern.proc.pgrp(9999) selects nothing");
+  }
+
+  // --- unknown selector: must fail, never dump the whole table ---
+  {
+    int mib_unknown[4] = {CTL_KERN, KERN_PROC, 99, 0};
+    uint64_t len = 777;
+    idroid::trap::Sys r = capacity(mib_unknown, 4, &len);
+    check(r.err == idroid::darwin::EINVAL_,
+          "kern.proc unknown selector returns Darwin EINVAL");
+
+    int mib_session[4] = {CTL_KERN, KERN_PROC, 3 /*KERN_PROC_SESSION*/, 0};
+    uint8_t buf[64] = {};
+    uint64_t cap = sizeof buf;
+    r = read_into(mib_session, 4, buf, &cap);
+    check(r.err == idroid::darwin::EINVAL_,
+          "kern.proc session selector returns EINVAL (no full-table dump)");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 2/3. Mach IPC -> MIG -> IOKit.
 // ---------------------------------------------------------------------------
 
@@ -401,6 +564,7 @@ int main() {
   idroid::trap::Ctx ctx{&uc, nullptr};
 
   test_bsd(ctx);
+  test_kern_proc(ctx, first_pid);
   test_mig(ctx);
   test_kevent(ctx);
 

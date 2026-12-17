@@ -754,6 +754,89 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+// KERN_PROC with a list selector: one kinfo_proc record (648 bytes, LP64) for each
+// matching process, laid end to end. This is how the Darwin `ps` reads the process
+// table (`ps aux` and `ps -ef` walk kern.proc.all); each record is exactly what
+// kern_proc_pid writes, so a single-process query and the list agree field for field.
+//
+// Selectors are XNU's (bsd/sys/sysctl.h): KERN_PROC_ALL 0, KERN_PROC_PID 1,
+// KERN_PROC_PGRP 2, KERN_PROC_SESSION 3, KERN_PROC_TTY 4, KERN_PROC_UID 5,
+// KERN_PROC_RUID 6. KERN_PROC_PID is served by kern_proc_pid. We honour ALL, PGRP,
+// UID and RUID. SESSION and TTY are not modelled (this kernel keeps neither a
+// session nor a controlling terminal of a process) and any other selector is
+// unknown, so both fail with EINVAL: an unknown filter must never dump the whole
+// table at the caller.
+//
+// Semantics match XNU's sysctl_prochandle for the process list:
+//   * oldp == nullptr is a size probe: *oldlenp gets the room the list needs (each
+//     live process's ki_size plus a slack for processes that start before the caller
+//     reads again), and the call succeeds.
+//   * a buffer too short for the list fills as many whole records as fit and then
+//     returns ENOMEM (with *oldlenp set to the bytes written so far).
+// The record layout and field offsets are those of the Darwin 27.2 (xnu-13432.42.3)
+// x86_64 kinfo_proc; written here independently for the x86_64 ports build, informed
+// by the GPL-3.0-or-later Apfelkern reference (kernel/bsd_sysctl.cpp, tiann/Apfelkern)
+// which documents the same 648-byte LP64 layout.
+Sys kern_proc_list(int which, int32_t arg, bool has_arg, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  constexpr uint64_t kSize = 648;
+
+  // A selector needs its argument exactly when it filters on one. The selectors that
+  // take no argument (KERN_PROC_ALL) are also called with a trailing 0 in the MIB, as
+  // the classic BSD `ps` does ({CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0}), so an extra
+  // argument word is accepted and ignored for them.
+  int type;
+  switch (which) {
+    case 0:  // KERN_PROC_ALL
+      type = 1;  // PROC_ALL_PIDS
+      break;
+    case 2:  // KERN_PROC_PGRP
+      if (!has_arg) return Sys::fail(d::EINVAL_);
+      type = 2;  // PROC_PGRP_ONLY
+      break;
+    case 5:  // KERN_PROC_UID
+      if (!has_arg) return Sys::fail(d::EINVAL_);
+      type = 4;  // PROC_UID_ONLY
+      break;
+    case 6:  // KERN_PROC_RUID
+      if (!has_arg) return Sys::fail(d::EINVAL_);
+      type = 5;  // PROC_RUID_ONLY
+      break;
+    default:  // SESSION, TTY, and anything unknown: fail rather than list everything
+      return Sys::fail(d::EINVAL_);
+  }
+
+  static thread_local int32_t pids[proc::kMaxProcs];
+  const int count = proc::filter_pids(type, static_cast<uint32_t>(arg), pids);
+
+  uint64_t cap = 0;
+  if (oldp && !copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+  uint64_t len = 0;
+  bool full = false;
+  for (int i = 0; i < count; ++i) {
+    if (!oldp) {
+      len += kSize;
+      continue;
+    }
+    if (len + kSize > cap) {
+      full = true;
+      break;
+    }
+    // kern_proc_pid reads the room from a guest address, so the record goes through
+    // the caller's own length word: set it to one record, let the write happen, read
+    // back what was written.
+    uint64_t one = kSize;
+    if (!copy_out(oldlenp, &one, sizeof one)) return Sys::fail(d::EFAULT_);
+    const Sys r = kern_proc_pid(pids[i], oldp + len, oldlenp);
+    if (r.err) continue;  // process vanished between the snapshot and the read
+    if (!copy_in(&one, oldlenp, sizeof one)) return Sys::fail(d::EFAULT_);
+    len += one;
+  }
+  if (!oldp) len += 16 * kSize;  // room for processes that start before the second call
+  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+  return full ? Sys::fail(d::ENOMEM_) : Sys::ok();
+}
+
 // KERN_PROCARGS2: int argc, executable path, NUL, argv[0], NUL, trailing NUL.
 // Matches XNU's sysctl_procargsx: read-only, live process only, and caller must
 // be root or match the target's effective UID.
@@ -875,10 +958,12 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
-    if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
+    if (n >= 3 && name[0] == 1 && name[1] == 14 &&
+        (name[2] == 0 || (name[2] >= 2 && name[2] <= 6)))  // KERN_PROC list selector
+      return kern_proc_list(name[2], n > 3 ? name[3] : 0, /*has_arg=*/n > 3, a[2], a[3]);
+    if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: unknown selector
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
-      if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
-      return Sys::ok();
+      return Sys::fail(d::EINVAL_);
     }
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
     return Sys::fail(d::ENOENT_);
