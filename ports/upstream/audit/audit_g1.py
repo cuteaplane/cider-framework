@@ -338,40 +338,58 @@ def check_sources(audit: Audit, repo: Path, build_dir: Path | None):
 
 def check_blob_hashes(audit: Audit, repo: Path, upstream: Path):
     kernel_dir = repo / "kernel"
-    if not upstream.is_dir():
-        audit.fail("blob.upstream_dir", f"upstream kernel directory missing: {upstream}")
-        return
-    upstream_tree = git_tree_sha1(upstream)
-    if upstream_tree == UPSTREAM_KERNEL_TREE:
-        audit.ok("blob.upstream_tree", f"upstream kernel tree == {UPSTREAM_KERNEL_TREE}")
+    manifest: dict = {}
+    manifest_path = repo / "ports/upstream/manifest/upstream_manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except Exception as exc:  # noqa: BLE001
+            audit.warn("blob.manifest", f"cannot parse manifest: {exc}")
+    expected_tree = manifest.get("upstream_kernel_tree", UPSTREAM_KERNEL_TREE)
+    manifest_hashes = {
+        s.get("name"): s.get("upstream_blob_sha1")
+        for s in manifest.get("sources", [])
+        if isinstance(s, dict)
+    }
+
+    upstream_tree = None
+    if upstream.is_dir():
+        upstream_tree = git_tree_sha1(upstream)
+        if upstream_tree == expected_tree:
+            audit.ok(
+                "blob.upstream_tree",
+                f"upstream kernel tree == {expected_tree} "
+                f"(upstream_commit={manifest.get('upstream_commit', '?')[:12]})",
+            )
+        elif upstream_tree == UPSTREAM_KERNEL_TREE:
+            audit.warn(
+                "blob.upstream_tree",
+                f"upstream dir is the older baseline {UPSTREAM_KERNEL_TREE}, "
+                f"manifest expects {expected_tree}; using manifest per-file hashes",
+            )
+        else:
+            audit.fail(
+                "blob.upstream_tree",
+                f"upstream tree {upstream_tree} != manifest {expected_tree}",
+            )
     else:
-        audit.warn(
-            "blob.upstream_tree",
-            f"upstream tree {upstream_tree} != baseline {UPSTREAM_KERNEL_TREE} "
-            "(upstream checkout may have extra files)",
-        )
+        audit.warn("blob.upstream_tree", f"upstream kernel directory missing: {upstream}; using manifest hashes")
 
     # Cross-check the repo baseline commit from the manifest if git is available.
     git = shutil.which("git")
     if git:
-        baseline_commit = "cf3789cc6007aac95a65d736648203135ba697b6"
-        manifest_path = repo / "ports/upstream/manifest/upstream_manifest.json"
-        if manifest_path.exists():
-            try:
-                baseline_commit = json.loads(
-                    manifest_path.read_text()
-                ).get("downstream_baseline_commit", baseline_commit)
-            except Exception:
-                pass
+        baseline_commit = manifest.get(
+            "downstream_baseline_commit", "cf3789cc6007aac95a65d736648203135ba697b6"
+        )
         cp = run([git, "-C", str(repo), "rev-parse", f"{baseline_commit}:kernel"])
         if cp.returncode == 0:
             baseline_tree = cp.stdout.strip()
-            if baseline_tree == upstream_tree:
+            if baseline_tree == expected_tree:
                 audit.ok("blob.repo_baseline_tree", f"repo {baseline_commit[:7]}:kernel == {baseline_tree}")
             else:
                 audit.warn(
                     "blob.repo_baseline_tree",
-                    f"repo {baseline_commit[:7]}:kernel {baseline_tree} != upstream tree {upstream_tree}",
+                    f"repo {baseline_commit[:7]}:kernel {baseline_tree} != upstream tree {expected_tree}",
                 )
         else:
             audit.skip(
@@ -380,19 +398,37 @@ def check_blob_hashes(audit: Audit, repo: Path, upstream: Path):
             )
 
     unchanged, modified, missing = [], [], []
+    manifest_mismatch = []
     for name in EXPECTED_SOURCES:
         repo_file = kernel_dir / name
         up_file = upstream / name
         if not repo_file.exists():
             missing.append(name)
             continue
-        if not up_file.exists():
+        expected_hash = manifest_hashes.get(name)
+        if expected_hash is None and up_file.exists():
+            expected_hash = git_blob_sha1(up_file)
+        if expected_hash is None:
             missing.append(name)
             continue
-        if git_blob_sha1(repo_file) == git_blob_sha1(up_file):
+        # If the upstream checkout matches the manifest tree, it must agree
+        # with the manifest blob hash for each file.
+        if upstream_tree == expected_tree and up_file.exists():
+            if git_blob_sha1(up_file) != expected_hash:
+                manifest_mismatch.append(name)
+        if git_blob_sha1(repo_file) == expected_hash:
             unchanged.append(name)
         else:
             modified.append(name)
+
+    if manifest_mismatch:
+        audit.fail(
+            "blob.manifest_matches_upstream",
+            "manifest upstream_blob_sha1 disagrees with upstream checkout: "
+            + ", ".join(manifest_mismatch),
+        )
+    elif manifest_hashes:
+        audit.ok("blob.manifest_matches_upstream", "manifest upstream blob hashes agree with upstream tree")
 
     if missing:
         audit.fail("blob.files_present", "missing files: " + ", ".join(missing))
@@ -626,11 +662,14 @@ def check_object_symbols(audit: Audit, repo: Path, build_dir: Path | None,
     # --- Final ELF executable ---
     exe: Path | None = exe_arg
     if exe is None and build_dir is not None and build_dir.is_dir():
-        for p in build_dir.rglob("cider-upstream"):
-            if p.is_file() and os.access(p, os.X_OK) and p.suffix != ".o":
-                if "CMakeFiles" not in p.parts:
-                    exe = p
-                    break
+        for wanted in ("cider", "cider-upstream"):
+            for p in build_dir.rglob(wanted):
+                if p.is_file() and os.access(p, os.X_OK) and p.suffix != ".o":
+                    if "CMakeFiles" not in p.parts:
+                        exe = p
+                        break
+            if exe is not None:
+                break
     if exe is not None and exe.exists():
         audit.ok("elf.present", str(exe))
         check_required_symbols(audit, "elf", exe)
@@ -696,29 +735,30 @@ def check_link_inputs(audit: Audit, build_dir: Path | None, exe: Path | None):
         if not root.is_dir():
             continue
         for p in root.rglob("link.txt"):
-            if "cider-upstream" in str(p) or "cider_upstream" in str(p):
+            if "cider" in str(p) or "upstream" in str(p):
                 scanned.append(str(p))
                 hits.extend(scan_forbidden(p.read_text(errors="replace"), str(p)))
         for p in root.rglob("*.map"):
             if p.is_file() and p.stat().st_size < 50_000_000:
-                if "cider-upstream" in p.name or "upstream" in p.name:
+                if "cider" in p.name or "upstream" in p.name:
                     scanned.append(str(p))
                     hits.extend(scan_forbidden(p.read_text(errors="replace"), str(p)))
         bn = root / "build.ninja"
         if bn.exists():
             text = bn.read_text(errors="replace")
-            # Extract the link rule block for cider-upstream.
+            # Extract the link rule blocks for cider / cider-upstream.
             blocks = re.findall(
-                r"^build\s+[^\n]*cider-upstream[^\n]*:(?:\s*\n(?:[ \t]+[^\n]*\n)*)", text,
+                r"^build\s+[^\n]*(?:cider|cider-upstream)[^\n]*:(?:\s*\n(?:[ \t]+[^\n]*\n)*)",
+                text,
                 re.MULTILINE,
             )
             if blocks:
-                scanned.append(f"{bn} (cider-upstream link rule)")
+                scanned.append(f"{bn} (cider link rules)")
                 for b in blocks:
                     hits.extend(scan_forbidden(b, str(bn)))
         # Also inspect build.make for the link command.
         for p in root.rglob("build.make"):
-            if "cider-upstream.dir" in str(p):
+            if "cider.dir" in str(p) or "cider-upstream.dir" in str(p):
                 scanned.append(str(p))
                 hits.extend(scan_forbidden(p.read_text(errors="replace"), str(p)))
     if hits:
