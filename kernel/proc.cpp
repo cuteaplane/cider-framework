@@ -143,6 +143,9 @@ struct Proc {
   uint64_t start_abstime;         // mach_absolute_time when this process started
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+  uint32_t generation;        // stable incarnation id (Quarantine 381); survives exec, unique per process
+  int32_t responsible;        // responsible process pid (Quarantine 381); 0: itself
+  uint32_t responsible_gen;   // that process's generation when the relation was set (0: self)
 };
 
 constexpr int kMaxTweakDaemons = 64;
@@ -155,6 +158,7 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
+  uint32_t next_generation;      // monotonic stable process-generation counter (Quarantine 381)
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
@@ -400,6 +404,7 @@ uint8_t tweak_daemon(const char* gpath) {
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
+  g->next_generation = 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
@@ -415,6 +420,9 @@ void init_first(int32_t pid) {
   p.task = 0;
   p.persona = kNoPersona;
   p.asid = 100000;
+  p.generation = g->next_generation++;
+  p.responsible = 0;
+  p.responsible_gen = 0;
   snprintf(p.cwd, sizeof p.cwd, "/");
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
@@ -1454,6 +1462,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.generation = g->next_generation++;
+    p.responsible = self().responsible;
+    p.responsible_gen = self().responsible_gen;
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     p.start_abstime = commpage::absolute_time();
@@ -1676,6 +1687,9 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.generation = g->next_generation++;
+    p.responsible = self().responsible;
+    p.responsible_gen = self().responsible_gen;
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     p.start_abstime = commpage::absolute_time();
@@ -1899,6 +1913,162 @@ bool cred_of_pid(int32_t pid, Cred* out) {
   if (!p) return false;
   *out = p->cred;
   return true;
+}
+
+// --- Quarantine 381 responsible process ---------------------------------------
+
+int set_responsible(int32_t pid, int32_t responsible) {
+  if (!g) return d::ESRCH_;
+  shm::Hold h(g->lock);
+  Proc* target = by_pid(pid);
+  if (!target || target->exited) return d::ESRCH_;
+  // responsible == 0 or == pid clears the relation: the process is its own responsible one.
+  int32_t resp_pid = (responsible == pid) ? 0 : responsible;
+  Proc* resp = nullptr;
+  if (resp_pid != 0) {
+    resp = by_pid(resp_pid);
+    if (!resp || resp->exited) return d::ESRCH_;
+    // Reject a cycle: walk `resp`'s responsible chain; reaching `pid` would close a loop.
+    int32_t cur = resp_pid;
+    for (int i = 0; i < kMaxProcs; ++i) {
+      if (cur == pid) return d::EINVAL_;
+      Proc* q = by_pid(cur);
+      if (!q || q->exited || q->responsible == 0 || q->responsible_gen == 0) break;
+      Proc* rq = by_pid(q->responsible);
+      if (!rq || rq->exited || rq->generation != q->responsible_gen) break;
+      cur = q->responsible;
+    }
+  }
+  // Permission. Root may set any responsibility (launchd/xpcproxy run as root). A non-root
+  // caller may only set it within its own real uid and only for itself or a process it is
+  // already responsible for. This records identity for audit; it widens no authority.
+  const Proc& caller = self();
+  if (caller.cred.euid != 0) {
+    if (target->cred.ruid != caller.cred.ruid) return d::EPERM_;
+    if (resp && resp->cred.ruid != caller.cred.ruid) return d::EPERM_;
+    if (caller.pid != pid && caller.pid != resp_pid) return d::EPERM_;
+  }
+  target->responsible = resp_pid;
+  target->responsible_gen = resp ? resp->generation : 0;
+  return 0;
+}
+
+int32_t responsible_of(int32_t pid) {
+  if (!g) return 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return 0;
+  if (p->responsible != 0) {
+    Proc* r = by_pid(p->responsible);
+    // Only honor the relation while that exact incarnation is alive (generation match).
+    if (r && !r->exited && r->generation == p->responsible_gen) return r->pid;
+  }
+  return p->pid;
+}
+
+uint32_t generation_of_pid(int32_t pid) {
+  if (!g) return 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return (p && !p->exited) ? p->generation : 0;
+}
+
+bool responsible_info_of(int32_t pid, ResponsibleInfo* out) {
+  if (!g || !out) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  Proc* r = p;
+  if (p->responsible != 0) {
+    Proc* cand = by_pid(p->responsible);
+    if (cand && !cand->exited && cand->generation == p->responsible_gen) r = cand;
+  }
+  out->pid = r->pid;
+  out->generation = r->generation;
+  out->cred = r->cred;
+  out->asid = r->asid ? r->asid : 100000;
+  out->has_path = r->path[0] != '\0';
+  snprintf(out->path, sizeof out->path, "%s", r->path);
+  return true;
+}
+
+// --- Test/embedded harness: synthetic process-table entries -------------------
+// See proc.h. These never run in the boot path; they let an in-process unit test model
+// several guest processes (fork/spawn/exec/exit, PID reuse) without forking host processes.
+
+int32_t test_emplace_process(int32_t pid, int32_t ppid, uint32_t euid, uint32_t egid,
+                             const char* guest_path) {
+  if (!g) return -1;
+  shm::Hold h(g->lock);
+  int pslot = -1;
+  for (int k = 0; k < kMaxProcs; ++k)
+    if (!g->procs[k].used) { pslot = k; break; }
+  if (pslot < 0) return -1;
+  if (pid == 0) {
+    pid = g->next_pid++;
+  } else if (pid >= g->next_pid) {
+    g->next_pid = pid + 1;
+  }
+  Proc& p = g->procs[pslot];
+  memset(static_cast<void*>(&p), 0, sizeof p);
+  p.used = true;
+  p.pid = pid;
+  p.ppid = ppid;
+  p.pgid = kProcessGroup;
+  p.sid = kProcessGroup;
+  p.host_pid = -1;
+  p.task = -1;
+  p.persona = kNoPersona;
+  p.asid = 100000;
+  p.cred = Cred{euid, euid, euid, egid, egid, egid};
+  p.generation = g->next_generation++;
+  p.responsible = 0;
+  p.responsible_gen = 0;
+  // fork-like: inherit the parent's responsible relation and audit session.
+  if (Proc* parent = by_pid(ppid)) {
+    p.responsible = parent->responsible;
+    p.responsible_gen = parent->responsible_gen;
+    p.asid = parent->asid ? parent->asid : 100000;
+  }
+  if (guest_path && guest_path[0]) {
+    snprintf(p.path, sizeof p.path, "%s", guest_path);
+    set_comm(p, p.path);
+  }
+  return pid;
+}
+
+void test_exec_process(int32_t pid, const char* guest_path) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return;
+  p->dyld = {};
+  p->execs++;
+  if (guest_path && guest_path[0]) {
+    snprintf(p->path, sizeof p->path, "%s", guest_path);
+    set_comm(*p, p->path);
+  }
+  // generation and the responsible relation deliberately survive exec.
+}
+
+void test_exit_process(int32_t pid) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  if (Proc* p = by_pid(pid)) p->exited = true;
+}
+
+void test_reap_process(int32_t pid) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  if (Proc* p = by_pid(pid)) p->used = false;
+}
+
+bool test_become_process(int32_t pid) {
+  if (!g) return false;
+  shm::Hold h(g->lock);
+  for (int k = 0; k < kMaxProcs; ++k)
+    if (g->procs[k].used && g->procs[k].pid == pid) { g_self = k; return true; }
+  return false;
 }
 
 int host_pids(int32_t* out, int cap) {

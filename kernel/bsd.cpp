@@ -2976,38 +2976,96 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
-        if (call == 182) {
-          // Process responsibility query (libquarantine responsibility_get_*).
-          // macOS tccd calls this on every request to resolve the responsible audit token
-          // and executable path when building attribution chains (e.g. Dock's
-          // kTCCServiceScreenCapture check for minimized window thumbnails). Without it,
-          // ENOATTR fails every attribution lookup.
-          // Arg layout (10 x uint64_t):
-          //   [0] pid, [1] pidversion, [2] audit_token_t* (optional),
-          //   [3] size_t* path_len_inout (optional), [4] char* path_buf (optional),
-          //   [5] uint64_t* flags/id (optional),
-          //   [6..7] and [8..9] optional secondary (size_t* len, char* buf) outputs.
+
+        // 0xb5 responsibility SET: two 64-bit slots {int64_t target_pid, int64_t
+        // responsible_pid}. `responsible_pid` 0 (or == target) clears the relation. The
+        // relation is stored in the shared process table together with the responsible
+        // process's stable generation (see proc::set_responsible), which validates the
+        // caller's authority, that both processes are live, and that no responsibility
+        // cycle is closed. A pid recycled after the target/reponsible exits never re-links.
+        if (call == 0xb5) {
+          int64_t args[2] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] <= 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          if (args[1] < 0 || args[1] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          int e = proc::set_responsible(static_cast<int32_t>(args[0]),
+                                        static_cast<int32_t>(args[1]));
+          return e ? Sys::fail(e) : Sys::ok();
+        }
+
+        // 0xb4 responsibility GET: five slots {int64_t pid, uint64_t* responsible_pid_out
+        // (optional), uint64_t* unique_id_out (optional), uint64_t* path_len_inout
+        // (optional), char* path_buf (optional)}. Returns one consistent snapshot of the
+        // resolved responsible object: its pid, its stable unique id (an incarnation id,
+        // never just the recyclable pid) and its executable path. A null optional output
+        // is skipped; a short/overflowing path buffer is ERANGE; an unmapped guest pointer
+        // is EFAULT; a target that has exited or never existed is ESRCH.
+        if (call == 0xb4) {
+          uint64_t args[5] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          proc::ResponsibleInfo info{};
+          if (!proc::responsible_info_of(static_cast<int32_t>(args[0]), &info))
+            return Sys::fail(d::ESRCH_);
+          if (args[1]) {
+            uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(info.pid));
+            if (!copy_out(args[1], &v, sizeof v)) return Sys::fail(d::EFAULT_);
+          }
+          if (args[2]) {
+            uint64_t v = info.generation;
+            if (!copy_out(args[2], &v, sizeof v)) return Sys::fail(d::EFAULT_);
+          }
+          if (args[3]) {
+            uint64_t cap = 0;
+            if (!copy_in(&cap, args[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+            size_t need = info.has_path ? strlen(info.path) + 1 : 0;
+            if (args[4]) {
+              if (cap < need) return Sys::fail(d::ERANGE_);
+              if (need && !copy_out(args[4], info.path, need)) return Sys::fail(d::EFAULT_);
+            }
+            uint64_t out_len = need;
+            if (!copy_out(args[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+          }
+          return Sys::ok();
+        }
+
+        // 0xb6 responsibility GET with an audit token: ten slots
+        //   [0] pid, [1] pidversion, [2] audit_token_t* (optional),
+        //   [3] size_t* path_len_inout (optional), [4] char* path_buf (optional),
+        //   [5] uint64_t* flags/id (optional),
+        //   [6..7] and [8..9] optional secondary (size_t* len, char* buf) outputs.
+        // The existing 10-slot layout is kept (tccd issues it on every request). What
+        // changes: the (pid, pidversion) pair must name the live target, and the token and
+        // path now describe the resolved responsible object with its real pidversion,
+        // instead of the queried pid. A pidversion of 0 or 1 (the kernel's historical fixed
+        // value carried in message audit tokens) is accepted for compatibility; any other
+        // value must equal the target's generation, so a stale handle to a recycled pid is
+        // ESRCH. Without a live target ENOATTR never masks it: ESRCH is returned.
+        if (call == 0xb6) {
           uint64_t args[10] = {};
           if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
           if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
           int32_t pid = static_cast<int32_t>(args[0]);
-          proc::Cred cr{};
-          if (!proc::cred_of_pid(pid, &cr)) return Sys::fail(d::ESRCH_);
+          uint32_t gen = proc::generation_of_pid(pid);
+          if (gen == 0) return Sys::fail(d::ESRCH_);  // no such live process
+          if (args[1] != 0 && args[1] != 1 && args[1] != gen) return Sys::fail(d::ESRCH_);
+          proc::ResponsibleInfo info{};
+          if (!proc::responsible_info_of(pid, &info)) return Sys::fail(d::ESRCH_);
           if (args[2]) {
-            auto audit = trap::audit_identity_of_pid(pid);
-            int32_t tok[8] = {audit.auid, static_cast<int32_t>(cr.euid),
-                              static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                              static_cast<int32_t>(cr.rgid), pid, audit.asid, 1};
+            int32_t auid = trap::audit_auid_of(info.asid);
+            int32_t tok[8] = {auid, static_cast<int32_t>(info.cred.euid),
+                              static_cast<int32_t>(info.cred.egid), static_cast<int32_t>(info.cred.ruid),
+                              static_cast<int32_t>(info.cred.rgid), info.pid, info.asid,
+                              static_cast<int32_t>(info.generation)};
             if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
           }
           if (args[3] && args[4]) {
             uint64_t cap = 0;
             if (!copy_in(&cap, args[3], sizeof cap)) return Sys::fail(d::EFAULT_);
-            char path[path::kMax] = {};
-            if (proc::path_of(pid, path, sizeof path)) {
-              size_t len = strlen(path) + 1;
+            if (info.has_path) {
+              size_t len = strlen(info.path) + 1;
               if (cap < len) return Sys::fail(d::ERANGE_);
-              if (!copy_out(args[4], path, len)) return Sys::fail(d::EFAULT_);
+              if (!copy_out(args[4], info.path, len)) return Sys::fail(d::EFAULT_);
               uint64_t out_len = len;
               if (!copy_out(args[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
             } else {
@@ -3024,9 +3082,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             return Sys::fail(d::EFAULT_);
           return Sys::ok();
         }
-        // macOS xpcproxy sets up process responsibility here. Like call 87 this
-        // is a setter, not a query for an existing quarantine attribute.
-        if (call == 181) return Sys::ok();
         return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
       }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);

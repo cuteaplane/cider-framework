@@ -53,3 +53,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_test(NAME mach_bootstrap_test COMMAND mach_bootstrap_test)
+
+# Quarantine 381 responsible-process tests (kernel/bsd.cpp 381 branch + kernel/proc.cpp).
+# Same linkage as mach_bootstrap_test: the real kernel objects plus the adapter and runner
+# platform libraries, zero old-bridge stubs.
+add_executable(quarantine_381_test quarantine_381_test.cpp)
+target_sources(quarantine_381_test PRIVATE
+  $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+target_link_libraries(quarantine_381_test PRIVATE
+  cider_kernel_adapters
+  cider_runner_cli
+  Threads::Threads
+)
+target_include_directories(quarantine_381_test PRIVATE
+  "${CIDER_REPO_ROOT}/kernel"
+  "${CIDER_PORTS_DIR}"
+  "${CIDER_PORTS_DIR}/upstream"
+)
+target_compile_features(quarantine_381_test PRIVATE cxx_std_20)
+target_compile_options(quarantine_381_test PRIVATE
+  -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+
+add_test(NAME quarantine_381_test COMMAND quarantine_381_test)

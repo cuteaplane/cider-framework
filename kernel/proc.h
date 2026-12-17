@@ -9,6 +9,7 @@
 #include <atomic>
 
 #include "cred.h"
+#include "path.h"
 #include "trap.h"
 
 namespace idroid::proc {
@@ -265,6 +266,56 @@ void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+
+// --- Responsible process (Quarantine 381 responsibility_get/set) ---------------
+// The system keeps, for each process, the one it holds accountable for it (an app for its
+// XPC services). A process is its own responsible process until one is set; children
+// inherit it across fork/spawn and keep it across exec. The relation records the responsible
+// process's pid AND its stable generation, so a pid recycled by a later process never
+// re-links an old relation. "generation" is a per-process incarnation id assigned at
+// creation and preserved across exec; it is what prevents PID reuse from aliasing.
+//
+// set_responsible(target, responsible) validates, under the process lock: the target is a
+// live process; a non-zero responsible pid names a live process and does not close a
+// responsibility cycle; and the caller (self) may make the change — root may set anything,
+// while a non-root caller may only set responsibility within its own real uid and only for
+// itself or for a process it is already responsible for. Returns 0 or a Darwin errno
+// (ESRCH/EPERM/EINVAL). responsible == 0 or == target clears the relation (the target is
+// its own responsible process again).
+int set_responsible(int32_t pid, int32_t responsible);
+// The responsible process's pid, or the process's own pid when it has none; 0 if `pid` is
+// not a live process (or its recorded responsible process has since died or been reused).
+int32_t responsible_of(int32_t pid);
+// A stable incarnation id for a live process (0 if none): survives exec, differs after PID
+// reuse, so it identifies one process instance and not just a number.
+uint32_t generation_of_pid(int32_t pid);
+// A consistent snapshot of the resolved responsible process of `pid` (its pid, generation,
+// credentials, audit session id and executable path), taken under one lock so concurrent
+// exit cannot splice a half-updated answer. False if `pid` is not a live process.
+struct ResponsibleInfo {
+  int32_t pid;
+  uint32_t generation;
+  Cred cred;
+  int32_t asid;
+  bool has_path;
+  char path[path::kMax];
+};
+bool responsible_info_of(int32_t pid, ResponsibleInfo* out);
+
+// --- Test/embedded harness: synthetic process-table entries --------------------
+// The boot path never calls these. They let an in-process unit test (or an embedding host)
+// stand up several guest processes in the shared table — modelling fork/spawn inheritance,
+// exec continuation, exit and PID reuse — without forking host processes. They grant no
+// authority and copy no guest memory; each just edits one Proc record under the table lock.
+// `pid` 0 allocates the next pid. test_emplace_process is fork-like: the new process
+// inherits the parent's responsible relation and audit session and gets a fresh generation.
+int32_t test_emplace_process(int32_t pid, int32_t ppid, uint32_t euid, uint32_t egid,
+                             const char* guest_path);
+void test_exec_process(int32_t pid, const char* guest_path);  // keeps pid/generation/responsible
+void test_exit_process(int32_t pid);                          // exited = true, still in the table
+void test_reap_process(int32_t pid);                          // used = false, slot reusable
+bool test_become_process(int32_t pid);                        // make `pid` this slot's process (self)
+
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
