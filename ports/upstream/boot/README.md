@@ -20,8 +20,11 @@ K0-owned host entry for the upstream-kernel production executable
   5. `ipc::init(100)`, `proc::init_first(100)`, `fileport::init`,
      `memobj::init`, `iosurface::init`, `iokit::init_input`;
   6. `vm::reserve_all`, `commpage::install`, `install_signal_handlers`,
-     `install_seccomp`;
-  7. `proc::exec_image` (disk dyld + shared cache + KernelArgs stack).
+     `install_seccomp`, main-thread guest TSD `%gs` page bind and A2 SUD
+     `prepare_thread` with an upstream `idroid::trap::dispatch` handler;
+  7. `proc::exec_image` (disk dyld + shared cache + KernelArgs stack);
+     K2 `enter_process` flips the SUD selector to BLOCK immediately around
+     A1 `enter_guest` and restores ALLOW on return.
 - `cider-upstream` links `$<TARGET_OBJECTS:cider_upstream_kernel_objs>`,
   `cider_kernel_adapters` (optional K1–K7 adapter targets), `cider_runner_cli`
   and `Threads::Threads`, and emits `cider-upstream.map` in the build dir.

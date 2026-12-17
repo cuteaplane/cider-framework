@@ -21,11 +21,17 @@
 // darwin::g_macos_ssv and loader::g_platform == 1 consistent for the Intel
 // macOS guest without writing to the source image.
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "upstream/boot/boot.h"
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -47,6 +53,7 @@
 #endif
 #include "darwin.h"
 #include "fileport.h"
+#include "host/linux/sud/selector.h"
 #include "identity.h"
 #include "iokit.h"
 #include "ipc.h"
@@ -64,6 +71,7 @@
 #include "trap.h"
 #include "vm.h"
 #include "wifi.h"
+#include "arch/x86_64/tsd/guest_tsd.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -356,6 +364,42 @@ std::string guest_program_path(const cider::runner::CliOptions& options) {
   return "/" + path;
 }
 
+// A2 SUD callback: adapt the saved Linux SyscallFrame to a ucontext_t and
+// hand it to the upstream idroid::trap::dispatch() bridge (K1), then copy the
+// result back into the frame. The A3 encode path updates RAX/RDX/CF and
+// preserves handler rewrites of RIP/RSP/GPRs (K6 workq restarts).
+void sud_syscall_handler(cider::sud::SyscallFrame& frame, void* /*user_data*/) noexcept {
+  ucontext_t uc{};
+  greg_t* const g = uc.uc_mcontext.gregs;
+  g[REG_RAX] = static_cast<greg_t>(frame.rax);
+  g[REG_RDI] = static_cast<greg_t>(frame.rdi);
+  g[REG_RSI] = static_cast<greg_t>(frame.rsi);
+  g[REG_RDX] = static_cast<greg_t>(frame.rdx);
+  g[REG_R10] = static_cast<greg_t>(frame.r10);
+  g[REG_R8] = static_cast<greg_t>(frame.r8);
+  g[REG_R9] = static_cast<greg_t>(frame.r9);
+  g[REG_RCX] = static_cast<greg_t>(frame.rcx);
+  g[REG_R11] = static_cast<greg_t>(frame.r11);
+  g[REG_RIP] = static_cast<greg_t>(frame.rip);
+  g[REG_RSP] = static_cast<greg_t>(frame.rsp);
+  g[REG_EFL] = static_cast<greg_t>(frame.rflags);
+
+  idroid::trap::dispatch(&uc);
+
+  frame.rax = static_cast<uint64_t>(g[REG_RAX]);
+  frame.rdi = static_cast<uint64_t>(g[REG_RDI]);
+  frame.rsi = static_cast<uint64_t>(g[REG_RSI]);
+  frame.rdx = static_cast<uint64_t>(g[REG_RDX]);
+  frame.r10 = static_cast<uint64_t>(g[REG_R10]);
+  frame.r8 = static_cast<uint64_t>(g[REG_R8]);
+  frame.r9 = static_cast<uint64_t>(g[REG_R9]);
+  frame.rcx = static_cast<uint64_t>(g[REG_RCX]);
+  frame.r11 = static_cast<uint64_t>(g[REG_R11]);
+  frame.rip = static_cast<uint64_t>(g[REG_RIP]);
+  frame.rsp = static_cast<uint64_t>(g[REG_RSP]);
+  frame.rflags = static_cast<uint64_t>(g[REG_EFL]);
+}
+
 }  // namespace
 
 int boot_main(const cider::runner::CliOptions& options) {
@@ -439,7 +483,41 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::install_signal_handlers();
   idroid::install_seccomp();
 
-  // 7. Enter the upstream exec_image path (disk dyld + shared cache + stack).
+  // 7. Main thread guest TSD (%gs) + A2 SUD selector. enter_process() flips
+  // the selector to BLOCK only immediately before A1 enter_guest and restores
+  // ALLOW when the guest returns.
+  idroid::ThreadHost* th = idroid::current_thread();
+  if (th == nullptr) {
+    th = idroid::thread_prepare();
+  }
+  void* tsd_page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (tsd_page == MAP_FAILED) {
+    std::fprintf(stderr, "cider-upstream: guest TSD mmap failed: %s\n",
+                 std::strerror(errno));
+    return cider::runner::kExitExecutionError;
+  }
+  const uint64_t tsd_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tsd_page));
+  *static_cast<uint64_t*>(tsd_page) = tsd_base;  // gs:0 self pointer
+  int gs_errno = 0;
+  if (!cider::arch::x86_64::tsd::write_gs_base(tsd_base, &gs_errno)) {
+    std::fprintf(stderr, "cider-upstream: bind guest %%gs failed: %s\n",
+                 std::strerror(gs_errno));
+    return cider::runner::kExitExecutionError;
+  }
+  th->tsd = tsd_base;
+  cider::sud::SudError sud_error{};
+  cider::sud::ThreadOptions sud_options{};
+  sud_options.handler = &sud_syscall_handler;
+  sud_options.user_data = nullptr;
+  if (cider::sud::prepare_thread(sud_options, sud_error) != cider::sud::SudStatus::ok) {
+    std::fprintf(stderr,
+                 "cider-upstream: SUD prepare failed: status=%d host_errno=%d\n",
+                 static_cast<int>(sud_error.status), sud_error.host_errno);
+    return cider::runner::kExitExecutionError;
+  }
+
+  // 8. Enter the upstream exec_image path (disk dyld + shared cache + stack).
   std::vector<const char*> argv;
   argv.push_back(program.c_str());
   if (options.dyld_mode) {

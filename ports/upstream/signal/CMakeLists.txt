@@ -28,6 +28,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "${CMAKE_CURRENT_BINARY_DIR}/entry")
 endif()
 
+if(NOT TARGET cider_sud)
+  add_subdirectory("${CIDER_PORTS_DIR}/host/linux/sud"
+                   "${CMAKE_CURRENT_BINARY_DIR}/sud")
+endif()
+
 add_library(cider_upstream_signal STATIC
   signal.cpp
   guest_memory.S
@@ -46,7 +51,7 @@ endif()
 if(TARGET cider_x86_64_entry)
   target_link_libraries(cider_upstream_signal PUBLIC cider_x86_64_entry)
 endif()
-target_link_libraries(cider_upstream_signal PUBLIC Threads::Threads)
+target_link_libraries(cider_upstream_signal PUBLIC cider_sud Threads::Threads)
 
 option(CIDER_UPSTREAM_SIGNAL_BUILD_TESTS "Build K2 signal module tests" OFF)
 if(CIDER_SIGNAL_STANDALONE OR CIDER_UPSTREAM_SIGNAL_BUILD_TESTS)

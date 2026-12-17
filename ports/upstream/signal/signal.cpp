@@ -39,6 +39,7 @@
 
 #include "arch/x86_64/entry/state.h"
 #include "darwin.h"
+#include "host/linux/sud/selector.h"
 #include "log.h"
 #include "vm.h"
 
@@ -1170,8 +1171,12 @@ void log_crash_messages() {}
   req.args = {};
   cider::arch::x86_64::entry::GuestExit exit{};
   cider::api::ExecError err{};
+  // Host syscalls inside enter_guest setup stay ALLOW; the guest entry flips
+  // to BLOCK so every guest syscall is intercepted by the A2 SUD handler.
+  cider::sud::set_selector(cider::sud::Selector::block);
   const cider::api::ExecStatus st = cider::arch::x86_64::entry::enter_guest(
       req, exit, err, cider::arch::x86_64::entry::EntryMode::process_start);
+  cider::sud::set_selector(cider::sud::Selector::allow);
   if (st != cider::api::ExecStatus::ok) {
     logf("ikernel: enter_process(%#llx, %#llx) failed: status=%d host_errno=%d detail=%llu",
          (unsigned long long)pc, (unsigned long long)sp, static_cast<int>(st), err.host_errno,

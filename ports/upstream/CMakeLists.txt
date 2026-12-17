@@ -273,6 +273,12 @@ target_link_libraries(cider-upstream PRIVATE
   cider_runner_cli
   Threads::Threads
 )
+if(TARGET cider_sud)
+  target_link_libraries(cider-upstream PRIVATE cider_sud)
+endif()
+if(TARGET cider_arch_x86_64_tsd)
+  target_link_libraries(cider-upstream PRIVATE cider_arch_x86_64_tsd)
+endif()
 target_include_directories(cider-upstream PRIVATE
   "${CIDER_PORTS_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}"
