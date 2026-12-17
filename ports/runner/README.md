@@ -4,11 +4,24 @@ Phase 1A/1B 运行器（集成人唯一写入），构建产物 `build/ports/run
 
 ## CLI 与输出
 
-- 用法：`cider [--load-only] [--root <rootfs-dir>] <macho-path>`
+- 用法：
+  - `cider [--load-only] [--root <rootfs-dir>] <macho-path>`
+  - `cider --root <rootfs-dir> --dyld [--load-only] -- <guest-path> [args...]`
   - 未指定 `--root`：Phase 1A 静态模式，行为与 Phase 1A 完全一致（A5 静态镜像 +
     最小桥接，仅支持 A7 静态夹具表面）。
   - 指定 `--root <rootfs-dir>`（或 `--root=<rootfs-dir>`）：Phase 1B 根文件系统
     模式，校验目录并规范化为绝对路径后启用 B2/B3/B4/B5 全链路。
+  - 追加 `--dyld`（必须同时指定 `--root`）：真机 dyld 入口模式。第一个绝对客户路径
+    之后的参数原样透传给客户（`argv[0]` 为规范客户路径）；解析客户 `LC_LOAD_DYLINKER`
+    声明的磁盘 `MH_DYLINKER`，核对 `LC_ID_DYLINKER` 身份，vmaddr 0 链接的解释器整体
+    slide 到 `0x700000000000`，构造带 `main_mh` 前缀的 16B 对齐 XNU `load_dylinker`
+    `KernelArgs` 栈（`apple[]` 含 `executable_path=`、`ptr_munge=`、`main_stack=`、
+    `executable_file=`、`dyld_file=`、`executable_cdhash=`、`executable_boothash=`、
+    `th_port=`、`stack_guard=`、`malloc_entropy=`，不继承宿主环境），从解释器入口启动。
+    `--load-only` 打印 `cider[dyld-preflight]` 预检摘要（主映像/dyld 头与入口、首条
+    RIP 归属、缓存 UUID/就绪、映射段数与栈检查）；执行退出后向 stderr 输出
+    `cider[dyld-trace]` 脱敏诊断环形缓冲（映像/相对 PC/类别/调用号/结果/CF/动作），
+    handler 内仅固定数组写入 + 无锁原子计数（零分配零锁）。
 - 启动时始终先向 **stderr** 输出 `ports/runner/banner.h` 的官方 3 行欢迎语
   （`ALL Drivers OK!` / `Hooray!` / `Welcome to Cider Framework Environment alpha 0.1.<CIDER_GIT_HASH> !`），
   **绝不污染客户 `stdout`**；成功运行时的 `stderr` 仅包含这 3 行，`stdout` 完全由客户 `write` 产生。

@@ -162,6 +162,7 @@ struct DscCacheFile {
   std::vector<DscMapping> mappings;
   std::vector<DscSlideMapping> slide_mappings;
   std::vector<DscSubcacheEntry> subcache_entries;
+  std::string path;  // filesystem path when parsed from disk
 };
 
 struct DscSubcache {
@@ -171,6 +172,7 @@ struct DscSubcache {
   std::vector<DscMapping> mappings;
   std::vector<DscSlideMapping> slide_mappings;
   bool loaded = false;
+  std::string path;  // filesystem path when loaded from disk
 };
 
 // Main cache plus every declared (and symbol companion) subcache.

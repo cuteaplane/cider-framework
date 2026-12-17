@@ -185,4 +185,58 @@ cider::api::ImageStatus build_dynamic_load_plan(const uint8_t* bytes,
 // Snapshot the dyld handoff fields from a completed plan.
 DyldEntryHandoff make_dyld_entry_handoff(const DynamicLoadPlan& plan) noexcept;
 
+// ---------------------------------------------------------------------------
+// On-disk MH_DYLINKER (/usr/lib/dyld) bootstrap parsing (Phase 1B dyld D1).
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kDyldLinkerPlanVersion = 1;
+inline constexpr uint32_t kMachFileTypeDylinker = 7;
+inline constexpr uint32_t kLcIdDylinker = 0x0fu;
+inline constexpr uint32_t kX86ThreadState64Flavor = 4;
+inline constexpr uint32_t kX86ThreadState64Count = 42;
+inline constexpr uint64_t kX86ThreadState64Bytes = 21 * 8;
+inline constexpr uint64_t kX86ThreadState64RipOffset = 16 * 8;
+inline constexpr uint32_t kDyldLinkerFlagHasId = 1u << 0;
+
+// Parsed on-disk MH_DYLINKER image. Segments carry the raw file vmaddrs until
+// apply_dyld_slide() shifts every vm_addr and entry_rip by a uniform slide.
+struct DyldLinkerPlan {
+  static constexpr uint32_t kVersion = kDyldLinkerPlanVersion;
+  static constexpr uint32_t kMaxSegments = cider::api::kImageMaxSegments;
+
+  uint32_t contract_version = kDyldLinkerPlanVersion;
+  cider::api::ArchSlice arch_slice = cider::api::ArchSlice::unknown;
+  uint8_t selected_from_fat = 0;
+  uint16_t reserved0 = 0;
+  uint32_t segment_count = 0;
+  uint32_t thread_flavor = 0;
+  uint32_t thread_count = 0;
+  uint32_t flags = 0;
+  uint32_t reserved1 = 0;
+  uint64_t slice_offset = 0;
+  uint64_t slice_size = 0;
+  uint64_t mach_header_addr = 0;      // current (slid) dyld_mh
+  uint64_t entry_rip = 0;             // current (slid) start_rip
+  uint64_t slide = 0;
+  uint64_t raw_mach_header_addr = 0;  // as parsed (pre-slide)
+  uint64_t raw_entry_rip = 0;         // as parsed (pre-slide)
+  char id_path[kDynamicPathMax] = {};
+  std::array<cider::api::ImageSegment, kMaxSegments> segments{};
+};
+static_assert(sizeof(DyldLinkerPlan) <= 8192, "DyldLinkerPlan grew unexpectedly");
+
+// Parse an MH_DYLINKER image (thin or FAT/FAT_64 x86_64 slice). Requires a
+// header segment (fileoff 0), valid page-aligned segments and exactly one
+// LC_UNIXTHREAD x86_THREAD_STATE64 (flavor 4, count 42) entry inside an
+// executable segment. LC_ID_DYLINKER, when present, is stored in id_path.
+cider::api::ImageStatus parse_dyld_linker(const uint8_t* bytes, std::size_t size,
+                                          const cider::api::CpuProfile& cpu,
+                                          DyldLinkerPlan& out,
+                                          DynamicLoadError* error = nullptr);
+
+// Uniformly shift every mapped segment vm_addr, mach_header_addr and entry_rip
+// by `slide` (absolute total slide; may be called with 0 for linked-in-place
+// images). Re-validates overflow and entry-inside-executable constraints.
+cider::api::ImageStatus apply_dyld_slide(DyldLinkerPlan& plan, uint64_t slide,
+                                         DynamicLoadError* error = nullptr);
+
 }  // namespace cider::image

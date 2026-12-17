@@ -66,6 +66,10 @@ set(CIDER_VERIFIED_COMPONENT_DIRS
   arch/x86_64/machine
   bridge/minimal
   bridge/darwin
+  bridge/darwin/bsd_startup
+  bridge/darwin/shell
+  bridge/darwin/mach_startup
+  bridge/darwin/thread_startup
   arch/x86_64/tsd
   host/linux/sud
   arch/x86_64/threads

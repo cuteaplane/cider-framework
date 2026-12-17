@@ -725,4 +725,312 @@ DyldEntryHandoff make_dyld_entry_handoff(const DynamicLoadPlan& plan) noexcept {
   return handoff;
 }
 
+// ---------------------------------------------------------------------------
+// MH_DYLINKER parsing + slide (Phase 1B D1)
+// ---------------------------------------------------------------------------
+
+ImageStatus parse_dyld_linker(const uint8_t* bytes, std::size_t size,
+                              const cider::api::CpuProfile& cpu,
+                              DyldLinkerPlan& out,
+                              DynamicLoadError* error) {
+  if (error != nullptr) {
+    *error = DynamicLoadError{};
+  }
+  out = DyldLinkerPlan{};
+  out.contract_version = kDyldLinkerPlanVersion;
+
+  SelectedSlice slice{};
+  FatError fat_error{};
+  const ImageStatus slice_status =
+      select_x86_64_slice(bytes, size, cpu, slice, &fat_error);
+  if (slice_status != ImageStatus::ok) {
+    return fail(error, slice_status, 0, fat_error.detail);
+  }
+  out.arch_slice = slice.arch_slice;
+  out.selected_from_fat = slice.from_fat;
+  out.slice_offset = slice.offset;
+  out.slice_size = slice.size;
+
+  const uint8_t* s = slice.data;
+  const uint64_t slice_size = slice.size;
+  if (slice_size < kMachHeader64Size) {
+    return fail(error, ImageStatus::truncated, 0, slice_size);
+  }
+  if (read_u32_le(s) != 0xfeedfacfu) {
+    return fail(error, ImageStatus::unsupported_arch, 0, read_u32_le(s));
+  }
+  const uint32_t filetype = read_u32_le(s + 12);
+  if (filetype != kMachFileTypeDylinker) {
+    return fail(error, ImageStatus::unsupported_slice, 0, filetype);
+  }
+  const uint32_t ncmds = read_u32_le(s + 16);
+  const uint32_t sizeofcmds = read_u32_le(s + 20);
+  const uint64_t table_end = kMachHeader64Size + static_cast<uint64_t>(sizeofcmds);
+  if (table_end > slice_size) {
+    return fail(error, ImageStatus::truncated, 0, sizeofcmds);
+  }
+  if (static_cast<uint64_t>(ncmds) > static_cast<uint64_t>(sizeofcmds) / 8ull) {
+    return fail(error, ImageStatus::invalid_argument, 0, ncmds);
+  }
+
+  bool has_header_segment = false;
+  bool has_entry = false;
+  bool has_id_dylinker = false;
+  uint32_t exec_thread_flavor = 0;
+  uint32_t exec_thread_count = 0;
+  uint64_t exec_thread_rip = 0;
+
+  uint64_t offset = 0;
+  for (uint32_t i = 0; i < ncmds; ++i) {
+    if (static_cast<uint64_t>(sizeofcmds) - offset < 8) {
+      return fail(error, ImageStatus::truncated, 0, offset);
+    }
+    const uint8_t* cmd_ptr = s + kMachHeader64Size + offset;
+    const uint32_t cmd = read_u32_le(cmd_ptr);
+    const uint32_t cmdsize = read_u32_le(cmd_ptr + 4);
+    if (cmdsize < 8 || (cmdsize & 7u) != 0) {
+      return fail(error, ImageStatus::invalid_argument, cmd, cmdsize);
+    }
+    if (static_cast<uint64_t>(cmdsize) >
+        static_cast<uint64_t>(sizeofcmds) - offset) {
+      return fail(error, ImageStatus::truncated, cmd, offset);
+    }
+
+    switch (cmd) {
+      case kLcSegment64: {
+        if (cmdsize < kSegmentCommand64Size) {
+          return fail(error, ImageStatus::invalid_argument, cmd, cmdsize);
+        }
+        const uint64_t nsects = read_u32_le(cmd_ptr + 64);
+        if (nsects > (static_cast<uint64_t>(cmdsize) - kSegmentCommand64Size) /
+                         kSection64Size) {
+          return fail(error, ImageStatus::invalid_argument, cmd, nsects);
+        }
+        const uint64_t vmaddr = read_u64_le(cmd_ptr + 24);
+        const uint64_t vmsize = read_u64_le(cmd_ptr + 32);
+        const uint64_t fileoff = read_u64_le(cmd_ptr + 40);
+        const uint64_t filesize = read_u64_le(cmd_ptr + 48);
+        const uint32_t maxprot = read_u32_le(cmd_ptr + 56);
+        const uint32_t initprot = read_u32_le(cmd_ptr + 60);
+        if ((maxprot & ~kVmProtMask) != 0 || (initprot & ~kVmProtMask) != 0 ||
+            (initprot & ~maxprot) != 0) {
+          return fail(error, ImageStatus::invalid_argument, cmd,
+                      out.segment_count);
+        }
+        if (fileoff > slice_size || filesize > slice_size - fileoff) {
+          return fail(error, ImageStatus::bounds_violation, cmd,
+                      out.segment_count);
+        }
+        if (vmsize > std::numeric_limits<uint64_t>::max() - vmaddr) {
+          return fail(error, ImageStatus::bounds_violation, cmd,
+                      out.segment_count);
+        }
+        if (out.segment_count >= cider::api::kImageMaxSegments) {
+          return fail(error, ImageStatus::too_many_segments, cmd,
+                      out.segment_count);
+        }
+        ImageSegment seg{};
+        seg.contract_version = cider::api::kImageContractVersion;
+        seg.vm_addr = vmaddr;
+        seg.vmsize = vmsize;
+        seg.file_offset = fileoff;
+        seg.file_size = filesize;
+        seg.initial_protection = static_cast<MemoryProtection>(initprot & kVmProtMask);
+        seg.maximum_protection = static_cast<MemoryProtection>(maxprot & kVmProtMask);
+        seg.segment_index = static_cast<uint16_t>(out.segment_count);
+        uint32_t seg_flags = cider::api::kSegmentFlagNone;
+        if (vmsize > filesize) {
+          seg_flags |= cider::api::kSegmentFlagZeroFill;
+        }
+        if (cider::api::has_protection(seg.initial_protection,
+                                       MemoryProtection::read) &&
+            !cider::api::has_protection(seg.initial_protection,
+                                        MemoryProtection::write)) {
+          seg_flags |= cider::api::kSegmentFlagReadOnly;
+        }
+        if (cider::api::has_protection(seg.initial_protection,
+                                       MemoryProtection::execute)) {
+          seg_flags |= cider::api::kSegmentFlagExecutable;
+        }
+        seg.flags = seg_flags;
+        if (fileoff == 0 && filesize > 0) {
+          if (has_header_segment) {
+            return fail(error, ImageStatus::invalid_argument, cmd,
+                        out.segment_count);
+          }
+          if (filesize < kMachHeader64Size || vmsize < kMachHeader64Size) {
+            return fail(error, ImageStatus::truncated, cmd, filesize);
+          }
+          has_header_segment = true;
+          out.mach_header_addr = vmaddr;
+        }
+        out.segments[out.segment_count++] = seg;
+        break;
+      }
+      case 0x05u: {  // LC_UNIXTHREAD
+        if (has_entry) {
+          return fail(error, ImageStatus::invalid_argument, cmd, 1);
+        }
+        if (cmdsize < 16u + static_cast<uint32_t>(kX86ThreadState64Bytes)) {
+          return fail(error, ImageStatus::invalid_argument, cmd, cmdsize);
+        }
+        exec_thread_flavor = read_u32_le(cmd_ptr + 8);
+        exec_thread_count = read_u32_le(cmd_ptr + 12);
+        if (exec_thread_flavor != kX86ThreadState64Flavor ||
+            exec_thread_count != kX86ThreadState64Count) {
+          return fail(error, ImageStatus::unsupported_slice, cmd,
+                      exec_thread_flavor);
+        }
+        exec_thread_rip =
+            read_u64_le(cmd_ptr + 16u + kX86ThreadState64RipOffset);
+        has_entry = true;
+        break;
+      }
+      case kLcIdDylinker: {  // LC_ID_DYLINKER
+        if (has_id_dylinker) {
+          return fail(error, ImageStatus::invalid_argument, cmd, 1);
+        }
+        char id_path[kDynamicPathMax] = {};
+        const ImageStatus id_status =
+            read_lc_string(cmd_ptr, cmdsize, 12u, id_path, sizeof(id_path),
+                           error, cmd);
+        if (id_status != ImageStatus::ok) {
+          return id_status;
+        }
+        if (id_path[0] != '/') {
+          return fail(error, ImageStatus::invalid_argument, cmd, 0);
+        }
+        std::memcpy(out.id_path, id_path, sizeof(id_path));
+        out.flags |= kDyldLinkerFlagHasId;
+        has_id_dylinker = true;
+        break;
+      }
+      case kLcSegment:
+        return fail(error, ImageStatus::invalid_argument, cmd, cmdsize);
+      default:
+        break;
+    }
+    offset += cmdsize;
+  }
+
+  if (out.segment_count == 0 || !has_header_segment) {
+    return fail(error, ImageStatus::invalid_argument, 0, out.segment_count);
+  }
+  if (!has_entry) {
+    return fail(error, ImageStatus::no_entry, 0, 0);
+  }
+  out.thread_flavor = exec_thread_flavor;
+  out.thread_count = exec_thread_count;
+  out.raw_entry_rip = exec_thread_rip;
+  out.entry_rip = exec_thread_rip;
+  out.raw_mach_header_addr = out.mach_header_addr;
+
+  // Validate segment alignment, zero-fill flags, overlap and entry permission.
+  for (uint32_t i = 0; i < out.segment_count; ++i) {
+    const ImageSegment& seg = out.segments[i];
+    if (!cider::api::is_valid_protection(seg.initial_protection) ||
+        !cider::api::is_valid_protection(seg.maximum_protection) ||
+        (static_cast<uint32_t>(seg.initial_protection) &
+         ~static_cast<uint32_t>(seg.maximum_protection)) != 0) {
+      return fail(error, ImageStatus::invalid_argument, 0, i);
+    }
+    if ((seg.vm_addr & (kPageSize - 1)) != 0 ||
+        (seg.vmsize & (kPageSize - 1)) != 0 ||
+        (seg.file_size > 0 && (seg.file_offset & (kPageSize - 1)) != 0)) {
+      return fail(error, ImageStatus::misaligned_segment, 0, i);
+    }
+    if (seg.file_size > seg.vmsize) {
+      return fail(error, ImageStatus::invalid_zero_fill, 0, i);
+    }
+    if (seg.vmsize > std::numeric_limits<uint64_t>::max() - seg.vm_addr) {
+      return fail(error, ImageStatus::bounds_violation, 0, i);
+    }
+    if (seg.vmsize > 0) {
+      const uint64_t seg_end = seg.vm_addr + seg.vmsize;
+      for (uint32_t j = 0; j < i; ++j) {
+        const ImageSegment& prev = out.segments[j];
+        if (prev.vmsize == 0) continue;
+        const uint64_t prev_end = prev.vm_addr + prev.vmsize;
+        if (seg.vm_addr < prev_end && prev.vm_addr < seg_end) {
+          return fail(error, ImageStatus::segment_overlap, 0, i);
+        }
+      }
+    }
+  }
+  bool entry_in_exec = false;
+  for (uint32_t i = 0; i < out.segment_count; ++i) {
+    const ImageSegment& seg = out.segments[i];
+    if (seg.vmsize > 0 && out.entry_rip >= seg.vm_addr &&
+        out.entry_rip - seg.vm_addr < seg.vmsize) {
+      if (!cider::api::has_protection(seg.initial_protection,
+                                      MemoryProtection::execute)) {
+        return fail(error, ImageStatus::non_executable_entry, 0, out.entry_rip);
+      }
+      entry_in_exec = true;
+      break;
+    }
+  }
+  if (!entry_in_exec) {
+    return fail(error, ImageStatus::no_entry, 0, out.entry_rip);
+  }
+  return ImageStatus::ok;
+}
+
+ImageStatus apply_dyld_slide(DyldLinkerPlan& plan, uint64_t slide,
+                             DynamicLoadError* error) {
+  if (error != nullptr) {
+    *error = DynamicLoadError{};
+  }
+  if (plan.contract_version != kDyldLinkerPlanVersion) {
+    return fail(error, ImageStatus::invalid_argument, 0, plan.contract_version);
+  }
+  if (slide < plan.slide) {
+    return fail(error, ImageStatus::bounds_violation, 0, slide);
+  }
+  const uint64_t delta = slide - plan.slide;
+  if (delta == 0) {
+    return ImageStatus::ok;
+  }
+  if (plan.raw_mach_header_addr >
+      std::numeric_limits<uint64_t>::max() - slide) {
+    return fail(error, ImageStatus::bounds_violation, 0, slide);
+  }
+  if (plan.raw_entry_rip > std::numeric_limits<uint64_t>::max() - slide) {
+    return fail(error, ImageStatus::bounds_violation, 0, slide);
+  }
+  for (uint32_t i = 0; i < plan.segment_count; ++i) {
+    ImageSegment& seg = plan.segments[i];
+    if (seg.vm_addr > std::numeric_limits<uint64_t>::max() - slide ||
+        seg.vmsize >
+            std::numeric_limits<uint64_t>::max() - slide - seg.vm_addr) {
+      return fail(error, ImageStatus::bounds_violation, 0, i);
+    }
+  }
+  for (uint32_t i = 0; i < plan.segment_count; ++i) {
+    plan.segments[i].vm_addr += delta;
+  }
+  plan.mach_header_addr += delta;
+  plan.entry_rip += delta;
+  plan.slide = slide;
+
+  // Re-validate entry location after shifting.
+  bool entry_in_exec = false;
+  for (uint32_t i = 0; i < plan.segment_count; ++i) {
+    const ImageSegment& seg = plan.segments[i];
+    if (seg.vmsize > 0 && plan.entry_rip >= seg.vm_addr &&
+        plan.entry_rip - seg.vm_addr < seg.vmsize) {
+      if (!cider::api::has_protection(seg.initial_protection,
+                                      MemoryProtection::execute)) {
+        return fail(error, ImageStatus::non_executable_entry, 0, plan.entry_rip);
+      }
+      entry_in_exec = true;
+      break;
+    }
+  }
+  if (!entry_in_exec) {
+    return fail(error, ImageStatus::no_entry, 0, plan.entry_rip);
+  }
+  return ImageStatus::ok;
+}
+
 }  // namespace cider::image

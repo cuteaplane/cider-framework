@@ -299,10 +299,12 @@ DscStatus validate_segment_raw(uint64_t vm_addr, uint64_t vm_size,
       return set_error(error, DscStatus::address_violation, index, vm_addr,
                        vm_size);
     }
-  } else if (shared_start != 0) {
-    return set_error(error, DscStatus::address_violation, index, shared_start,
-                     shared_size);
   }
+  // sharedSize == 0 is valid for subcaches: Apple's cache_builder writes
+  // sharedRegionStart = subCacheVMAddress and sharedRegionSize = 0, with the
+  // segments constrained by the main cache's shared region instead. Keep the
+  // 47-bit bound, page-alignment, overflow, file-bound and protection checks
+  // above; do not reject solely because shared_start is nonzero.
   if ((max_prot & ~kProtectionMask) != 0 ||
       (init_prot & ~kProtectionMask) != 0 ||
       (init_prot & ~max_prot) != 0) {
@@ -997,6 +999,7 @@ DscStatus parse_cache_file(const std::string& path, DscCacheFile& out,
     return status;
   }
   out.file_size = file_size;
+  out.path = path;
   return DscStatus::ok;
 }
 
@@ -1049,6 +1052,7 @@ DscStatus load_shared_cache(const std::string& main_path, DscSharedCache& out,
     sub.mappings = std::move(sub_file.mappings);
     sub.slide_mappings = std::move(sub_file.slide_mappings);
     sub.loaded = true;
+    sub.path = sub_path;
     out.subcaches.push_back(std::move(sub));
   }
 
@@ -1100,6 +1104,7 @@ DscStatus load_shared_cache(const std::string& main_path, DscSharedCache& out,
       symbols_sub.mappings = std::move(symbols_file.mappings);
       symbols_sub.slide_mappings = std::move(symbols_file.slide_mappings);
       symbols_sub.loaded = true;
+      symbols_sub.path = symbols_path;
       out.subcaches.push_back(std::move(symbols_sub));
     }
   }

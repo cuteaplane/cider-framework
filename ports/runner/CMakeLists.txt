@@ -13,6 +13,10 @@ target_link_libraries(cider_runner_core PUBLIC
   cider_arch_x86_64_machine
   cider_bridge_minimal
   cider_bridge_darwin
+  cider_bsd_startup_darwin
+  cider_shell_darwin
+  cider_bridge_darwin_mach_startup
+  cider_bridge_darwin_thread_startup
   cider_arch_x86_64_tsd
   cider_sud
   cider_arch_x86_64_threads

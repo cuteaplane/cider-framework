@@ -34,6 +34,7 @@
 #include "api/image.h"
 #include "api/trap.h"
 #include "api/vm.h"
+#include "bridge/darwin/launch_facts.h"
 #include "host/linux/vm/layout.h"
 
 namespace cider::runner {
@@ -74,6 +75,17 @@ struct LoadedImage {
   bool from_fat = false;
   std::string root;
   std::string dylinker_path;
+  // Phase 1B dyld (--dyld) metadata and preflight facts.
+  bool dyld_mode = false;
+  bridge::darwin::LaunchFacts launch_facts{};
+  uint32_t mapped_segment_count = 0;
+  uint32_t dyld_argc = 0;
+  uint32_t dyld_apple_count = 0;
+  bool stack_check_ok = false;
+  // D2 shared cache main-file identity for dynamic region header + fsgetpath.
+  int32_t cache_fsid = 0;
+  uint64_t cache_ino = 0;
+  std::string cache_guest_path;
 };
 
 bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out,
@@ -97,6 +109,16 @@ bool load_image_file(const std::string& path, LoadedImage& out, std::string& err
 bool load_image_file_phase1b(const std::string& path, const std::string& root,
                              LoadedImage& out, std::string& error);
 
+// Phase 1B dyld launch path (`--root <dir> --dyld -- <guest_path> [args...]`):
+// resolves and parses the guest MH_EXECUTE and its declared on-disk
+// MH_DYLINKER (LC_LOAD_DYLINKER/LC_ID_DYLINKER identity check), slides dyld
+// when linked at 0, builds the XNU load_dylinker KernelArgs stack with the
+// main_mh prefix, maps both images + stack + TSD into one A4 address space and
+// fills LaunchFacts / preflight summary state.
+bool load_dyld_image(const std::string& root, const std::string& guest_path,
+                     const std::vector<std::string>& guest_args,
+                     LoadedImage& out, std::string& error);
+
 // Runs the complete execution chain through A6/A2/A1/A3/minimal bridge and
 // returns the guest process exit code (or kExitExecutionError on failure).
 int execute_loaded(LoadedImage& loaded);
@@ -106,8 +128,18 @@ int execute_loaded(LoadedImage& loaded);
 // under B4 ThreadLifecycle (%gs TSD + per-thread SUD + A1 entry).
 int execute_loaded_phase1b(LoadedImage& loaded);
 
+// Phase 1B dyld execution: same B3/B4/B5 chain entered at the disk
+// MH_DYLINKER entry with LaunchFacts attached and a preallocated fixed-size
+// diagnostic trace ring (zero allocation/locks in the SIGSYS handler; records
+// printed to stderr after exit).
+int execute_loaded_dyld(LoadedImage& loaded);
+
+// Prints the sanitized --dyld --load-only preflight diagnostics to stderr.
+void print_dyld_preflight(const LoadedImage& loaded);
+
 // CLI entry point for the `cider` executable:
-//   cider [--load-only] [--root <rootfs-dir>] <macho-path>
+//   cider [--load-only] [--root <rootfs-dir>] [--dyld] <macho-path>
+//   cider --root <rootfs-dir> --dyld [--load-only] -- <guest-path> [args...]
 // Always writes the official 3-line banner to stderr first; guest stdout is
 // never touched by the runner front half.
 int cider_main(int argc, char** argv);

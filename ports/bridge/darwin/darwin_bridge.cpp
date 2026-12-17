@@ -35,6 +35,59 @@ int32_t arg_i32(uint64_t value) noexcept {
   return static_cast<int32_t>(static_cast<uint32_t>(value));
 }
 
+// Name-to-MIB table for XNU's sysctl({0, 3}) translation used by dyld's
+// internal sysctlbyname implementation. Every target MIB is answered either
+// by the B3 sysctl callback or the bridge's builtin sysctl table.
+struct SysctlNameMib {
+  const char* name;
+  int32_t ctl;
+  int32_t key;
+};
+
+constexpr SysctlNameMib kSysctlNameMibs[] = {
+    {"kern.ostype", 1, 1},
+    {"kern.osrelease", 1, 2},
+    {"kern.osrevision", 1, 3},
+    {"kern.version", 1, 4},
+    {"kern.maxproc", 1, 6},
+    {"kern.maxfiles", 1, 7},
+    {"kern.maxfilesperproc", 1, 8},
+    {"kern.argmax", 1, 9},
+    {"kern.hostname", 1, 10},
+    {"kern.boottime", 1, 21},
+    {"kern.osversion", 1, 65},
+    {"hw.machine", 6, 1},
+    {"hw.model", 6, 2},
+    {"hw.ncpu", 6, 3},
+    {"hw.byteorder", 6, 4},
+    {"hw.physmem", 6, 5},
+    {"hw.usermem", 6, 6},
+    {"hw.pagesize", 6, 7},
+    {"hw.machine_arch", 6, 12},
+    {"hw.cachelinesize", 6, 16},
+    {"hw.memsize", 6, 24},
+    {"hw.availcpu", 6, 25},
+    {"hw.target", 6, 26},
+    {"hw.product", 6, 27},
+    {"hw.logicalcpu", 6, 3},
+    {"hw.logicalcpu_max", 6, 3},
+    {"hw.activecpu", 6, 25},
+};
+
+bool lookup_sysctl_name(const char* name, int32_t out_mib[2]) noexcept {
+  if (name == nullptr || out_mib == nullptr) {
+    return false;
+  }
+  for (const SysctlNameMib& entry : kSysctlNameMibs) {
+    if (std::strcmp(name, entry.name) == 0) {
+      out_mib[0] = entry.ctl;
+      out_mib[1] = entry.key;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool require_args(const TrapRequest& request, uint32_t count) noexcept {
   for (uint32_t i = 0; i < count; ++i) {
     if (!request.has_arg(i)) {
@@ -132,6 +185,13 @@ int64_t memsize_default() noexcept {
 DarwinBridge::DarwinBridge(GuestMemoryView memory,
                            BridgeConfig config) noexcept
     : memory_(memory), config_(std::move(config)) {
+  launch_facts_ = config_.launch_facts;
+  extension_hook_count_ = config_.extension_hook_count < kMaxBridgeExtensionHooks
+                              ? config_.extension_hook_count
+                              : kMaxBridgeExtensionHooks;
+  for (uint32_t i = 0; i < kMaxBridgeExtensionHooks; ++i) {
+    extension_hooks_[i] = config_.extension_hooks[i];
+  }
   // Fill missing callbacks with POSIX defaults so constructing a bridge with
   // only a host_root works out of the box. Explicitly supplied callbacks and
   // their context pointers always win.
@@ -215,9 +275,29 @@ DarwinBridge::DarwinBridge(GuestMemoryView memory,
   }
 }
 
+bool DarwinBridge::try_extensions(const TrapRequest& request,
+                                  api::TrapResult& result) const noexcept {
+  for (uint32_t i = 0; i < extension_hook_count_; ++i) {
+    const BridgeExtensionHook& hook = extension_hooks_[i];
+    if (hook.dispatch == nullptr) {
+      continue;
+    }
+    api::TrapResult candidate{};
+    if (hook.dispatch(hook.context, request, candidate, launch_facts_)) {
+      result = candidate;
+      return true;
+    }
+  }
+  return false;
+}
+
 BridgeDispatchResult DarwinBridge::dispatch(const TrapRequest& request) noexcept {
   if (request.contract_version != api::kTrapContractVersion) {
     return invalid_request();
+  }
+  api::TrapResult extension_result{};
+  if (try_extensions(request, extension_result)) {
+    return {extension_result, BridgeDispatchStatus::ok, 0};
   }
   switch (request.trap_class) {
     case api::TrapClass::bsd:
@@ -357,6 +437,24 @@ bool DarwinBridge::range_has_protection(
   return true;
 }
 
+bool DarwinBridge::set_guest_cwd(const char* guest_cwd) noexcept {
+  if (!rootfs_ok_ || guest_cwd == nullptr) {
+    return false;
+  }
+  char normalized[kDarwinPathMax] = {};
+  if (Rootfs::normalize_guest_path("/", guest_cwd, normalized,
+                                   sizeof(normalized)) != 0) {
+    return false;
+  }
+  if (normalized[0] != '/') {
+    return false;
+  }
+  guest_cwd_storage_ = normalized;
+  config_.guest_cwd = guest_cwd_storage_.c_str();
+  cwd_overridden_ = true;
+  return true;
+}
+
 int32_t DarwinBridge::resolve_guest_path(int64_t dirfd, uint64_t path_guest,
                                          char* host_out, size_t host_cap,
                                          char* guest_out,
@@ -374,7 +472,8 @@ int32_t DarwinBridge::resolve_guest_path(int64_t dirfd, uint64_t path_guest,
   char dir_guest[kDarwinPathMax] = {};
   if (raw_path[0] != '/') {
     if (dirfd == kDarwinAT_FDCWD) {
-      base_guest = rootfs_.guest_cwd();
+      base_guest =
+          cwd_overridden_ ? guest_cwd_storage_.c_str() : rootfs_.guest_cwd();
     } else if (dirfd >= 0) {
       if (config_.file.fd_path == nullptr) {
         return kDarwinENOSYS;
@@ -1560,6 +1659,7 @@ BridgeDispatchResult DarwinBridge::bsd_sysctl(
   const uint64_t oldp = request.args[2];
   const uint64_t oldlenp = request.args[3];
   const uint64_t newp = request.has_arg(4) ? request.args[4] : 0;
+  const uint64_t newlen = request.has_arg(5) ? request.args[5] : 0;
 
   if (mib_len == 0 || mib_len > 4) {
     return fail_bsd(kDarwinEINVAL, mib_len);
@@ -1568,6 +1668,52 @@ BridgeDispatchResult DarwinBridge::bsd_sysctl(
   if (mib_guest == 0 ||
       !memory_.copy_in_ok(mib, mib_guest, mib_len * sizeof(int32_t))) {
     return fail_bsd(kDarwinEFAULT);
+  }
+
+  // XNU name-to-MIB translation used by dyld/libsyscall sysctlbyname:
+  // sysctl({0, 3}, 2, mib_out, &mib_bytes, name, name_len).
+  if (mib_len == 2 && mib[0] == 0 && mib[1] == 3) {
+    if (newp == 0 || newlen == 0) {
+      return fail_bsd(kDarwinEINVAL);
+    }
+    if (newlen > 255) {
+      return fail_bsd(kDarwinENAMETOOLONG);
+    }
+    char name_buf[256] = {};
+    if (!memory_.copy_in_ok(name_buf, newp, static_cast<size_t>(newlen))) {
+      return fail_bsd(kDarwinEFAULT);
+    }
+    size_t effective = static_cast<size_t>(newlen);
+    while (effective > 0 && name_buf[effective - 1] == '\0') {
+      --effective;
+    }
+    name_buf[effective] = '\0';
+    int32_t translated[2] = {};
+    if (!lookup_sysctl_name(name_buf, translated)) {
+      return fail_bsd(kDarwinENOENT);
+    }
+    const uint64_t required = sizeof(translated);
+    if (oldlenp == 0) {
+      return fail_bsd(kDarwinEFAULT);
+    }
+    uint64_t capacity = 0;
+    if (oldp != 0 &&
+        !memory_.copy_in_ok(&capacity, oldlenp, sizeof(capacity))) {
+      return fail_bsd(kDarwinEFAULT);
+    }
+    if (!memory_.copy_out_ok(oldlenp, &required, sizeof(required))) {
+      return fail_bsd(kDarwinEFAULT);
+    }
+    if (oldp == 0) {
+      return ok_bsd(0);
+    }
+    if (capacity < required) {
+      return fail_bsd(kDarwinENOMEM, required);
+    }
+    if (!memory_.copy_out_ok(oldp, translated, sizeof(translated))) {
+      return fail_bsd(kDarwinEFAULT);
+    }
+    return ok_bsd(0);
   }
 
   uint8_t custom_buf[1024] = {};

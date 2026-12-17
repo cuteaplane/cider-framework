@@ -48,6 +48,9 @@ set(CIDER_VERIFIED_TEST_DIRS
   B3
   B5
   Phase1B
+  D1
+  D2
+  D4
 )
 
 foreach(test_dir IN LISTS CIDER_VERIFIED_TEST_DIRS)
@@ -107,4 +110,31 @@ if(NOT TARGET b4_threads_test)
   add_test(NAME b4_threads_test COMMAND b4_threads_test)
   set_tests_properties(b4_threads_test PROPERTIES TIMEOUT 60)
   message(STATUS "Cider tests: mounted verified test B4")
+endif()
+
+# D3 bsd_startup + shell test mounted from the shared manifest: its standalone
+# tests/ports/D3/CMakeLists.txt unconditionally calls project() and sets a
+# CACHE CIDER_PORTS_DIR, so reuse the same source/targets here.
+if(NOT TARGET d3_bsd_shell_test)
+  find_package(Threads REQUIRED)
+  add_executable(d3_bsd_shell_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/D3/d3_bsd_shell_test.cpp"
+  )
+  target_include_directories(d3_bsd_shell_test PRIVATE "${CIDER_PORTS_DIR}")
+  target_link_libraries(d3_bsd_shell_test PRIVATE
+    cider_bsd_startup_darwin
+    cider_shell_darwin
+    cider_bridge_darwin
+    cider_arch_x86_64_machine
+    cider_host_linux_vm
+    cider_ports_api
+    Threads::Threads
+  )
+  target_compile_features(d3_bsd_shell_test PRIVATE cxx_std_20)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(d3_bsd_shell_test PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME d3_bsd_shell_test COMMAND d3_bsd_shell_test)
+  set_tests_properties(d3_bsd_shell_test PROPERTIES TIMEOUT 60)
+  message(STATUS "Cider tests: mounted verified test D3")
 endif()

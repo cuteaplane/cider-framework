@@ -13,6 +13,7 @@ endif()
 
 add_library(cider_arch_x86_64_cache STATIC
   dsc_parser.cpp
+  dsc_mapper.cpp
 )
 target_link_libraries(cider_arch_x86_64_cache PUBLIC cider_ports_api)
 target_compile_features(cider_arch_x86_64_cache PUBLIC cxx_std_20)
