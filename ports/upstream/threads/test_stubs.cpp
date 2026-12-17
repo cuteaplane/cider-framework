@@ -168,3 +168,9 @@ bool workq_pending(bool /*manager*/) {
 }  // namespace kevent
 
 }  // namespace idroid
+
+// K6 standalone: there is no guest dispatch bridge to route intercepted syscalls
+// to, so spawned host threads run without SUD (their upcall code is ordinary host
+// code). The production definition lives in
+// ports/upstream/dispatch/thread_sud.cpp.
+extern "C" int cider_host_thread_sud_begin(void) { return 0; }

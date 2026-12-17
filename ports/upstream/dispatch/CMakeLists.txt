@@ -75,6 +75,10 @@ if(TARGET cider_arch_x86_64_tsd)
   target_link_libraries(cider_upstream_dispatch PUBLIC cider_arch_x86_64_tsd)
 endif()
 if(CIDER_UPSTREAM_MOUNTED)
+  # Spawned-guest-thread SUD arming (K6 threads calls cider_host_thread_sud_begin).
+  # Only built in the mounted `cider` tree: it reaches idroid::trap::dispatch and
+  # the signal delivery seam, which the standalone K1 test does not link.
+  target_sources(cider_upstream_dispatch PRIVATE thread_sud.cpp)
   set_property(GLOBAL APPEND PROPERTY CIDER_KERNEL_ADAPTER_TARGETS
     cider_upstream_dispatch)
 endif()

@@ -18,6 +18,7 @@
 
 #include "threads.h"
 
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -26,6 +27,8 @@
 
 #include <atomic>
 #include <cerrno>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -111,6 +114,15 @@ struct WqObs {
 WqObs g_wq;
 std::atomic<bool> g_do_restart{false};
 
+// Workqueue-termination probe: when set, the upcall worker terminates itself
+// through bsdthread_terminate (as the guest libpthread does from __pthread_terminate)
+// instead of returning. g_wq_terminate_called records that the call was reached;
+// g_wq_returned_after_terminate would only become true if bsdthread_terminate
+// wrongly returned to the guest call point.
+std::atomic<bool> g_wq_terminate{false};
+std::atomic<bool> g_wq_terminate_called{false};
+std::atomic<bool> g_wq_returned_after_terminate{false};
+
 bool wait_for(const std::atomic<bool>& flag, int timeout_ms = 3000) {
   for (int i = 0; i < timeout_ms; ++i) {
     if (flag.load(std::memory_order_acquire)) return true;
@@ -134,6 +146,9 @@ void reset_obs() {
   for (auto& o : g_tobs) new (&o) ThreadObs();
   new (&g_wq) WqObs();
   g_do_restart.store(false);
+  g_wq_terminate.store(false);
+  g_wq_terminate_called.store(false);
+  g_wq_returned_after_terminate.store(false);
 }
 
 void* map_region(size_t size) {
@@ -216,6 +231,17 @@ extern "C" void test_wqthread(uint64_t self, uint64_t port, uint64_t stack_botto
   g_wq.gs_self.store(gs_self);
   g_wq.gs_port.store(gs_port);
   g_wq.calls.fetch_add(1, std::memory_order_relaxed);
+
+  if (g_wq_terminate.load(std::memory_order_acquire)) {
+    // Model the guest libpthread's __pthread_terminate: end this workqueue
+    // worker through bsdthread_terminate. The call must terminate the host
+    // thread and never return to this guest call point.
+    g_wq_terminate_called.store(true, std::memory_order_release);
+    uint64_t ta[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    idroid::trap::Ctx tc{};
+    (void)idroid::threads::bsdthread_terminate(tc, ta);
+    g_wq_returned_after_terminate.store(true, std::memory_order_release);
+  }
 
   if (g_do_restart.load(std::memory_order_acquire)) {
     uint64_t a[9] = {0x040 /*WQOPS_THREAD_KEVENT_RETURN*/, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -525,6 +551,70 @@ void test_workqueue() {
   idroid::threads::reset_after_fork();
 }
 
+// Bug 1 regression: the adapter's host-thread stack floor must clear the binary's
+// static TLS so pthread_create does not fail with EINVAL/EAGAIN. Prove the clamp
+// and that a thread created at the clamped size is a live thread with that stack.
+void test_host_thread_stack() {
+  const std::size_t clamped =
+      cider::upstream::threads::debug_host_thread_stack_size(64 * 1024);
+  CHECK(clamped >= 1024u * 1024u);  // a 64 KiB request is raised to >= 1 MiB
+  CHECK(clamped >= static_cast<std::size_t>(PTHREAD_STACK_MIN));
+  // An already-large request is preserved, never shrunk.
+  CHECK(cider::upstream::threads::debug_host_thread_stack_size(4 * 1024 * 1024) >=
+        4u * 1024u * 1024u);
+
+  struct Obs {
+    std::atomic<int> ran{0};
+  } obs;
+  auto fn = [](void* p) -> void* {
+    static_cast<Obs*>(p)->ran.fetch_add(1);
+    return nullptr;
+  };
+  pthread_attr_t attr;
+  CHECK(pthread_attr_init(&attr) == 0);
+  CHECK(pthread_attr_setstacksize(&attr, clamped) == 0);
+  pthread_t t;
+  const int rc = idroid::create_host_thread(&t, &attr, fn, &obs);
+  CHECK(rc == 0);  // created live: no EINVAL(22)/EAGAIN(35)
+  if (rc == 0) {
+    pthread_attr_t got;
+    if (pthread_getattr_np(t, &got) == 0) {
+      std::size_t sz = 0;
+      (void)pthread_attr_getstacksize(&got, &sz);
+      CHECK(sz >= 1024u * 1024u);  // the running thread really has a >= 1 MiB stack
+      pthread_attr_destroy(&got);
+    }
+    CHECK(pthread_join(t, nullptr) == 0);
+    CHECK(obs.ran.load() == 1);  // the thread actually ran
+  }
+  pthread_attr_destroy(&attr);
+}
+
+// Bug 2 regression: a workqueue thread that exits through bsdthread_terminate (the
+// guest libpthread __pthread_terminate path) terminates and never returns to its
+// guest call point, and the worker drops its live count.
+void test_workqueue_terminate() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+  idroid::threads::reset_after_fork();  // clean: active == 0, draining == false
+  st.wq_collect_events.store(1);
+  st.wq_collect_pending.store(false);
+  g_wq_terminate.store(true);
+  const int active_before = cider::upstream::threads::kill_stats().active;
+  kevent_request(false);
+  CHECK(wait_for(g_wq_terminate_called));        // worker reached bsdthread_terminate
+  struct timespec settle{0, 50 * 1000 * 1000};
+  nanosleep(&settle, nullptr);
+  CHECK(!g_wq_returned_after_terminate.load());  // never returned to the guest frame
+  CHECK(wait_until([&] {
+    return cider::upstream::threads::kill_stats().active <= active_before;
+  }));
+  g_wq_terminate.store(false);
+  idroid::threads::reset_after_fork();
+}
+
 void test_fork_reset() {
   using namespace idroid::threads;
   reset_obs();
@@ -674,9 +764,11 @@ int main() {
 
   test_registration();
   test_thread_ctl_and_workq_open();
+  test_host_thread_stack();
   test_bsdthread_create_and_gs();
   test_bsdthread_terminate();
   test_workqueue();
+  test_workqueue_terminate();
   test_fork_reset();
   test_exec_reset();
   test_kill_others_drain();

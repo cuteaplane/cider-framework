@@ -70,6 +70,13 @@ target_link_libraries(cider_upstream_threads PUBLIC
   cider_upstream_signal
   Threads::Threads
 )
+# The mounted build provides cider_host_thread_sud_begin (per-thread SUD arming
+# for spawned guest threads) from the dispatch adapter. Link it so the threads
+# archive's reference resolves and the dispatch archive is pulled in the right
+# order. Absent from the standalone K6 build, which supplies a stub instead.
+if(TARGET cider_upstream_dispatch)
+  target_link_libraries(cider_upstream_threads PUBLIC cider_upstream_dispatch)
+endif()
 target_compile_features(cider_upstream_threads PUBLIC cxx_std_20)
 set_target_properties(cider_upstream_threads PROPERTIES CXX_EXTENSIONS ON)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

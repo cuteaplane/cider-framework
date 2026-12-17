@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace cider::upstream::threads {
@@ -42,5 +43,12 @@ void set_kill_timeout_ms(uint32_t ms) noexcept;
 // real thread so the bounded wait can be exercised deterministically. Returns the
 // previous value.
 int debug_set_active_workers(int active) noexcept;
+
+// White-box diagnostic: the host pthread stack size the adapter actually requests
+// for a caller-requested size. Glibc rejects a pthread_create whose stack cannot
+// hold the executable's static TLS, so this clamps up to a >= 1 MiB floor. Lets
+// the K6 test prove bsdthread_create/workqueue host threads are created with a
+// live, large-enough stack instead of failing with EINVAL/EAGAIN.
+std::size_t debug_host_thread_stack_size(std::size_t requested) noexcept;
 
 }  // namespace cider::upstream::threads

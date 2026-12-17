@@ -27,11 +27,13 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <new>
 
+#include "arch/x86_64/entry/state.h"
 #include "arch/x86_64/threads/guest_thread.h"
 #include "arch/x86_64/tsd/guest_tsd.h"
 #include "darwin.h"
@@ -47,6 +49,16 @@
 #if !defined(__x86_64__)
 #error "K6 threads adapter implements the x86_64 host backend"
 #endif
+
+// Arms Linux syscall-user-dispatch for the calling host thread with a handler
+// that routes guest BSD/Mach traps to idroid::trap::dispatch(), returning
+// non-zero on success. In the mounted `cider` build this is defined by
+// ports/upstream/dispatch/thread_sud.cpp; the standalone K6 test links a stub
+// in test_stubs.cpp that returns 0 (its upcall code is ordinary host code and
+// makes no guest syscalls, so it runs without SUD, unchanged). This is a strong
+// reference so the dispatch object is pulled into the `cider` link.
+extern "C" int cider_host_thread_sud_begin(void);
+
 
 namespace idroid::threads {
 
@@ -67,6 +79,35 @@ void set_nice_delta(int delta) {
   if (!g_nice_usable || delta == t_nice) return;
   if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_base_nice + delta) == 0)
     t_nice = delta;
+}
+
+// Minimum host pthread stack for a guest thread.
+//
+// glibc's __pthread_create_2_1 rejects a request whose (stack + guard) cannot
+// hold the executable's static TLS plus MINIMAL_REST_STACK and the guard page.
+// The cider binary has ~0x48320 bytes of PT_TLS (memobj::g_maps_chunk,
+// mig::serve::text/live/names, proc::poll_children::kids, ...), so Darwin's
+// requested 64 KiB host stacks are far too small: pthread_create returns
+// EINVAL(22) before any clone, spawn() maps it to EAGAIN(35), libdispatch aborts
+// with "Unable to create signal thread" (ud2 @ __dispatch_queue_cleanup2) and
+// the workqueue logs "thread failed". Raise every host thread to at least 1 MiB
+// so real host threads are created. Callers may request more, not less.
+constexpr std::size_t kMinHostThreadStack = 1024 * 1024;  // 1 MiB
+
+std::size_t host_thread_stack_size(std::size_t requested) {
+  std::size_t size = requested < kMinHostThreadStack ? kMinHostThreadStack : requested;
+  if (size < static_cast<std::size_t>(PTHREAD_STACK_MIN))
+    size = static_cast<std::size_t>(PTHREAD_STACK_MIN);
+  return size;
+}
+
+// Initialises a detached host-thread attribute whose stack is clamped to the
+// safe floor above (keeping the caller's requested size when it is already
+// large enough).
+void init_host_thread_attr(pthread_attr_t* attr, std::size_t requested_stack) {
+  (void)pthread_attr_init(attr);
+  (void)pthread_attr_setdetachstate(attr, PTHREAD_CREATE_DETACHED);
+  (void)pthread_attr_setstacksize(attr, host_thread_stack_size(requested_stack));
 }
 
 }  // namespace
@@ -143,6 +184,63 @@ void publish_tsd_port(const GuestRegs& r, uint32_t port) {
   (void)idroid_guest_store32(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), port);
 }
 
+// Enter guest code on this host thread through the A1 call_frame entry, with the
+// SUD selector held at BLOCK for exactly the duration of the guest invocation so
+// that every guest syscall traps to the per-thread dispatcher installed by
+// cider_host_thread_sud_begin(). This is the x86_64 port of enter_guest_thread()
+// plus the SUD bracket; the guest %gs TSD rebind happens first with the selector
+// ALLOW (it may issue a host arch_prctl and must never be intercepted itself).
+// When `sud_armed` is false (standalone K6 test with no dispatch bridge) this is
+// behaviourally identical to enter_guest_thread().
+bool enter_guest_thread_dispatch(const cider::arch::x86_64::threads::GuestThreadEntry& entry,
+                                 bool sud_armed, uint64_t* saved_host_gs, int* host_errno) {
+  namespace entry_ns = cider::arch::x86_64::entry;
+  if (saved_host_gs != nullptr) *saved_host_gs = 0;
+  if (host_errno != nullptr) *host_errno = 0;
+
+  uint64_t saved_gs = 0;
+  int err = 0;
+  if (!cider::arch::x86_64::tsd::read_gs_base(saved_gs, &err)) {
+    if (host_errno != nullptr) *host_errno = err;
+    return false;
+  }
+  if (entry.gs_base != 0 && !cider::arch::x86_64::tsd::write_gs_base(entry.gs_base, &err)) {
+    if (host_errno != nullptr) *host_errno = err;
+    return false;
+  }
+
+  cider::api::EnterRequest req{};
+  req.contract_version = cider::api::kExecContractVersion;
+  req.arch_slice = cider::api::ArchSlice::x86_64;
+  req.flags = cider::api::kEnterFlagNone;
+  req.entry_rip = entry.rip;
+  req.stack_pointer = entry.rsp;
+  req.status_flags = entry.rflags ? entry.rflags : 0x202;
+  req.tsd_base = entry.gs_base;
+  req.args[0] = entry.rdi;
+  req.args[1] = entry.rsi;
+  req.args[2] = entry.rdx;
+  req.args[3] = entry.rcx;
+  req.args[4] = entry.r8;
+  req.args[5] = entry.r9;
+
+  entry_ns::GuestExit exit{};
+  cider::api::ExecError error{};
+  // No host syscall may run between selector==BLOCK and the guest's first
+  // instruction; the %gs bind above already completed under ALLOW.
+  if (sud_armed) cider::sud::set_selector(cider::sud::Selector::block);
+  const cider::api::ExecStatus st =
+      entry_ns::enter_guest(req, exit, error, entry_ns::EntryMode::call_frame);
+  if (sud_armed) cider::sud::set_selector(cider::sud::Selector::allow);
+  if (saved_host_gs != nullptr) *saved_host_gs = saved_gs;
+  if (st != cider::api::ExecStatus::ok) {
+    if (host_errno != nullptr) *host_errno = error.host_errno;
+    (void)cider::arch::x86_64::tsd::write_gs_base(saved_gs, nullptr);
+    return false;
+  }
+  return true;
+}
+
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
@@ -189,10 +287,15 @@ void* host_thread_main(void* arg) {
   if (s.ready) sem_post(s.ready);
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  // Arm per-thread syscall-user-dispatch with the guest dispatcher before running
+  // guest code, so this thread's guest syscalls (bsdthread_terminate included) are
+  // routed to the ikernel instead of executing as raw Linux syscalls. The stub in
+  // the standalone K6 test returns 0 (no SUD) and leaves upcalls unchanged.
+  const bool sud_armed = cider_host_thread_sud_begin() != 0;
   uint64_t saved_host_gs = 0;
   int err = 0;
   const auto entry = entry_from_guest_regs(s.regs);
-  if (!cider::arch::x86_64::threads::enter_guest_thread(entry, &saved_host_gs, &err)) {
+  if (!enter_guest_thread_dispatch(entry, sud_armed, &saved_host_gs, &err)) {
     logf("ikernel: thread port %#x entry failed (errno %d)", s.port, err);
     (void)cider::arch::x86_64::tsd::restore_host_gs(saved_host_gs);
     if (s.worker) g_active_workers.fetch_sub(1, std::memory_order_acq_rel);
@@ -420,9 +523,7 @@ void start_worker(const Request& rq) {
   w->constrained = constrained;
   w->req = rq;
   pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
+  init_host_thread_attr(&attr, 64 * 1024);
   pthread_t t;
   if (create_host_thread(&t, &attr, host_thread_main, s) != 0) {
     g_worker_start_failures.fetch_add(1, std::memory_order_relaxed);
@@ -724,9 +825,7 @@ int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
   s->suspended = suspended;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
+  init_host_thread_attr(&attr, 64 * 1024);
   pthread_t t;
   int err = create_host_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
@@ -805,6 +904,14 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 
 // bsdthread_terminate(stackaddr, size, kthport, sem)
 trap::Sys bsdthread_terminate(trap::Ctx&, const uint64_t* a) {
+  // The guest terminates the calling thread here. The host teardown below (vm
+  // deallocation, semaphore signalling and pthread_exit) issues host syscalls, so
+  // run with the SUD selector ALLOW: in production this already holds because the
+  // caller entered through the syscall dispatcher, but a direct invocation must
+  // not leave those host syscalls trapped. This is the path the guest's
+  // __pthread_terminate reaches; when it returns, libpthread aborts with
+  // "thread didn't terminate", so this must never fall back to the guest.
+  cider::sud::ScopedAllow sud_allow;
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
   if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
   // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
@@ -953,6 +1060,11 @@ int debug_set_active_workers(int active) noexcept {
   using namespace idroid::threads;
   if (active < 0) active = 0;
   return g_active_workers.exchange(active, std::memory_order_acq_rel);
+}
+
+std::size_t debug_host_thread_stack_size(std::size_t requested) noexcept {
+  using namespace idroid::threads;
+  return host_thread_stack_size(requested);
 }
 
 }  // namespace cider::upstream::threads
