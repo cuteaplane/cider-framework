@@ -351,19 +351,33 @@ def check_blob_hashes(audit: Audit, repo: Path, upstream: Path):
             "(upstream checkout may have extra files)",
         )
 
-    # Cross-check the repo baseline commit if git is available.
+    # Cross-check the repo baseline commit from the manifest if git is available.
     git = shutil.which("git")
     if git:
-        cp = run([git, "-C", str(repo), "rev-parse", "cf3789cc6007aac95a65d736648203135ba697b6:kernel"])
+        baseline_commit = "cf3789cc6007aac95a65d736648203135ba697b6"
+        manifest_path = repo / "ports/upstream/manifest/upstream_manifest.json"
+        if manifest_path.exists():
+            try:
+                baseline_commit = json.loads(
+                    manifest_path.read_text()
+                ).get("downstream_baseline_commit", baseline_commit)
+            except Exception:
+                pass
+        cp = run([git, "-C", str(repo), "rev-parse", f"{baseline_commit}:kernel"])
         if cp.returncode == 0:
             baseline_tree = cp.stdout.strip()
             if baseline_tree == upstream_tree:
-                audit.ok("blob.repo_baseline_tree", f"repo cf3789c:kernel == {baseline_tree}")
+                audit.ok("blob.repo_baseline_tree", f"repo {baseline_commit[:7]}:kernel == {baseline_tree}")
             else:
                 audit.warn(
                     "blob.repo_baseline_tree",
-                    f"repo cf3789c:kernel {baseline_tree} != upstream tree {upstream_tree}",
+                    f"repo {baseline_commit[:7]}:kernel {baseline_tree} != upstream tree {upstream_tree}",
                 )
+        else:
+            audit.skip(
+                "blob.repo_baseline_tree",
+                f"baseline commit {baseline_commit[:7]} not present in repo history",
+            )
 
     unchanged, modified, missing = [], [], []
     for name in EXPECTED_SOURCES:

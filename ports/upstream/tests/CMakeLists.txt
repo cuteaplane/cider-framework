@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# K8 G3 independent service tests (ports/upstream/tests/).
+#
+# Standalone project: configures the real Cider ports build with the K1-K7
+# upstream adapters mounted, then links the G3 test against the real
+# cider_upstream_kernel_objs objects, adapter libraries and platform libraries.
+# No upstream implementation is copied here.
+
+cmake_minimum_required(VERSION 3.22)
+project(cider_upstream_g3_tests LANGUAGES CXX ASM)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+get_filename_component(CIDER_TESTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}" ABSOLUTE)
+get_filename_component(CIDER_PORTS_DIR "${CIDER_TESTS_DIR}/../.." ABSOLUTE)
+get_filename_component(CIDER_REPO_ROOT "${CIDER_PORTS_DIR}/.." ABSOLUTE)
+
+set(CIDER_UPSTREAM_MOUNT_ADAPTERS ON CACHE BOOL
+  "Mount K1-K7 upstream adapters for G3 service tests" FORCE)
+set(CIDER_BUILD_TESTS OFF CACHE BOOL "Skip ports component tests in G3 build" FORCE)
+
+add_subdirectory("${CIDER_PORTS_DIR}" "${CMAKE_BINARY_DIR}/ports_build")
+
+find_package(Threads REQUIRED)
+enable_testing()
+
+add_executable(g3_services_test g3_services_test.cpp)
+target_sources(g3_services_test PRIVATE
+  $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+target_link_libraries(g3_services_test PRIVATE
+  cider_kernel_adapters
+  cider_runner_cli
+  Threads::Threads
+)
+target_include_directories(g3_services_test PRIVATE
+  "${CIDER_REPO_ROOT}/kernel"
+  "${CIDER_PORTS_DIR}"
+  "${CIDER_PORTS_DIR}/upstream"
+)
+target_compile_features(g3_services_test PRIVATE cxx_std_20)
+target_compile_options(g3_services_test PRIVATE
+  -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(g3_services_test PRIVATE
+    "-Wl,-Map,${CMAKE_BINARY_DIR}/g3_services_test.map")
+endif()
+
+add_test(NAME g3_services_test COMMAND g3_services_test)
