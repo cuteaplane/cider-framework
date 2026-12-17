@@ -1460,3 +1460,102 @@ func TestIntelProfileJSONShape(t *testing.T) {
 		}
 	}
 }
+
+// writeSharedCacheFamilyAtSeeded writes a cache family into an arbitrary directory
+// (not just System/Library/dyld) so the multi-directory search can be exercised.
+func writeSharedCacheFamilyAtSeeded(t *testing.T, root, dirRel, arch, seed string, suffixes []string) testCacheFamily {
+	t.Helper()
+	fam := testCacheFamily{
+		arch:     arch,
+		mainRel:  dirRel + "/dyld_shared_cache_" + arch,
+		mainUUID: testUUID("main:" + seed + arch),
+	}
+	var symbolUUID [16]byte
+	for i, suffix := range suffixes {
+		spec := testSubcacheSpec{
+			suffix:   suffix,
+			uuid:     testUUID(seed + arch + suffix),
+			vmOffset: uint64(i+1) * 0x10000,
+		}
+		fam.subcaches = append(fam.subcaches, spec)
+		if suffix == ".symbols" {
+			symbolUUID = spec.uuid
+		}
+	}
+	dir := filepath.Join(root, filepath.FromSlash(dirRel))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainPath := filepath.Join(root, filepath.FromSlash(fam.mainRel))
+	if err := os.WriteFile(mainPath, testMainCacheFileWithImages(arch, fam.mainUUID, symbolUUID, fam.subcaches, nil), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range fam.subcaches {
+		if err := os.WriteFile(mainPath+spec.suffix, testSubcacheFile(arch, spec.uuid), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fam
+}
+
+// The Preboot Cryptex dyld directory that the loader searches must be found even when
+// System/Library/dyld has no cache.
+func TestIntelInventoryCryptexSharedCacheSearched(t *testing.T) {
+	root := t.TempDir()
+	writeTestSystemVersion(t, root, nil)
+	writeTestDyldFile(t, root, testFatMachO([]testFatSlice{
+		{cpuType: machCPUTypeX86_64, cpuSubtype: 3, data: testMacho64Slice(machCPUTypeX86_64, 3)},
+	}))
+	const prebootDyld = "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"
+	writeSharedCacheFamilyAtSeeded(t, root, prebootDyld, "x86_64", "preboot", []string{".01", ".symbols"})
+
+	report, err := InspectIntelMaterials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Ready {
+		t.Fatalf("preboot Cryptex cache not accepted: missing=%v errors=%v", report.Missing, report.Errors)
+	}
+	if len(report.SharedCaches) != 1 || report.SharedCaches[0].Architecture != "x86_64" {
+		t.Fatalf("shared caches = %+v", report.SharedCaches)
+	}
+	if !strings.HasPrefix(report.SharedCaches[0].Path, prebootDyld+"/") {
+		t.Fatalf("cache path = %q, want under %q", report.SharedCaches[0].Path, prebootDyld)
+	}
+}
+
+// Two directories holding the same architecture with different UUIDs are a conflict,
+// reported with both directories and UUIDs; the caches are not stitched together.
+func TestIntelInventorySharedCacheConflict(t *testing.T) {
+	root := t.TempDir()
+	writeTestSystemVersion(t, root, nil)
+	writeTestDyldFile(t, root, testFatMachO([]testFatSlice{
+		{cpuType: machCPUTypeX86_64, cpuSubtype: 3, data: testMacho64Slice(machCPUTypeX86_64, 3)},
+	}))
+	writeSharedCacheFamilyAtSeeded(t, root, intelSharedCacheDirRel, "x86_64", "first", []string{".01", ".symbols"})
+	const prebootDyld = "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"
+	writeSharedCacheFamilyAtSeeded(t, root, prebootDyld, "x86_64", "second", []string{".01", ".symbols"})
+
+	report, err := InspectIntelMaterials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Ready {
+		t.Fatal("conflicting caches reported ready")
+	}
+	var found bool
+	for _, e := range report.Errors {
+		if e.Item == "dyld_shared_cache" && strings.Contains(e.Reason, "conflicting cache groups") &&
+			strings.Contains(e.Reason, intelSharedCacheDirRel) && strings.Contains(e.Reason, prebootDyld) &&
+			strings.Contains(e.Reason, "UUID") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("conflict not reported with both dirs and UUIDs: %+v", report.Errors)
+	}
+	// It inspects only the first (loader-priority) directory; it does not merge the other.
+	if len(report.SharedCaches) != 1 || !strings.HasPrefix(report.SharedCaches[0].Path, intelSharedCacheDirRel+"/") {
+		t.Fatalf("shared caches were stitched or chosen wrong: %+v", report.SharedCaches)
+	}
+}

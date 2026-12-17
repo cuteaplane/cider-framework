@@ -951,6 +951,9 @@ func inventoryCmd(args []string) error {
 			manifest.Version = set.Profiles[i].Version
 			break
 		}
+		// Fill the Jobs/Devices from the launchd job database and the Intel registry.
+		// Best effort: warnings never abort writing the profile reports.
+		manifest.Warnings = append(manifest.Warnings, PopulateIntelSessionManifest(set.Root, &manifest)...)
 		written, err := WriteIntelSessionConfig(*sessionDir, manifest, set.Profiles)
 		if err != nil {
 			return fmt.Errorf("inventory: %w", err)

@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"testing"
+)
+
+var intelUUIDForm = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+
+// walkIntel calls fn for every node. The parent is nil for the root.
+func walkIntel(n *regNode, fn func(parent, node *regNode)) {
+	intelWalk(n, fn)
+}
+
+func TestIntelRegistryPlatformAndDisplay(t *testing.T) {
+	reg := buildIntelRegistry("Darwin Kernel Version 25.6.0: test/RELEASE_X86_64")
+
+	// The root says it is x86_64.
+	if v, _ := reg.props.get("OSKernelCPUType"); v != vU32(0x01000007) {
+		t.Fatalf("OSKernelCPUType = %v", v)
+	}
+	if v, _ := reg.props.get("OSKernelCPUSubtype"); v != vU32(3) {
+		t.Fatalf("OSKernelCPUSubtype = %v", v)
+	}
+	if v, _ := reg.props.get("IOKitBuildVersion"); v != vStr("Darwin Kernel Version 25.6.0: test/RELEASE_X86_64") {
+		t.Fatalf("IOKitBuildVersion = %v", v)
+	}
+
+	classes := map[string]int{}
+	var accelerators int
+	var fb, conn, disp *regNode
+	var fbParent *regNode
+	walkIntel(reg, func(parent, n *regNode) {
+		classes[n.class]++
+		if n.class == "IOAccelerator" {
+			accelerators++
+		}
+		for _, c := range n.chain {
+			if c == "IOAccelerator" {
+				accelerators++
+			}
+		}
+		switch n.class {
+		case "IONDRVFramebuffer":
+			fb, fbParent = n, parent
+		case "IODisplayConnect":
+			conn = n
+		case "AppleDisplay":
+			disp = n
+		}
+	})
+
+	// The platform is Intel: exactly one IOPlatformExpertDevice, no AppleARMPE, one ACPI.
+	if classes["IOPlatformExpertDevice"] != 1 || classes["AppleARMPE"] != 0 || classes["AppleACPIPlatformExpert"] != 1 {
+		t.Fatalf("platform classes = %v", classes)
+	}
+	// The services the window server and storage stack look up.
+	for _, want := range []string{"IODisplayWrangler", "AppleGPUWrangler", "com_apple_filesystems_lifs"} {
+		if classes[want] != 1 {
+			t.Errorf("class %s count = %d, want 1", want, classes[want])
+		}
+	}
+
+	// The display chain: PCI device -> IONDRVFramebuffer (IOFramebuffer / IOGraphicsDevice)
+	// -> IODisplayConnect -> AppleDisplay.
+	if fb == nil || conn == nil || disp == nil {
+		t.Fatalf("display chain missing: fb=%v conn=%v disp=%v", fb, conn, disp)
+	}
+	if fbParent == nil || fbParent.class != "IOPCIDevice" {
+		t.Fatalf("framebuffer parent = %v, want IOPCIDevice", fbParent)
+	}
+	has := func(chain []string, want string) bool {
+		for _, c := range chain {
+			if c == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(fb.chain, "IOFramebuffer") || !has(fb.chain, "IOGraphicsDevice") {
+		t.Fatalf("framebuffer chain = %v, want IOFramebuffer + IOGraphicsDevice", fb.chain)
+	}
+	if conn.children == nil || conn.children[0] != disp {
+		t.Fatalf("IODisplayConnect does not parent AppleDisplay")
+	}
+	// IOAccelerator must stay unpublished (software compositing of the first frame).
+	if accelerators != 0 {
+		t.Fatalf("an IOAccelerator node is published (%d)", accelerators)
+	}
+
+	// The framebuffer reports the 1440x900 geometry and a full-size VRAM.
+	check := func(k string, want uint64) {
+		if v, _ := fb.props.get(k); v != vNum(want) && v != vU32(uint64(want)) {
+			t.Errorf("%s = %v, want %d", k, v, want)
+		}
+	}
+	check("IOFBWidth", intelScreenWidth)
+	check("IOFBHeight", intelScreenHeight)
+	check("IOFBMemorySize", intelScreenWidth*intelScreenHeight*4)
+	check("IOFBCurrentPixelCount", intelScreenWidth*intelScreenHeight)
+	check("IOFBCurrentPixelClock", 106500000)
+
+	if len(serializeRegistry(nodeValue(reg))) < 1000 {
+		t.Fatal("registry serializes to too little")
+	}
+}
+
+func TestIntelEDIDValid(t *testing.T) {
+	e := intelEDID()
+	if len(e) != 128 || !bytes.Equal(e[:8], []byte{0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0}) {
+		t.Fatalf("EDID header % x", e[:8])
+	}
+	var sum byte
+	for _, b := range e {
+		sum += b
+	}
+	if sum != 0 {
+		t.Fatalf("EDID checksum: sum = %d", sum)
+	}
+	if e[18] != 1 || e[19] != 4 {
+		t.Fatalf("EDID version %d.%d, want 1.4", e[18], e[19])
+	}
+	// The primaries read back as P3 within the 10-bit step.
+	for i, want := range intelDisplayPrimaries {
+		shift := uint(6 - 2*(i%4))
+		v := uint16(e[27+i])<<2 | uint16(e[25+i/4]>>shift)&3
+		if got := float64(v) / 1024; math.Abs(got-want) > 0.001 {
+			t.Errorf("primaries[%d] = %.4f, want %.4f", i, got, want)
+		}
+	}
+	if e[24]&4 != 0 {
+		t.Error("the sRGB flag is set")
+	}
+	w := int(e[56]) | int(e[58]>>4)<<8
+	h := int(e[59]) | int(e[61]>>4)<<8
+	if w != intelScreenWidth || h != intelScreenHeight {
+		t.Errorf("detailed timing %dx%d", w, h)
+	}
+}
+
+func TestIntelAPFSMountsMatchKMacMounts(t *testing.T) {
+	reg := buildIntelRegistry("")
+
+	// Every mounted device resolves to exactly one IOMedia node.
+	for _, m := range intelMounts {
+		bsd := m.Device[len("/dev/"):]
+		media := intelMediaForBSDName(reg, bsd)
+		if len(media) != 1 {
+			t.Errorf("mount %s device %s resolves to %d IOMedia nodes, want 1", m.On, m.Device, len(media))
+		}
+	}
+
+	// Each BSD Name is of one medium across the whole tree (no duplicate disk0s1).
+	names := map[string]int{}
+	walkIntel(reg, func(parent, n *regNode) {
+		if v, _ := n.props.get("BSD Name"); v != nil {
+			names[string(v.(vStr))]++
+		}
+	})
+	for name, count := range names {
+		if count != 1 {
+			t.Errorf("%d nodes carry BSD Name %s, want 1", count, name)
+		}
+	}
+
+	// The three mounted volumes have the roles kMacMounts expects and correct groups.
+	byBSD := map[string]*regNode{}
+	walkIntel(reg, func(parent, n *regNode) {
+		if n.class == "AppleAPFSVolume" {
+			if v, _ := n.props.get("BSD Name"); v != nil {
+				byBSD[string(v.(vStr))] = n
+			}
+		}
+	})
+	role := func(bsd string) uint64 {
+		n := byBSD[bsd]
+		if n == nil {
+			t.Fatalf("no volume %s", bsd)
+		}
+		v, _ := n.props.get("RoleValue")
+		if num, ok := v.(vNum); ok {
+			return uint64(num)
+		}
+		return ^uint64(0)
+	}
+	if role("disk0s1s1") != 0x1 { // System
+		t.Errorf("disk0s1s1 role = %#x, want System(0x1)", role("disk0s1s1"))
+	}
+	if role("disk0s1s2") != 0x40 { // Data
+		t.Errorf("disk0s1s2 role = %#x, want Data(0x40)", role("disk0s1s2"))
+	}
+	if role("disk0s1s3") != 0x10 { // Preboot
+		t.Errorf("disk0s1s3 role = %#x, want Preboot(0x10)", role("disk0s1s3"))
+	}
+
+	// System and Data are one volume group; every other volume has the zero UUID.
+	zero := value(vStr("00000000-0000-0000-0000-000000000000"))
+	grouped := 0
+	var sysGroup, dataGroup value
+	for bsd, n := range byBSD {
+		g, _ := n.props.get("VolGroupUUID")
+		if g == zero {
+			if bsd == "disk0s1s1" || bsd == "disk0s1s2" {
+				t.Errorf("%s has no volume group", bsd)
+			}
+			continue
+		}
+		grouped++
+		if bsd == "disk0s1s1" {
+			sysGroup = g
+		}
+		if bsd == "disk0s1s2" {
+			dataGroup = g
+		}
+	}
+	if grouped != 2 || sysGroup == nil || sysGroup != dataGroup {
+		t.Fatalf("volume group: grouped=%d sys=%v data=%v", grouped, sysGroup, dataGroup)
+	}
+
+	// Volume UUIDs are real UUIDs (diskarbitrationd rejects others).
+	for bsd, n := range byBSD {
+		if v, _ := n.props.get("UUID"); v != nil {
+			if !intelUUIDForm.MatchString(string(v.(vStr))) {
+				t.Errorf("%s UUID %v is not a real UUID", bsd, v)
+			}
+		}
+	}
+}
+
+func TestInstallIntelRegistry(t *testing.T) {
+	root := t.TempDir()
+	kern := filepath.Join(root, "System/Library/Kernels/kernel")
+	if err := os.MkdirAll(filepath.Dir(kern), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kern, []byte("junk Darwin Kernel Version 25.6.0: Sat Nov 1 2025/RELEASE_X86_64 more\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installIntelRegistry(root); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, registryDir)
+	for _, name := range []string{registryFile, registryStamp, identityFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("missing %s: %v", name, err)
+		}
+	}
+	// The identity must carry the Intel model and kernel version.
+	id, err := os.ReadFile(filepath.Join(dir, identityFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(id, []byte("machine="+intelModel)) {
+		t.Errorf("identity lacks the model: %s", id)
+	}
+	if !bytes.Contains(id, []byte("kern_version=Darwin Kernel Version 25.6.0")) {
+		t.Errorf("identity lacks kern_version: %s", id)
+	}
+	// The stamp must be the macOS registry version so a later boot regenerates it.
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
+		t.Errorf("stamp = %q err=%v", b, err)
+	}
+}

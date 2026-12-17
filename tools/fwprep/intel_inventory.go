@@ -68,6 +68,17 @@ const (
 	maxMappings                     = 4096
 )
 
+// intelSharedCacheDirCandidates lists the directories searched for the Intel dyld
+// shared cache, in the same priority order as
+// ports/upstream/loader/loader_cache.cpp:shared_cache_dir(). The manifest and the
+// runtime must pick the same complete, CPU-appropriate cache group.
+var intelSharedCacheDirCandidates = []string{
+	intelSharedCacheDirRel, // System/Library/dyld
+	"System/Cryptexes/OS/System/Library/dyld",
+	"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+	"System/Library/Caches/com.apple.dyld",
+}
+
 // IntelInventoryError records one reason why a required item is missing or
 // unusable. Path is relative to the inspected root and uses forward slashes.
 type IntelInventoryError struct {
@@ -232,46 +243,51 @@ func InspectIntelMaterials(root string) (*IntelInventoryReport, error) {
 
 	// Intel dyld shared caches: at least one of x86_64 / x86_64h must exist,
 	// and every present family must be complete and internally consistent.
+	//
+	// The cache may live in several directories; the loader
+	// (ports/upstream/loader/loader_cache.cpp:shared_cache_dir) checks them in a
+	// fixed order. We search the same directories in the same order, choose the
+	// first complete group per architecture, and refuse to stitch fragments from
+	// different directories: when two directories hold the same architecture with
+	// different UUIDs, that conflict is reported with both directories and UUIDs.
 	cacheArchs := []string{"x86_64", "x86_64h"}
-	cachePaths := make([]string, 0, len(cacheArchs))
-	for _, arch := range cacheArchs {
-		cachePaths = append(cachePaths, intelSharedCacheDirRel+"/dyld_shared_cache_"+arch)
-	}
-	present := make([]string, 0, len(cachePaths))
-	for _, rel := range cachePaths {
-		abs := filepath.Join(root, filepath.FromSlash(rel))
-		if _, err := os.Stat(abs); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			// Record the problem, but still attempt inspection below to give
-			// the most specific reason available.
-		}
-		present = append(present, rel)
-	}
-
 	validCaches := 0
-	if len(present) == 0 {
+	foundAny := false
+	for _, arch := range cacheArchs {
+		chosenRel, conflicts := chooseIntelSharedCache(root, arch)
+		if chosenRel == "" {
+			continue
+		}
+		foundAny = true
+		if len(conflicts) > 0 {
+			report.Errors = append(report.Errors, IntelInventoryError{
+				Item:   "dyld_shared_cache",
+				Path:   chosenRel,
+				Reason: "conflicting cache groups for " + arch + " (no fragments stitched): " + strings.Join(conflicts, "; "),
+			})
+		}
+		cache, archDetected, cacheMissing, cacheErrs := inspectSharedCache(root, chosenRel, arch)
+		report.SharedCaches = append(report.SharedCaches, *cache)
+		if archDetected {
+			report.Architectures = append(report.Architectures, arch)
+		}
+		report.Missing = append(report.Missing, cacheMissing...)
+		report.Errors = append(report.Errors, cacheErrs...)
+		if cache.Valid {
+			validCaches++
+		}
+	}
+	if !foundAny {
+		cachePaths := make([]string, 0, len(cacheArchs))
+		for _, arch := range cacheArchs {
+			cachePaths = append(cachePaths, intelSharedCacheDirRel+"/dyld_shared_cache_"+arch)
+		}
 		report.Missing = append(report.Missing, cachePaths...)
 		report.Errors = append(report.Errors, IntelInventoryError{
 			Item:   "dyld_shared_cache",
 			Path:   intelSharedCacheDirRel,
 			Reason: "no Intel shared cache found (need dyld_shared_cache_x86_64 or dyld_shared_cache_x86_64h)",
 		})
-	} else {
-		for _, rel := range present {
-			arch := strings.TrimPrefix(pathBase(rel), "dyld_shared_cache_")
-			cache, archDetected, cacheMissing, cacheErrs := inspectSharedCache(root, rel, arch)
-			report.SharedCaches = append(report.SharedCaches, *cache)
-			if archDetected {
-				report.Architectures = append(report.Architectures, arch)
-			}
-			report.Missing = append(report.Missing, cacheMissing...)
-			report.Errors = append(report.Errors, cacheErrs...)
-			if cache.Valid {
-				validCaches++
-			}
-		}
 	}
 
 	report.Missing = normalizeSorted(report.Missing)
@@ -283,12 +299,47 @@ func InspectIntelMaterials(root string) (*IntelInventoryReport, error) {
 	return report, nil
 }
 
-func pathBase(rel string) string {
-	rel = strings.ReplaceAll(rel, "\\", "/")
-	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
-		return rel[i+1:]
+// chooseIntelSharedCache finds the first directory (in loader priority order) that
+// holds dyld_shared_cache_<arch>, and reports a conflict when more than one directory
+// holds that architecture with a different UUID. It never merges fragments from
+// different directories: the caller inspects only the returned directory.
+func chooseIntelSharedCache(root, arch string) (chosenRel string, conflicts []string) {
+	type cand struct {
+		rel  string
+		uuid string
 	}
-	return rel
+	var cands []cand
+	for _, dir := range intelSharedCacheDirCandidates {
+		rel := dir + "/dyld_shared_cache_" + arch
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if _, err := os.Stat(abs); err != nil {
+			continue
+		}
+		if chosenRel == "" {
+			chosenRel = rel
+		}
+		uuid := ""
+		if h, _, _, _ := inspectCacheFile(abs, arch, nil); h != nil {
+			uuid = h.UUID
+		}
+		cands = append(cands, cand{rel, uuid})
+	}
+	if len(cands) < 2 {
+		return chosenRel, nil
+	}
+	distinct := map[string]bool{}
+	for _, c := range cands {
+		if c.uuid != "" {
+			distinct[c.uuid] = true
+		}
+	}
+	if len(distinct) < 2 {
+		return chosenRel, nil // identical copies (same UUID) are not a conflict
+	}
+	for _, c := range cands {
+		conflicts = append(conflicts, fmt.Sprintf("%s (UUID %s)", c.rel, c.uuid))
+	}
+	return chosenRel, conflicts
 }
 
 func normalizeSorted(in []string) []string {

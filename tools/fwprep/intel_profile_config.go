@@ -19,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -337,4 +338,133 @@ func IntelSessionManifestFromProfiles(reports []IntelProfileReport) IntelSession
 	}
 	m.Profiles = slices.Compact(m.Profiles)
 	return m
+}
+
+// IntelJobEntriesFromLaunchd turns the launchd job database of root into session
+// install entries: daemons and agents, minus the agents whose hardware backend is
+// absent, plus the daemons the Intel desktop keeps. It is read-only; a missing cache
+// yields an empty list and a warning instead of an error.
+func IntelJobEntriesFromLaunchd(root string) ([]IntelJobEntry, []string) {
+	entries := []IntelJobEntry{}
+	warnings := []string{}
+	cache, present, err := intelLoadLaunchdCache(root)
+	if err != nil {
+		warnings = append(warnings, "launchd cache unreadable: "+err.Error())
+		return entries, warnings
+	}
+	if !present {
+		warnings = append(warnings, "no launchd.plist cache; job list left empty")
+		return entries, warnings
+	}
+	disabled := map[string]bool{}
+	for label := range intelDisabledAgents {
+		disabled[label] = true
+	}
+	keys := make([]string, 0, len(cache))
+	for key := range cache {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		job := cache[key]
+		label, _ := job["Label"].(string)
+		if label == "" {
+			label = strings.TrimSuffix(path.Base(key), ".plist")
+		}
+		if disabled[label] {
+			continue
+		}
+		kind := "daemon"
+		if strings.HasPrefix(key, "/"+intelLaunchAgentsDirRel+"/") {
+			kind = "agent"
+		}
+		entries = append(entries, IntelJobEntry{
+			Label:    label,
+			Path:     strings.TrimPrefix(key, "/"),
+			Kind:     kind,
+			Required: kind == "daemon",
+		})
+	}
+	return entries, warnings
+}
+
+// IntelDeviceEntriesFromRegistry enumerates the synthetic device nodes the Intel
+// registry publishes so the session launcher can recreate them. Only classes that
+// matter to bring-up are listed: the platform, the ACPI expert, the display chain,
+// the display/GPU wranglers, LiveFS and the mounted APFS volumes.
+func IntelDeviceEntriesFromRegistry() []IntelDeviceEntry {
+	reg := buildIntelRegistry("")
+	entries := []IntelDeviceEntry{}
+	seen := map[string]bool{}
+	add := func(name, class string, props map[string]string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		entries = append(entries, IntelDeviceEntry{
+			Name:       name,
+			Node:       "Devices/" + name + ".bin",
+			Class:      class,
+			Properties: props,
+		})
+	}
+	intelWalk(reg, func(parent, node *regNode) {
+		switch node.class {
+		case "IOPlatformExpertDevice":
+			add("platform", node.class, map[string]string{"model": intelModel, "serial": intelSerial})
+		case "AppleACPIPlatformExpert":
+			add("acpi", node.class, nil)
+		case "IOPCIDevice":
+			if node.name == "display" {
+				add("display-pci", node.class, map[string]string{"class-code": "0x030000"})
+			}
+		case "IONDRVFramebuffer":
+			add("display-framebuffer", node.class, map[string]string{
+				"width":       fmt.Sprintf("%d", intelScreenWidth),
+				"height":      fmt.Sprintf("%d", intelScreenHeight),
+				"vram":        fmt.Sprintf("%d", intelScreenWidth*intelScreenHeight*4),
+				"pixel_clock": "106500000",
+			})
+		case "IODisplayConnect":
+			add("display-connect", node.class, nil)
+		case "AppleDisplay":
+			add("display", node.class, map[string]string{"edid": "1440x900@60 D65 P3"})
+		case "IODisplayWrangler":
+			add("display-wrangler", node.class, nil)
+		case "AppleGPUWrangler":
+			add("gpu-wrangler", node.class, nil)
+		case "com_apple_filesystems_lifs":
+			add("livefs", node.class, nil)
+		case "AppleAPFSVolume":
+			if bsd, _ := node.props.get("BSD Name"); bsd != nil {
+				name := string(bsd.(vStr))
+				role := ""
+				if r, _ := node.props.get("Role"); r != nil {
+					if arr, ok := r.(vArray); ok && len(arr) > 0 {
+						if s, ok := arr[0].(vStr); ok {
+							role = string(s)
+						}
+					}
+				}
+				add("volume-"+name, node.class, map[string]string{"bsd": name, "role": role})
+			}
+		}
+	})
+	return entries
+}
+
+// PopulateIntelSessionManifest fills the Jobs and Devices of a manifest from the
+// inspected root and the Intel registry. It returns warnings; it never errors so a
+// caller can still write the profile reports when the job database is incomplete.
+func PopulateIntelSessionManifest(root string, m *IntelSessionManifest) []string {
+	jobs, warnings := IntelJobEntriesFromLaunchd(root)
+	m.Jobs = jobs
+	m.Devices = IntelDeviceEntriesFromRegistry()
+	if m.Jobs == nil {
+		m.Jobs = []IntelJobEntry{}
+	}
+	if m.Devices == nil {
+		m.Devices = []IntelDeviceEntry{}
+	}
+	return warnings
 }

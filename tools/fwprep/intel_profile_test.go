@@ -275,3 +275,77 @@ func findProfileReport(set *IntelProfileSetReport, profile IntelProfile) *IntelP
 	}
 	return nil
 }
+
+// The launchd database turns into session job entries, minus the agents whose
+// hardware backend is absent.
+func TestIntelJobEntriesFromLaunchd(t *testing.T) {
+	root := t.TempDir()
+	writeJobPlist(t, root, "System/Library/xpc/launchd.plist", map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.mobileassetd.plist":  map[string]any{"Label": "com.apple.mobileassetd"},
+		"/System/Library/LaunchDaemons/com.apple.foo.plist":           map[string]any{"Label": "com.apple.foo"},
+		"/System/Library/LaunchAgents/com.apple.wifi.WiFiAgent.plist": map[string]any{"Label": "com.apple.wifi.WiFiAgent"},
+	}}, true)
+
+	entries, warnings := IntelJobEntriesFromLaunchd(root)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	labels := map[string]IntelJobEntry{}
+	for _, e := range entries {
+		labels[e.Label] = e
+	}
+	if _, ok := labels["com.apple.mobileassetd"]; !ok {
+		t.Errorf("mobileassetd missing from job entries: %v", labels)
+	}
+	if e, ok := labels["com.apple.foo"]; !ok || e.Kind != "daemon" || !e.Required {
+		t.Errorf("foo entry = %+v", e)
+	}
+	if _, ok := labels["com.apple.wifi.WiFiAgent"]; ok {
+		t.Errorf("disabled WiFiAgent should not be a job entry")
+	}
+}
+
+// A missing launchd database yields an empty list and a warning, never an error.
+func TestIntelJobEntriesFromLaunchdMissing(t *testing.T) {
+	entries, warnings := IntelJobEntriesFromLaunchd(t.TempDir())
+	if len(entries) != 0 || len(warnings) == 0 {
+		t.Fatalf("entries=%v warnings=%v", entries, warnings)
+	}
+}
+
+// The Intel registry turns into the device manifest the session launcher recreates.
+func TestIntelDeviceEntriesFromRegistry(t *testing.T) {
+	entries := IntelDeviceEntriesFromRegistry()
+	if len(entries) == 0 {
+		t.Fatal("no device entries")
+	}
+	byName := map[string]IntelDeviceEntry{}
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	for _, want := range []string{"platform", "acpi", "display-framebuffer", "display", "gpu-wrangler", "livefs"} {
+		if _, ok := byName[want]; !ok {
+			t.Errorf("missing device %q: %v", want, entries)
+		}
+	}
+	fb := byName["display-framebuffer"]
+	if fb.Properties["width"] != "1440" || fb.Properties["height"] != "900" {
+		t.Errorf("framebuffer geometry = %v", fb.Properties)
+	}
+}
+
+// Populate fills both Jobs and Devices and never leaves them nil.
+func TestPopulateIntelSessionManifest(t *testing.T) {
+	root := t.TempDir()
+	writeJobPlist(t, root, "System/Library/xpc/launchd.plist", map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.foo.plist": map[string]any{"Label": "com.apple.foo"},
+	}}, true)
+	m := IntelSessionManifest{SourceRoot: root}
+	warnings := PopulateIntelSessionManifest(root, &m)
+	if m.Jobs == nil || m.Devices == nil {
+		t.Fatalf("Jobs/Devices are nil: %+v", m)
+	}
+	if len(m.Jobs) != 1 || len(m.Devices) == 0 {
+		t.Fatalf("jobs=%d devices=%d warnings=%v", len(m.Jobs), len(m.Devices), warnings)
+	}
+}
