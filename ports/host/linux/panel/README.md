@@ -6,6 +6,11 @@ This directory owns the Linux side of the panel link described in
 - `hostlink_protocol.{h,cpp}` - one streaming decoder and input encoder shared
   by the headless verifier and the Wayland client.
 - `panel_test.cpp` - the independent `panel` verifier (no window, no guest).
+- `panel_e2e_test.cpp` - cross-process Unix-socket end-to-end test
+  (`panel_e2e_test`): a forked producer serves split/slow frames and parses
+  panel input while the client verifies BGRX->RGBA->XRGB conversion, corners,
+  sequence reset on reconnect, random-colour redraw readback, focus-loss
+  releases and clean exit with no zombie or residual socket.
 - `wayland_panel.cpp` - `cider-panel-wayland`, an `xdg-shell` + `wl_shm`
   window client.
 - `CMakeLists.txt`, `transform_wayland_protocol.cmake` - standalone/component
@@ -121,6 +126,13 @@ and partial-frame discard, letterbox scaling, frame descriptor release and
 DMA-BUF slot validation, evdev->HID mapping, key dedupe, XKB modifier
 tracking, focus-loss key/button release, pointer mapping/buttons, and both
 wheel directions.
+
+The `panel_e2e_test` executable is the cross-process end-to-end test (187
+checks): forked producer over a session Unix socket, bounded connect retries,
+1440x900 and 1280x720 BGRX->RGBA(alpha=255)->XRGB8888 validation, four corner
+blocks and sequences, 2x2 and padded strides, split reads/writes, slow-client
+latest-complete-frame backpressure, IDKY/IDPT/IDCR redraw readback, reconnect
+sequence reset, focus-loss releases, and clean process/socket/pipe cleanup.
 
 The Wayland window test requires an isolated compositor (Weston or another
 headless compositor) plus a panel Unix socket.  On this host no Weston was

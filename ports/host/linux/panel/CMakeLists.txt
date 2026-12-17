@@ -45,6 +45,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR CIDER_BUILD_TESTS)
   add_test(NAME panel COMMAND panel)
+
+  # Cross-process Unix-socket end-to-end panel test (forks a producer).
+  add_executable(panel_e2e_test panel_e2e_test.cpp)
+  target_link_libraries(panel_e2e_test PRIVATE cider_panel_protocol)
+  target_compile_features(panel_e2e_test PRIVATE cxx_std_20)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(panel_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME panel_e2e_test COMMAND panel_e2e_test)
+  set_tests_properties(panel_e2e_test PROPERTIES TIMEOUT 180)
 endif()
 
 option(CIDER_PANEL_BUILD_WAYLAND "Build the cider-panel-wayland window client" ON)
