@@ -1194,8 +1194,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int kr = (target_task != ipc::current_task())
                    ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
                    : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
+#if defined(__aarch64__)
       if (!kr && cur == 5 /* read + execute */ && target_task == ipc::current_task())
         isa_compat::note_copy(src, addr, size);
+#endif
       if (kr) {
         n = r.simple(kr);
       } else {

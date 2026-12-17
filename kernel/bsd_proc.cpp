@@ -64,9 +64,19 @@ void task_counters(int hp, uint8_t (&b)[96], bool want_vsize) {
   unsigned long long user = 0, system = 0, size = 0, minor = 0, major = 0;
   long long pages = 0;
   int threads = 0;
-  if (sscanf(end + 1, " %*c %*d %*d %*d %*d %*d %*u %llu %*llu %llu %*llu %llu %llu"
-                      " %*lld %*lld %*ld %*ld %d %*ld %*llu %llu %lld",
-             &minor, &major, &user, &system, &threads, &size, &pages) != 7) return;
+  char state_ch = 0;
+  int dummy_i = 0;
+  unsigned int dummy_u = 0;
+  unsigned long long dummy_ull = 0;
+  long long dummy_ll = 0;
+  long dummy_l = 0;
+  if (sscanf(end + 1,
+             " %c %d %d %d %d %d %u %llu %llu %llu %llu %llu %llu"
+             " %lld %lld %ld %ld %d %ld %llu %llu %lld",
+             &state_ch, &dummy_i, &dummy_i, &dummy_i, &dummy_i, &dummy_i,
+             &dummy_u, &minor, &dummy_ull, &major, &dummy_ull, &user, &system,
+             &dummy_ll, &dummy_ll, &dummy_l, &dummy_l, &threads, &dummy_l,
+             &dummy_ull, &size, &pages) != 22) return;
   if (pages < 0) pages = 0;
   if (threads < 0) threads = 0;
   const uint64_t hz = static_cast<uint64_t>(clk_tck);
@@ -180,6 +190,68 @@ bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) 
   }
   return fd >= fileport::kPrivate;
 }
+
+#if defined(__x86_64__)
+// PROC_PIDREGIONPATHINFO* walks the target process's guest mapping snapshot
+// (the x86_64 A4 ledger, shared across fork) instead of `/proc/<pid>/maps`,
+// whose address-range filter would also accept host mappings that happen to
+// fall inside the 47-bit guest ceiling.
+struct RegionInfoCtx {
+  int flavor;
+  uint64_t want;
+  uint8_t* b;
+  bool found;
+};
+
+bool region_info_visit(void* raw, const vm::GuestMapRecord& rec) {
+  auto* ctx = static_cast<RegionInfoCtx*>(raw);
+  const uint64_t lo = rec.lo;
+  const uint64_t hi = rec.hi;
+  const uint64_t off = rec.offset;
+  if (hi <= vm::kGuestLo || lo >= vm::guest_hi()) return true;
+  if (ctx->flavor != 23 && hi <= ctx->want) return true;
+  if (rec.prot == 0) return true;  // PROT_NONE
+  char fpath[512] = {};
+  if (rec.path[0] == '/') {
+    size_t len = strnlen(rec.path, sizeof fpath - 1);
+    if (len >= sizeof fpath) len = sizeof fpath - 1;
+    memcpy(fpath, rec.path, len);
+    fpath[len] = 0;
+  }
+  if (!fpath[0] && (ctx->flavor == 22 || ctx->flavor == 23)) return true;
+  struct stat st{};
+  bool have_stat = fpath[0] && stat(fpath, &st) == 0;
+  if (ctx->flavor == 23) {
+    if (!have_stat) return true;
+    int32_t dev = volume_dev(fpath);
+    if (dev < 0 || static_cast<uint64_t>(static_cast<uint32_t>(dev)) != ctx->want) return true;
+  }
+  uint32_t prot = static_cast<uint32_t>(rec.prot) & 7u;
+  uint32_t max_prot = 7, inh = 1;
+  uint32_t flags = rec.shared ? 1u : 0u;
+  uint64_t sz = hi - lo;
+  uint32_t share_mode = rec.shared ? 4u : 2u;
+  uint8_t* b = ctx->b;
+  memcpy(b + 0, &prot, 4);
+  memcpy(b + 4, &max_prot, 4);
+  memcpy(b + 8, &inh, 4);
+  memcpy(b + 12, &flags, 4);
+  memcpy(b + 16, &off, 8);
+  memcpy(b + 60, &share_mode, 4);  // pri_share_mode
+  memcpy(b + 80, &lo, 8);          // pri_address
+  memcpy(b + 88, &sz, 8);          // pri_size
+  if (fpath[0]) {
+    if (have_stat) {
+      fill_vinfo_stat(b + 96, st);
+      int vtype = vnode_type_of(st.st_mode);
+      memcpy(b + 96 + 136, &vtype, 4);
+    }
+    host_to_guest_path(fpath, reinterpret_cast<char*>(b + 96 + 152), 1024);
+  }
+  ctx->found = true;
+  return false;
+}
+#endif
 
 }  // namespace
 
@@ -365,12 +437,19 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           if (hp <= 0) return Sys::fail(d::ESRCH_);
           if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
           uint64_t want = a[3];
+          uint8_t b[96 + 1176] = {};
+#if defined(__x86_64__)
+          RegionInfoCtx ctx{flavor, want, b, false};
+          if (vm::guest_maps_for_host_pid(hp, region_info_visit, &ctx) < 0)
+            return Sys::fail(d::EINVAL_);
+          if (!ctx.found) return Sys::fail(d::EINVAL_);
+          return copy_out(buf, cap, b, sizeof b);
+#else
           char mpath[64];
           snprintf(mpath, sizeof mpath, "/proc/%d/maps", hp);
           FILE* f = fopen(mpath, "re");
           if (!f) return Sys::fail(d::ESRCH_);
           char line[1024];
-          uint8_t b[96 + 1176] = {};
           bool found = false;
           while (fgets(line, sizeof line, f)) {
             unsigned long long lo = 0, hi = 0, off = 0;
@@ -424,6 +503,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           fclose(f);
           if (!found) return Sys::fail(d::EINVAL_);
           return copy_out(buf, cap, b, sizeof b);
+#endif
         }
         case 9: {  // PROC_PIDVNODEPATHINFO: pvi_cdir (1176) + pvi_rdir (1176)
           int hp = proc::host_pid_of(pid);

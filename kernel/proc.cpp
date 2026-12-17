@@ -514,10 +514,16 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
+#ifdef __aarch64__
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
   idroid_enter_guest_regs(&r.x[0]);
+#else
+  // x86_64: enter the on-disk MH_DYLINKER with the Darwin process_start stack
+  // ([rsp] = main Mach header, [rsp+8] = argc, ...) through A1.
+  idroid::enter_process(dyld.entry, sp);
+#endif
 }
 
 // The host thread that ends this process, 0 while it lives. What on_exit() takes apart, the other

@@ -173,6 +173,8 @@ DscStatus parse_header_data(const uint8_t* bytes, DscHeader& out,
   out.images_offset = read_u32_le(bytes + kDscOffsetImagesOffset);
   out.images_count = read_u32_le(bytes + kDscOffsetImagesCount);
   out.cache_sub_type = read_u32_le(bytes + kDscOffsetCacheSubType);
+  out.dynamic_data_offset = read_u64_le(bytes + kDscOffsetDynamicDataOffset);
+  out.dynamic_data_max_size = read_u64_le(bytes + kDscOffsetDynamicDataMaxSize);
 
   if (out.mapping_count > kDscMaxMappings ||
       out.mapping_with_slide_count > kDscMaxMappings) {

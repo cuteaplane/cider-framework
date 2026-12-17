@@ -35,12 +35,17 @@ run_toolchain() {
   echo "================================================================"
   rm -rf "$bdir"
   mkdir -p "$bdir"
+  local extra_cmake=()
+  if [ "$G2" -eq 1 ]; then
+    extra_cmake+=("-DCIDER_UPSTREAM_MOUNT_ADAPTERS=ON")
+  fi
   if ! cmake -S "$REPO/ports" -B "$bdir" -G Ninja \
       -DCMAKE_BUILD_TYPE=RelWithDebInfo \
       -DCMAKE_CXX_COMPILER="$cxx" \
       -DCMAKE_C_COMPILER="$cc" \
       -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-      -DCIDER_BUILD_TESTS=ON >"$bdir/configure.log" 2>&1; then
+      -DCIDER_BUILD_TESTS=ON \
+      "${extra_cmake[@]}" >"$bdir/configure.log" 2>&1; then
     echo "[FAIL] configure failed ($name); tail:"
     tail -30 "$bdir/configure.log"
     return 1

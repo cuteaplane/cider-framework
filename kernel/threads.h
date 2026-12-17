@@ -3,6 +3,7 @@
 // Guest threads: pthreads (bsdthread_create/terminate) and the workqueue
 // (workq_kernreturn), each a host thread running guest code natively.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <ucontext.h>
 
@@ -10,10 +11,28 @@
 
 namespace idroid::threads {
 
+#if defined(__aarch64__)
 struct GuestRegs {
   uint64_t x[8];
   uint64_t sp, pc, x18;
 };
+#elif defined(__x86_64__)
+// x86_64 thread entry state (Darwin SysV ABI). x[0..5] are rdi, rsi, rdx, rcx,
+// r8, r9; x[6..7] are r10, r11; sp/pc are rsp/rip; gs_base is the guest %gs
+// TSD base (replaces ARM's x18). sp and pc stay at words 8 and 9 so
+// idroid_enter_guest_regs(&r.x[0]) from proc.cpp keeps its shared layout
+// without interpreting ARM x0..x7 on x86_64.
+struct GuestRegs {
+  uint64_t x[8];
+  uint64_t sp, pc;
+  uint64_t gs_base;
+};
+static_assert(offsetof(GuestRegs, sp) == 8 * sizeof(uint64_t));
+static_assert(offsetof(GuestRegs, pc) == 9 * sizeof(uint64_t));
+static_assert(offsetof(GuestRegs, gs_base) == 10 * sizeof(uint64_t));
+#else
+#error "threads.h: unsupported architecture for GuestRegs"
+#endif
 
 // Values from bsdthread_register.
 struct Registration {
@@ -28,8 +47,11 @@ extern Registration g_reg;
 // `suspended`: the thread waits for thread_resume before it runs guest code (PTHREAD_START_SUSPENDED).
 int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false);
 
+trap::Sys bsdthread_register(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
+trap::Sys bsdthread_ctl(trap::Ctx& c, const uint64_t* a);
+trap::Sys workq_open(trap::Ctx& c, const uint64_t* a);
 trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a);
 
 // In a new process (fork) or after exec: forget the workqueue and workers of

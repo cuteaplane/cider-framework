@@ -97,7 +97,7 @@ constexpr uint64_t kUnixThreadStateOffset = 16;
 constexpr uint64_t kUnixThreadStateCount = 42;
 
 constexpr uint32_t kMachMagic64 = 0xfeedfacfu;
-constexpr uint32_t kMachCigam64 = 0xcffaedfeu;
+[[maybe_unused]] constexpr uint32_t kMachCigam64 = 0xcffaedfeu;
 constexpr uint32_t kFatMagicLe = 0xbebafecau;   // bytes CA FE BA BE (FAT_MAGIC)
 constexpr uint32_t kFatCigamLe = 0xcafebabeu;   // bytes BE BA FE CA (FAT_CIGAM)
 constexpr uint32_t kCpuTypeX86_64 = 0x01000007u;

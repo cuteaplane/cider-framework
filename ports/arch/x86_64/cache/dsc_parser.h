@@ -55,6 +55,8 @@ inline constexpr uint32_t kDscOffsetSymbolFileUuid = 400;        // 0x190
 inline constexpr uint32_t kDscOffsetImagesOffset = 448;          // 0x1C0
 inline constexpr uint32_t kDscOffsetImagesCount = 452;           // 0x1C4
 inline constexpr uint32_t kDscOffsetCacheSubType = 456;          // 0x1C8
+inline constexpr uint32_t kDscOffsetDynamicDataOffset = 496;     // 0x1F0
+inline constexpr uint32_t kDscOffsetDynamicDataMaxSize = 504;    // 0x1F8
 
 inline constexpr uint32_t kDscMaxMappings = 4096;
 inline constexpr uint32_t kDscMaxSubcaches = 64;
@@ -152,6 +154,11 @@ struct DscHeader {
   uint32_t images_offset = 0;
   uint32_t images_count = 0;
   uint32_t cache_sub_type = 0;
+  // Trailing dynamic data region (dyld_cache_header dynamicDataOffset /
+  // dynamicDataMaxSize, x86_64 macOS caches): offset is relative to the
+  // shared region start; 0 means the cache declares no dynamic region.
+  uint64_t dynamic_data_offset = 0;
+  uint64_t dynamic_data_max_size = 0;
 };
 
 // A parsed cache file (main cache or one subcache), without file I/O state.

@@ -343,6 +343,7 @@ VmStatus GuestMemory::map_file_batch(const FileMapBatchRequest& request,
     region.protection = req.protection;
     region.max_protection = req.maximum_protection;
     regions_.emplace(region.range.start, region);
+    meta_[region.range.start] = MappingMeta{req.path, req.file_offset, false};
     created.push_back(Created{region.region_id, region.range});
   }
 

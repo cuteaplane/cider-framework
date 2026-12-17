@@ -16,10 +16,26 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "api/vm.h"
 
 namespace cider::host::linuxvm {
+
+// Side metadata associated with a sparse region (not part of the fixed
+// cider::api::SparseRegion wire layout). Used by the upstream-kernel memory
+// adapter to answer mapping queries that need the backing path/offset and
+// shared flag without consulting /proc/self/maps for guest-owned ranges.
+struct MappingMeta {
+  std::string path{};
+  uint64_t file_offset = 0;
+  bool shared = false;
+};
+
+struct RegionView {
+  api::SparseRegion region{};
+  MappingMeta meta{};
+};
 
 // Guest x86_64 user address space covered by the manager: [0, 1 << 47).
 inline constexpr uint64_t kGuestAddressSpaceEnd = uint64_t{1} << 47;
@@ -110,6 +126,65 @@ class GuestMemory {
   // Diagnostic helpers (not part of the api::GuestMemory contract).
   std::size_t region_count() const;
 
+  // Extended sparse-ledger queries and managed mapping operations used by the
+  // upstream-kernel memory adapter. All ranges are half-open [start, end) and
+  // page aligned to 4096 bytes.
+  bool find_region_at_or_after(uint64_t guest_address,
+                               RegionView& region) const;
+  std::vector<RegionView> snapshot() const;
+  uint64_t owned_bytes() const;
+
+  // Maps [range.start, range.end) with a host mapping exactly at that address.
+  // `host_flags` is a Linux mmap flag set (MAP_SHARED/MAP_PRIVATE and
+  // MAP_ANONYMOUS as appropriate); MAP_FIXED placement policy is controlled by
+  // `replace`:
+  //   kNever        - range must have no sparse overlap and no host mapping.
+  //   kOwned        - range must be fully covered by existing sparse regions;
+  //                   only those ledger-owned mappings are replaced.
+  //   kOwnedOrFree  - full ledger coverage is replaced, an untouched hole with
+  //                   no host mapping may be populated, and mixed/partial or
+  //                   unowned host mappings are rejected without modification.
+  enum class MapReplace : uint8_t { kNever = 0, kOwned = 1, kOwnedOrFree = 2 };
+  api::VmStatus map_host_range(const api::GuestRange& range,
+                               api::MemoryProtection protection,
+                               api::MemoryProtection maximum_protection,
+                               int host_flags, int fd, uint64_t file_offset,
+                               const char* path, bool shared, MapReplace replace,
+                               api::VmError& error);
+
+  // Moves an existing host staging mapping at src_address to dst.start with
+  // MREMAP_FIXED, under the same ownership rules as kOwnedOrFree.
+  api::VmStatus move_into_range(const api::GuestRange& dst,
+                                uint64_t src_address,
+                                api::MemoryProtection protection,
+                                const char* path, uint64_t file_offset,
+                                bool shared, api::VmError& error);
+
+  // Unmaps ledger-owned portions of range. With require_full, every page must
+  // be covered by mapped sparse regions (atomic, same semantics as unmap()).
+  api::VmStatus unmap_owned_range(const api::GuestRange& range,
+                                  bool require_full, api::VmError& error);
+
+  // Updates only the sparse ledger (no host syscalls): replaces the metadata
+  // of [range.start, range.end) with one mapped/reserved region.
+  api::VmStatus upsert_ledger_range(const api::GuestRange& range,
+                                    api::RegionState state,
+                                    api::MemoryProtection protection,
+                                    api::MemoryProtection maximum_protection,
+                                    const char* path, uint64_t file_offset,
+                                    bool shared, api::VmError& error);
+
+  // Removes queued sparse entries overlapping range without touching host
+  // mappings (mark-free semantics).
+  api::VmStatus clear_ledger_range(const api::GuestRange& range,
+                                   api::VmError& error);
+
+  // Unmaps every mapped sparse region.
+  void clear_all();
+
+  // Unmaps/removes every mapped region outside the sorted `kept` ranges.
+  void clear_except(const std::vector<api::GuestRange>& kept);
+
  private:
   api::VmStatus validate_reserve_request(const api::ReserveRequest& request,
                                          api::VmError& error) const;
@@ -133,12 +208,23 @@ class GuestMemory {
   void erase_range_locked(const api::GuestRange& range);
   void erase_region_by_id_locked(uint32_t region_id);
   uint32_t allocate_region_id_locked();
+  bool range_fully_covered_locked(const api::GuestRange& range,
+                                  api::MemoryProtection* common_protection) const;
+  bool host_maps_conflict(const api::GuestRange& range,
+                          api::GuestRange& conflict) const;
+  void insert_region_locked(const api::GuestRange& range,
+                            api::MemoryProtection protection,
+                            api::MemoryProtection maximum_protection,
+                            api::RegionState state,
+                            const char* path, uint64_t file_offset,
+                            bool shared);
 
   static int host_protection(api::MemoryProtection protection);
   static api::VmStatus status_from_errno(int host_errno);
 
   mutable std::mutex mutex_;
   std::map<uint64_t, api::SparseRegion> regions_;
+  std::map<uint64_t, MappingMeta> meta_;
   uint32_t next_region_id_ = 1;
 };
 

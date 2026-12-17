@@ -4,6 +4,7 @@
 // unit-tested by tests/host/codesigntest.cpp without arm64 trap dependencies).
 #pragma once
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -16,6 +17,9 @@ inline constexpr uint32_t kMaxSigBytes = 64u * 1024u * 1024u;
 
 inline uint32_t be32(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+inline uint64_t be64(const uint8_t* p) {
+  return (uint64_t(be32(p)) << 32) | be32(p + 4);
 }
 inline uint32_t le32(const uint8_t* p) {
   uint32_t v;
@@ -121,12 +125,59 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
   *dst_len = len;
 }
 
-// Reads the signature of a (thin or fat) arm64e Mach-O from `fd`.
+// Reads the signature of a (thin or fat) Mach-O from `fd`, selecting the same
+// slice the loader executes: x86_64h/x86_64 on Intel, arm64e/arm64 on ARM.
 inline bool parse_macho_signature(int fd, ParsedSig* s) {
   uint8_t h[32];
   uint64_t base = 0;
   bool ok = false;
   if (pread(fd, h, 32, 0) != 32) return false;
+#if defined(__x86_64__)
+  if (be32(h) == 0xCAFEBABE || be32(h) == 0xCAFEBABF) {  // fat
+    const bool wide = be32(h) == 0xCAFEBABF;
+    const uint32_t n = be32(h + 4);
+    const uint32_t entsize = wide ? 32 : 20;
+    struct stat st;
+    const uint64_t file_size =
+        fstat(fd, &st) == 0 && st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+    // Match B2's slice policy: prefer x86_64h when the host has AVX2, else
+    // x86_64. If the container carries no x86 slice at all (e.g. an arm64-only
+    // binary that cannot execute here), fall back to the legacy arm64e choice
+    // so signature-only inspection still reports a slice.
+    __builtin_cpu_init();
+    const bool prefer_h = __builtin_cpu_supports("avx2") != 0;
+    uint64_t x64_base = 0, h_base = 0, arm_base = 0, arm_e_base = 0;
+    bool have_x64 = false, have_h = false, have_arm = false, have_arm_e = false;
+    for (uint32_t i = 0; i < n && i < 64; ++i) {
+      uint8_t a[32];
+      if (pread(fd, a, entsize, static_cast<off_t>(8 + static_cast<uint64_t>(i) * entsize)) !=
+          static_cast<ssize_t>(entsize))
+        break;
+      const uint32_t cputype = be32(a);
+      const uint32_t subtype = be32(a + 4) & 0x00ffffffu;
+      const uint64_t off = wide ? be64(a + 8) : be32(a + 8);
+      const uint64_t size = wide ? be64(a + 16) : be32(a + 12);
+      if (off > file_size || (size != 0 && size > file_size - off)) continue;
+      if (cputype == 0x01000007u) {  // CPU_TYPE_X86_64
+        if (subtype == 8u) {
+          if (!have_h) { h_base = off; have_h = true; }
+        } else {
+          if (!have_x64) { x64_base = off; have_x64 = true; }
+        }
+      } else if (cputype == 0x0100000Cu) {  // CPU_TYPE_ARM64
+        if (!have_arm) { arm_base = off; have_arm = true; }
+        if (subtype == 2u && !have_arm_e) { arm_e_base = off; have_arm_e = true; }
+      }
+    }
+    bool found_arch = false;
+    if (prefer_h && have_h) { base = h_base; found_arch = true; }
+    else if (have_x64) { base = x64_base; found_arch = true; }
+    else if (have_h) { base = h_base; found_arch = true; }
+    else if (have_arm_e) { base = arm_e_base; found_arch = true; }
+    else if (have_arm) { base = arm_base; found_arch = true; }
+    if (!found_arch || pread(fd, h, 32, static_cast<off_t>(base)) != 32) return false;
+  }
+#else
   if (be32(h) == 0xCAFEBABE) {  // fat: pick arm64
     uint32_t n = be32(h + 4);
     bool found_arch = false;
@@ -141,6 +192,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
     }
     if (!found_arch || pread(fd, h, 32, static_cast<off_t>(base)) != 32) return false;
   }
+#endif
   if (le32(h) != 0xFEEDFACF) return false;
 
   s->slice_offset = base;

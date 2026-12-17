@@ -139,10 +139,25 @@ void GuestMemory::split_region_at_locked(uint64_t address) {
   right.region_id = allocate_region_id_locked();
   regions_.emplace(address, right);
   region.range.end = address;
+
+  auto meta_it = meta_.find(region.range.start);
+  MappingMeta right_meta{};
+  if (meta_it != meta_.end()) {
+    right_meta = meta_it->second;
+    if (!right_meta.path.empty() || right_meta.shared || right_meta.file_offset != 0) {
+      right_meta.file_offset += address - region.range.start;
+    }
+  }
+  meta_[address] = std::move(right_meta);
 }
 
 void GuestMemory::erase_range_locked(const GuestRange& range) {
   std::vector<SparseRegion> survivors;
+  struct MetaSurvivor {
+    uint64_t start;
+    MappingMeta meta;
+  };
+  std::vector<MetaSurvivor> meta_survivors;
 
   auto it = regions_.lower_bound(range.start);
   if (it != regions_.begin()) {
@@ -154,30 +169,47 @@ void GuestMemory::erase_range_locked(const GuestRange& range) {
 
   while (it != regions_.end() && it->second.range.start < range.end) {
     SparseRegion current = it->second;
+    MappingMeta current_meta{};
+    auto meta_it = meta_.find(current.range.start);
+    if (meta_it != meta_.end()) {
+      current_meta = meta_it->second;
+      meta_.erase(meta_it);
+    }
     it = regions_.erase(it);
 
     if (current.range.start < range.start) {
       SparseRegion left = current;
       left.range.end = range.start;
       survivors.push_back(left);
+      meta_survivors.push_back({left.range.start, current_meta});
     }
     if (current.range.end > range.end) {
       SparseRegion right = current;
       right.range.start = range.end;
       right.region_id = allocate_region_id_locked();
       survivors.push_back(right);
+      MappingMeta right_meta = current_meta;
+      if (!right_meta.path.empty() || right_meta.shared || right_meta.file_offset != 0) {
+        right_meta.file_offset += range.end - current.range.start;
+      }
+      meta_survivors.push_back({right.range.start, std::move(right_meta)});
     }
   }
 
   for (const SparseRegion& region : survivors) {
     regions_.emplace(region.range.start, region);
   }
+  for (MetaSurvivor& survivor : meta_survivors) {
+    meta_[survivor.start] = std::move(survivor.meta);
+  }
 }
 
 void GuestMemory::erase_region_by_id_locked(uint32_t region_id) {
   for (auto it = regions_.begin(); it != regions_.end(); ++it) {
     if (it->second.region_id == region_id) {
+      const uint64_t start = it->first;
       regions_.erase(it);
+      meta_.erase(start);
       return;
     }
   }

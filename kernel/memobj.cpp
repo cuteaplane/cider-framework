@@ -22,7 +22,9 @@
 
 #include "entry_maps.h"
 #include "ipc.h"
+#if defined(__aarch64__)
 #include "isa_compat.h"
+#endif
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
@@ -34,6 +36,42 @@
 
 namespace idroid::memobj {
 namespace {
+
+#if defined(__x86_64__)
+// Managed mapping hooks: keep the A4 sparse GuestMemory ledger authoritative
+// for every guest-address MAP_FIXED/mprotect/mremap issued by memobj.
+inline void* guest_map_at(uint64_t addr, uint64_t len, int prot, int flags, int fd,
+                          uint64_t off) {
+  return vm::host_map_at(addr, len, prot, flags, fd, off);
+}
+inline int guest_protect_at(uint64_t addr, uint64_t len, int prot) {
+  return vm::host_protect_at(addr, len, prot) ? 0 : -1;
+}
+inline void* guest_move_at(uint64_t dst, void* staging, uint64_t len, int prot) {
+  return vm::host_move_at(dst, reinterpret_cast<uint64_t>(staging), len, prot);
+}
+inline void clear_icache_guest(uint64_t lo, uint64_t hi) {
+  (void)lo;
+  (void)hi;
+}
+#else
+inline void* guest_map_at(uint64_t addr, uint64_t len, int prot, int flags, int fd,
+                          uint64_t off) {
+  return ::mmap(reinterpret_cast<void*>(addr), static_cast<size_t>(len), prot, flags, fd,
+                static_cast<off_t>(off));
+}
+inline int guest_protect_at(uint64_t addr, uint64_t len, int prot) {
+  return ::mprotect(reinterpret_cast<void*>(addr), static_cast<size_t>(len), prot);
+}
+inline void* guest_move_at(uint64_t dst, void* staging, uint64_t len, int prot) {
+  (void)prot;
+  return ::mremap(staging, static_cast<size_t>(len), static_cast<size_t>(len),
+                  MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void*>(dst));
+}
+inline void clear_icache_guest(uint64_t lo, uint64_t hi) {
+  __builtin___clear_cache(reinterpret_cast<char*>(lo), reinterpret_cast<char*>(hi));
+}
+#endif
 
 // An entry (a VM object, in XNU's terms) lives while a port names it or a process has it
 // mapped. Ports are counted here; mappings are not (they end with munmap and with a
@@ -255,7 +293,7 @@ void remove_overlap_locked(uint64_t lo, uint64_t hi) {
       right.file_off += (hi - m.lo);
       m.hi = lo;
       if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE)) {
-        mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
+        guest_protect_at(right.lo, right.hi - right.lo, right.orig_prot);
         bump_maps_gen();
       }
     }
@@ -446,13 +484,13 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     }
     done += static_cast<uint64_t>(got);
   }
-  __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
+  clear_icache_guest(reinterpret_cast<uint64_t>(staging),
+                     reinterpret_cast<uint64_t>(staging) + len);
   if (mprotect(staging, len, prot) != 0) {
     munmap(staging, len);
     return false;
   }
-  void* moved = mremap(staging, len, len, MREMAP_MAYMOVE | MREMAP_FIXED,
-                       reinterpret_cast<void*>(addr));
+  void* moved = guest_move_at(addr, staging, len, prot);
   if (moved == MAP_FAILED) {
     munmap(staging, len);
     return false;
@@ -462,7 +500,7 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     remove_overlap_locked(addr, addr + len);
   }
   bump_maps_gen();
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  clear_icache_guest(addr, addr + len);
   return true;
 }
 
@@ -481,13 +519,11 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     vm::mark(addr, len, true);
     return true;
   }
-  void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
-                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
-                 static_cast<off_t>(offset));
+  void* r = guest_map_at(addr, len, prot,
+                         (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, offset);
   if (r != MAP_FAILED) {
     close(fd);
-    if (prot & PROT_EXEC)
-      __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    if (prot & PROT_EXEC) clear_icache_guest(addr, addr + len);
     vm::mark(addr, len, true);
     bump_maps_gen();
     return true;
@@ -614,9 +650,20 @@ struct MapInfo {
 thread_local char g_maps_chunk[64 << 10];
 thread_local char g_maps_line[1024];
 
-// Streams host mappings from the first one intersecting or following addr.
+// Streams guest mappings from the first one intersecting or following addr.
 template <typename Visit>
 void visit_maps(uint64_t addr, Visit visit) {
+#if defined(__x86_64__)
+  struct Ctx {
+    Visit* visit;
+  } ctx{&visit};
+  vm::guest_visit_maps(addr, [](void* raw, const vm::GuestMapRecord& rec) -> bool {
+    auto* c = static_cast<Ctx*>(raw);
+    return (*c->visit)(rec.lo, rec.hi, rec.offset, rec.prot, rec.shared, rec.path);
+  }, &ctx);
+  (void)g_maps_chunk;
+  (void)g_maps_line;
+#else
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
   size_t ll = 0;
@@ -646,6 +693,7 @@ void visit_maps(uint64_t addr, Visit visit) {
   }
   if (!done && ll > 0) parse_line();
   close(fd);
+#endif
 }
 
 bool map_info(uint64_t addr, MapInfo* out) {
@@ -944,7 +992,7 @@ bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
   LocalMap m{addr, addr + len, 0, 0, orig_prot, true, false, true};
   if (!insert_slot_locked(m)) return false;
   if (orig_prot & PROT_WRITE) {
-    if (mprotect(reinterpret_cast<void*>(addr), len, orig_prot & ~PROT_WRITE) != 0) {
+    if (guest_protect_at(addr, len, orig_prot & ~PROT_WRITE) != 0) {
       remove_overlap_locked(addr, addr + len);
       return false;
     }
@@ -966,10 +1014,10 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
   }
   if (slot < 0) return;  // Concurrent writer already dirtied and unprotected the range.
   int ro_prot = orig_prot & ~PROT_WRITE;
-  void* r = mmap(reinterpret_cast<void*>(addr), len, ro_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
+  void* r = guest_map_at(addr, len, ro_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
   if (r == MAP_FAILED) {
     erase_slot_locked(slot);
-    if (orig_prot & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig_prot);
+    if (orig_prot & PROT_WRITE) guest_protect_at(addr, len, orig_prot);
     bump_maps_gen();
     return;
   }
@@ -985,7 +1033,7 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
     if (g_local[i].lo == addr && g_local[i].hi == addr + len && g_local[i].entry_id == 0 && g_local[i].cow_ro) {
       int orig = g_local[i].orig_prot;
       erase_slot_locked(i);
-      if (orig & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig);
+      if (orig & PROT_WRITE) guest_protect_at(addr, len, orig);
       bump_maps_gen();
       return;
     }
@@ -1098,6 +1146,26 @@ namespace {
 // reservation counts as unmapped). Cached per thread and invalidated via g_maps_gen whenever
 // guest mappings change so full mach_vm_region walks run in O(N log N) instead of O(N^2).
 bool host_region(uint64_t at, Region* out) {
+#if defined(__x86_64__)
+  struct Ctx {
+    uint64_t at;
+    Region* out;
+    bool found;
+  } ctx{at, out, false};
+  vm::guest_visit_maps(at, [](void* raw, const vm::GuestMapRecord& rec) -> bool {
+    auto* c = static_cast<Ctx*>(raw);
+    if (rec.hi <= c->at) return true;
+    if (rec.prot == 0) return true;  // unallocated / PROT_NONE reservation
+    c->out->lo = rec.lo < vm::kGuestLo ? vm::kGuestLo : rec.lo;
+    c->out->hi = rec.hi;
+    c->out->offset = rec.offset;
+    c->out->prot = logical_prot(c->out->lo, rec.prot);
+    c->out->shared = rec.shared;
+    c->found = true;
+    return false;
+  }, &ctx);
+  return ctx.found;
+#else
   struct MapsSnap {
     uint64_t gen = 0;
     uint64_t ghi = 0;
@@ -1147,6 +1215,7 @@ bool host_region(uint64_t at, Region* out) {
   if (it == snap.regs.end()) return false;
   *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
   return true;
+#endif
 }
 
 bool noted_region(uint64_t at, Region* out) {
@@ -1187,7 +1256,7 @@ bool on_write_fault(uint64_t addr) {
       if (!(m.orig_prot & PROT_WRITE)) return false;
       uint64_t lo = m.lo, hi = m.hi;
       int prot = m.orig_prot;
-      if (mprotect(reinterpret_cast<void*>(lo), hi - lo, prot) != 0) return false;
+      if (guest_protect_at(lo, hi - lo, prot) != 0) return false;
       record_completed_mapping(lo, hi, PROT_WRITE);
       erase_slot_locked(i);
       bump_maps_gen();
@@ -1218,7 +1287,7 @@ bool prepare_write(uint64_t addr, uint64_t len) {
     if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo < hi && m.hi > addr) {
       uint64_t mlo = m.lo, mhi = m.hi;
       int prot = m.orig_prot;
-      if (mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot) != 0) continue;
+      if (guest_protect_at(mlo, mhi - mlo, prot) != 0) continue;
       record_completed_mapping(mlo, mhi, PROT_WRITE);
       erase_slot_locked(i);
       changed = true;
@@ -1235,7 +1304,9 @@ void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
   bump_maps_gen();
   g_regions.forget(addr, addr + len);
+#if defined(__aarch64__)
   isa_compat::forget(addr, len);
+#endif
   uint64_t u0 = addr, u1 = addr + len;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
@@ -1315,7 +1386,9 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   // write_code restores RX. Stop rewriting as soon as a mapping requests
   // any other protection, even if there are no CoW mappings to update.
+#if defined(__aarch64__)
   if (new_prot != (PROT_READ | PROT_EXEC)) isa_compat::forget(addr, len);
+#endif
   if (!(new_prot & PROT_READ) || !(new_prot & PROT_WRITE))
     invalidate_completed_mapping(addr, addr + len, new_prot);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
@@ -1341,7 +1414,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
         LocalMap left = orig;
         left.hi = lo;
         if (!insert_slot_locked(left) && left.cow_ro && (left.orig_prot & PROT_WRITE))
-          mprotect(reinterpret_cast<void*>(left.lo), left.hi - left.lo, left.orig_prot);
+          guest_protect_at(left.lo, left.hi - left.lo, left.orig_prot);
       }
       LocalMap mid = orig;
       mid.lo = std::max(orig.lo, lo);
@@ -1354,7 +1427,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
         right.lo = hi;
         right.file_off += (hi - orig.lo);
         if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE))
-          mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
+          guest_protect_at(right.lo, right.hi - right.lo, right.orig_prot);
       }
     }
   }
@@ -1364,7 +1437,9 @@ void reset_local() {
   bump_maps_gen();
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
+#if defined(__aarch64__)
   isa_compat::forget_all();
+#endif
   g_regions.reset(false);
   g_copy_busy.clear(std::memory_order_relaxed);
   g_local_lock.clear(std::memory_order_relaxed);
@@ -1380,7 +1455,9 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
+#if defined(__aarch64__)
   isa_compat::reset_after_fork();
+#endif
   g_regions.reset(true);
   g_copy_busy.clear(std::memory_order_relaxed);
   g_local_lock.clear(std::memory_order_relaxed);
@@ -1481,8 +1558,8 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
           LocalMap dm{dst, dst + size, sm.entry_id, foff, dst_prot, true, false, true};
           if (insert_slot_locked(dm)) {
             vm::note_ro_cache_write(dst, size);
-            void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED,
-                           fd, static_cast<off_t>(foff));
+            void* r = guest_map_at(dst, size, snap_prot, MAP_PRIVATE | MAP_FIXED,
+                                   fd, foff);
             if (r != MAP_FAILED) {
               mapped_ok = true;
             } else {
@@ -1530,7 +1607,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
             LocalMap dm{dst, dst + size, idx, 0, dst_prot, true, false, true};
             if (insert_slot_locked(dm)) {
               vm::note_ro_cache_write(dst, size);
-              void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
+              void* r = guest_map_at(dst, size, snap_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
               if (r != MAP_FAILED) {
                 dst_ok = true;
               } else {
@@ -1745,8 +1822,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       // Shared extract (VM_SHARE or plain named entry): replace each VMA slice of the owner's
       // range with MAP_SHARED onto fd at its relative offset, preserving per-VMA PROT_EXEC.
       for (const auto& s : slices) {
-        void* sr = mmap(reinterpret_cast<void*>(s.lo), s.hi - s.lo, s.prot,
-                        MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(s.lo - addr));
+        void* sr = guest_map_at(s.lo, s.hi - s.lo, s.prot,
+                                MAP_SHARED | MAP_FIXED, fd, s.lo - addr);
         if (sr == MAP_FAILED) {
           const int err = errno;
           bump_maps_gen();
@@ -1755,7 +1832,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           return err == EACCES ? 2 : 1;
         }
         if (s.prot & PROT_EXEC) {
-          __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
+          clear_icache_guest(s.lo, s.hi);
         }
       }
       vm::note_ro_cache_write(addr, len);
@@ -1876,8 +1953,8 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
       tracked = insert_slot_locked({addr, addr + len, file_id, file_off, prot, true, false, true});
       if (!tracked) map_prot = prot;
     }
-    r = mmap(reinterpret_cast<void*>(addr), len, map_prot,
-             (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(file_off));
+    r = guest_map_at(addr, len, map_prot,
+                     (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, file_off);
     if (r == MAP_FAILED) {
       err = errno;
       if (tracked) remove_overlap_locked(addr, addr + len);
@@ -1909,7 +1986,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   }
   close(fd);
   if (prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    clear_icache_guest(addr, addr + len);
   bump_maps_gen();
   *addr_io = addr;
   ILOG(kVm, "map memory entry %llu (file %d+%#llx) at %#llx+%#llx", (unsigned long long)index, file_id,
@@ -1974,8 +2051,8 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
       int prot = mi.prot;
       if (!mi.shared) prot |= mi.prot & PROT_WRITE;
-      void* r = mmap(reinterpret_cast<void*>(addr), len, prot, mf, fd,
-                     static_cast<off_t>(mi.offset + (start - mi.lo)));
+      void* r = guest_map_at(addr, len, prot, mf, fd,
+                             mi.offset + (start - mi.lo));
       close(fd);
       done = r != MAP_FAILED;
       // Private writable data may differ from the file: copy the current bytes.
@@ -1988,9 +2065,10 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     // Anonymous memory: a copy (sharing would need the source moved into a file).
     if (!copy) ILOG(kMissing, "mach_vm_remap %#llx: shared remap of anonymous memory done as a copy",
                     (unsigned long long)src);
-    mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    guest_map_at(addr, len, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
-    mprotect(reinterpret_cast<void*>(addr), len, mi.prot);
+    guest_protect_at(addr, len, mi.prot);
   }
   if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;

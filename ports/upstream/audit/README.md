@@ -25,9 +25,10 @@ Owned by K8 (independent acceptance & audit). Does not modify K0–K7 code.
      rejects unresolved `idroid::` references and any B5/D3/D4/minimal or
      `cider_runner_core` objects in link inputs/map/ELF.
 
-- `verify_g1.sh [gcc|clang|both] [--run-tests]` — clean out-of-tree configure,
-  build of `cider_upstream_kernel_objs` and `cider-upstream`, runs
-  `audit_g1.py --require-artifacts`, optionally full build + `ctest`.
+- `verify_g1.sh [gcc|clang|both] [--run-tests] [--g2]` — clean out-of-tree
+  configure, build of `cider_upstream_kernel_objs` (and `cider-upstream` when
+  `--g2` mounts adapters), runs `audit_g1.py --require-artifacts` with
+  `--stage g1` or `g2`, optionally full build + `ctest`.
 
 ## Usage
 
@@ -37,4 +38,7 @@ python3 ports/upstream/audit/audit_g1.py
 
 # Full independent G1 verification for GCC 15 and Clang 21
 ports/upstream/audit/verify_g1.sh both --run-tests
+
+# G2 full-link + ELF/link-graph audit (mounts adapters)
+ports/upstream/audit/verify_g1.sh both --g2 --run-tests
 ```

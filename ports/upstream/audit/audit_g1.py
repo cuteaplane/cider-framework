@@ -91,6 +91,7 @@ REQUIRED_SYMBOLS = {
     "idroid::ipc::mach_msg": "ipc.cpp",
     "idroid::mig::serve": "mig.cpp",
     "idroid::iokit::serve": "iokit.cpp",
+    "idroid::kevent::kqueue_create": "kevent.cpp",
 }
 
 FORBIDDEN_LINK_PATTERNS = [
@@ -102,6 +103,8 @@ FORBIDDEN_LINK_PATTERNS = [
     (re.compile(r"cider_runner_core"), "old runner core"),
     (re.compile(r"dyld-(?:D3|D4)\b"), "D3/D4 experiment build path"),
     (re.compile(r"(?:^|/)(?:B5|D3|D4)(?:/|$)"), "B5/D3/D4 experiment path"),
+    (re.compile(r"--unresolved-symbols[= ]ignore|--allow-shlib-undefined|-z\s+undefs"),
+     "ignored undefined symbols link option"),
 ]
 
 FORBIDDEN_ELF_SYMBOL_PREFIXES = [
@@ -558,16 +561,16 @@ def check_object_symbols(audit: Audit, repo: Path, build_dir: Path | None,
     merged: Path | None = merged_arg
     if merged is None and build_dir is not None and build_dir.is_dir():
         candidates = []
-        for p in build_dir.rglob("*"):
-            if not p.is_file() or p.suffix not in (".o", ".a"):
+        for p in build_dir.rglob("*.o"):
+            if not p.is_file() or p.suffix != ".o":
                 continue
             if "CMakeFiles" in p.parts:
                 continue
             lname = p.name.lower()
-            if "kernel" in lname or "merged" in lname or "upstream" in lname:
+            if "merged" in lname or ("upstream" in lname and "kernel" in lname):
                 candidates.append(p)
         if candidates:
-            candidates.sort(key=lambda p: (p.suffix != ".o", len(str(p))))
+            candidates.sort(key=lambda p: (not p.name.startswith("cider-upstream-kernel"), len(str(p))))
             merged = candidates[0]
 
     if merged is None and individual_objs:

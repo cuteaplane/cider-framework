@@ -46,17 +46,23 @@ bool is_pacga_branch(uint64_t site, uint32_t insn);
 
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64
-  uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid
+  uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld) / LC_MAIN entry (exe), slid
   uint64_t all_image_info_addr = 0;  // slid __DATA/__DATA_DIRTY,__all_image_info (dyld)
   uint64_t all_image_info_size = 0;
   uint64_t dev = 0, ino = 0;
+#if defined(__x86_64__)
+  uint32_t platform = 1;  // LC_BUILD_VERSION platform (default PLATFORM_MACOS)
+#else
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+#endif
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
+// ARM-only; a no-op on x86_64 where guest code has no such instructions.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
-// Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
+// Maps a thin or fat x86_64/x86_64h (or arm64/arm64e) MH_EXECUTE.
+// Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 
 // Allocates the main thread's stack and writes KernelArgs:

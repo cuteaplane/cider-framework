@@ -8,6 +8,8 @@
 
 namespace idroid::vm {
 
+#if defined(__aarch64__)
+
 inline constexpr uint64_t kPage = 0x4000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
 // WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS, and a 128 GiB mmap
@@ -109,5 +111,100 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst);
 // In the fault handler: whether a write fault at `addr` is one make_shareable caused. It
 // returns once the memory is writable again, and the instruction is to be run again.
 bool write_held(uint64_t addr);
+
+#else  // __x86_64__ Linux host
+
+// x86_64 guest: 4 KiB pages and a 47-bit address ceiling matching the A4
+// GuestMemory sparse ledger ([0, 2^47)). kGuestLo remains the end of
+// __PAGEZERO so addresses below it are never allocated or treated as the
+// guest's memory; holes inside the range are legal addresses, not mappings.
+inline constexpr uint64_t kPage = 0x1000;
+inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
+inline constexpr uint64_t kGuestHiDefault = 1ull << 47;
+inline constexpr uint64_t kGuestHiMac = 1ull << 47;
+inline constexpr uint64_t kGuestHiMax = kGuestHiMac;
+inline uint64_t g_guest_hi = kGuestHiDefault;
+inline uint64_t guest_hi() { return g_guest_hi; }
+inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
+inline constexpr uint64_t kCommpage = 0x7fffffe00000ull;
+inline constexpr uint64_t kCommpageRo = 0x7fffffc00000ull;
+inline constexpr uint64_t kNestingStart = 0;
+inline constexpr uint64_t kNestingEnd = 0;
+inline constexpr uint64_t kDefaultRangeEnd = 0x400000000ull;
+inline constexpr uint64_t kHeapRangeLo = 0x500000000ull;
+inline constexpr uint64_t kHeapRangeHi = 0x780000000ull;
+inline constexpr uint64_t kAllocHint = 0x310000000ull;
+bool is_heap_tag(uint32_t tag);
+
+inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
+inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
+inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < guest_hi(); }
+inline bool range_in_guest(uint64_t a, uint64_t len) {
+  uint64_t hi = guest_hi();
+  return a >= kGuestLo && a <= hi && len <= hi - a;
+}
+
+void reserve_all();
+void reset();
+void before_fork();
+void after_fork();
+
+struct Range { uint64_t lo, hi; };  // page-aligned [lo, hi)
+void reset_keeping(const Range* kept, int nkept);
+void set_ro_cache_ranges(const Range* ranges, int nranges);
+void note_ro_cache_write(uint64_t addr, uint64_t len);
+bool ro_cache_dirty();
+void clear_ro_cache_dirty();
+
+void mark(uint64_t addr, uint64_t len, bool used);
+bool is_free(uint64_t addr, uint64_t len);
+uint64_t mapped_bytes();
+
+uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage);
+void release(uint64_t addr, uint64_t len);
+
+int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
+int protect(uint64_t addr, uint64_t size, int prot);
+int deallocate(uint64_t addr, uint64_t size);
+
+int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
+                     uint64_t* timestamp_out);
+int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out,
+                  uint64_t* timestamp_out);
+int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out,
+                   uint64_t* timestamp_out);
+int reclaim_query(uint64_t* addr_out, uint64_t* size_out);
+int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
+void reset_reclaim_lock_after_fork();
+
+bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = false);
+bool make_shareable(uint64_t addr, uint64_t len, int prot);
+bool share_at(uint64_t src, uint64_t len, uint64_t dst);
+bool write_held(uint64_t addr);
+
+// Managed mapping hooks used by x86_64 kernel/memobj.cpp so the A4 sparse
+// ledger stays authoritative for direct MAP_FIXED/mprotect/mremap paths.
+// `host_map_at` accepts Linux MAP_* flags (including MAP_FIXED) and replaces
+// only ledger-owned ranges (or an empty hole with no host mapping); it returns
+// MAP_FAILED and sets errno when ownership cannot be proven.
+struct GuestMapRecord {
+  uint64_t lo;
+  uint64_t hi;
+  uint64_t offset;
+  int prot;
+  bool shared;
+  char path[512];
+};
+// Visitor returns false to stop.
+using GuestMapVisitor = bool (*)(void* ctx, const GuestMapRecord& record);
+bool guest_visit_maps(uint64_t from, GuestMapVisitor visitor, void* ctx);
+int guest_maps_for_host_pid(int32_t host_pid, GuestMapVisitor visitor, void* ctx);
+
+void* host_map_at(uint64_t addr, uint64_t len, int prot, int host_flags, int fd,
+                  uint64_t file_offset);
+bool host_protect_at(uint64_t addr, uint64_t len, int prot);
+void* host_move_at(uint64_t dst, uint64_t src_staging, uint64_t len, int prot);
+
+#endif  // architecture
 
 }  // namespace idroid::vm

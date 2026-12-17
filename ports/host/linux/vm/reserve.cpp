@@ -126,12 +126,13 @@ GuestMemory::~GuestMemory() {
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto& entry : regions_) {
     const SparseRegion& region = entry.second;
-    if (region.state == RegionState::mapped) {
+    if (region.state == RegionState::mapped && region.flags != 0) {
       ::munmap(reinterpret_cast<void*>(static_cast<uintptr_t>(region.range.start)),
                static_cast<std::size_t>(region.range.size()));
     }
   }
   regions_.clear();
+  meta_.clear();
 }
 
 VmStatus GuestMemory::validate_reserve_request(const ReserveRequest& request,
@@ -257,6 +258,7 @@ VmStatus GuestMemory::reserve_one_locked(const ReserveRequest& request,
   region.max_protection =
       static_cast<MemoryProtection>(api::kAllProtectionBits);
   regions_.emplace(region.range.start, region);
+  meta_[region.range.start] = MappingMeta{};
 
   reservation = {};
   reservation.contract_version = api::kVmContractVersion;

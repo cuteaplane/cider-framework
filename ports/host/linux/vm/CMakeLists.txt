@@ -17,6 +17,7 @@ add_library(cider_host_linux_vm STATIC
   reserve.cpp
   regions.cpp
   file_map.cpp
+  managed.cpp
 )
 target_link_libraries(cider_host_linux_vm PUBLIC cider_ports_api Threads::Threads)
 target_compile_features(cider_host_linux_vm PUBLIC cxx_std_20)
