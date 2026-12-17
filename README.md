@@ -183,6 +183,7 @@ cider-framework/
 ### 致谢
 
 - 感谢 **[`tiann/iDroid`](https://github.com/tiann/iDroid)** 项目及其 **`ikernel`**，为本项目提供了核心 Darwin BSD、Mach IPC、MIG 与 IOKit 用户态内核实现。
+- 感谢 **[`m1ga/apfelkern`](https://github.com/m1ga/apfelkern)**（GPL-3.0），其在 Intel `x86_64` macOS 桌面兼容、Intel Registry 与显示/服务排障方面的开源工作为本项目提供了有价值的参考。
 
 ### 合规与无 Apple 软件声明
 

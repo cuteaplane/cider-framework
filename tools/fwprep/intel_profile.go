@@ -442,9 +442,10 @@ func InspectIntelProfile(root string, profile IntelProfile, opts IntelProfileOpt
 	// The services profile additionally reconciles the two representations of
 	// the launchd job database. A root is only a complete service root when the
 	// binary cache is present, the root is not a Recovery stub, and the cache and
-	// the on-disk XML jobs agree (no conflicting job, no dangling program
-	// reference). Cache-only and dir-only jobs are recorded but tolerated, since
-	// real builds carry jobs in one representation only.
+	// the on-disk XML jobs do not conflict (FatalReasons is empty). Cache-only and
+	// dir-only jobs are tolerated, and dangling program references are recorded as
+	// warnings rather than completion blockers, since real builds carry jobs in one
+	// representation and omit optional programs.
 	if spec.Profile == IntelProfileServices {
 		db, dbErr := inspectIntelServicesDB(root)
 		if dbErr != nil {

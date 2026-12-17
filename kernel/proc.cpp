@@ -1916,6 +1916,10 @@ bool cred_of_pid(int32_t pid, Cred* out) {
 }
 
 // --- Quarantine 381 responsible process ---------------------------------------
+//
+// Source reference: the responsible-process model follows the read-only Apfelkern
+// kernel/proc.cpp (GPL-3.0), reimplemented with a stable per-process generation so a
+// PID recycled after exit never re-links to the old relation.
 
 int set_responsible(int32_t pid, int32_t responsible) {
   if (!g) return d::ESRCH_;

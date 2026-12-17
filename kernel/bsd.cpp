@@ -2977,6 +2977,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
 
+        // Source reference: the 0xb4/0xb5/0xb6 selector layout and responsible-
+        // process semantics follow the read-only Apfelkern kernel/bsd.cpp
+        // (GPL-3.0), reimplemented here with (pid, generation) PID-reuse checks.
+        //
         // 0xb5 responsibility SET: two 64-bit slots {int64_t target_pid, int64_t
         // responsible_pid}. `responsible_pid` 0 (or == target) clears the relation. The
         // relation is stored in the shared process table together with the responsible
