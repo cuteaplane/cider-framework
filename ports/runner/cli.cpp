@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "runner/banner.h"
+#include "session/path_safety.h"
 
 namespace cider::runner {
 
@@ -21,7 +22,42 @@ namespace {
 
 constexpr const char* kUsage =
     "Usage: cider [--load-only] [--root <rootfs-dir>] [--dyld] <macho-path>\n"
-    "       cider --root <rootfs-dir> --dyld [--load-only] -- <guest-path> [args...]\n";
+    "       cider --root <rootfs-dir> --dyld [--load-only] -- <guest-path> [args...]\n"
+    "       cider [--boot-mode cli|launchd] [--session-dir <dir>]\n"
+    "             [--panel-socket <path>] [--audio-socket <path>]\n"
+    "             --root <rootfs-dir> --dyld -- <guest-path> [args...]\n"
+    "  --boot-mode cli     single guest program as guest PID 100 (default)\n"
+    "  --boot-mode launchd guest /sbin/launchd as guest PID 1\n"
+    "  --session-dir DIR   prepared private session directory (0700) holding\n"
+    "                      the writable guest root copy, shm, logs and sockets\n"
+    "  --panel-socket PATH Unix panel socket inside the session directory\n"
+    "  --audio-socket PATH Unix audio socket inside the session directory\n";
+
+// Validates and canonicalizes a directory argument for the named option.
+bool canonicalize_dir(const char* option, const std::string& raw, std::string& canonical,
+                      std::string& error) {
+  if (raw.empty()) {
+    error = std::string("cider: ") + option + " requires a non-empty directory\n";
+    return false;
+  }
+  char resolved[PATH_MAX] = {};
+  if (::realpath(raw.c_str(), resolved) == nullptr) {
+    error = std::string("cider: invalid ") + option + " " + raw + ": " +
+            std::strerror(errno) + "\n";
+    return false;
+  }
+  struct stat dir_stat {};
+  if (::stat(resolved, &dir_stat) != 0 || !S_ISDIR(dir_stat.st_mode)) {
+    error = std::string("cider: ") + option + " is not a directory: " + raw + "\n";
+    return false;
+  }
+  canonical = resolved;
+  return true;
+}
+
+bool contains_parent_reference(const std::string& path) {
+  return cider::session::has_parent_component(path);
+}
 
 }  // namespace
 
@@ -34,24 +70,46 @@ void print_usage(std::FILE* stream) noexcept {
   std::fprintf(stream, "%s", kUsage);
 }
 
+const char* boot_mode_name(BootMode mode) noexcept {
+  switch (mode) {
+    case BootMode::kCli:
+      return "cli";
+    case BootMode::kLaunchd:
+      return "launchd";
+  }
+  return "cli";
+}
+
+bool parse_boot_mode(std::string_view name, BootMode& out) noexcept {
+  if (name == "cli") {
+    out = BootMode::kCli;
+    return true;
+  }
+  if (name == "launchd") {
+    out = BootMode::kLaunchd;
+    return true;
+  }
+  return false;
+}
+
+int32_t first_guest_pid(BootMode mode) noexcept {
+  switch (mode) {
+    case BootMode::kCli:
+      return 100;
+    case BootMode::kLaunchd:
+      return 1;
+  }
+  return 100;
+}
+
 bool canonicalize_root(const std::string& raw, std::string& canonical,
                        std::string& error) {
-  if (raw.empty()) {
-    error = "cider: --root requires a non-empty directory\n";
-    return false;
-  }
-  char resolved[PATH_MAX] = {};
-  if (::realpath(raw.c_str(), resolved) == nullptr) {
-    error = "cider: invalid --root " + raw + ": " + std::strerror(errno) + "\n";
-    return false;
-  }
-  struct stat root_stat {};
-  if (::stat(resolved, &root_stat) != 0 || !S_ISDIR(root_stat.st_mode)) {
-    error = "cider: --root is not a directory: " + raw + "\n";
-    return false;
-  }
-  canonical = resolved;
-  return true;
+  return canonicalize_dir("--root", raw, canonical, error);
+}
+
+bool canonicalize_session_dir(const std::string& raw, std::string& canonical,
+                              std::string& error) {
+  return canonicalize_dir("--session-dir", raw, canonical, error);
 }
 
 bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
@@ -69,7 +127,28 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   bool dyld_mode = false;
   bool raw_args = false;
   std::string root_arg;
+  bool has_boot_mode = false;
+  std::string boot_mode_arg;
+  bool has_session_dir = false;
+  std::string session_dir_arg;
+  bool has_panel_socket = false;
+  std::string panel_socket_arg;
+  bool has_audio_socket = false;
+  std::string audio_socket_arg;
   std::vector<std::string> positional;
+
+  struct ValueOption {
+    const char* name;
+    std::string* value;
+    bool* seen;
+  };
+  const ValueOption value_options[] = {
+      {"--boot-mode", &boot_mode_arg, &has_boot_mode},
+      {"--session-dir", &session_dir_arg, &has_session_dir},
+      {"--panel-socket", &panel_socket_arg, &has_panel_socket},
+      {"--audio-socket", &audio_socket_arg, &has_audio_socket},
+  };
+
   for (int i = 1; i < argc; ++i) {
     const char* raw = argv[i];
     if (raw == nullptr) {
@@ -109,6 +188,33 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       has_root = true;
       continue;
     }
+
+    bool handled_value = false;
+    for (const ValueOption& option : value_options) {
+      const std::string_view name(option.name);
+      if (arg == name || arg.rfind(std::string(name) + "=", 0) == 0) {
+        std::string value;
+        if (arg == name) {
+          if (i + 1 >= argc || argv[i + 1] == nullptr) {
+            std::fprintf(stderr, "cider: %s requires a value argument\n", option.name);
+            print_usage(stderr);
+            exit_code = kExitUsage;
+            return false;
+          }
+          value = argv[++i];
+        } else {
+          value = std::string(arg.substr(name.size() + 1));
+        }
+        *option.value = std::move(value);
+        *option.seen = true;
+        handled_value = true;
+        break;
+      }
+    }
+    if (handled_value) {
+      continue;
+    }
+
     if (arg == "--") {
       raw_args = true;
       continue;
@@ -126,6 +232,15 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     }
   }
 
+  BootMode boot_mode = BootMode::kCli;
+  if (has_boot_mode && !parse_boot_mode(boot_mode_arg, boot_mode)) {
+    std::fprintf(stderr, "cider: invalid --boot-mode %s (expected cli or launchd)\n",
+                 boot_mode_arg.c_str());
+    print_usage(stderr);
+    exit_code = kExitUsage;
+    return false;
+  }
+
   if (positional.empty()) {
     std::fprintf(stderr, "cider: missing %s\n",
                  dyld_mode ? "guest path" : "Mach-O path");
@@ -138,7 +253,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   std::string guest_path;
   std::vector<std::string> guest_args;
   if (dyld_mode) {
-    if (!has_root) {
+    if (!has_root && !has_session_dir) {
       std::fprintf(stderr, "cider: --dyld requires --root <rootfs-dir>\n");
       print_usage(stderr);
       exit_code = kExitUsage;
@@ -168,6 +283,26 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     }
   }
 
+  // Phase 2 launchd mode: the guest's /sbin/launchd is the only entry point
+  // accepted as guest PID 1.
+  if (boot_mode == BootMode::kLaunchd) {
+    if (!dyld_mode) {
+      std::fprintf(stderr, "cider: --boot-mode launchd requires --dyld\n");
+      print_usage(stderr);
+      exit_code = kExitUsage;
+      return false;
+    }
+    if (guest_path != "/sbin/launchd") {
+      std::fprintf(stderr,
+                   "cider: --boot-mode launchd only runs guest /sbin/launchd "
+                   "(got %s)\n",
+                   guest_path.c_str());
+      print_usage(stderr);
+      exit_code = kExitUsage;
+      return false;
+    }
+  }
+
   std::string root_path;
   if (has_root) {
     std::string root_error;
@@ -182,6 +317,72 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     }
   }
 
+  std::string session_dir;
+  if (has_session_dir) {
+    std::string session_error;
+    if (!canonicalize_session_dir(session_dir_arg, session_dir, session_error)) {
+      std::fprintf(stderr, "%s", session_error.c_str());
+      if (session_dir_arg.empty()) {
+        print_usage(stderr);
+      }
+      exit_code = kExitUsage;
+      return false;
+    }
+  }
+
+  // Device sockets are only accepted inside a prepared session directory.
+  if (has_panel_socket || has_audio_socket) {
+    if (!has_session_dir) {
+      std::fprintf(stderr,
+                   "cider: --panel-socket/--audio-socket require --session-dir\n");
+      print_usage(stderr);
+      exit_code = kExitUsage;
+      return false;
+    }
+    struct SocketOption {
+      const char* name;
+      const std::string* value;
+      bool seen;
+    };
+    const SocketOption socket_options[] = {
+        {"--panel-socket", &panel_socket_arg, has_panel_socket},
+        {"--audio-socket", &audio_socket_arg, has_audio_socket},
+    };
+    for (const SocketOption& option : socket_options) {
+      if (!option.seen) {
+        continue;
+      }
+      if (option.value->empty() || (*option.value)[0] != '/') {
+        std::fprintf(stderr, "cider: %s requires an absolute path\n", option.name);
+        print_usage(stderr);
+        exit_code = kExitUsage;
+        return false;
+      }
+      if (contains_parent_reference(*option.value)) {
+        std::fprintf(stderr, "cider: %s must not contain '..'\n", option.name);
+        print_usage(stderr);
+        exit_code = kExitUsage;
+        return false;
+      }
+      if (option.value->size() + 1 > cider::session::kSunPathCapacity) {
+        std::fprintf(stderr, "cider: %s is too long for a Unix socket path\n",
+                     option.name);
+        print_usage(stderr);
+        exit_code = kExitUsage;
+        return false;
+      }
+      std::string socket_error;
+      if (!cider::session::validate_socket_path(session_dir, *option.value,
+                                                socket_error)) {
+        std::fprintf(stderr, "cider: invalid %s: %s\n", option.name,
+                     socket_error.c_str());
+        print_usage(stderr);
+        exit_code = kExitUsage;
+        return false;
+      }
+    }
+  }
+
   out = CliOptions{};
   out.load_only = load_only;
   out.has_root = has_root;
@@ -190,6 +391,13 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.guest_path = std::move(guest_path);
   out.root_path = std::move(root_path);
   out.guest_args = std::move(guest_args);
+  out.boot_mode = boot_mode;
+  out.has_session_dir = has_session_dir;
+  out.session_dir = std::move(session_dir);
+  out.has_panel_socket = has_panel_socket;
+  out.panel_socket = std::move(panel_socket_arg);
+  out.has_audio_socket = has_audio_socket;
+  out.audio_socket = std::move(audio_socket_arg);
   exit_code = kExitOk;
   return true;
 }

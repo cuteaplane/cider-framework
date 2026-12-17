@@ -64,6 +64,11 @@ option(CIDER_BUILD_LEGACY_BRIDGE
   "Build legacy Phase 1B self-bridge libraries and cider-legacy runner (comparison only)"
   OFF)
 
+# Build the ports contract/component tests (including mounted component tests
+# such as session and panel). Declared before the component mounts so each
+# component sees the value when it decides whether to register its CTest case.
+option(CIDER_BUILD_TESTS "Build Cider ports contract and component tests" ON)
+
 # Core Phase 1A/1B components shared by the upstream-kernel adapters (K1-K7).
 # Order respects link dependencies: VM/image/cache/machine/TSD/SUD/threads/
 # trap/entry, then the runner CLI front-end.
@@ -78,7 +83,14 @@ set(CIDER_VERIFIED_COMPONENT_DIRS
   arch/x86_64/trap
   arch/x86_64/entry
   runner
+  session              # Phase 2 task A: session manager + cider_session_test
+  host/linux/panel     # Phase 2 task E: panel protocol, verifier and Wayland client
 )
+
+# Enable CTest before mounting components so each component's add_test() is
+# registered. Component CMakeLists only call add_test(); when mounted they do
+# not call enable_testing() themselves, so it must already be on here.
+enable_testing()
 
 foreach(component_dir IN LISTS CIDER_VERIFIED_COMPONENT_DIRS)
   cider_add_optional_subdirectory("${component_dir}")
@@ -98,15 +110,12 @@ if(CIDER_BUILD_LEGACY_BRIDGE)
   endforeach()
 endif()
 
-enable_testing()
-
 # Upstream kernel integration (K0): compiles the 34 selected upstream
 # kernel/*.cpp sources in place and, with K1-K7 adapters mounted by default,
 # builds the default `cider` runner directly from them. The upstream target
 # never links the legacy B5/D3/D4/minimal bridge.
 cider_add_optional_subdirectory("upstream")
 
-option(CIDER_BUILD_TESTS "Build Cider ports contract and component tests" ON)
 if(CIDER_BUILD_TESTS)
   if(EXISTS "${CIDER_REPO_ROOT}/tests/ports/CMakeLists.txt")
     add_subdirectory("${CIDER_REPO_ROOT}/tests/ports" "${CMAKE_BINARY_DIR}/tests/ports")

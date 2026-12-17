@@ -54,6 +54,7 @@
 #include "darwin.h"
 #include "fileport.h"
 #include "host/linux/sud/selector.h"
+#include "hostlink.h"
 #include "identity.h"
 #include "iokit.h"
 #include "ipc.h"
@@ -64,6 +65,7 @@
 #include "path.h"
 #include "proc.h"
 #include "sensors.h"
+#include "session/path_safety.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -283,6 +285,16 @@ bool read_guest_version(const std::string& root, std::string& version,
   return true;
 }
 
+std::string identity_content(const std::string& version, const std::string& build) {
+  return "machine=MacBookPro18,3\n"
+         "board=J313AP\n"
+         "target_type=J313\n"
+         "hostname=Mac\n"
+         "os_build=" + build + "\n"
+         "os_version=" + version + "\n"
+         "kern_version=Darwin Kernel Version 24.6.0: Cider x86_64\n";
+}
+
 bool write_identity_file(const std::string& view_root, const std::string& version,
                          const std::string& build, std::string& error) {
   const std::string identity_dir = view_root + "/System/Library/Caches/idroid";
@@ -291,14 +303,7 @@ bool write_identity_file(const std::string& view_root, const std::string& versio
   // The view may have hardlinked an identity file from the source root; unlink
   // it in the view first so the source inode is never modified.
   unlink(identity_path.c_str());
-  const std::string content =
-      "machine=MacBookPro18,3\n"
-      "board=J313AP\n"
-      "target_type=J313\n"
-      "hostname=Mac\n"
-      "os_build=" + build + "\n"
-      "os_version=" + version + "\n"
-      "kern_version=Darwin Kernel Version 24.6.0: Cider x86_64\n";
+  const std::string content = identity_content(version, build);
   int fd = open(identity_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd < 0) {
     error = "cannot write identity view " + identity_path + ": " + std::strerror(errno);
@@ -318,6 +323,85 @@ bool write_identity_file(const std::string& view_root, const std::string& versio
   if (close(fd) != 0) {
     error = "close failed for " + identity_path + ": " + std::strerror(errno);
     return false;
+  }
+  return true;
+}
+
+// Phase 2: writes the identity file below a prepared session root. Every
+// component is opened with O_NOFOLLOW from the session root, so a symbolic link
+// in the guest image is never followed and nothing can be written outside the
+// session directory.
+bool write_identity_file_in_session(const std::string& session_root,
+                                    const std::string& version, const std::string& build,
+                                    std::string& error) {
+  const int root_fd = open(session_root.c_str(),
+                           O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (root_fd < 0) {
+    error = "cannot open session root " + session_root + ": " + std::strerror(errno);
+    return false;
+  }
+  const std::string content = identity_content(version, build);
+  const bool ok = cider::session::write_file_at(
+      root_fd, "System/Library/Caches/idroid/identity", content, 0644, error);
+  close(root_fd);
+  return ok;
+}
+
+// Phase 2: opens and validates a session directory prepared by the launcher.
+// The session root is the private writable copy, so the fixed-path hardlink
+// mirror (prepare_identity_view) is skipped entirely.
+bool prepare_session_view(const std::string& session_dir_in, std::string& view_base,
+                          std::string& view_root, std::string& error) {
+  const std::string session_dir = cider::session::strip_trailing_slashes(session_dir_in);
+  if (!cider::session::check_session_dir(session_dir, error)) return false;
+  view_base = session_dir;
+  view_root = session_dir + "/root";
+  struct stat st {};
+  if (lstat(view_root.c_str(), &st) != 0) {
+    error = "session root is missing: " + view_root + ": " + std::strerror(errno);
+    return false;
+  }
+  if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+    error = "session root is not a plain directory owned by this user: " + view_root;
+    return false;
+  }
+  std::string version;
+  std::string build;
+  read_guest_version(view_root, version, build);
+  return write_identity_file_in_session(view_root, version, build, error);
+}
+
+// Phase 2: Intel device links. `hostlink::g_port` always starts at 0 so the
+// TCP panel (27042) and audio (27043) listeners stay off; Unix sockets are only
+// accepted when they validate inside the prepared session directory. Without
+// --panel-socket/--audio-socket no listener is created at all.
+std::string g_panel_socket_storage;
+std::string g_audio_socket_storage;
+
+bool apply_device_links(const cider::runner::CliOptions& options, std::string& error) {
+  idroid::hostlink::g_port = 0;
+  idroid::hostlink::g_panel_socket = nullptr;
+  idroid::hostlink::g_audio_socket = nullptr;
+  if (!options.has_panel_socket && !options.has_audio_socket) return true;
+  if (!options.has_session_dir || options.session_dir.empty()) {
+    error = "--panel-socket/--audio-socket require --session-dir";
+    return false;
+  }
+  if (options.has_panel_socket) {
+    if (!cider::session::validate_socket_path(options.session_dir, options.panel_socket,
+                                              error)) {
+      return false;
+    }
+    g_panel_socket_storage = options.panel_socket;
+    idroid::hostlink::g_panel_socket = g_panel_socket_storage.c_str();
+  }
+  if (options.has_audio_socket) {
+    if (!cider::session::validate_socket_path(options.session_dir, options.audio_socket,
+                                              error)) {
+      return false;
+    }
+    g_audio_socket_storage = options.audio_socket;
+    idroid::hostlink::g_audio_socket = g_audio_socket_storage.c_str();
   }
   return true;
 }
@@ -403,7 +487,7 @@ void sud_syscall_handler(cider::sud::SyscallFrame& frame, void* /*user_data*/) n
 }  // namespace
 
 int boot_main(const cider::runner::CliOptions& options) {
-  if (!options.has_root) {
+  if (!options.has_root && !options.has_session_dir) {
     std::fprintf(stderr, "cider: --root <rootfs-dir> is required\n");
     return cider::runner::kExitUsage;
   }
@@ -419,6 +503,24 @@ int boot_main(const cider::runner::CliOptions& options) {
     std::fprintf(stderr, "cider: missing guest program path\n");
     return cider::runner::kExitUsage;
   }
+  if (options.boot_mode == cider::runner::BootMode::kLaunchd &&
+      program != "/sbin/launchd") {
+    std::fprintf(stderr,
+                 "cider: --boot-mode launchd only runs guest /sbin/launchd "
+                 "(got %s)\n",
+                 program.c_str());
+    return cider::runner::kExitUsage;
+  }
+
+  // 0. Intel device links: TCP listeners always start off (hostlink::g_port=0).
+  // Unix sockets are only accepted inside the prepared session directory.
+  {
+    std::string link_error;
+    if (!apply_device_links(options, link_error)) {
+      std::fprintf(stderr, "cider: invalid device link: %s\n", link_error.c_str());
+      return cider::runner::kExitUsage;
+    }
+  }
 
   // 1. File descriptor limit and kernel log, as upstream kernel/main.cpp.
   rlimit was{};
@@ -429,17 +531,35 @@ int boot_main(const cider::runner::CliOptions& options) {
     idroid::logf("cider: cannot read open-file limit");
   }
 
-  // 2. Independent writable view of the guest root carrying the macOS
-  // identity metadata; original image stays untouched.
+  // 2. Writable view of the guest root carrying the macOS identity metadata;
+  // the original image stays untouched. A prepared --session-dir already holds
+  // the private reflink/copy root, so the fixed-path hardlink mirror is skipped
+  // and only the session directory is written.
   std::string view_base;
   std::string view_root;
   std::string error;
-  if (!prepare_identity_view(options.root_path, view_base, view_root, error)) {
+  const bool session_mode = options.has_session_dir;
+  if (session_mode) {
+    if (!prepare_session_view(options.session_dir, view_base, view_root, error)) {
+      std::fprintf(stderr, "cider: session view failed: %s\n", error.c_str());
+      return cider::runner::kExitExecutionError;
+    }
+  } else if (!prepare_identity_view(options.root_path, view_base, view_root, error)) {
     std::fprintf(stderr, "cider: identity view failed: %s\n", error.c_str());
     return cider::runner::kExitExecutionError;
   }
   idroid::path::set_shm_parent(view_base.c_str());
   idroid::path::set_root(view_root.c_str());
+  if (session_mode) {
+    // Shared memory being emptied must belong to this session.
+    const char* shm_dir = idroid::path::shm_dir();
+    if (shm_dir == nullptr || !cider::session::path_within(options.session_dir, shm_dir)) {
+      std::fprintf(stderr,
+                   "cider: shared memory directory is outside the session: %s\n",
+                   shm_dir == nullptr ? "(null)" : shm_dir);
+      return cider::runner::kExitExecutionError;
+    }
+  }
 
   // 3. macOS identity, SSV policy and build platform must agree.
   const bool is_mac = idroid::identity::mac();
@@ -467,9 +587,11 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::iokit::init();
   idroid::torch::init();
 
-  // 5. First process: ordinary guest PID 100 (avoid the PID 1 system-boot
-  // paths in a single-program run).
-  constexpr int32_t first_pid = 100;
+  // 5. First process: the cli mode keeps the ordinary guest PID 100 (avoiding
+  // the PID 1 system-boot paths in a single-program run); --boot-mode launchd
+  // starts the guest's /sbin/launchd as PID 1 and passes the same value to
+  // both ipc::init and proc::init_first.
+  const int32_t first_pid = cider::runner::first_guest_pid(options.boot_mode);
   idroid::ipc::init(first_pid);
   idroid::proc::init_first(first_pid);
   idroid::fileport::init();

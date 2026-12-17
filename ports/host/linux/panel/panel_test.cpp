@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Headless verifier for the Cider Framework Phase 2 Linux panel protocol.
+// It exercises the same decoder/encoder the Wayland client uses, without a
+// compositor or a guest: byte-for-byte frames, segmented reads, malformed
+// dimensions, reconnects, XKB modifier tracking, pointer mapping and the
+// focus-loss release state machine.
+
+#include "hostlink_protocol.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <linux/input-event-codes.h>
+
+namespace {
+
+using cider::panel::ContentRect;
+using cider::panel::DecodeError;
+using cider::panel::DmaBufExtension;
+using cider::panel::FrameDecoder;
+using cider::panel::FrameDescriptor;
+using cider::panel::FrameFormat;
+using cider::panel::HidUsage;
+using cider::panel::InputEncoder;
+using cider::panel::Modifier;
+using cider::panel::WaylandAxis;
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(condition)                                                           \
+  do {                                                                             \
+    ++g_checks;                                                                    \
+    if (!(condition)) {                                                            \
+      ++g_failures;                                                                \
+      std::fprintf(stdout, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition);  \
+    }                                                                              \
+  } while (false)
+
+#define CHECK_EQ(actual, expected) CHECK((actual) == (expected))
+
+bool nearly_equal(float a, float b) { return std::fabs(a - b) < 1e-5f; }
+
+void append_le32(std::vector<uint8_t>& out, uint32_t value) {
+  uint8_t bytes[4];
+  cider::panel::store_le32(bytes, value);
+  out.insert(out.end(), bytes, bytes + 4);
+}
+
+std::vector<uint8_t> make_header(uint32_t magic, uint32_t a, uint32_t b, uint32_t c) {
+  std::vector<uint8_t> out;
+  out.reserve(16);
+  append_le32(out, magic);
+  append_le32(out, a);
+  append_le32(out, b);
+  append_le32(out, c);
+  return out;
+}
+
+std::vector<uint8_t> make_frame(uint32_t width, uint32_t height, uint32_t sequence,
+                                const std::vector<uint8_t>& rgba) {
+  std::vector<uint8_t> out = make_header(cider::panel::kMagicFrame, width, height, sequence);
+  out.insert(out.end(), rgba.begin(), rgba.end());
+  return out;
+}
+
+struct CapturedFrame {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t sequence = 0;
+  uint32_t stride = 0;
+  std::vector<uint8_t> bytes;
+};
+
+struct CaptureSink final : FrameDecoder::Sink {
+  std::vector<CapturedFrame> frames;
+  std::vector<cider::panel::PowerMessage> powers;
+  std::vector<cider::panel::SensorRateMessage> rates;
+
+  void on_frame(const FrameDescriptor& frame) override {
+    CapturedFrame captured;
+    captured.width = frame.width;
+    captured.height = frame.height;
+    captured.sequence = frame.sequence;
+    captured.stride = frame.stride;
+    captured.bytes.assign(frame.pixels, frame.pixels + frame.pixel_bytes);
+    frames.push_back(std::move(captured));
+  }
+  void on_power(const cider::panel::PowerMessage& power) override { powers.push_back(power); }
+  void on_sensor_rate(const cider::panel::SensorRateMessage& rate) override {
+    rates.push_back(rate);
+  }
+};
+
+void feed_in_chunks(FrameDecoder& decoder, CaptureSink& sink, const std::vector<uint8_t>& wire,
+                    const std::vector<size_t>& chunks) {
+  size_t offset = 0;
+  for (size_t chunk : chunks) {
+    if (offset >= wire.size()) break;
+    const size_t take = std::min(chunk, wire.size() - offset);
+    CHECK(decoder.feed(wire.data() + offset, take, sink) == DecodeError::kNone);
+    offset += take;
+  }
+  if (offset < wire.size()) {
+    CHECK(decoder.feed(wire.data() + offset, wire.size() - offset, sink) == DecodeError::kNone);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Frame decoder tests
+// ---------------------------------------------------------------------------
+
+void test_frame_2x2() {
+  const std::vector<uint8_t> rgba = {
+      255, 0,   0,   255,  // red
+      0,   255, 0,   255,  // green
+      0,   0,   255, 255,  // blue
+      10,  20,  30,  40,   // arbitrary alpha
+  };
+  FrameDecoder decoder;
+  CaptureSink sink;
+  const std::vector<uint8_t> wire = make_frame(2, 2, 7, rgba);
+  CHECK(decoder.feed(wire.data(), wire.size(), sink) == DecodeError::kNone);
+  CHECK_EQ(sink.frames.size(), static_cast<size_t>(1));
+  if (sink.frames.size() == 1) {
+    const CapturedFrame& frame = sink.frames[0];
+    CHECK_EQ(frame.width, 2u);
+    CHECK_EQ(frame.height, 2u);
+    CHECK_EQ(frame.sequence, 7u);
+    CHECK_EQ(frame.stride, 8u);
+    CHECK(frame.bytes == rgba);
+  }
+  CHECK(decoder.has_last_sequence());
+  CHECK_EQ(decoder.last_sequence(), 7u);
+  CHECK(!decoder.failed());
+}
+
+void test_segmented_reads_and_control_messages() {
+  const std::vector<uint8_t> rgba = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  std::vector<uint8_t> wire = make_header(cider::panel::kMagicPower, 1, 60, 0x1235);
+  const std::vector<uint8_t> sensor = make_header(cider::panel::kMagicSensorRate, 2, 16667, 0);
+  const std::vector<uint8_t> frame = make_frame(1, 3, 42, rgba);
+  wire.insert(wire.end(), sensor.begin(), sensor.end());
+  wire.insert(wire.end(), frame.begin(), frame.end());
+
+  FrameDecoder decoder;
+  CaptureSink sink;
+  // Deliberately split headers, control records and payload at every boundary.
+  feed_in_chunks(decoder, sink, wire, {1, 2, 3, 5, 1, 1, 7, 4, 1, 11, 2, 1});
+  CHECK_EQ(sink.powers.size(), static_cast<size_t>(1));
+  CHECK_EQ(sink.rates.size(), static_cast<size_t>(1));
+  CHECK_EQ(sink.frames.size(), static_cast<size_t>(1));
+  if (sink.powers.size() == 1) {
+    CHECK(sink.powers[0].on);
+    CHECK_EQ(sink.powers[0].refresh_hz, 60u);
+    CHECK_EQ(sink.powers[0].brightness_slider_plus1, 0x1235u);
+  }
+  if (sink.rates.size() == 1) {
+    CHECK_EQ(sink.rates[0].sensor, 2u);
+    CHECK_EQ(sink.rates[0].interval_us, 16667u);
+  }
+  if (sink.frames.size() == 1) CHECK(sink.frames[0].bytes == rgba);
+  CHECK_EQ(decoder.last_sequence(), 42u);
+}
+
+void test_payload_cannot_look_like_control() {
+  // Payload begins with the bytes of IDPW and IDFB.  A stream reader that
+  // scanned for magic in the middle rather than consuming exactly width*h*4
+  // bytes would misalign here.
+  std::vector<uint8_t> rgba(16);
+  const uint8_t fake_power[16] = {0x49, 0x44, 0x50, 0x57, 1, 0, 0, 0,
+                                  60,   0,    0,    0,    0, 0, 0, 0};
+  const uint8_t fake_frame[16] = {0x49, 0x44, 0x46, 0x42, 0, 0, 0, 0,
+                                  0,    0,    0,    0,    0, 0, 0, 0};
+  std::memcpy(rgba.data(), fake_power, 16);
+  std::memcpy(rgba.data() + 8, fake_frame, 8);  // also overlap a fake frame header
+
+  FrameDecoder decoder;
+  CaptureSink sink;
+  const std::vector<uint8_t> wire = make_frame(2, 2, 1, rgba);
+  CHECK(decoder.feed(wire.data(), wire.size(), sink) == DecodeError::kNone);
+  CHECK_EQ(sink.powers.size(), static_cast<size_t>(0));
+  CHECK_EQ(sink.frames.size(), static_cast<size_t>(1));
+  if (sink.frames.size() == 1) CHECK(sink.frames[0].bytes == rgba);
+}
+
+void test_malformed_dimensions() {
+  struct Case {
+    const char* name;
+    uint32_t width;
+    uint32_t height;
+    DecodeError expected;
+  };
+  const Case cases[] = {
+      {"zero width", 0, 2, DecodeError::kZeroDimension},
+      {"zero height", 2, 0, DecodeError::kZeroDimension},
+      {"width over 4096", 4097, 2160, DecodeError::kOverLimit},
+      {"height over 2160", 4096, 2161, DecodeError::kOverLimit},
+      {"multiplication overflow", 0xFFFFFFFFu, 0xFFFFFFFFu, DecodeError::kIntegerOverflow},
+  };
+  for (const Case& item : cases) {
+    FrameDecoder decoder;
+    CaptureSink sink;
+    const std::vector<uint8_t> header =
+        make_header(cider::panel::kMagicFrame, item.width, item.height, 1);
+    std::fprintf(stdout, "  case: %s -> %s\n", item.name,
+                 cider::panel::decode_error_name(item.expected));
+    CHECK(decoder.feed(header.data(), header.size(), sink) == item.expected);
+    CHECK(decoder.failed());
+    CHECK_EQ(sink.frames.size(), static_cast<size_t>(0));
+    // A failed decoder stays failed until reset.
+    CHECK(decoder.feed(header.data(), header.size(), sink) == DecodeError::kAlreadyFailed);
+    decoder.reset();
+    const std::vector<uint8_t> good = make_frame(1, 1, 0, {9, 8, 7, 6});
+    CHECK(decoder.feed(good.data(), good.size(), sink) == DecodeError::kNone);
+    CHECK_EQ(sink.frames.size(), static_cast<size_t>(1));
+  }
+}
+
+void test_unsupported_magic() {
+  FrameDecoder decoder;
+  CaptureSink sink;
+  const std::vector<uint8_t> cursor = make_header(cider::panel::kMagicCursorImage, 8, 8, 1);
+  CHECK(decoder.feed(cursor.data(), cursor.size(), sink) == DecodeError::kUnsupportedMagic);
+  CHECK(decoder.failed());
+  CHECK_EQ(sink.frames.size(), static_cast<size_t>(0));
+}
+
+void test_reconnect_drops_partial_frame_and_resets_sequence() {
+  FrameDecoder decoder;
+  CaptureSink sink;
+  const std::vector<uint8_t> first = make_frame(1, 1, 9, {1, 2, 3, 4});
+  CHECK(decoder.feed(first.data(), first.size(), sink) == DecodeError::kNone);
+  CHECK_EQ(decoder.last_sequence(), 9u);
+
+  // A second connection starts with a partial 2x2 frame, then disconnects.
+  const std::vector<uint8_t> partial_header = make_header(cider::panel::kMagicFrame, 2, 2, 0);
+  CHECK(decoder.feed(partial_header.data(), 8, sink) == DecodeError::kNone);
+  decoder.reset();
+  CHECK(!decoder.has_last_sequence());
+  CHECK_EQ(sink.frames.size(), static_cast<size_t>(1));
+
+  // Reconnect: a new server may start its sequence at zero.
+  const std::vector<uint8_t> second = make_frame(1, 1, 0, {5, 6, 7, 8});
+  CHECK(decoder.feed(second.data(), second.size(), sink) == DecodeError::kNone);
+  CHECK_EQ(sink.frames.size(), static_cast<size_t>(2));
+  CHECK(decoder.has_last_sequence());
+  CHECK_EQ(decoder.last_sequence(), 0u);
+}
+
+void test_row_padding_and_conversion() {
+  constexpr uint32_t kWidth = 3;
+  constexpr uint32_t kHeight = 2;
+  constexpr uint32_t kStride = 16;  // 12 real bytes + 4 padding bytes per row
+  std::vector<uint8_t> source(kStride * kHeight, 0xAA);
+  // Row 0 pixels: (R,G,B,A) = (1,2,3,4), (5,6,7,8), (9,10,11,12);
+  // Row 1: (13,14,15,16), (17,18,19,20), (21,22,23,24).
+  for (uint32_t i = 0; i < 24; ++i) {
+    source[(i / 12) * kStride + (i % 12)] = static_cast<uint8_t>(i + 1);
+  }
+
+  FrameDescriptor frame;
+  frame.width = kWidth;
+  frame.height = kHeight;
+  frame.stride = kStride;
+  frame.format = FrameFormat::kRgba8888;
+  frame.pixels = source.data();
+  frame.pixel_bytes = source.size();
+  std::string error;
+  CHECK(cider::panel::validate_frame_descriptor(frame, &error));
+
+  std::vector<uint8_t> dest(kStride * kHeight, 0x55);
+  CHECK(cider::panel::convert_frame_to_xrgb(frame, dest.data(), dest.size(), kStride));
+  const std::vector<uint8_t> expected = {
+      3, 2, 1, 255, 7, 6, 5, 255, 11, 10, 9, 255, 0x55, 0x55, 0x55, 0x55,
+      15, 14, 13, 255, 19, 18, 17, 255, 23, 22, 21, 255, 0x55, 0x55, 0x55, 0x55};
+  CHECK(dest == expected);
+
+  FrameDescriptor bad = frame;
+  bad.stride = 8;
+  CHECK(!cider::panel::validate_frame_descriptor(bad));
+  bad = frame;
+  bad.pixels = nullptr;
+  CHECK(!cider::panel::validate_frame_descriptor(bad));
+}
+
+void test_letterbox_render_and_mapping() {
+  const ContentRect square = cider::panel::letterbox_rect(2, 2, 4, 4);
+  CHECK_EQ(square.x, 0);
+  CHECK_EQ(square.y, 0);
+  CHECK_EQ(square.width, 4);
+  CHECK_EQ(square.height, 4);
+
+  const ContentRect wide = cider::panel::letterbox_rect(2, 2, 8, 2);
+  CHECK_EQ(wide.x, 3);
+  CHECK_EQ(wide.y, 0);
+  CHECK_EQ(wide.width, 2);
+  CHECK_EQ(wide.height, 2);
+
+  // 2x2 red/green/blue/white image scaled to 4x4: each source pixel is 2x2.
+  const std::vector<uint8_t> source = {255, 0, 0, 255, 0, 255, 0, 255,
+                                       0, 0, 255, 255, 255, 255, 255, 255};
+  std::vector<uint8_t> dest(4 * 4 * 4, 0);
+  CHECK(cider::panel::render_rgba_letterbox_xrgb(source.data(), 2, 2, 8, dest.data(), dest.size(),
+                                                  4, 4, 16));
+  // Pixel (0,0) red -> B,G,R,X = 0,0,255,255 at byte 0.
+  CHECK_EQ(dest[0], 0);
+  CHECK_EQ(dest[1], 0);
+  CHECK_EQ(dest[2], 255);
+  CHECK_EQ(dest[3], 255);
+  // Pixel (3,0) green -> 0,255,0,255.
+  CHECK_EQ(dest[3 * 4 + 0], 0);
+  CHECK_EQ(dest[3 * 4 + 1], 255);
+  CHECK_EQ(dest[3 * 4 + 2], 0);
+  CHECK_EQ(dest[3 * 4 + 3], 255);
+
+  // Letterboxed 2x2 into 8x2: content sits at x=3..4, black elsewhere.
+  std::vector<uint8_t> bars(8 * 2 * 4, 0x7F);
+  CHECK(cider::panel::render_rgba_letterbox_xrgb(source.data(), 2, 2, 8, bars.data(), bars.size(),
+                                                  8, 2, 32));
+  CHECK_EQ(bars[0], 0);      // black bar B
+  CHECK_EQ(bars[1], 0);      // black bar G
+  CHECK_EQ(bars[2], 0);      // black bar R
+  CHECK_EQ(bars[3], 0xFF);   // black bar X
+  CHECK_EQ(bars[3 * 4 + 2], 255);  // content starts red
+
+  float u = 0.0f;
+  float v = 0.0f;
+  CHECK(cider::panel::surface_to_panel_normalized(1280, 720, 800, 800, 400, 400, &u, &v));
+  CHECK(nearly_equal(u, 0.5f));
+  CHECK(nearly_equal(v, 0.5f));
+  CHECK(cider::panel::surface_to_panel_normalized(1280, 720, 800, 800, 400, 100, &u, &v));
+  CHECK(nearly_equal(u, 0.5f));
+  CHECK(nearly_equal(v, 0.0f));  // clamped out of the top black bar
+  CHECK(cider::panel::surface_to_panel_normalized(1280, 720, 1920, 1080, 1920, 1080, &u, &v));
+  CHECK(nearly_equal(u, 1.0f));
+  CHECK(nearly_equal(v, 1.0f));
+}
+
+void test_frame_descriptor_release() {
+  struct ReleaseState {
+    int calls = 0;
+    void* user = nullptr;
+    uint64_t token = 0;
+  } state;
+  const auto release = [](void* user, uint64_t token) {
+    auto* s = static_cast<ReleaseState*>(user);
+    ++s->calls;
+    s->user = user;
+    s->token = token;
+  };
+  FrameDescriptor frame;
+  frame.width = 1;
+  frame.height = 1;
+  frame.stride = 4;
+  frame.format = FrameFormat::kRgba8888;
+  frame.pixels = reinterpret_cast<const uint8_t*>("abcd");
+  frame.pixel_bytes = 4;
+  frame.release = release;
+  frame.release_user = &state;
+  frame.release_token = 0x1234;
+  CHECK(frame.is_cpu());
+  CHECK(!frame.has_dmabuf());
+  cider::panel::release_frame(frame);
+  CHECK_EQ(state.calls, 1);
+  CHECK_EQ(state.token, 0x1234u);
+  CHECK(state.user == &state);
+
+  DmaBufExtension extension;
+  CHECK_EQ(extension.plane_count, 0u);
+  CHECK_EQ(extension.planes[0].fd, -1);
+  FrameDescriptor device;
+  device.width = 1;
+  device.height = 1;
+  device.stride = 4;
+  device.format = FrameFormat::kDmaBuf;
+  device.dmabuf = &extension;
+  CHECK(device.has_dmabuf());
+  CHECK(!device.is_cpu());
+  CHECK(!cider::panel::validate_frame_descriptor(device));  // no planes
+  extension.plane_count = 1;
+  CHECK(cider::panel::validate_frame_descriptor(device));
+}
+
+// ---------------------------------------------------------------------------
+// Input tests
+// ---------------------------------------------------------------------------
+
+void test_evdev_hid_mapping() {
+  const auto check_key = [](int code, uint16_t page, uint16_t usage) {
+    const auto mapped = cider::panel::evdev_key_to_hid(code);
+    CHECK(mapped.has_value());
+    if (mapped.has_value()) {
+      CHECK_EQ(mapped->page, page);
+      CHECK_EQ(mapped->usage, usage);
+    }
+  };
+  check_key(KEY_A, 0x07, 0x04);
+  check_key(KEY_Z, 0x07, 0x1D);
+  check_key(KEY_0, 0x07, 0x27);
+  check_key(KEY_ENTER, 0x07, 0x28);
+  check_key(KEY_F1, 0x07, 0x3A);
+  check_key(KEY_F12, 0x07, 0x45);
+  check_key(KEY_LEFTCTRL, 0x07, 0xE0);
+  check_key(KEY_RIGHTSHIFT, 0x07, 0xE5);
+  check_key(KEY_UP, 0x07, 0x52);
+  check_key(KEY_LEFT, 0x07, 0x50);
+  check_key(KEY_MUTE, 0x0C, 0xE2);
+  check_key(KEY_VOLUMEUP, 0x0C, 0xE9);
+  CHECK(!cider::panel::evdev_key_to_hid(KEY_UNKNOWN).has_value());
+  CHECK(cider::panel::is_modifier_usage(HidUsage{0x07, 0xE1}));
+  CHECK(!cider::panel::is_modifier_usage(HidUsage{0x07, 0x04}));
+  CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_LEFT), std::optional<uint32_t>(1u));
+  CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_RIGHT), std::optional<uint32_t>(2u));
+  CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_MIDDLE), std::optional<uint32_t>(4u));
+  CHECK(!cider::panel::evdev_button_to_mask(BTN_SIDE).has_value());
+
+  const auto record = cider::panel::encode_key_record({0x07, 0x04}, true);
+  CHECK_EQ(cider::panel::load_le32(record.data()), cider::panel::kMagicKey);
+  CHECK_EQ(cider::panel::load_le32(record.data() + 4), 0x07u);
+  CHECK_EQ(cider::panel::load_le32(record.data() + 8), 0x04u);
+  CHECK_EQ(cider::panel::load_le32(record.data() + 12), 1u);
+  CHECK_EQ(cider::panel::load_le32(record.data() + 16), 0u);
+}
+
+struct RecordCapture {
+  std::vector<std::vector<uint8_t>> records;
+  InputEncoder::RecordSink sink() {
+    return [this](const uint8_t* record, size_t size) {
+      records.emplace_back(record, record + size);
+    };
+  }
+  void clear() { records.clear(); }
+};
+
+void test_key_encoding_and_dedupe() {
+  RecordCapture capture;
+  InputEncoder encoder(capture.sink());
+  encoder.set_panel_size(1280, 720);
+  encoder.set_surface_size(1280, 720);
+  encoder.set_focus(true);
+
+  encoder.key_event(KEY_A, true);
+  encoder.key_event(KEY_A, true);  // repeat must not emit a second down
+  encoder.key_event(KEY_A, false);
+  encoder.key_event(KEY_A, false);  // stray release must not emit
+
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(2));
+  if (capture.records.size() == 2) {
+    const auto& down = capture.records[0];
+    const auto& up = capture.records[1];
+    CHECK_EQ(cider::panel::load_le32(down.data()), cider::panel::kMagicKey);
+    CHECK_EQ(cider::panel::load_le32(down.data() + 12), 1u);
+    CHECK_EQ(cider::panel::load_le32(up.data() + 12), 0u);
+    CHECK_EQ(cider::panel::load_le32(down.data() + 8), 0x04u);
+  }
+  CHECK_EQ(encoder.pressed_key_count(), static_cast<size_t>(0));
+}
+
+void test_xkb_modifiers_and_focus_release() {
+  RecordCapture capture;
+  InputEncoder encoder(capture.sink());
+  CHECK(encoder.load_default_keymap());
+  encoder.set_panel_size(1280, 720);
+  encoder.set_surface_size(1280, 720);
+  encoder.set_focus(true);
+
+  encoder.pointer_motion(640, 360);
+  encoder.key_event(KEY_LEFTCTRL, true);
+  encoder.key_event(KEY_LEFTSHIFT, true);
+  encoder.key_event(KEY_A, true);
+  CHECK(encoder.modifier_active(Modifier::kControl));
+  CHECK(encoder.modifier_active(Modifier::kShift));
+  CHECK(encoder.xkb_effective_mods() != 0);
+  encoder.pointer_button_event(BTN_LEFT, true);
+  CHECK_EQ(encoder.buttons(), 1u);
+  CHECK_EQ(encoder.pressed_key_count(), static_cast<size_t>(3));
+
+  capture.clear();
+  encoder.set_focus(false);
+  CHECK(!encoder.focused());
+  CHECK_EQ(encoder.pressed_key_count(), static_cast<size_t>(0));
+  CHECK_EQ(encoder.buttons(), 0u);
+  CHECK(!encoder.modifier_active(Modifier::kControl));
+  CHECK(!encoder.modifier_active(Modifier::kShift));
+  // Three key releases and one pointer-button release.
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(4));
+  size_t key_releases = 0;
+  size_t pointer_releases = 0;
+  for (const auto& record : capture.records) {
+    const uint32_t magic = cider::panel::load_le32(record.data());
+    if (magic == cider::panel::kMagicKey) {
+      ++key_releases;
+      CHECK_EQ(cider::panel::load_le32(record.data() + 12), 0u);
+    } else if (magic == cider::panel::kMagicPointer) {
+      ++pointer_releases;
+      CHECK_EQ(cider::panel::load_le32(record.data() + 4), 0u);  // buttons cleared
+      CHECK_EQ(cider::panel::load_le32(record.data() + 8), 1u);  // absolute
+    }
+  }
+  CHECK_EQ(key_releases, static_cast<size_t>(3));
+  CHECK_EQ(pointer_releases, static_cast<size_t>(1));
+
+  // Unfocused input is dropped entirely.
+  capture.clear();
+  encoder.key_event(KEY_B, true);
+  encoder.pointer_motion(10, 10);
+  encoder.pointer_button_event(BTN_RIGHT, true);
+  encoder.pointer_axis_event(WaylandAxis::kVertical, 10.0);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(0));
+
+  encoder.set_focus(true);
+  encoder.key_event(KEY_B, true);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 12), 1u);
+  encoder.set_focus(false);
+}
+
+void test_pointer_mapping_and_buttons() {
+  RecordCapture capture;
+  InputEncoder encoder(capture.sink());
+  encoder.set_panel_size(1280, 720);
+  encoder.set_surface_size(800, 800);
+  encoder.set_focus(true);
+
+  float u = 0.0f;
+  float v = 0.0f;
+  CHECK(cider::panel::surface_to_panel_normalized(1280, 720, 800, 800, 400, 400, &u, &v));
+  CHECK(nearly_equal(u, 0.5f));
+  CHECK(nearly_equal(v, 0.5f));
+
+  capture.clear();
+  encoder.pointer_motion(400, 400);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  if (capture.records.size() == 1) {
+    const auto& record = capture.records[0];
+    CHECK_EQ(cider::panel::load_le32(record.data()), cider::panel::kMagicPointer);
+    CHECK_EQ(cider::panel::load_le32(record.data() + 4), 0u);
+    CHECK_EQ(cider::panel::load_le32(record.data() + 8), 1u);
+    CHECK(nearly_equal(cider::panel::load_le_f32(record.data() + 12), 0.5f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(record.data() + 16), 0.5f));
+  }
+
+  capture.clear();
+  encoder.pointer_button_event(BTN_LEFT, true);
+  encoder.pointer_button_event(BTN_RIGHT, true);
+  encoder.pointer_button_event(BTN_MIDDLE, true);
+  encoder.pointer_button_event(BTN_LEFT, false);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(4));
+  const uint32_t expected_buttons[] = {1, 3, 7, 6};
+  for (size_t i = 0; i < capture.records.size() && i < 4; ++i) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[i].data()), cider::panel::kMagicPointer);
+    CHECK_EQ(cider::panel::load_le32(capture.records[i].data() + 4), expected_buttons[i]);
+    CHECK_EQ(cider::panel::load_le32(capture.records[i].data() + 8), 1u);
+  }
+  CHECK_EQ(encoder.buttons(), 6u);
+}
+
+void test_wheel_directions() {
+  const auto vertical = cider::panel::wheel_from_wayland_axis(WaylandAxis::kVertical, 20.0);
+  CHECK(nearly_equal(vertical.dy, -2.0f));  // Wayland positive down -> IDCR positive up
+  CHECK(nearly_equal(vertical.dx, 0.0f));
+  const auto horizontal = cider::panel::wheel_from_wayland_axis(WaylandAxis::kHorizontal, -10.0);
+  CHECK(nearly_equal(horizontal.dy, 0.0f));
+  CHECK(nearly_equal(horizontal.dx, 1.0f));  // Wayland negative left -> IDCR positive left
+
+  RecordCapture capture;
+  InputEncoder encoder(capture.sink());
+  encoder.set_panel_size(1280, 720);
+  encoder.set_surface_size(1280, 720);
+  encoder.set_focus(true);
+  capture.clear();
+  encoder.pointer_axis_event(WaylandAxis::kVertical, 20.0);
+  encoder.pointer_axis_event(WaylandAxis::kHorizontal, -10.0);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(2));
+  if (capture.records.size() == 2) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data()), cider::panel::kMagicWheel);
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 4), -2.0f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 8), 0.0f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[1].data() + 4), 0.0f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[1].data() + 8), 1.0f));
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 12), 0u);
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 16), 0u);
+  }
+}
+
+struct TestCase {
+  const char* name;
+  void (*run)();
+};
+
+}  // namespace
+
+int main() {
+  const TestCase tests[] = {
+      {"frame_2x2_color_block", test_frame_2x2},
+      {"segmented_reads_and_control_messages", test_segmented_reads_and_control_messages},
+      {"payload_cannot_look_like_control", test_payload_cannot_look_like_control},
+      {"malformed_dimensions", test_malformed_dimensions},
+      {"unsupported_magic", test_unsupported_magic},
+      {"reconnect_drops_partial_and_resets_sequence",
+       test_reconnect_drops_partial_frame_and_resets_sequence},
+      {"row_padding_conversion", test_row_padding_and_conversion},
+      {"letterbox_render_and_mapping", test_letterbox_render_and_mapping},
+      {"frame_descriptor_release_and_dmabuf_slot", test_frame_descriptor_release},
+      {"evdev_hid_mapping", test_evdev_hid_mapping},
+      {"key_encoding_and_dedupe", test_key_encoding_and_dedupe},
+      {"xkb_modifiers_and_focus_release", test_xkb_modifiers_and_focus_release},
+      {"pointer_mapping_and_buttons", test_pointer_mapping_and_buttons},
+      {"wheel_directions", test_wheel_directions},
+  };
+
+  int failed_tests = 0;
+  for (const TestCase& test : tests) {
+    const int failures_before = g_failures;
+    std::fprintf(stdout, "[ RUN      ] %s\n", test.name);
+    test.run();
+    if (g_failures == failures_before) {
+      std::fprintf(stdout, "[       OK ] %s\n", test.name);
+    } else {
+      ++failed_tests;
+      std::fprintf(stdout, "[  FAILED  ] %s\n", test.name);
+    }
+  }
+
+  std::fprintf(stdout, "\n%d checks, %d failure(s), %zu test case(s), %d failed test(s)\n",
+               g_checks, g_failures, sizeof(tests) / sizeof(tests[0]), failed_tests);
+  return g_failures == 0 ? 0 : 1;
+}

@@ -10,8 +10,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cider::runner {
@@ -21,6 +23,21 @@ inline constexpr int kExitImageError = 1;
 inline constexpr int kExitUsage = 2;
 inline constexpr int kExitExecutionError = 4;
 
+// How the guest's first process is started.
+//   kCli:     one guest program, guest PID 100 (the G6 command line).
+//   kLaunchd: the guest's /sbin/launchd as guest PID 1 (system boot).
+enum class BootMode {
+  kCli = 0,
+  kLaunchd = 1,
+};
+
+const char* boot_mode_name(BootMode mode) noexcept;
+bool parse_boot_mode(std::string_view name, BootMode& out) noexcept;
+
+// The guest PID of the first process. The same value is passed to ipc::init and
+// proc::init_first: 100 for a single-program cli run, 1 for a launchd boot.
+int32_t first_guest_pid(BootMode mode) noexcept;
+
 struct CliOptions {
   bool load_only = false;
   bool has_root = false;
@@ -29,6 +46,14 @@ struct CliOptions {
   std::string guest_path;
   std::string root_path;  // canonicalized absolute path when has_root is true
   std::vector<std::string> guest_args;
+
+  BootMode boot_mode = BootMode::kCli;
+  bool has_session_dir = false;
+  std::string session_dir;  // canonicalized absolute path when has_session_dir
+  bool has_panel_socket = false;
+  std::string panel_socket;
+  bool has_audio_socket = false;
+  std::string audio_socket;
 };
 
 const char* usage_text() noexcept;
@@ -38,6 +63,12 @@ void print_usage(std::FILE* stream) noexcept;
 // contains the complete diagnostic line (including trailing newline).
 bool canonicalize_root(const std::string& raw, std::string& canonical,
                        std::string& error);
+
+// Validates and canonicalizes a --session-dir argument (it must already have
+// been prepared by the launcher: an existing directory). On failure `error`
+// contains the complete diagnostic line (including trailing newline).
+bool canonicalize_session_dir(const std::string& raw, std::string& canonical,
+                              std::string& error);
 
 // Runs the shared CLI front half: writes the official three-line banner to
 // stderr, parses arguments, validates --root and fills `out`.

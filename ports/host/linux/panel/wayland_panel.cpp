@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// cider-panel-wayland: the Phase 2 Linux window client for kernel/hostlink.h.
+//
+// It connects to the panel's Unix socket (with a bounded retry loop), decodes
+// IDFB/IDPW/IDSR, presents frames in an xdg-shell window through wl_shm
+// XRGB8888 buffers (2-3 slots, wl_buffer.release + wl_surface.frame paced),
+// and sends IDKY/IDPT/IDCR only while this window has keyboard focus.  Losing
+// focus releases every held key and pointer button.
+//
+// A missing Wayland compositor or an unavailable panel socket is reported as
+// exit code 77 (BLOCKED), matching the Phase 2 audit convention.
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "hostlink_protocol.h"
+#include "xdg-shell-client-protocol.h"
+
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using cider::panel::ContentRect;
+using cider::panel::FrameDecoder;
+using cider::panel::FrameDescriptor;
+using cider::panel::FrameLimits;
+using cider::panel::InputEncoder;
+using cider::panel::WaylandAxis;
+
+uint64_t now_ms() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1'000'000ull;
+}
+
+struct Options {
+  std::string socket_path;
+  std::string title = "Cider Panel";
+  int width = 1280;
+  int height = 720;
+  int buffer_count = 3;
+  uint32_t max_width = 4096;
+  uint32_t max_height = 2160;
+  int connect_retries = 600;   // 60 s at the default 100 ms
+  int retry_delay_ms = 100;
+};
+
+void usage(const char* program) {
+  std::fprintf(stderr,
+               "usage: %s --socket PATH [options]\n"
+               "\n"
+               "  --socket PATH          panel Unix stream socket (required)\n"
+               "  --panel-socket PATH    alias for --socket\n"
+               "  --width N              initial client width (default 1280)\n"
+               "  --height N             initial client height (default 720)\n"
+               "  --buffers N            wl_shm slots, 2..3 (default 3)\n"
+               "  --max-width N          reject IDFB wider than N (default 4096)\n"
+               "  --max-height N         reject IDFB taller than N (default 2160)\n"
+               "  --connect-retries N    bounded connect attempts (default 600)\n"
+               "  --retry-delay-ms N     delay between attempts (default 100)\n"
+               "  --title TEXT           window title\n"
+               "  --help                 show this help\n"
+               "\n"
+               "Exit codes: 0 closed normally, 1 runtime error, 2 bad arguments,\n"
+               "            77 BLOCKED (no Wayland compositor or panel socket).\n",
+               program);
+}
+
+bool parse_int(const char* text, int minimum, int maximum, int* out) {
+  if (text == nullptr || *text == '\0') return false;
+  char* end = nullptr;
+  errno = 0;
+  const long value = std::strtol(text, &end, 10);
+  if (errno != 0 || end == text || *end != '\0' || value < minimum || value > maximum) {
+    return false;
+  }
+  *out = static_cast<int>(value);
+  return true;
+}
+
+bool parse_options(int argc, char** argv, Options* options, bool* show_help) {
+  *show_help = false;
+  for (int i = 1; i < argc; ++i) {
+    const char* arg = argv[i];
+    const auto take_value = [&](const char** value) {
+      if (i + 1 >= argc) return false;
+      *value = argv[++i];
+      return true;
+    };
+    const char* value = nullptr;
+    if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
+      *show_help = true;
+      return true;
+    } else if (std::strcmp(arg, "--socket") == 0 || std::strcmp(arg, "--panel-socket") == 0) {
+      if (!take_value(&value)) return false;
+      options->socket_path = value;
+    } else if (std::strcmp(arg, "--title") == 0) {
+      if (!take_value(&value)) return false;
+      options->title = value;
+    } else if (std::strcmp(arg, "--width") == 0) {
+      if (!take_value(&value) || !parse_int(value, 64, 16384, &options->width)) return false;
+    } else if (std::strcmp(arg, "--height") == 0) {
+      if (!take_value(&value) || !parse_int(value, 64, 16384, &options->height)) return false;
+    } else if (std::strcmp(arg, "--buffers") == 0) {
+      if (!take_value(&value) || !parse_int(value, 2, 3, &options->buffer_count)) return false;
+    } else if (std::strcmp(arg, "--max-width") == 0) {
+      int parsed = 0;
+      if (!take_value(&value) || !parse_int(value, 1, 16384, &parsed)) return false;
+      options->max_width = static_cast<uint32_t>(parsed);
+    } else if (std::strcmp(arg, "--max-height") == 0) {
+      int parsed = 0;
+      if (!take_value(&value) || !parse_int(value, 1, 16384, &parsed)) return false;
+      options->max_height = static_cast<uint32_t>(parsed);
+    } else if (std::strcmp(arg, "--connect-retries") == 0) {
+      if (!take_value(&value) || !parse_int(value, 1, 1'000'000, &options->connect_retries)) {
+        return false;
+      }
+    } else if (std::strcmp(arg, "--retry-delay-ms") == 0) {
+      if (!take_value(&value) || !parse_int(value, 0, 60'000, &options->retry_delay_ms)) return false;
+    } else {
+      std::fprintf(stderr, "unknown argument: %s\n", arg);
+      return false;
+    }
+  }
+  return true;
+}
+
+int create_shm_file(size_t size) {
+  int fd = memfd_create("cider-panel-shm", MFD_CLOEXEC);
+  if (fd < 0) {
+    char name[64];
+    std::snprintf(name, sizeof name, "/cider-panel-%ld-%llu", static_cast<long>(getpid()),
+                  static_cast<unsigned long long>(now_ms()));
+    fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) shm_unlink(name);
+  }
+  if (fd < 0) return -1;
+  if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+class PanelWindow;
+
+// There is exactly one window in this executable.  wl_buffer.release gives a
+// Slot pointer (not the window), so this is the trampoline back to pump().
+PanelWindow* g_window = nullptr;
+
+class PanelWindow {
+ public:
+  explicit PanelWindow(Options options)
+      : options_(std::move(options)), decoder_(FrameLimits{options_.max_width, options_.max_height}) {
+    g_window = this;
+    input_ = std::make_unique<InputEncoder>(
+        [this](const uint8_t* record, size_t size) { send_input(record, size); });
+    sink_ = std::make_unique<SinkImpl>(*this);
+  }
+
+  ~PanelWindow() { cleanup(); }
+
+  int run() {
+    if (!init_wayland()) return 77;
+    next_connect_ms_ = now_ms();
+
+    int exit_code = 0;
+    while (!quit_) {
+      const uint64_t now = now_ms();
+      if (panel_fd_ < 0 && now >= next_connect_ms_) {
+        if (!try_connect_panel()) {
+          if (blocked_) {
+            exit_code = 77;
+            break;
+          }
+        }
+      }
+
+      if (wl_display_dispatch_pending(display_) < 0) {
+        std::fprintf(stderr, "wayland: dispatch failed\n");
+        exit_code = 1;
+        break;
+      }
+      if (wl_display_flush(display_) < 0 && errno != EAGAIN) {
+        std::fprintf(stderr, "wayland: flush failed\n");
+        exit_code = 1;
+        break;
+      }
+
+      int timeout_ms = 1000;
+      if (panel_fd_ < 0) {
+        const uint64_t now2 = now_ms();
+        timeout_ms = next_connect_ms_ > now2
+                         ? static_cast<int>(std::min<uint64_t>(next_connect_ms_ - now2, 1000))
+                         : 0;
+      }
+
+      pollfd fds[2]{};
+      fds[0].fd = wl_display_get_fd(display_);
+      fds[0].events = POLLIN;
+      nfds_t count = 1;
+      if (panel_fd_ >= 0) {
+        fds[1].fd = panel_fd_;
+        fds[1].events = POLLIN;
+        count = 2;
+      }
+
+      while (wl_display_prepare_read(display_) != 0) {
+        if (wl_display_dispatch_pending(display_) < 0) {
+          std::fprintf(stderr, "wayland: dispatch failed while preparing read\n");
+          exit_code = 1;
+          quit_ = true;
+          break;
+        }
+      }
+      if (quit_) break;
+
+      const int ready = poll(fds, count, timeout_ms);
+      if (ready < 0 && errno != EINTR) {
+        wl_display_cancel_read(display_);
+        std::fprintf(stderr, "poll failed: %s\n", std::strerror(errno));
+        exit_code = 1;
+        break;
+      }
+      if (ready > 0 && (fds[0].revents & POLLIN)) {
+        if (wl_display_read_events(display_) < 0) {
+          std::fprintf(stderr, "wayland: read_events failed\n");
+          exit_code = 1;
+          break;
+        }
+      } else {
+        wl_display_cancel_read(display_);
+      }
+      if (ready > 0 && count > 1 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+        on_panel_readable();
+      }
+      if (wl_display_dispatch_pending(display_) < 0) {
+        std::fprintf(stderr, "wayland: dispatch failed\n");
+        exit_code = 1;
+        break;
+      }
+    }
+
+    cleanup();
+    return exit_code;
+  }
+
+ private:
+  struct Slot {
+    wl_buffer* buffer = nullptr;
+    uint8_t* pixels = nullptr;
+    size_t size = 0;
+    int fd = -1;
+    bool busy = false;
+  };
+
+  struct SinkImpl final : FrameDecoder::Sink {
+    explicit SinkImpl(PanelWindow& owner) : window(owner) {}
+    void on_frame(const FrameDescriptor& frame) override { window.on_frame(frame); }
+    void on_power(const cider::panel::PowerMessage& power) override {
+      window.screen_on_ = power.on;
+      window.dirty_ = true;
+      window.pump();
+    }
+    void on_sensor_rate(const cider::panel::SensorRateMessage& rate) override { (void)rate; }
+    PanelWindow& window;
+  };
+
+  // ---- Wayland callbacks (thin static trampolines) ----
+
+  static void registry_global(void* data, wl_registry* registry, uint32_t name,
+                              const char* interface, uint32_t version) {
+    static_cast<PanelWindow*>(data)->handle_global(registry, name, interface, version);
+  }
+  static void registry_global_remove(void* data, wl_registry* registry, uint32_t name) {
+    (void)data;
+    (void)registry;
+    (void)name;
+  }
+  static void wm_base_ping(void* data, xdg_wm_base* wm_base, uint32_t serial) {
+    (void)data;
+    xdg_wm_base_pong(wm_base, serial);
+  }
+  static void xdg_surface_configure(void* data, xdg_surface* surface, uint32_t serial) {
+    static_cast<PanelWindow*>(data)->handle_xdg_surface_configure(surface, serial);
+  }
+  static void toplevel_configure(void* data, xdg_toplevel* toplevel, int32_t width, int32_t height,
+                                 wl_array* states) {
+    (void)toplevel;
+    (void)states;
+    static_cast<PanelWindow*>(data)->handle_toplevel_configure(width, height);
+  }
+  static void toplevel_close(void* data, xdg_toplevel* toplevel) {
+    (void)toplevel;
+    static_cast<PanelWindow*>(data)->quit_ = true;
+  }
+  static void seat_capabilities(void* data, wl_seat* seat, uint32_t capabilities) {
+    static_cast<PanelWindow*>(data)->handle_seat_capabilities(seat, capabilities);
+  }
+  static void seat_name(void* data, wl_seat* seat, const char* name) {
+    (void)data;
+    (void)seat;
+    (void)name;
+  }
+  static void keyboard_keymap(void* data, wl_keyboard* keyboard, uint32_t format, int32_t fd,
+                              uint32_t size) {
+    (void)keyboard;
+    static_cast<PanelWindow*>(data)->handle_keymap(format, fd, size);
+  }
+  static void keyboard_enter(void* data, wl_keyboard* keyboard, uint32_t serial,
+                             wl_surface* surface, wl_array* keys) {
+    (void)keyboard;
+    (void)serial;
+    (void)keys;
+    static_cast<PanelWindow*>(data)->handle_keyboard_enter(surface);
+  }
+  static void keyboard_leave(void* data, wl_keyboard* keyboard, uint32_t serial,
+                             wl_surface* surface) {
+    (void)keyboard;
+    (void)serial;
+    static_cast<PanelWindow*>(data)->handle_keyboard_leave(surface);
+  }
+  static void keyboard_key(void* data, wl_keyboard* keyboard, uint32_t serial, uint32_t time,
+                           uint32_t key, uint32_t state) {
+    (void)keyboard;
+    (void)serial;
+    (void)time;
+    static_cast<PanelWindow*>(data)->input_->key_event(static_cast<int>(key),
+                                                       state == WL_KEYBOARD_KEY_STATE_PRESSED);
+  }
+  static void keyboard_modifiers(void* data, wl_keyboard* keyboard, uint32_t serial,
+                                 uint32_t mods_depressed, uint32_t mods_latched,
+                                 uint32_t mods_locked, uint32_t group) {
+    (void)keyboard;
+    (void)serial;
+    static_cast<PanelWindow*>(data)->input_->set_xkb_modifiers(mods_depressed, mods_latched,
+                                                               mods_locked, group);
+  }
+  static void keyboard_repeat_info(void* data, wl_keyboard* keyboard, int32_t rate, int32_t delay) {
+    (void)data;
+    (void)keyboard;
+    (void)rate;
+    (void)delay;
+  }
+  static void pointer_enter(void* data, wl_pointer* pointer, uint32_t serial, wl_surface* surface,
+                            wl_fixed_t sx, wl_fixed_t sy) {
+    (void)pointer;
+    (void)serial;
+    static_cast<PanelWindow*>(data)->handle_pointer_enter(surface, sx, sy);
+  }
+  static void pointer_leave(void* data, wl_pointer* pointer, uint32_t serial, wl_surface* surface) {
+    (void)pointer;
+    (void)serial;
+    (void)surface;
+    static_cast<PanelWindow*>(data)->pointer_inside_ = false;
+    static_cast<PanelWindow*>(data)->input_->pointer_leave();
+  }
+  static void pointer_motion(void* data, wl_pointer* pointer, uint32_t time, wl_fixed_t sx,
+                             wl_fixed_t sy) {
+    (void)pointer;
+    (void)time;
+    auto* window = static_cast<PanelWindow*>(data);
+    if (!window->pointer_inside_) return;
+    window->input_->pointer_motion(wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+  }
+  static void pointer_button(void* data, wl_pointer* pointer, uint32_t serial, uint32_t time,
+                             uint32_t button, uint32_t state) {
+    (void)pointer;
+    (void)serial;
+    (void)time;
+    static_cast<PanelWindow*>(data)->input_->pointer_button_event(
+        static_cast<int>(button), state == WL_POINTER_BUTTON_STATE_PRESSED);
+  }
+  static void pointer_axis(void* data, wl_pointer* pointer, uint32_t time, uint32_t axis,
+                           wl_fixed_t value) {
+    (void)pointer;
+    (void)time;
+    const WaylandAxis direction =
+        axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? WaylandAxis::kVertical : WaylandAxis::kHorizontal;
+    static_cast<PanelWindow*>(data)->input_->pointer_axis_event(direction, wl_fixed_to_double(value));
+  }
+  static void pointer_frame(void* data, wl_pointer* pointer) {
+    (void)data;
+    (void)pointer;
+  }
+  static void pointer_axis_source(void* data, wl_pointer* pointer, uint32_t source) {
+    (void)data;
+    (void)pointer;
+    (void)source;
+  }
+  static void pointer_axis_stop(void* data, wl_pointer* pointer, uint32_t time, uint32_t axis) {
+    (void)data;
+    (void)pointer;
+    (void)time;
+    (void)axis;
+  }
+  static void pointer_axis_discrete(void* data, wl_pointer* pointer, uint32_t axis,
+                                    int32_t discrete) {
+    (void)data;
+    (void)pointer;
+    (void)axis;
+    (void)discrete;
+  }
+  static void pointer_axis_value120(void* data, wl_pointer* pointer, uint32_t axis,
+                                    int32_t value120) {
+    (void)data;
+    (void)pointer;
+    (void)axis;
+    (void)value120;
+  }
+  static void pointer_axis_relative_direction(void* data, wl_pointer* pointer, uint32_t axis,
+                                              uint32_t direction) {
+    (void)data;
+    (void)pointer;
+    (void)axis;
+    (void)direction;
+  }
+  static void buffer_release(void* data, wl_buffer* buffer) {
+    (void)buffer;
+    static_cast<Slot*>(data)->busy = false;
+    if (g_window != nullptr) g_window->pump();
+  }
+  static void frame_done(void* data, wl_callback* callback, uint32_t callback_data) {
+    (void)callback_data;
+    auto* window = static_cast<PanelWindow*>(data);
+    if (window->frame_cb_ == callback) window->frame_cb_ = nullptr;
+    wl_callback_destroy(callback);
+    window->frame_ready_ = true;
+    window->pump();
+  }
+
+  // ---- Global / surface setup ----
+
+  void handle_global(wl_registry* registry, uint32_t name, const char* interface,
+                     uint32_t version) {
+    if (std::strcmp(interface, wl_compositor_interface.name) == 0) {
+      compositor_version_ = std::min(version, 4u);
+      compositor_ = static_cast<wl_compositor*>(
+          wl_registry_bind(registry, name, &wl_compositor_interface, compositor_version_));
+    } else if (std::strcmp(interface, wl_shm_interface.name) == 0) {
+      shm_ = static_cast<wl_shm*>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
+    } else if (std::strcmp(interface, xdg_wm_base_interface.name) == 0) {
+      wm_base_ = static_cast<xdg_wm_base*>(
+          wl_registry_bind(registry, name, &xdg_wm_base_interface, std::min(version, 1u)));
+      xdg_wm_base_add_listener(wm_base_, &s_wm_base_listener, this);
+    } else if (std::strcmp(interface, wl_seat_interface.name) == 0) {
+      seat_ = static_cast<wl_seat*>(
+          wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 7u)));
+      wl_seat_add_listener(seat_, &s_seat_listener, this);
+    }
+  }
+
+  bool init_wayland() {
+    display_ = wl_display_connect(nullptr);
+    if (display_ == nullptr) {
+      std::fprintf(stderr,
+                   "77 BLOCKED: Wayland compositor unavailable (WAYLAND_DISPLAY=%s)\n",
+                   std::getenv("WAYLAND_DISPLAY") ? std::getenv("WAYLAND_DISPLAY") : "(unset)");
+      return false;
+    }
+    registry_ = wl_display_get_registry(display_);
+    wl_registry_add_listener(registry_, &s_registry_listener, this);
+    if (wl_display_roundtrip(display_) < 0) {
+      std::fprintf(stderr, "77 BLOCKED: Wayland registry roundtrip failed\n");
+      return false;
+    }
+    if (compositor_ == nullptr || shm_ == nullptr || wm_base_ == nullptr) {
+      std::fprintf(stderr,
+                   "77 BLOCKED: Wayland server lacks wl_compositor, wl_shm or xdg_wm_base\n");
+      return false;
+    }
+    create_surface();
+    if (wl_display_roundtrip(display_) < 0) {
+      std::fprintf(stderr, "77 BLOCKED: Wayland seat roundtrip failed\n");
+      return false;
+    }
+    return true;
+  }
+
+  void create_surface() {
+    surface_ = wl_compositor_create_surface(compositor_);
+    if (compositor_version_ >= 3) wl_surface_set_buffer_scale(surface_, 1);
+    xdg_surface_ = xdg_wm_base_get_xdg_surface(wm_base_, surface_);
+    xdg_surface_add_listener(xdg_surface_, &s_xdg_surface_listener, this);
+    toplevel_ = xdg_surface_get_toplevel(xdg_surface_);
+    xdg_toplevel_add_listener(toplevel_, &s_toplevel_listener, this);
+    xdg_toplevel_set_title(toplevel_, options_.title.c_str());
+    xdg_toplevel_set_app_id(toplevel_, "cider-panel");
+    input_->set_surface_size(static_cast<uint32_t>(options_.width),
+                             static_cast<uint32_t>(options_.height));
+    window_width_ = options_.width;
+    window_height_ = options_.height;
+    // Initial commit with no buffer asks the compositor for the first configure.
+    wl_surface_commit(surface_);
+  }
+
+  void handle_xdg_surface_configure(xdg_surface* surface, uint32_t serial) {
+    xdg_surface_ack_configure(surface, serial);
+    if (!configured_) configured_ = true;
+    if (pending_width_ > 0 && pending_height_ > 0) {
+      set_window_size(pending_width_, pending_height_);
+      pending_width_ = 0;
+      pending_height_ = 0;
+    }
+    pump();
+  }
+
+  void handle_toplevel_configure(int32_t width, int32_t height) {
+    if (width > 0 && height > 0) {
+      pending_width_ = width;
+      pending_height_ = height;
+    }
+  }
+
+  void handle_seat_capabilities(wl_seat* seat, uint32_t capabilities) {
+    if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && keyboard_ == nullptr) {
+      keyboard_ = wl_seat_get_keyboard(seat);
+      wl_keyboard_add_listener(keyboard_, &s_keyboard_listener, this);
+      input_->load_default_keymap();
+    }
+    if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) == 0 && keyboard_ != nullptr) {
+      wl_keyboard_release(keyboard_);
+      keyboard_ = nullptr;
+      input_->set_focus(false);
+    }
+    if ((capabilities & WL_SEAT_CAPABILITY_POINTER) != 0 && pointer_ == nullptr) {
+      pointer_ = wl_seat_get_pointer(seat);
+      wl_pointer_add_listener(pointer_, &s_pointer_listener, this);
+    }
+    if ((capabilities & WL_SEAT_CAPABILITY_POINTER) == 0 && pointer_ != nullptr) {
+      wl_pointer_release(pointer_);
+      pointer_ = nullptr;
+      pointer_inside_ = false;
+    }
+  }
+
+  void handle_keymap(uint32_t format, int32_t fd, uint32_t size) {
+    if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+      input_->load_keymap_from_fd(fd, size);
+    }
+    if (fd >= 0) close(fd);
+  }
+
+  void handle_keyboard_enter(wl_surface* surface) {
+    if (surface == surface_) input_->set_focus(true);
+  }
+
+  void handle_keyboard_leave(wl_surface* surface) {
+    if (surface == surface_) input_->set_focus(false);
+  }
+
+  void handle_pointer_enter(wl_surface* surface, wl_fixed_t sx, wl_fixed_t sy) {
+    if (surface != surface_) return;
+    pointer_inside_ = true;
+    input_->pointer_enter(wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+  }
+
+  // ---- Buffer slots / rendering ----
+
+  void set_window_size(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    if (width == window_width_ && height == window_height_) return;
+    window_width_ = width;
+    window_height_ = height;
+    input_->set_surface_size(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    if (has_busy_slot()) {
+      slots_dirty_ = true;
+    } else {
+      destroy_slots();
+    }
+    dirty_ = have_latest_;
+    pump();
+  }
+
+  bool has_busy_slot() const {
+    for (const Slot& slot : slots_) {
+      if (slot.busy) return true;
+    }
+    return false;
+  }
+
+  void destroy_slots() {
+    for (Slot& slot : slots_) {
+      if (slot.buffer != nullptr) wl_buffer_destroy(slot.buffer);
+      if (slot.pixels != nullptr) munmap(slot.pixels, slot.size);
+      if (slot.fd >= 0) close(slot.fd);
+      slot = Slot{};
+    }
+    slots_.clear();
+    slots_width_ = 0;
+    slots_height_ = 0;
+    slots_dirty_ = false;
+  }
+
+  bool ensure_slots() {
+    if (!slots_.empty() && slots_width_ == static_cast<uint32_t>(window_width_) &&
+        slots_height_ == static_cast<uint32_t>(window_height_)) {
+      return true;
+    }
+    if (has_busy_slot()) return false;
+    destroy_slots();
+    const uint32_t width = static_cast<uint32_t>(window_width_);
+    const uint32_t height = static_cast<uint32_t>(window_height_);
+    const size_t stride = static_cast<size_t>(width) * 4;
+    const size_t size = stride * height;
+    slots_.reserve(static_cast<size_t>(options_.buffer_count));
+    for (int i = 0; i < options_.buffer_count; ++i) {
+      Slot slot;
+      slot.fd = create_shm_file(size);
+      if (slot.fd < 0) {
+        destroy_slots();
+        return false;
+      }
+      slot.pixels = static_cast<uint8_t*>(
+          mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, 0));
+      if (slot.pixels == MAP_FAILED) {
+        slot.pixels = nullptr;
+        close(slot.fd);
+        slot.fd = -1;
+        destroy_slots();
+        return false;
+      }
+      slot.size = size;
+      wl_shm_pool* pool = wl_shm_create_pool(shm_, slot.fd, static_cast<int32_t>(size));
+      slot.buffer = wl_shm_pool_create_buffer(pool, 0, static_cast<int32_t>(width),
+                                              static_cast<int32_t>(height),
+                                              static_cast<int32_t>(stride),
+                                              WL_SHM_FORMAT_XRGB8888);
+      wl_shm_pool_destroy(pool);
+      if (slot.buffer == nullptr) {
+        munmap(slot.pixels, slot.size);
+        close(slot.fd);
+        destroy_slots();
+        return false;
+      }
+      slots_.push_back(slot);
+      wl_buffer_add_listener(slots_.back().buffer, &s_buffer_listener, &slots_.back());
+    }
+    slots_width_ = width;
+    slots_height_ = height;
+    slots_dirty_ = false;
+    return true;
+  }
+
+  void request_frame_callback() {
+    if (frame_cb_ != nullptr) return;
+    frame_cb_ = wl_surface_frame(surface_);
+    wl_callback_add_listener(frame_cb_, &s_frame_listener, this);
+  }
+
+  bool render_latest(Slot* slot) {
+    if (!have_latest_) return false;
+    const uint32_t stride = static_cast<uint32_t>(window_width_) * 4;
+    if (!screen_on_) {
+      // A dark panel: fill the whole client area with opaque black.
+      for (int y = 0; y < window_height_; ++y) {
+        uint8_t* row = slot->pixels + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < window_width_; ++x) {
+          uint8_t* p = row + static_cast<size_t>(x) * 4;
+          p[0] = 0;
+          p[1] = 0;
+          p[2] = 0;
+          p[3] = 0xFF;
+        }
+      }
+      return true;
+    }
+    return cider::panel::render_rgba_letterbox_xrgb(
+        latest_.data(), latest_width_, latest_height_, latest_width_ * 4, slot->pixels,
+        slot->size, static_cast<uint32_t>(window_width_), static_cast<uint32_t>(window_height_),
+        stride);
+  }
+
+  void pump() {
+    if (!configured_ || !have_latest_ || !dirty_ || !frame_ready_) return;
+    if (window_width_ <= 0 || window_height_ <= 0) return;
+    if (slots_dirty_ && has_busy_slot()) return;
+    if (!ensure_slots()) return;
+    Slot* free_slot = nullptr;
+    for (Slot& slot : slots_) {
+      if (!slot.busy) {
+        free_slot = &slot;
+        break;
+      }
+    }
+    if (free_slot == nullptr) return;  // all slots busy: keep only latest_ (already overwritten)
+    if (!render_latest(free_slot)) return;
+    free_slot->busy = true;
+    wl_surface_attach(surface_, free_slot->buffer, 0, 0);
+    if (compositor_version_ >= 4) {
+      wl_surface_damage_buffer(surface_, 0, 0, window_width_, window_height_);
+    } else {
+      wl_surface_damage(surface_, 0, 0, window_width_, window_height_);
+    }
+    request_frame_callback();
+    wl_surface_commit(surface_);
+    dirty_ = false;
+    frame_ready_ = false;
+  }
+
+  void on_frame(const FrameDescriptor& frame) {
+    latest_.assign(frame.pixels, frame.pixels + frame.pixel_bytes);
+    latest_width_ = frame.width;
+    latest_height_ = frame.height;
+    have_latest_ = true;
+    dirty_ = true;
+    input_->set_panel_size(frame.width, frame.height);
+    input_->set_surface_size(static_cast<uint32_t>(window_width_),
+                             static_cast<uint32_t>(window_height_));
+    pump();
+  }
+
+  // ---- Panel socket ----
+
+  bool try_connect_panel() {
+    if (options_.socket_path.empty()) {
+      std::fprintf(stderr, "77 BLOCKED: no --socket PATH was supplied\n");
+      blocked_ = true;
+      return false;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (options_.socket_path.size() >= sizeof address.sun_path) {
+      std::fprintf(stderr, "77 BLOCKED: panel socket path is too long\n");
+      blocked_ = true;
+      return false;
+    }
+    std::memcpy(address.sun_path, options_.socket_path.c_str(), options_.socket_path.size() + 1);
+
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+      std::fprintf(stderr, "socket: %s\n", std::strerror(errno));
+      blocked_ = true;
+      return false;
+    }
+    int result = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address);
+    if (result != 0 && errno == EINPROGRESS) {
+      pollfd pfd{fd, POLLOUT, 0};
+      const int polled = poll(&pfd, 1, 200);
+      if (polled > 0) {
+        int so_error = 0;
+        socklen_t len = sizeof so_error;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0) so_error = errno;
+        result = so_error == 0 ? 0 : -1;
+      } else {
+        result = -1;
+      }
+    }
+    if (result != 0) {
+      close(fd);
+      ++connect_attempts_;
+      if (connect_attempts_ >= options_.connect_retries) {
+        std::fprintf(stderr,
+                     "77 BLOCKED: panel socket %s unavailable after %d attempts\n",
+                     options_.socket_path.c_str(), connect_attempts_);
+        blocked_ = true;
+        return false;
+      }
+      next_connect_ms_ = now_ms() + static_cast<uint64_t>(std::max(0, options_.retry_delay_ms));
+      return false;
+    }
+
+    panel_fd_ = fd;
+    connect_attempts_ = 0;
+    decoder_.reset();
+    std::fprintf(stderr, "panel: connected to %s\n", options_.socket_path.c_str());
+    return true;
+  }
+
+  void disconnect_panel() {
+    if (panel_fd_ >= 0) {
+      close(panel_fd_);
+      panel_fd_ = -1;
+    }
+    decoder_.reset();
+    next_connect_ms_ = now_ms() + static_cast<uint64_t>(std::max(0, options_.retry_delay_ms));
+  }
+
+  void on_panel_readable() {
+    uint8_t buffer[64 * 1024];
+    for (;;) {
+      const ssize_t n = recv(panel_fd_, buffer, sizeof buffer, 0);
+      if (n > 0) {
+        const auto error = decoder_.feed(buffer, static_cast<size_t>(n), *sink_);
+        if (error != cider::panel::DecodeError::kNone) {
+          std::fprintf(stderr, "panel: protocol error: %s\n",
+                       cider::panel::decode_error_name(error));
+          disconnect_panel();
+          return;
+        }
+      } else if (n == 0) {
+        std::fprintf(stderr, "panel: peer closed the connection\n");
+        disconnect_panel();
+        return;
+      } else if (errno == EINTR) {
+        continue;
+      } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return;
+      } else {
+        std::fprintf(stderr, "panel: recv failed: %s\n", std::strerror(errno));
+        disconnect_panel();
+        return;
+      }
+    }
+  }
+
+  void send_input(const uint8_t* record, size_t size) {
+    if (panel_fd_ < 0) return;
+    size_t offset = 0;
+    while (offset < size) {
+      const ssize_t written = send(panel_fd_, record + offset, size - offset, MSG_NOSIGNAL);
+      if (written > 0) {
+        offset += static_cast<size_t>(written);
+        continue;
+      }
+      if (written < 0 && errno == EINTR) continue;
+      if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        pollfd pfd{panel_fd_, POLLOUT, 0};
+        poll(&pfd, 1, 100);
+        continue;
+      }
+      disconnect_panel();
+      return;
+    }
+  }
+
+  void cleanup() {
+    destroy_slots();
+    if (frame_cb_ != nullptr) {
+      wl_callback_destroy(frame_cb_);
+      frame_cb_ = nullptr;
+    }
+    if (pointer_ != nullptr) {
+      wl_pointer_destroy(pointer_);
+      pointer_ = nullptr;
+    }
+    if (keyboard_ != nullptr) {
+      wl_keyboard_destroy(keyboard_);
+      keyboard_ = nullptr;
+    }
+    if (toplevel_ != nullptr) {
+      xdg_toplevel_destroy(toplevel_);
+      toplevel_ = nullptr;
+    }
+    if (xdg_surface_ != nullptr) {
+      xdg_surface_destroy(xdg_surface_);
+      xdg_surface_ = nullptr;
+    }
+    if (surface_ != nullptr) {
+      wl_surface_destroy(surface_);
+      surface_ = nullptr;
+    }
+    if (seat_ != nullptr) {
+      wl_seat_destroy(seat_);
+      seat_ = nullptr;
+    }
+    if (wm_base_ != nullptr) {
+      xdg_wm_base_destroy(wm_base_);
+      wm_base_ = nullptr;
+    }
+    if (shm_ != nullptr) {
+      wl_shm_destroy(shm_);
+      shm_ = nullptr;
+    }
+    if (compositor_ != nullptr) {
+      wl_compositor_destroy(compositor_);
+      compositor_ = nullptr;
+    }
+    if (registry_ != nullptr) {
+      wl_registry_destroy(registry_);
+      registry_ = nullptr;
+    }
+    if (display_ != nullptr) {
+      wl_display_disconnect(display_);
+      display_ = nullptr;
+    }
+    if (panel_fd_ >= 0) {
+      close(panel_fd_);
+      panel_fd_ = -1;
+    }
+  }
+
+  static constexpr wl_registry_listener s_registry_listener = {
+      registry_global, registry_global_remove};
+  static constexpr xdg_wm_base_listener s_wm_base_listener = {wm_base_ping};
+  static constexpr xdg_surface_listener s_xdg_surface_listener = {xdg_surface_configure};
+  static constexpr xdg_toplevel_listener s_toplevel_listener = {
+      toplevel_configure, toplevel_close, nullptr, nullptr};
+  static constexpr wl_seat_listener s_seat_listener = {seat_capabilities, seat_name};
+  static constexpr wl_keyboard_listener s_keyboard_listener = {
+      keyboard_keymap, keyboard_enter, keyboard_leave, keyboard_key,
+      keyboard_modifiers, keyboard_repeat_info};
+  static constexpr wl_pointer_listener s_pointer_listener = {
+      pointer_enter, pointer_leave, pointer_motion, pointer_button, pointer_axis,
+      pointer_frame, pointer_axis_source, pointer_axis_stop, pointer_axis_discrete,
+      pointer_axis_value120, pointer_axis_relative_direction};
+  static constexpr wl_buffer_listener s_buffer_listener = {buffer_release};
+  static constexpr wl_callback_listener s_frame_listener = {frame_done};
+
+  Options options_;
+  FrameDecoder decoder_;
+  std::unique_ptr<InputEncoder> input_;
+  std::unique_ptr<SinkImpl> sink_;
+  wl_display* display_ = nullptr;
+  wl_registry* registry_ = nullptr;
+  wl_compositor* compositor_ = nullptr;
+  uint32_t compositor_version_ = 0;
+  wl_shm* shm_ = nullptr;
+  xdg_wm_base* wm_base_ = nullptr;
+  wl_seat* seat_ = nullptr;
+  wl_surface* surface_ = nullptr;
+  xdg_surface* xdg_surface_ = nullptr;
+  xdg_toplevel* toplevel_ = nullptr;
+  wl_keyboard* keyboard_ = nullptr;
+  wl_pointer* pointer_ = nullptr;
+  wl_callback* frame_cb_ = nullptr;
+  std::vector<Slot> slots_;
+  uint32_t slots_width_ = 0;
+  uint32_t slots_height_ = 0;
+  bool slots_dirty_ = false;
+  bool configured_ = false;
+  bool frame_ready_ = true;
+  bool quit_ = false;
+  bool blocked_ = false;
+  bool pointer_inside_ = false;
+  bool screen_on_ = true;
+  int window_width_ = 1280;
+  int window_height_ = 720;
+  int pending_width_ = 0;
+  int pending_height_ = 0;
+  int panel_fd_ = -1;
+  int connect_attempts_ = 0;
+  uint64_t next_connect_ms_ = 0;
+  std::vector<uint8_t> latest_;
+  uint32_t latest_width_ = 0;
+  uint32_t latest_height_ = 0;
+  bool have_latest_ = false;
+  bool dirty_ = false;
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Options options;
+  bool show_help = false;
+  if (!parse_options(argc, argv, &options, &show_help)) {
+    usage(argv[0]);
+    return 2;
+  }
+  if (show_help) {
+    usage(argv[0]);
+    return 0;
+  }
+  if (options.socket_path.empty()) {
+    std::fprintf(stderr, "cider-panel-wayland: --socket PATH is required\n");
+    usage(argv[0]);
+    return 2;
+  }
+
+  // The static callbacks need a stable object; there is exactly one window.
+  PanelWindow window(options);
+  return window.run();
+}
