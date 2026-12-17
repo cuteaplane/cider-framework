@@ -101,6 +101,9 @@ namespace {
 
 struct Worker;
 thread_local Worker* t_worker = nullptr;
+// Live worker host-thread count (defined with the workqueue state below; used by
+// host_thread_main and kill_others).
+extern std::atomic<int> g_active_workers;
 
 struct Start {
   GuestRegs regs;
@@ -113,7 +116,7 @@ struct Start {
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
 };
 
-void park_until_request(Worker* w);
+bool park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
@@ -153,15 +156,26 @@ void* host_thread_main(void* arg) {
   if (!s.worker) qos_nice_apply(0);
   if (s.worker) {
     t_worker = s.worker;
+    g_active_workers.fetch_add(1, std::memory_order_acq_rel);
     // A new workqueue thread: build its upcall here, where waiting is allowed.
     bool first = true;
+    bool drained = false;
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
-      park_until_request(s.worker);
+      if (!park_until_request(s.worker)) {
+        drained = true;  // exec is draining the old generation: never run guest code
+        break;
+      }
       sync_worker_port(th, s.worker);
       first = false;
       s.kevent_flags = 0;
     }
     (void)first;
+    if (drained) {
+      t_worker = nullptr;
+      g_active_workers.fetch_sub(1, std::memory_order_acq_rel);
+      thread_retire();
+      pthread_exit(nullptr);
+    }
   }
   th->tsd = s.regs.gs_base;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
@@ -181,6 +195,7 @@ void* host_thread_main(void* arg) {
   if (!cider::arch::x86_64::threads::enter_guest_thread(entry, &saved_host_gs, &err)) {
     logf("ikernel: thread port %#x entry failed (errno %d)", s.port, err);
     (void)cider::arch::x86_64::tsd::restore_host_gs(saved_host_gs);
+    if (s.worker) g_active_workers.fetch_sub(1, std::memory_order_acq_rel);
     thread_retire();
     pthread_exit(nullptr);
   }
@@ -188,6 +203,7 @@ void* host_thread_main(void* arg) {
   // thread. (In production _pthread_start/_pthread_wqthread terminate via bsdthread_terminate
   // or park inside workq_kernreturn and never reach here.)
   (void)cider::arch::x86_64::tsd::restore_host_gs(saved_host_gs);
+  if (s.worker) g_active_workers.fetch_sub(1, std::memory_order_acq_rel);
   t_worker = nullptr;
   thread_retire();
   pthread_exit(nullptr);
@@ -211,6 +227,19 @@ std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 std::atomic<uint64_t> g_workers_started{0};
 std::atomic<uint64_t> g_worker_start_failures{0};
 bool g_pending_exec = false;  // kill_others() ran; reset_after_fork() clears the old TSD
+
+// --- Old-generation worker drain (POSIX_SPAWN_SETEXEC / execve) ---------------
+// kill_others() stops accepting new workqueue requests and retires the old
+// image's worker threads before the new image reuses the process. New work is
+// refused so a request of the new image can never wake an idle worker whose
+// guest stack the exec is about to unmap (the xpcproxy -> park_worker fault in
+// the reference notes). g_active_workers counts live worker host threads.
+std::atomic<bool> g_wq_draining{false};
+std::atomic<int> g_active_workers{0};
+std::atomic<uint32_t> g_kill_timeout_ms{2000};
+std::atomic<uint64_t> g_last_kill_stopped{0};
+std::atomic<int> g_last_kill_active{0};
+std::atomic<bool> g_last_kill_timed_out{false};
 
 struct Worker {
   uint64_t stack_base = 0;  // guard page at stack_base
@@ -350,6 +379,12 @@ Worker* new_worker() {
 
 // Called with g_wq_lock held: hands the request to an idle worker or starts one.
 void start_worker(const Request& rq) {
+  if (g_wq_draining.load(std::memory_order_acquire)) {
+    // kill_others() is retiring the old image: a request of the new image must
+    // not wake an idle worker whose guest stack the exec is about to unmap.
+    logf("ikernel: workqueue: request refused during exec drain");
+    return;
+  }
   bool constrained = is_constrained(rq);
   if (constrained && g_constrained >= kMaxConstrained) {
     if (g_npending < kMaxPending) g_pending[g_npending++] = rq;
@@ -430,30 +465,62 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
   }
 }
 
-// Blocks until start_worker hands this worker a request (w->req).
-void park_until_request(Worker* w) {
-  {
-    Hold h(g_wq_lock);
-    if (w->constrained) {
-      --g_constrained;
-      w->constrained = false;
+// Blocks until start_worker hands this worker a request (w->req). Returns false
+// when the queue is draining for exec (kill_others): the caller must retire the
+// worker without ever running guest code again.
+bool park_until_request(Worker* w) {
+  for (;;) {
+    {
+      Hold h(g_wq_lock);
+      if (g_wq_draining.load(std::memory_order_acquire)) return false;
+      if (w->constrained) {
+        --g_constrained;
+        w->constrained = false;
+      }
+      // A waiting request this thread may run: take it instead of parking.
+      for (int i = 0; i < g_npending; ++i) {
+        bool c = is_constrained(g_pending[i]);
+        if (c && g_constrained >= kMaxConstrained) continue;
+        w->req = g_pending[i];
+        for (int k = i + 1; k < g_npending; ++k) g_pending[k - 1] = g_pending[k];
+        --g_npending;
+        if (c) ++g_constrained;
+        w->constrained = c;
+        return true;
+      }
+      w->wake.store(0, std::memory_order_relaxed);
+      w->next_idle = g_idle;
+      g_idle = w;
     }
-    // A waiting request this thread may run: take it instead of parking.
-    for (int i = 0; i < g_npending; ++i) {
-      bool c = is_constrained(g_pending[i]);
-      if (c && g_constrained >= kMaxConstrained) continue;
-      w->req = g_pending[i];
-      for (int k = i + 1; k < g_npending; ++k) g_pending[k - 1] = g_pending[k];
-      --g_npending;
-      if (c) ++g_constrained;
-      w->constrained = c;
-      return;
+    while (w->wake.load(std::memory_order_acquire) == 0 &&
+           !g_wq_draining.load(std::memory_order_acquire))
+      futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+    if (g_wq_draining.load(std::memory_order_acquire)) {
+      // Unlink from the idle list and release any constrained slot; never run
+      // stale work handed by a racing start_worker.
+      Hold h(g_wq_lock);
+      if (w->constrained) {
+        --g_constrained;
+        w->constrained = false;
+      }
+      Worker** pp = &g_idle;
+      while (*pp != nullptr && *pp != w) pp = &(*pp)->next_idle;
+      if (*pp == w) *pp = w->next_idle;
+      w->next_idle = nullptr;
+      return false;
     }
-    w->wake.store(0);
-    w->next_idle = g_idle;
-    g_idle = w;
+    if (w->wake.load(std::memory_order_acquire) != 0) return true;
   }
-  while (w->wake.load(std::memory_order_acquire) == 0) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+}
+
+// Blocks a worker that was parked inside a guest syscall (park_worker, running
+// on the SUD alt stack) so it never resumes on a stack the exec is unmapping.
+// kill_others() times out on such a worker rather than risk unmapping under it.
+[[noreturn]] void park_forever() {
+  for (;;) {
+    struct timespec ts = {1, 0};
+    nanosleep(&ts, nullptr);
+  }
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
@@ -496,7 +563,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     }
     w->serving_wl = 0;
     while (true) {
-      park_until_request(w);
+      if (!park_until_request(w)) park_forever();
       sync_worker_port(c.th, w);
       if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
     }
@@ -515,13 +582,29 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     wq_regs(*w, 0, true, &ignored, changes, nchanges);
   }
   while (true) {
-    park_until_request(w);
+    if (!park_until_request(w)) park_forever();
     sync_worker_port(c.th, w);
     if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
   }
   restart(c, r);
   if (restarted) *restarted = r;
   return true;
+}
+
+int64_t now_ms() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Under the workqueue lock: wake every idle worker so those parked on the
+// pthread-start path observe the drain and exit.
+void wake_all_idle() {
+  Hold h(g_wq_lock);
+  for (Worker* w = g_idle; w != nullptr; w = w->next_idle) {
+    w->wake.store(1, std::memory_order_release);
+    futex(&w->wake, FUTEX_WAKE_PRIVATE, INT_MAX);
+  }
 }
 
 }  // namespace
@@ -551,6 +634,10 @@ void reset_after_fork() {
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
+  // New generation: accept work again and forget the old image's live-worker count
+  // (a forked child, or the exec'd image, owns only this thread).
+  g_wq_draining.store(false, std::memory_order_release);
+  g_active_workers.store(0, std::memory_order_release);
   threads_retired_reset();
   if (g_pending_exec) {
     // exec: the new image starts with no guest TSD / %gs base (the old image's
@@ -574,12 +661,43 @@ void reset_after_fork() {
 }
 
 void kill_others() {
-  // exec keeps only the calling thread; the old image's workers and queued requests
-  // are gone (reset_after_fork follows in proc::execve).
+  // exec keeps only the calling thread; the old image's worker threads must not
+  // run again (their guest stacks are about to be unmapped by the exec). Stop
+  // accepting new workqueue requests, wake and retire the idle workers, and wait
+  // (bounded) for the old-generation worker host threads to leave. reset_after_fork
+  // follows once this returns.
   t_worker = nullptr;
   t_nice = INT_MIN;
+  const bool already_draining = g_wq_draining.exchange(true, std::memory_order_acq_rel);
   g_pending_exec = true;
-  ILOG(kMissing, "execve: other threads of the old image are not stopped");
+  if (already_draining) return;
+
+  const int start_active = g_active_workers.load(std::memory_order_acquire);
+  wake_all_idle();
+  const uint32_t timeout_ms = g_kill_timeout_ms.load(std::memory_order_relaxed);
+  const int64_t deadline = now_ms() + static_cast<int64_t>(timeout_ms);
+  int remaining = start_active;
+  while (start_active > 0) {
+    remaining = g_active_workers.load(std::memory_order_acquire);
+    if (remaining <= 0) {
+      remaining = 0;
+      break;
+    }
+    if (now_ms() >= deadline) break;
+    wake_all_idle();
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  const uint64_t stopped =
+      start_active > remaining ? static_cast<uint64_t>(start_active - remaining) : 0;
+  g_last_kill_stopped.store(stopped, std::memory_order_relaxed);
+  g_last_kill_active.store(remaining, std::memory_order_relaxed);
+  g_last_kill_timed_out.store(remaining > 0, std::memory_order_relaxed);
+  if (remaining > 0)
+    ILOG(kMissing, "execve: %d old worker thread(s) did not stop within %u ms", remaining,
+         timeout_ms);
+  else
+    ILOG(kTrap, "execve: retired %llu old worker thread(s)", (unsigned long long)stopped);
 }
 
 void kevent_request(bool manager) {
@@ -700,6 +818,9 @@ trap::Sys bsdthread_terminate(trap::Ctx&, const uint64_t* a) {
     // a zombie in /proc while its threads run on. Park it instead.
     while (true) pause();
   }
+  // A worker thread leaving through the guest (a workqueue upcall that ends) must
+  // drop its live count so a later kill_others() does not wait on it.
+  if (t_worker != nullptr) g_active_workers.fetch_sub(1, std::memory_order_acq_rel);
   t_worker = nullptr;
   thread_retire();
   pthread_exit(nullptr);
@@ -810,6 +931,28 @@ WorkqStats workq_stats() noexcept {
   st.workers_started = g_workers_started.load();
   st.worker_start_failures = g_worker_start_failures.load();
   return st;
+}
+
+KillStats kill_stats() noexcept {
+  using namespace idroid::threads;
+  KillStats st{};
+  st.draining = g_wq_draining.load(std::memory_order_acquire);
+  st.active = g_active_workers.load(std::memory_order_acquire);
+  st.last_stopped = g_last_kill_stopped.load(std::memory_order_relaxed);
+  st.last_active = g_last_kill_active.load(std::memory_order_relaxed);
+  st.timed_out = g_last_kill_timed_out.load(std::memory_order_relaxed);
+  return st;
+}
+
+void set_kill_timeout_ms(uint32_t ms) noexcept {
+  using namespace idroid::threads;
+  g_kill_timeout_ms.store(ms == 0 ? 1 : ms, std::memory_order_relaxed);
+}
+
+int debug_set_active_workers(int active) noexcept {
+  using namespace idroid::threads;
+  if (active < 0) active = 0;
+  return g_active_workers.exchange(active, std::memory_order_acq_rel);
 }
 
 }  // namespace cider::upstream::threads

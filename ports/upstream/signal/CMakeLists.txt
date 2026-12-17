@@ -43,6 +43,15 @@ if(NOT TARGET cider_sud)
                    "${CMAKE_CURRENT_BINARY_DIR}/sud")
 endif()
 
+# Darwin x86_64 signal-frame backend (build_guest_signal_frame in
+# arch/x86_64/threads/signal_frame.cpp) used by the guest signal delivery loop.
+# In the full ports build this target is already mounted; configure it
+# standalone when absent (K2/K6 standalone builds).
+if(NOT TARGET cider_arch_x86_64_threads)
+  add_subdirectory("${CIDER_PORTS_DIR}/arch/x86_64/threads"
+                   "${CMAKE_CURRENT_BINARY_DIR}/arch_x86_64_threads")
+endif()
+
 add_library(cider_upstream_signal STATIC
   signal.cpp
   guest_memory.S
@@ -61,7 +70,7 @@ endif()
 if(TARGET cider_x86_64_entry)
   target_link_libraries(cider_upstream_signal PUBLIC cider_x86_64_entry)
 endif()
-target_link_libraries(cider_upstream_signal PUBLIC cider_sud cider_arch_x86_64_tsd Threads::Threads)
+target_link_libraries(cider_upstream_signal PUBLIC cider_sud cider_arch_x86_64_tsd cider_arch_x86_64_threads Threads::Threads)
 
 option(CIDER_UPSTREAM_SIGNAL_BUILD_TESTS "Build K2 signal module tests" OFF)
 if(CIDER_SIGNAL_STANDALONE OR CIDER_UPSTREAM_SIGNAL_BUILD_TESTS)

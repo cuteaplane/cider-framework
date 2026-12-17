@@ -38,12 +38,14 @@
 #include <linux/futex.h>
 
 #include "arch/x86_64/entry/state.h"
+#include "arch/x86_64/threads/darwin_state.h"
 #include "arch/x86_64/tsd/guest_tsd.h"
 #include "darwin.h"
 #include "host/linux/sud/selector.h"
 #include "ipc.h"
 #include "log.h"
 #include "mig.h"
+#include "signal_delivery.h"
 #include "vm.h"
 
 namespace idroid {
@@ -329,8 +331,13 @@ static_assert(sizeof(GuestSigAction) == 24);
 
 constexpr int kDarwinSaNodefer = 0x0010;
 constexpr int kDarwinSaNocldwait = 0x0020;
+constexpr int kDarwinSaOnstack = 0x0001;
+constexpr int kDarwinSaRestart = 0x0002;
+constexpr int kDarwinSaResethand = 0x0004;
+constexpr int kDarwinSaSiginfo = 0x0040;
 constexpr int kDarwinSsOnstack = 0x0001;
 constexpr int kDarwinSsDisable = 0x0004;
+constexpr uint64_t kFrameRedZoneBytes = 128;  // Darwin x86_64 red zone below rsp
 constexpr uint32_t kUcSetAltStack = 0x40000000u;
 constexpr uint32_t kUcResetAltStack = 0x80000000u;
 
@@ -340,6 +347,12 @@ std::atomic<bool> g_sigchld_caught{false};
 siginfo_t g_pending_siginfo[32];
 int32_t g_pending_sender_pid[32];
 std::atomic<uint64_t> g_dispatchqueue_offset{0};
+
+// Delivery-loop counters (see signal_delivery.h).
+std::atomic<uint64_t> g_stat_queued{0};
+std::atomic<uint64_t> g_stat_selected{0};
+std::atomic<uint64_t> g_stat_frame_built{0};
+std::atomic<uint64_t> g_stat_restored{0};
 
 struct SigActHold {
   SigActHold() {
@@ -385,6 +398,11 @@ void chain_signal(int sig, siginfo_t* si, void* ctx) {
 
 }  // namespace
 
+// Defined below (guest POSIX signal state section); declared here so the host
+// signal entry can attempt immediate delivery for a signal that reached the
+// thread while it was running guest code.
+bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host_signal);
+
 extern "C" ThreadHost* idroid_thread_host_for_enter() { return current_thread(); }
 
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
@@ -415,6 +433,14 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     ThreadHost* th = current_thread();
     if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
     else __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
+    g_stat_queued.fetch_add(1, std::memory_order_relaxed);
+    // A signal that reached this thread while it was running guest code can be
+    // delivered immediately: build the Darwin x86_64 frame into the interrupted
+    // guest context so the thread resumes in the guest trampoline. A signal that
+    // arrived while the thread was inside a host syscall (pc off the guest range)
+    // stays pending for the syscall-return delivery point instead.
+    if (th && uc && vm::in_guest(static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP])))
+      (void)deliver_pending_guest_signal(th, uc, true);
     return;
   }
   chain_signal(sig, si, ctx);
@@ -665,8 +691,15 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   constexpr uint32_t kThreadWords = 42;  // x86_THREAD_STATE64_COUNT
   constexpr uint32_t kFloatWords = 131;  // x86_FLOAT_STATE64_COUNT
   constexpr uint32_t kExcWords = 4;      // x86_EXCEPTION_STATE64_COUNT
+  constexpr uint32_t kFlavor64 = 4;      // x86_THREAD_STATE64
+  constexpr uint32_t kFlavorUnified = 7; // x86_THREAD_STATE (unified: header + state)
+  constexpr uint32_t kUnifiedHead = 2;   // [flavor, count] prefix for the unified form
   const uint32_t need =
-      flavor == 4 ? kThreadWords : flavor == 5 ? kFloatWords : flavor == 6 ? kExcWords : 0;
+      flavor == kFlavor64    ? kThreadWords
+      : flavor == 5          ? kFloatWords
+      : flavor == 6          ? kExcWords
+      : flavor == kFlavorUnified ? kUnifiedHead + kThreadWords
+                               : 0;
   if (need == 0 || *count < need) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;  // KERN_INVALID_ARGUMENT
@@ -686,11 +719,20 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     if (temp_suspended) thread_resume_port(port);
     return 5;
   }
-  if (flavor == 4) {
+  if (flavor == kFlavor64) {
     X86ThreadState64 st{};
     ucontext_to_x86_thread_state(*uc, st);
     memcpy(out, &st, sizeof st);
     *count = kThreadWords;
+  } else if (flavor == kFlavorUnified) {
+    // x86_THREAD_STATE unified: 32-bit flavor word 4, then the word count, then
+    // the same 42-word x86_THREAD_STATE64 image (Apfelkern signals.cpp:755-800).
+    X86ThreadState64 st{};
+    ucontext_to_x86_thread_state(*uc, st);
+    out[0] = kFlavor64;
+    out[1] = kThreadWords;
+    memcpy(out + kUnifiedHead, &st, sizeof st);
+    *count = kUnifiedHead + kThreadWords;
   } else if (flavor == 5) {
     X86FloatState64 fs{};
     if (uc->uc_mcontext.fpregs) memcpy(fs.fxsave, uc->uc_mcontext.fpregs, sizeof fs.fxsave);
@@ -1081,6 +1123,7 @@ bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int inf
     th->guest_sigmask = restored_mask;
   }
   sync_host_sigmask(restored_mask);
+  g_stat_restored.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -1095,6 +1138,169 @@ bool guest_signal_has_pending(ThreadHost* th) {
   uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
   uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
   return ((th_pend | gl_pend) & ~mask) != 0;
+}
+
+// ---------------------------------------------------------------------------
+// Guest signal delivery closed loop (see signal_delivery.h).
+// ---------------------------------------------------------------------------
+
+SignalDeliveryStats signal_delivery_stats() {
+  SignalDeliveryStats s{};
+  s.queued = g_stat_queued.load(std::memory_order_relaxed);
+  s.selected = g_stat_selected.load(std::memory_order_relaxed);
+  s.frame_built = g_stat_frame_built.load(std::memory_order_relaxed);
+  s.restored = g_stat_restored.load(std::memory_order_relaxed);
+  return s;
+}
+
+void signal_delivery_reset_stats() {
+  g_stat_queued.store(0, std::memory_order_relaxed);
+  g_stat_selected.store(0, std::memory_order_relaxed);
+  g_stat_frame_built.store(0, std::memory_order_relaxed);
+  g_stat_restored.store(0, std::memory_order_relaxed);
+}
+
+bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host_signal) {
+  namespace arch_threads = cider::arch::x86_64::threads;
+  if (!th || !uc) return false;
+
+  const bool from_sigsuspend = th->has_sigsuspend_restore != 0;
+  const uint32_t check_mask = from_sigsuspend ? th->sigsuspend_temp_mask : th->guest_sigmask;
+  const uint32_t restore_mask = from_sigsuspend ? th->sigsuspend_restore_mask : th->guest_sigmask;
+  const bool can_restart = th->can_restart != 0;
+  th->can_restart = 0;
+
+  const uint32_t th_pend = __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE);
+  const uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
+  const uint32_t avail = (th_pend | gl_pend) & ~check_mask;
+  if (!avail) {
+    if (from_sigsuspend) th->has_sigsuspend_restore = 0;
+    return false;
+  }
+  g_stat_selected.fetch_add(1, std::memory_order_relaxed);
+
+  bool delivered = false;
+  for (int dsig = 1; dsig <= 31; ++dsig) {
+    const uint32_t bit = 1u << (dsig - 1);
+    if (!(avail & bit)) continue;
+
+    bool claimed = false;
+    if (th_pend & bit) {
+      if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
+    }
+    if (!claimed && (gl_pend & bit)) {
+      if (__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
+    }
+    if (!claimed) continue;
+
+    GuestSigAction act{};
+    siginfo_t ls{};
+    int32_t sender_pid = 0;
+    {
+      SigActHold h;
+      act = g_guest_actions[dsig];
+      ls = g_pending_siginfo[dsig];
+      sender_pid = g_pending_sender_pid[dsig];
+      if (act.handler > 1 && (act.flags & kDarwinSaResethand)) {
+        g_guest_actions[dsig] = {};
+        if (dsig == 20) {
+          g_sigchld_autoreap.store(false, std::memory_order_release);
+          g_sigchld_caught.store(false, std::memory_order_release);
+        }
+        int lsig = darwin_signal_to_linux(dsig);
+        if (lsig > 0) signal(lsig, SIG_DFL);
+      }
+    }
+    if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) continue;
+
+    // A syscall that returned EINTR with SA_RESTART set is rewound to the
+    // interrupted `syscall` before the (rewound) context is captured in the
+    // frame, so sigreturn resumes the restartable system call.
+    if (can_restart && (act.flags & kDarwinSaRestart)) {
+      uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(th->restart_pc);
+      uc->uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(th->restart_x16);
+      uc->uc_mcontext.gregs[REG_EFL] = static_cast<greg_t>(th->restart_pstate);
+    }
+
+    arch_threads::DarwinSigInfo si{};
+    si.signo = dsig;
+    si.err = ls.si_errno ? d::err(ls.si_errno) : 0;
+    si.code = ls.si_code;
+    si.pid = sender_pid;
+    si.uid = ls.si_uid;
+    si.status = ls.si_status;
+    si.addr = 0;
+    si.value = 0;
+    si.band = 0;
+
+    const uint64_t frame_bytes = sizeof(arch_threads::DarwinSigFrame);
+    bool use_alt = (act.flags & kDarwinSaOnstack) != 0 &&
+                   (th->altstack_flags & kDarwinSsDisable) == 0 && !th->on_altstack &&
+                   th->altstack_sp != 0 && th->altstack_size >= frame_bytes + 128;
+    uint64_t frame_addr = 0;
+    if (use_alt) {
+      const uint64_t top = th->altstack_sp + th->altstack_size;
+      frame_addr = (top - frame_bytes) & ~15ull;
+      if (frame_addr < th->altstack_sp || !vm::range_in_guest(frame_addr - 8, frame_bytes + 8))
+        use_alt = false;
+    }
+    if (!use_alt) {
+      const uint64_t host_rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+      if (host_rsp < kFrameRedZoneBytes + frame_bytes) continue;
+      const uint64_t top = host_rsp - kFrameRedZoneBytes;
+      frame_addr = (top - frame_bytes) & ~15ull;
+      if (!vm::range_in_guest(frame_addr - 8, frame_bytes + 8)) continue;
+    }
+
+    arch_threads::SignalFrameBuildOptions opts{};
+    opts.handler_rip = act.handler;
+    opts.trampoline_rip = act.tramp;
+    opts.sigreturn_token = 0;
+    opts.guest_frame_address = frame_addr;
+    opts.handler_sp = 0;  // frame_addr - 8: rsp % 16 == 8 at handler entry
+    opts.altstack_sp = th->altstack_sp;
+    opts.altstack_size = th->altstack_size;
+    opts.altstack_flags = th->altstack_flags;
+    opts.saved_sigmask = restore_mask;
+    opts.infostyle = (act.flags & kDarwinSaSiginfo) ? arch_threads::kDarwinUcFlavor
+                                                    : arch_threads::kDarwinUcTrad;
+    opts.use_altstack = use_alt;
+    opts.rewrite_host_context = true;
+
+    arch_threads::SignalFrameBuildResult res{};
+    arch_threads::SignalFrameError ferr{};
+    if (!arch_threads::build_guest_signal_frame(
+            *uc, si, opts,
+            reinterpret_cast<arch_threads::DarwinSigFrame*>(
+                static_cast<uintptr_t>(frame_addr)),
+            res, &ferr)) {
+      continue;
+    }
+    // x86_64 enters the handler as a called function: a dummy return address
+    // sits just below the frame (the trampoline never returns through it).
+    if (frame_addr >= sizeof(uint64_t)) {
+      const uint64_t zero = 0;
+      memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(frame_addr - sizeof(uint64_t))),
+             &zero, sizeof(uint64_t));
+    }
+
+    uint32_t new_dmask = restore_mask | act.mask;
+    if (!(act.flags & kDarwinSaNodefer)) new_dmask |= bit;
+    new_dmask &= ~kUncatchableDarwinMask;
+    th->guest_sigmask = new_dmask;
+    if (use_alt) th->on_altstack = 1;
+    if (from_host_signal) {
+      apply_darwin_mask_to_sigset(new_dmask, &uc->uc_sigmask);
+    } else {
+      sync_host_sigmask(new_dmask);
+    }
+    th->has_sigsuspend_restore = 0;
+    g_stat_frame_built.fetch_add(1, std::memory_order_relaxed);
+    delivered = true;
+    break;  // one signal per return, matching the reference ordering
+  }
+  if (!delivered && from_sigsuspend) th->has_sigsuspend_restore = 0;
+  return delivered;
 }
 
 bool guest_sigchld_autoreap() { return g_sigchld_autoreap.load(std::memory_order_acquire); }
@@ -1252,6 +1458,17 @@ void log_crash_messages() {}
 }
 
 }  // namespace idroid
+
+// Deferred delivery point for the syscall-return path: the SUD/entry return
+// seam (ports/upstream/boot/sud_syscall_handler after trap::dispatch) calls this
+// with the ucontext that is about to resume the guest. Signals queued while the
+// thread was inside a host syscall are turned into Darwin frames here.
+extern "C" int idroid_deliver_pending_signals(idroid::ThreadHost* th, void* uc) {
+  return idroid::deliver_pending_guest_signal(
+             th, static_cast<ucontext_t*>(uc), /*from_host_signal=*/false)
+             ? 1
+             : 0;
+}
 
 extern "C" [[noreturn]] void idroid_enter_guest_regs(const uint64_t* regs) {
   if (!regs) _exit(126);

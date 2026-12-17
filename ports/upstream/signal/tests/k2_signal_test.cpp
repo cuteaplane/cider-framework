@@ -22,6 +22,12 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "arch/x86_64/threads/darwin_state.h"
+#include "upstream/signal/signal_delivery.h"
+
+// Host signal entry (defined in signal.cpp, extern "C"; not in signals.h).
+extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx);
+
 namespace {
 
 int g_checks = 0;
@@ -49,6 +55,219 @@ bool g_child_saw_null = false;
 void* child_main(void*) {
   g_child_saw_null = (idroid::current_thread() == nullptr);
   return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Guest signal delivery loop (idroid_signal_dispatch -> build_guest_signal_frame
+// -> guest_sigreturn) and the unified x86_THREAD_STATE (flavor 7) query.
+// ---------------------------------------------------------------------------
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+constexpr uint64_t kGuestBase = 0x600000000ull;  // 24 GiB: inside the guest range
+constexpr uint64_t kGuestSize = 0x40000ull;
+constexpr int kSaOnstack = 0x0001;  // Darwin SA_ONSTACK
+constexpr int kSaRestart = 0x0002;  // Darwin SA_RESTART
+uint64_t g_guest_base = 0;
+
+namespace arch = cider::arch::x86_64::threads;
+
+bool map_guest_region() {
+  void* p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(kGuestBase)), kGuestSize,
+                 PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (p == MAP_FAILED) return false;
+  g_guest_base = reinterpret_cast<uint64_t>(p);
+  return true;
+}
+
+// Fill a Darwin guest sigaction struct into guest memory and register it.
+void install_guest_action(int dsig, uint64_t handler, uint64_t tramp, int flags) {
+  auto* sa = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(g_guest_base + 0x1000));
+  const uint32_t mask = 0;
+  std::memcpy(sa + 0, &handler, 8);
+  std::memcpy(sa + 8, &tramp, 8);
+  std::memcpy(sa + 16, &mask, 4);
+  std::memcpy(sa + 20, &flags, 4);
+  CHECK(idroid::guest_sigaction(dsig, g_guest_base + 0x1000, 0) == 0);
+}
+
+void make_guest_ucontext(ucontext_t& uc, uint8_t* fp, uint64_t rsp) {
+  std::memset(&uc, 0, sizeof uc);
+  uc.uc_mcontext.gregs[REG_RAX] = 0x1111;
+  uc.uc_mcontext.gregs[REG_RBX] = 0x2222;
+  uc.uc_mcontext.gregs[REG_RBP] = 0x3333;
+  uc.uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(rsp);
+  uc.uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(g_guest_base + 0x8000);
+  uc.uc_mcontext.gregs[REG_EFL] = 0x246;
+  uc.uc_mcontext.fpregs = reinterpret_cast<fpregset_t>(fp);
+}
+
+void test_signal_delivery_loop() {
+  using namespace idroid;
+  if (!map_guest_region()) {
+    CHECK(false);
+    return;
+  }
+  ThreadHost* th = current_thread();
+  CHECK(th != nullptr);
+  if (!th) return;
+
+  const uint64_t handler = g_guest_base + 0xA000;
+  const uint64_t tramp = g_guest_base + 0xB000;
+  constexpr uint32_t kUsr1Bit = 1u << (30 - 1);
+  uint8_t fp[512] = {};
+
+  // --- SIGUSR1 delivered through the production host entry --------------
+  th->guest_sigmask = 0;
+  th->on_altstack = 0;
+  install_guest_action(30 /*SIGUSR1*/, handler, tramp, 0x0000);
+  signal_delivery_reset_stats();
+
+  ucontext_t uc;
+  make_guest_ucontext(uc, fp, g_guest_base + 0x30000);
+  const uint64_t orig_rip = static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RIP]);
+  const uint64_t orig_rsp = static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RSP]);
+  const uint64_t orig_rax = static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RAX]);
+
+  siginfo_t si{};
+  si.si_signo = SIGUSR1;
+  si.si_code = SI_USER;
+  si.si_pid = getpid();
+  idroid_signal_dispatch(SIGUSR1, &si, &uc);
+
+  SignalDeliveryStats st = signal_delivery_stats();
+  CHECK(st.queued == 1);
+  CHECK(st.selected == 1);
+  CHECK(st.frame_built == 1);
+
+  // uc rewritten to enter the trampoline (XNU sendsig ABI).
+  CHECK(static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RIP]) == tramp);
+  CHECK(static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RDI]) == handler);
+  CHECK(static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RDX]) == 30);
+  const uint64_t frame_addr = static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RSP]) + 8;
+  CHECK(static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RCX]) == frame_addr);          // &si
+  CHECK(static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_R8]) == frame_addr + 112);    // &uc
+  // Pending consumed; SIGUSR1 auto-blocked during the handler.
+  CHECK(__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) == 0u);
+  CHECK((th->guest_sigmask & kUsr1Bit) != 0);
+
+  // Frame contents: siginfo signo and the saved (interrupted) context.
+  auto* fr = reinterpret_cast<arch::DarwinSigFrame*>(static_cast<uintptr_t>(frame_addr));
+  CHECK(fr->si.signo == 30);
+  CHECK(fr->mc.ss.rip == orig_rip);
+  CHECK(fr->mc.ss.rsp == orig_rsp);
+  CHECK(fr->mc.ss.rax == orig_rax);
+  CHECK(fr->uc.uc_mcsize == sizeof(arch::DarwinMContext64));
+  CHECK(fr->uc.uc_mcontext == frame_addr + 176);  // points at fr->mc
+
+  // guest_sigreturn restores the interrupted context; frame.uc is the ucontext.
+  ucontext_t restored;
+  std::memset(&restored, 0, sizeof restored);
+  restored.uc_mcontext.fpregs = reinterpret_cast<fpregset_t>(fp);
+  int err = 0;
+  CHECK(idroid::guest_sigreturn(th, &restored,
+                                reinterpret_cast<uint64_t>(&fr->uc), 0, &err) == true);
+  CHECK(err == 0);
+  CHECK(static_cast<uint64_t>(restored.uc_mcontext.gregs[REG_RIP]) == orig_rip);
+  CHECK(static_cast<uint64_t>(restored.uc_mcontext.gregs[REG_RSP]) == orig_rsp);
+  CHECK(static_cast<uint64_t>(restored.uc_mcontext.gregs[REG_RAX]) == orig_rax);
+  CHECK(signal_delivery_stats().restored == 1);
+
+  // --- blocked signal is deferred until the mask clears -----------------
+  th->guest_sigmask = kUsr1Bit;  // SIGUSR1 blocked
+  __atomic_fetch_or(&th->pending_sigs, kUsr1Bit, __ATOMIC_RELEASE);
+  ucontext_t ucb;
+  make_guest_ucontext(ucb, fp, g_guest_base + 0x30000);
+  CHECK(deliver_pending_guest_signal(th, &ucb, false) == false);
+  CHECK((__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & kUsr1Bit) != 0);
+  th->guest_sigmask = 0;  // unblock
+  CHECK(deliver_pending_guest_signal(th, &ucb, true) == true);
+  CHECK((__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & kUsr1Bit) == 0);
+  CHECK((th->guest_sigmask & kUsr1Bit) != 0);  // re-blocked during handler
+
+  // --- alternate signal stack -------------------------------------------
+  th->guest_sigmask = 0;
+  th->on_altstack = 0;
+  const uint64_t alt_base = g_guest_base + 0x10000;
+  const uint64_t alt_size = 0x9000;
+  arch::DarwinSigAltStack nss{};
+  nss.ss_sp = alt_base;
+  nss.ss_size = alt_size;
+  nss.ss_flags = 0;
+  std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(g_guest_base + 0x1800)), &nss,
+              sizeof nss);
+  CHECK(idroid::guest_sigaltstack(th, g_guest_base + 0x1800, 0) == 0);
+  install_guest_action(30, handler, tramp, kSaOnstack);
+  __atomic_fetch_or(&th->pending_sigs, kUsr1Bit, __ATOMIC_RELEASE);
+  ucontext_t uca;
+  make_guest_ucontext(uca, fp, g_guest_base + 0x30000);
+  CHECK(deliver_pending_guest_signal(th, &uca, true) == true);
+  CHECK(th->on_altstack == 1);
+  const uint64_t a_frame = static_cast<uint64_t>(uca.uc_mcontext.gregs[REG_RSP]) + 8;
+  CHECK(a_frame >= alt_base && a_frame + sizeof(arch::DarwinSigFrame) <= alt_base + alt_size);
+
+  // --- SA_RESTART rewinds to the interrupted syscall ---------------------
+  th->guest_sigmask = 0;
+  th->on_altstack = 0;
+  install_guest_action(30, handler, tramp, kSaRestart);
+  th->restart_pc = g_guest_base + 0xC000;
+  th->restart_x16 = 0x2000004;  // raw syscall number restored to rax
+  th->restart_pstate = 0x202;
+  th->can_restart = 1;
+  __atomic_fetch_or(&th->pending_sigs, kUsr1Bit, __ATOMIC_RELEASE);
+  ucontext_t ucr;
+  make_guest_ucontext(ucr, fp, g_guest_base + 0x30000);
+  CHECK(deliver_pending_guest_signal(th, &ucr, true) == true);
+  CHECK(th->can_restart == 0);
+  CHECK(static_cast<uint64_t>(ucr.uc_mcontext.gregs[REG_RIP]) == tramp);
+  auto* frr = reinterpret_cast<arch::DarwinSigFrame*>(
+      static_cast<uintptr_t>(static_cast<uint64_t>(ucr.uc_mcontext.gregs[REG_RSP]) + 8));
+  CHECK(frr->mc.ss.rip == th->restart_pc);
+  CHECK(frr->mc.ss.rax == th->restart_x16);
+  // Restore the default disposition for the flavor-7 section below.
+  th->guest_sigmask = 0;
+  th->on_altstack = 0;
+}
+
+void test_thread_state_flavor7() {
+  using namespace idroid;
+  ThreadHost* th = current_thread();
+  CHECK(th != nullptr);
+  if (!th) return;
+  uint8_t fp[512] = {};
+  ucontext_t fake;
+  std::memset(&fake, 0, sizeof fake);
+  fake.uc_mcontext.gregs[REG_RAX] = 0x1122;
+  fake.uc_mcontext.gregs[REG_RBX] = 0x3344;
+  fake.uc_mcontext.gregs[REG_RSP] = 0x70001000;
+  fake.uc_mcontext.gregs[REG_RIP] = 0x400000;
+  fake.uc_mcontext.gregs[REG_EFL] = 0x246;
+  fake.uc_mcontext.fpregs = reinterpret_cast<fpregset_t>(fp);
+  th->thread_port = 0x1234u;
+  th->in_call = &fake;
+
+  uint32_t unified[64] = {};
+  uint32_t count = 64;
+  CHECK(thread_get_state_port(0x1234u, 7, unified, &count) == 0);
+  CHECK(count == 44u);
+  CHECK(unified[0] == 4u);   // x86_THREAD_STATE64 flavor header
+  CHECK(unified[1] == 42u);  // x86_THREAD_STATE64_COUNT
+
+  uint32_t direct[64] = {};
+  uint32_t dcount = 64;
+  CHECK(thread_get_state_port(0x1234u, 4, direct, &dcount) == 0);
+  CHECK(dcount == 42u);
+  CHECK(std::memcmp(&unified[2], direct, 42 * sizeof(uint32_t)) == 0);
+
+  // Short buffers are rejected for the unified form.
+  count = 43;
+  CHECK(thread_get_state_port(0x1234u, 7, unified, &count) == 4);
+  count = 44;
+  CHECK(thread_get_state_port(0x1234u, 7, unified, &count) == 0);
+  th->in_call = nullptr;
 }
 
 }  // namespace
@@ -209,6 +428,10 @@ int main() {
   CHECK(idroid::thread_suspend_port(0x9999u) == 4);
   CHECK(idroid::thread_resume_port(0x9999u) == 4);
   th->in_call = nullptr;
+
+  // --- guest signal delivery loop + unified thread state (flavor 7) -------
+  test_signal_delivery_loop();
+  test_thread_state_flavor7();
 
   // --- retire -------------------------------------------------------------
   idroid::thread_retire();

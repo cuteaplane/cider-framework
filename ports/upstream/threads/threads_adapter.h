@@ -25,4 +25,22 @@ struct WorkqStats {
 
 WorkqStats workq_stats() noexcept;
 
+// Old-generation worker drain state (POSIX_SPAWN_SETEXEC / execve). kill_others()
+// sets draining, refuses new workqueue requests, retires idle worker threads and
+// waits (bounded) for the old generation to leave before reset_after_fork().
+struct KillStats {
+  bool draining = false;      // new workqueue requests are refused
+  int active = 0;             // live worker host threads of this generation
+  uint64_t last_stopped = 0;  // workers that left during the last kill_others()
+  int last_active = 0;        // workers still active when the last kill_others() returned
+  bool timed_out = false;     // the last kill_others() hit its timeout
+};
+
+KillStats kill_stats() noexcept;
+void set_kill_timeout_ms(uint32_t ms) noexcept;
+// White-box diagnostic for the timeout path: set the live-worker count without a
+// real thread so the bounded wait can be exercised deterministically. Returns the
+// previous value.
+int debug_set_active_workers(int active) noexcept;
+
 }  // namespace cider::upstream::threads

@@ -579,6 +579,73 @@ void test_exec_reset() {
   CHECK(cider::arch::x86_64::tsd::write_gs_base(th->tsd, &err));
 }
 
+void test_kill_others_drain() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+  idroid::threads::reset_after_fork();  // clean slate: draining=false, active=0
+  st.wq_collect_events.store(0);
+  st.wq_collect_pending.store(false);
+  st.wl_collect_events.store(0);
+
+  // Request several idle workloop workers (each parks on the pthread-start path;
+  // a request may reuse one that already parked, so the exact count is not fixed).
+  const int kW = 4;
+  for (int i = 0; i < kW; ++i) workloop_request(0x9000ull + static_cast<uint64_t>(i), 0x200);
+  CHECK(wait_until([] {
+    auto s = cider::upstream::threads::workq_stats();
+    return s.idle >= 1;
+  }));
+  const int active_before = cider::upstream::threads::kill_stats().active;
+  CHECK(active_before >= 1);
+
+  // kill_others refuses new work and retires the idle workers within the timeout.
+  cider::upstream::threads::set_kill_timeout_ms(3000);
+  idroid::threads::kill_others();
+  const auto ks = cider::upstream::threads::kill_stats();
+  CHECK(ks.draining);
+  CHECK(!ks.timed_out);
+  CHECK(ks.active == 0);
+  CHECK(ks.last_stopped >= static_cast<uint64_t>(active_before));
+
+  // A new workqueue request is refused after the drain: no new worker is started.
+  const auto before = cider::upstream::threads::workq_stats();
+  kevent_request(false);
+  const auto after = cider::upstream::threads::workq_stats();
+  CHECK(after.workers == before.workers);
+
+  // The next image (reset_after_fork) clears the drain and rebuilds the queue.
+  idroid::threads::reset_after_fork();
+  const auto rs = cider::upstream::threads::kill_stats();
+  CHECK(!rs.draining);
+  CHECK(rs.active == 0);
+  reset_obs();
+  st.wq_collect_events.store(1);
+  kevent_request(false);
+  CHECK(wait_for(g_wq.done));  // work is accepted again once the drain clears
+
+  // --- timeout protection: a still-active worker bounds the wait ----------
+  idroid::threads::reset_after_fork();
+  st.wq_collect_events.store(0);
+  cider::upstream::threads::set_kill_timeout_ms(150);
+  (void)cider::upstream::threads::debug_set_active_workers(1);
+  struct timespec t0{};
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  idroid::threads::kill_others();
+  struct timespec t1{};
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  const int64_t elapsed_ms = static_cast<int64_t>(t1.tv_sec - t0.tv_sec) * 1000 +
+                             (t1.tv_nsec - t0.tv_nsec) / 1000000;
+  const auto to = cider::upstream::threads::kill_stats();
+  CHECK(to.timed_out);
+  CHECK(to.active >= 1);
+  CHECK(elapsed_ms >= 100 && elapsed_ms < 2000);  // bounded: it did not hang
+  cider::upstream::threads::debug_set_active_workers(0);
+  idroid::threads::reset_after_fork();
+  cider::upstream::threads::set_kill_timeout_ms(2000);
+}
+
 void test_qos() {
   using namespace idroid::threads;
   CHECK(g_qos_nice);
@@ -612,6 +679,7 @@ int main() {
   test_workqueue();
   test_fork_reset();
   test_exec_reset();
+  test_kill_others_drain();
   test_qos();
 
   std::printf("k6_threads_test: %d checks, %d failures\n", g_checks, g_failures);
