@@ -68,8 +68,27 @@ struct MachCall {
   uint64_t ret = 0;
 };
 
+// Optional direct ucontext rewrite performed by the bsd() stub, mirroring
+// upstream handlers (K6 workq_kernreturn) that modify Ctx.uc registers in
+// place before returning a normal Sys result.
+struct BsdUcRewrite {
+  bool enabled = false;
+  uint64_t rip = 0;
+  uint64_t rsp = 0;
+  uint64_t rdi = 0;
+  uint64_t rsi = 0;
+  uint64_t rdx = 0;
+  uint64_t rcx = 0;
+  uint64_t r8 = 0;
+  uint64_t r9 = 0;
+  uint64_t r10 = 0;
+  uint64_t r11 = 0;
+  uint64_t rflags = 0;
+};
+
 BsdCall g_bsd;
 MachCall g_mach;
+BsdUcRewrite g_bsd_rewrite;
 
 struct GuestMemory {
   uint8_t bytes[256] = {};
@@ -142,6 +161,7 @@ Registers make_regs(uint32_t raw_call) {
 void reset_state() {
   g_bsd = BsdCall{};
   g_mach = MachCall{};
+  g_bsd_rewrite = BsdUcRewrite{};
   g_mem = GuestMemory{};
   g_tsd = TsdCall{};
   g_sig = SigCall{};
@@ -642,6 +662,79 @@ void test_ucontext_and_dispatch_entry() {
   CHECK(static_cast<uint64_t>(uc.uc_mcontext.gregs[REG_RAX]) == 0);
 }
 
+void test_ucontext_preserves_bsd_rewrites() {
+  // Upstream bsd() may rewrite the saved ucontext directly (K6's
+  // workq_kernreturn restart writes RIP/RSP/RDI/RSI/RDX/RCX/R8/R9/R10/R11 and
+  // RFLAGS through Ctx.uc). dispatch_ucontext() must overlay only the return
+  // slots owned by A3 encode (RAX/RDX and CF) and preserve the rest.
+  reset_state();
+  idroid::ThreadHost th{};
+  g_current_thread = &th;
+  Registers regs = make_regs(0x02000014u);  // BSD getpid
+  regs.rip = kTrapRip;
+  regs.rsp = kGuestBase;
+  regs.rflags = 0x246ull;
+  ucontext_t uc{};
+  CHECK(cider::upstream::dispatch::registers_to_ucontext(regs, uc));
+
+  g_bsd.ret = idroid::trap::Sys::ok(0x1234, 0x5678);
+  g_bsd_rewrite.enabled = true;
+  g_bsd_rewrite.rip = 0x1111222233334444ull;
+  g_bsd_rewrite.rsp = 0x5555666677778888ull;
+  g_bsd_rewrite.rdi = 0x1010101010101010ull;
+  g_bsd_rewrite.rsi = 0x2020202020202020ull;
+  g_bsd_rewrite.rdx = 0x3030303030303030ull;
+  g_bsd_rewrite.rcx = 0x4040404040404040ull;
+  g_bsd_rewrite.r8 = 0x5050505050505050ull;
+  g_bsd_rewrite.r9 = 0x6060606060606060ull;
+  g_bsd_rewrite.r10 = 0x7070707070707070ull;
+  g_bsd_rewrite.r11 = 0x8080808080808080ull;
+  g_bsd_rewrite.rflags = 0x206ull;  // CF clear, reserved bit + IF
+
+  CHECK(cider::upstream::dispatch::dispatch_ucontext(&uc));
+  const greg_t* const g = uc.uc_mcontext.gregs;
+  CHECK(static_cast<uint64_t>(g[REG_RAX]) == 0x1234ull);
+  CHECK(static_cast<uint64_t>(g[REG_RDX]) == 0x5678ull);
+  CHECK(static_cast<uint64_t>(g[REG_RIP]) == g_bsd_rewrite.rip);
+  CHECK(static_cast<uint64_t>(g[REG_RSP]) == g_bsd_rewrite.rsp);
+  CHECK(static_cast<uint64_t>(g[REG_RDI]) == g_bsd_rewrite.rdi);
+  CHECK(static_cast<uint64_t>(g[REG_RSI]) == g_bsd_rewrite.rsi);
+  CHECK(static_cast<uint64_t>(g[REG_RCX]) == g_bsd_rewrite.rcx);
+  CHECK(static_cast<uint64_t>(g[REG_R8]) == g_bsd_rewrite.r8);
+  CHECK(static_cast<uint64_t>(g[REG_R9]) == g_bsd_rewrite.r9);
+  CHECK(static_cast<uint64_t>(g[REG_R10]) == g_bsd_rewrite.r10);
+  CHECK(static_cast<uint64_t>(g[REG_R11]) == g_bsd_rewrite.r11);
+  CHECK((static_cast<uint64_t>(g[REG_EFL]) & kRflagsCarry) == 0);
+  CHECK((static_cast<uint64_t>(g[REG_EFL]) & ~kRflagsCarry) ==
+        (g_bsd_rewrite.rflags & ~kRflagsCarry));
+
+  // Error return: RAX becomes errno and CF is set, while bsd's rewritten
+  // RIP/RSP/GPRs (including RDX, which BSD error return leaves untouched) stay.
+  reset_state();
+  g_current_thread = &th;
+  uc = ucontext_t{};
+  CHECK(cider::upstream::dispatch::registers_to_ucontext(regs, uc));
+  g_bsd.ret = idroid::trap::Sys::fail(idroid::darwin::EACCES_);
+  g_bsd_rewrite.enabled = true;
+  g_bsd_rewrite.rip = 0x9999000011112222ull;
+  g_bsd_rewrite.rsp = 0x3333444455556666ull;
+  g_bsd_rewrite.rdx = 0x777788889999aaaaull;
+  g_bsd_rewrite.rdi = 0xbbbbccccddddeeeeull;
+  g_bsd_rewrite.rflags = 0x202ull;  // CF clear before encode sets it
+
+  CHECK(cider::upstream::dispatch::dispatch_ucontext(&uc));
+  const greg_t* const eg = uc.uc_mcontext.gregs;
+  CHECK(static_cast<uint64_t>(eg[REG_RAX]) ==
+        static_cast<uint64_t>(idroid::darwin::EACCES_));
+  CHECK(static_cast<uint64_t>(eg[REG_RDX]) == g_bsd_rewrite.rdx);
+  CHECK(static_cast<uint64_t>(eg[REG_RIP]) == g_bsd_rewrite.rip);
+  CHECK(static_cast<uint64_t>(eg[REG_RSP]) == g_bsd_rewrite.rsp);
+  CHECK(static_cast<uint64_t>(eg[REG_RDI]) == g_bsd_rewrite.rdi);
+  CHECK((static_cast<uint64_t>(eg[REG_EFL]) & kRflagsCarry) != 0);
+  CHECK((static_cast<uint64_t>(eg[REG_EFL]) & ~kRflagsCarry) ==
+        (g_bsd_rewrite.rflags & ~kRflagsCarry));
+}
+
 void test_default_hooks_and_stubs() {
   reset_state();
   auto hooks = cider::upstream::dispatch::default_hooks();
@@ -699,6 +792,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   g_bsd.uc = c.uc;
   for (int i = 0; i < 9; ++i) {
     g_bsd.a[i] = a[i];
+  }
+  if (g_bsd_rewrite.enabled && c.uc != nullptr) {
+    greg_t* const g = c.uc->uc_mcontext.gregs;
+    g[REG_RIP] = static_cast<greg_t>(g_bsd_rewrite.rip);
+    g[REG_RSP] = static_cast<greg_t>(g_bsd_rewrite.rsp);
+    g[REG_RDI] = static_cast<greg_t>(g_bsd_rewrite.rdi);
+    g[REG_RSI] = static_cast<greg_t>(g_bsd_rewrite.rsi);
+    g[REG_RDX] = static_cast<greg_t>(g_bsd_rewrite.rdx);
+    g[REG_RCX] = static_cast<greg_t>(g_bsd_rewrite.rcx);
+    g[REG_R8] = static_cast<greg_t>(g_bsd_rewrite.r8);
+    g[REG_R9] = static_cast<greg_t>(g_bsd_rewrite.r9);
+    g[REG_R10] = static_cast<greg_t>(g_bsd_rewrite.r10);
+    g[REG_R11] = static_cast<greg_t>(g_bsd_rewrite.r11);
+    g[REG_EFL] = static_cast<greg_t>(g_bsd_rewrite.rflags);
   }
   return g_bsd.ret;
 }
@@ -769,6 +876,7 @@ int main() {
   test_mach_dispatch();
   test_machdep_tsd();
   test_ucontext_and_dispatch_entry();
+  test_ucontext_preserves_bsd_rewrites();
   test_default_hooks_and_stubs();
 
   std::printf("k1_dispatch_test: checks=%d failures=%d\n", g_checks, g_failures);

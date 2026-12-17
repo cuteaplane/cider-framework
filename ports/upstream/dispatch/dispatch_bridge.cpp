@@ -365,19 +365,14 @@ DispatchDecision dispatch_request_impl(TrapRequest& request,
   return decision;
 }
 
-}  // namespace
-
-DispatchDecision dispatch_request(const TrapRequest& request,
-                                  const Registers* original_regs,
-                                  idroid::ThreadHost* th, ucontext_t* uc,
-                                  const DispatchHooks& hooks) noexcept {
-  TrapRequest mutable_request = request;
-  return dispatch_request_impl(mutable_request, original_regs, th, uc, hooks);
-}
-
-DispatchOutcome dispatch_registers(Registers& regs, idroid::ThreadHost* th,
-                                   ucontext_t* uc,
-                                   const DispatchHooks& hooks) noexcept {
+// Internal implementation shared by dispatch_registers() and
+// dispatch_ucontext(). `before_encode_out`, when non-null, receives the
+// pre-encode register snapshot (the values decoded from the incoming frame)
+// so dispatch_ucontext() can distinguish encode's return-slot writes from
+// control-flow changes made directly by the upstream handler through Ctx.uc.
+DispatchOutcome dispatch_registers_impl(Registers& regs, idroid::ThreadHost* th,
+                                        ucontext_t* uc, const DispatchHooks& hooks,
+                                        Registers* before_encode_out) noexcept {
   DispatchOutcome outcome{};
   uint64_t restart_rip = 0;
   outcome.decode_status = cider::arch::x86_64::decode(regs, outcome.request, &restart_rip);
@@ -399,9 +394,28 @@ DispatchOutcome dispatch_registers(Registers& regs, idroid::ThreadHost* th,
     return outcome;
   }
 
+  if (before_encode_out != nullptr) {
+    *before_encode_out = regs;
+  }
   outcome.encode_status = cider::arch::x86_64::encode(outcome.request, outcome.result, regs);
   outcome.applied = (outcome.encode_status == TrapCodecStatus::ok);
   return outcome;
+}
+
+}  // namespace
+
+DispatchDecision dispatch_request(const TrapRequest& request,
+                                  const Registers* original_regs,
+                                  idroid::ThreadHost* th, ucontext_t* uc,
+                                  const DispatchHooks& hooks) noexcept {
+  TrapRequest mutable_request = request;
+  return dispatch_request_impl(mutable_request, original_regs, th, uc, hooks);
+}
+
+DispatchOutcome dispatch_registers(Registers& regs, idroid::ThreadHost* th,
+                                   ucontext_t* uc,
+                                   const DispatchHooks& hooks) noexcept {
+  return dispatch_registers_impl(regs, th, uc, hooks, nullptr);
 }
 
 DispatchOutcome dispatch_registers(Registers& regs, idroid::ThreadHost* th,
@@ -466,7 +480,9 @@ bool dispatch_ucontext(ucontext_t* uc, idroid::ThreadHost* th,
   if (!registers_from_ucontext(*uc, regs)) {
     return false;
   }
-  const DispatchOutcome outcome = dispatch_registers(regs, th, uc, hooks);
+  Registers before_encode{};
+  const DispatchOutcome outcome =
+      dispatch_registers_impl(regs, th, uc, hooks, &before_encode);
   if (outcome.frame_restored) {
     // The sigreturn hook already wrote the restored frame into *uc.
     return true;
@@ -474,7 +490,41 @@ bool dispatch_ucontext(ucontext_t* uc, idroid::ThreadHost* th,
   if (!outcome.applied) {
     return false;
   }
-  return registers_to_ucontext(regs, *uc);
+
+  // Upstream bsd()/mach() may rewrite *uc directly (for example K6's
+  // workq_kernreturn restart writes RIP/RSP/argument registers through
+  // Ctx.uc). Re-read *uc after dispatch and overlay only the slots that A3
+  // encode owns, instead of writing back the pre-dispatch snapshot:
+  //   - Return: RAX always; RDX for BSD success/machdep; CF for BSD/machdep;
+  //     Mach returns only RAX and preserves RDX/RFLAGS and all other GPRs.
+  //   - Continuation RIP/RSP only when encode changed them relative to the
+  //     pre-dispatch snapshot (explicit resume_rip/resume_rsp or Restart).
+  Registers merged{};
+  if (!registers_from_ucontext(*uc, merged)) {
+    return false;
+  }
+  const TrapAction action = outcome.result.action;
+  if (action == TrapAction::Return) {
+    merged.rax = regs.rax;
+    if (outcome.request.trap_class == TrapClass::bsd) {
+      if (outcome.result.carry == 0) {
+        merged.rdx = regs.rdx;
+      }
+      merged.rflags = (merged.rflags & ~cider::arch::x86_64::kRflagsCarry) |
+                      (regs.rflags & cider::arch::x86_64::kRflagsCarry);
+    } else if (outcome.request.trap_class == TrapClass::machdep) {
+      merged.rdx = regs.rdx;
+      merged.rflags = (merged.rflags & ~cider::arch::x86_64::kRflagsCarry) |
+                      (regs.rflags & cider::arch::x86_64::kRflagsCarry);
+    }
+  }
+  if (regs.rip != before_encode.rip) {
+    merged.rip = regs.rip;
+  }
+  if (regs.rsp != before_encode.rsp) {
+    merged.rsp = regs.rsp;
+  }
+  return registers_to_ucontext(merged, *uc);
 }
 
 bool dispatch_ucontext(ucontext_t* uc) noexcept {
