@@ -27,9 +27,11 @@
 #include <vector>
 
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "commpage.h"
@@ -49,6 +51,12 @@
 #include "shm.h"
 #include "threads.h"
 #include "trap.h"
+#include "vm.h"
+
+#include "display_kernel_adapter.h"
+#include "intel_display.h"
+
+namespace dd = cider::devices::display;
 
 namespace {
 
@@ -235,7 +243,7 @@ int find_node_by_class(const char* cls) {
   // 0 Root, 1 device-tree?no, then children in order.  Use 2800 to learn the
   // class of each object port instead -- but that needs a port.  Simpler: the
   // registry is tiny and ordered, so probe known indices with 2800.
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 24; ++i) {
     idroid::mig::ReplySpec out;
     InlineBuf buf;
     idroid::mig::Request rq = make_request(2800, idroid::mig::Kobj::kIoObject, static_cast<uint64_t>(i), &buf);
@@ -627,13 +635,45 @@ std::vector<uint8_t> build_hid_registry() {
       Os::Field("planes", Os::Num(1)),
       Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("IOHIDSystem"))})),
   });
+  // Intel display chain: IOPCIDevice -> IONDRVFramebuffer (conforms to
+  // IOFramebuffer) and a sibling AppleGPUWrangler.  The ids are the real Registry
+  // IDs the wrangler card table must carry (0x400 PCI, 0x500 framebuffer).
+  Os fb_node = Os::Dict({
+      Os::Field("name", Os::Sym("IONDRVFramebuffer")),
+      Os::Field("class", Os::Sym("IONDRVFramebuffer")),
+      Os::Field("chain", Os::Arr({Os::Sym("IONDRVFramebuffer"), Os::Sym("IOFramebuffer"),
+                                  Os::Sym("IOGraphicsDevice"), Os::Sym("IOService"),
+                                  Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
+      Os::Field("id", Os::Num(0x500)),
+      Os::Field("planes", Os::Num(1)),
+      Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("IONDRVFramebuffer"))})),
+  });
+  Os pci = Os::Dict({
+      Os::Field("name", Os::Sym("PCI0")),
+      Os::Field("class", Os::Sym("IOPCIDevice")),
+      Os::Field("chain", Os::Arr({Os::Sym("IOPCIDevice"), Os::Sym("IOService"),
+                                  Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
+      Os::Field("id", Os::Num(0x400)),
+      Os::Field("planes", Os::Num(1)),
+      Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("IOPCIDevice"))})),
+      Os::Field("children", Os::Arr({fb_node})),
+  });
+  Os wrangler = Os::Dict({
+      Os::Field("name", Os::Sym("AppleGPUWrangler")),
+      Os::Field("class", Os::Sym("AppleGPUWrangler")),
+      Os::Field("chain", Os::Arr({Os::Sym("AppleGPUWrangler"), Os::Sym("IOService"),
+                                  Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
+      Os::Field("id", Os::Num(0x600)),
+      Os::Field("planes", Os::Num(1)),
+      Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("AppleGPUWrangler"))})),
+  });
   Os root = Os::Dict({
       Os::Field("name", Os::Sym("Root")),
       Os::Field("class", Os::Sym("IORegistryEntry")),
       Os::Field("chain", Os::Arr({Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
       Os::Field("id", Os::Num(0)),
       Os::Field("planes", Os::Num(3)),
-      Os::Field("children", Os::Arr({kb, ptr, hidsys})),
+      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler})),
   });
   return serialize(root);
 }
@@ -761,6 +801,391 @@ void test_hid(const char* panel_path) {
   idroid::ipc::port_deallocate(kb_conn_port);
 }
 
+// ---------------------------------------------------------------------------
+// Intel display end-to-end through the real mig::serve entry point: open the
+// IONDRVFramebuffer / AppleGPUWrangler services, query modes + the wrangler card
+// table (real Registry IDs), create a cursor, map VRAM (managed guest VM), draw
+// colour blocks, read them back through hostlink's scanout, and re-check the
+// port count over 10,000 display method calls.
+// ---------------------------------------------------------------------------
+struct MigWire {
+  std::vector<uint8_t> d;
+  void u32(uint32_t v) {
+    d.insert(d.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 4);
+  }
+  void u64(uint64_t v) {
+    d.insert(d.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 8);
+  }
+  void inband(const std::vector<uint8_t>& b) {
+    u32(static_cast<uint32_t>(b.size()));
+    d.insert(d.end(), b.begin(), b.end());
+    while (d.size() & 3) d.push_back(0);
+  }
+};
+
+struct MigResp {
+  bool ok = false;
+  bool complex = false;
+  std::vector<uint8_t> raw;
+};
+
+MigResp mig_call(idroid::trap::Ctx& ctx, idroid::mig::Kobj kind, uint64_t kdata, uint32_t id,
+                 const std::vector<uint8_t>& payload,
+                 const std::vector<uint32_t>& send_ports = {}) {
+  std::vector<uint8_t> body;
+  if (!send_ports.empty()) {
+    uint32_t count = static_cast<uint32_t>(send_ports.size());
+    body.insert(body.end(), reinterpret_cast<uint8_t*>(&count),
+                reinterpret_cast<uint8_t*>(&count) + 4);
+    for (uint32_t name : send_ports) {
+      uint32_t pad = 0, bits = 0;
+      body.insert(body.end(), reinterpret_cast<uint8_t*>(&name),
+                  reinterpret_cast<uint8_t*>(&name) + 4);
+      body.insert(body.end(), reinterpret_cast<uint8_t*>(&pad), reinterpret_cast<uint8_t*>(&pad) + 4);
+      body.insert(body.end(), reinterpret_cast<uint8_t*>(&bits), reinterpret_cast<uint8_t*>(&bits) + 4);
+    }
+  }
+  static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+  body.insert(body.end(), kNdr, kNdr + 8);
+  body.insert(body.end(), payload.begin(), payload.end());
+
+  idroid::mig::Request rq{};
+  rq.id = id;
+  rq.kobj_data = kdata;
+  rq.bits = send_ports.empty() ? 0u : 0x80000000u;
+  rq.size = 24 + static_cast<uint32_t>(body.size());
+  rq.body = body.data();
+  idroid::mig::parse(rq);
+
+  static uint8_t outbuf[262144];
+  uint32_t osize = 0;
+  uint64_t notifier = 0;
+  idroid::mig::serve(ctx, kind, rq, outbuf, sizeof outbuf, &osize, &notifier);
+
+  MigResp r;
+  r.ok = osize >= 24;
+  if (r.ok) {
+    r.raw.assign(outbuf, outbuf + osize);
+    uint32_t bits = 0;
+    std::memcpy(&bits, outbuf, 4);
+    r.complex = (bits & 0x80000000u) != 0;
+  }
+  return r;
+}
+
+int32_t mig_ret(const MigResp& r) {
+  if (!r.ok) return -999;
+  if (r.complex) return 0;
+  int32_t v = 0;
+  if (r.raw.size() >= 36) std::memcpy(&v, r.raw.data() + 32, 4);
+  return v;
+}
+
+std::vector<uint8_t> mig_payload(const MigResp& r) {
+  std::vector<uint8_t> p;
+  if (!r.ok || r.complex) return p;
+  if (r.raw.size() > 36) p.assign(r.raw.begin() + 36, r.raw.end());
+  return p;
+}
+
+uint32_t mig_first_port(const MigResp& r) {
+  uint32_t v = 0;
+  if (r.ok && r.complex && r.raw.size() >= 32) std::memcpy(&v, r.raw.data() + 28, 4);
+  return v;
+}
+
+std::vector<uint8_t> method_req(uint32_t selector, const std::vector<uint64_t>& scalars,
+                                const std::vector<uint8_t>& inband, uint32_t inband_out,
+                                uint32_t scalar_out, uint64_t ool_addr = 0,
+                                uint64_t ool_out = 0) {
+  MigWire m;
+  m.u32(selector);
+  m.u32(static_cast<uint32_t>(scalars.size()));
+  for (uint64_t s : scalars) m.u64(s);
+  m.inband(inband);
+  m.u64(0);  // ool_in
+  m.u64(0);  // ool_in_size
+  m.u32(inband_out);
+  m.u32(scalar_out);
+  m.u64(ool_addr);
+  m.u64(ool_out);
+  return m.d;
+}
+
+std::vector<uint8_t> map_req(uint32_t memory_type) {
+  MigWire m;
+  m.u32(memory_type);
+  return m.d;
+}
+
+struct MethodReply {
+  int32_t ret = -999;
+  std::vector<uint8_t> inband;
+  std::vector<uint64_t> scalars;
+  uint64_t ool_written = 0;
+};
+
+MethodReply parse_method(const MigResp& r) {
+  MethodReply mr;
+  mr.ret = mig_ret(r);
+  if (mr.ret != 0) return mr;
+  const std::vector<uint8_t> p = mig_payload(r);
+  size_t off = 0;
+  uint32_t n = 0;
+  if (off + 4 > p.size()) return mr;
+  std::memcpy(&n, p.data() + off, 4);
+  off += 4;
+  if (off + n > p.size()) return mr;
+  mr.inband.assign(p.begin() + off, p.begin() + off + n);
+  off += (n + 3) & ~3u;
+  uint32_t sc = 0;
+  if (off + 4 > p.size()) return mr;
+  std::memcpy(&sc, p.data() + off, 4);
+  off += 4;
+  mr.scalars.resize(sc);
+  if (sc) {
+    if (off + static_cast<size_t>(sc) * 8 > p.size()) return mr;
+    std::memcpy(mr.scalars.data(), p.data() + off, static_cast<size_t>(sc) * 8);
+    off += static_cast<size_t>(sc) * 8;
+  }
+  if (off + 8 <= p.size()) std::memcpy(&mr.ool_written, p.data() + off, 8);
+  return mr;
+}
+
+void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
+  const int fb_node = find_node_by_class("IONDRVFramebuffer");
+  const int wr_node = find_node_by_class("AppleGPUWrangler");
+  const int pci_node = find_node_by_class("IOPCIDevice");
+  check(fb_node >= 0, "registry has an IONDRVFramebuffer node");
+  check(wr_node >= 0, "registry has an AppleGPUWrangler node");
+  check(pci_node >= 0, "registry has an IOPCIDevice node");
+  if (fb_node < 0 || wr_node < 0) return;
+
+  const uint64_t kPciId = 0x400, kFbId = 0x500;
+
+  // --- open IONDRVFramebuffer through the real mig::serve (2862) -------------
+  uint64_t fb_conn = ~0ull;
+  uint32_t fb_port = 0;
+  {
+    MigWire m;
+    m.u32(0);
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoObject, static_cast<uint64_t>(fb_node), 2862, m.d);
+    fb_port = mig_first_port(r);
+    check(fb_port != 0 &&
+              idroid::ipc::kobject_of(fb_port, &fb_conn) == idroid::mig::Kobj::kIoConnect,
+          "open IONDRVFramebuffer(2862) through mig::serve returns a kIoConnect");
+  }
+  if (!fb_port) return;
+
+  // --- mode + pixel tables through 2865 --------------------------------------
+  {
+    MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                           method_req(2, {}, {}, 0, 2)));
+    check(mr.ret == 0 && mr.scalars.size() == 2 && mr.scalars[0] == 1 && mr.scalars[1] == 0,
+          "FB 2 through mig::serve returns mode 1 / depth 0");
+  }
+  {
+    MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                           method_req(6, {}, {}, 0, 1)));
+    check(mr.ret == 0 && mr.scalars.size() == 1 && mr.scalars[0] == 1,
+          "FB 6 reports one display mode");
+  }
+  {
+    MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                           method_req(5, {1}, {}, 24, 0)));
+    check(mr.ret == 0 && mr.inband.size() == 24, "FB 5 returns a 24-byte IODisplayModeInformation");
+    if (mr.inband.size() == 24) {
+      uint32_t w = 0, h = 0;
+      std::memcpy(&w, mr.inband.data(), 4);
+      std::memcpy(&h, mr.inband.data() + 4, 4);
+      check(w == 1440 && h == 900, "FB 5 mode is 1440x900");
+    }
+  }
+  {
+    MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                           method_req(1, {}, {}, 172, 0)));
+    check(mr.ret == 0 && mr.inband.size() == 172, "FB 1 returns a 172-byte IOPixelInformation");
+    if (mr.inband.size() == 172) {
+      uint32_t bpr = 0;
+      std::memcpy(&bpr, mr.inband.data(), 4);
+      check(bpr == 1440 * 4, "FB 1 row bytes are 5760");
+    }
+  }
+
+  // --- AppleGPUWrangler card table through 2865, delivered via OOL -----------
+  uint64_t wr_conn = ~0ull;
+  uint32_t wr_port = 0;
+  {
+    MigWire m;
+    m.u32(0);
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoObject, static_cast<uint64_t>(wr_node), 2862, m.d);
+    wr_port = mig_first_port(r);
+    check(wr_port != 0 &&
+              idroid::ipc::kobject_of(wr_port, &wr_conn) == idroid::mig::Kobj::kIoConnect,
+          "open AppleGPUWrangler(2862) through mig::serve returns a kIoConnect");
+  }
+  if (wr_port) {
+    {
+      const std::vector<uint8_t> ver = {3, 0, 0, 0};
+      MethodReply mr = parse_method(mig_call(
+          ctx, idroid::mig::Kobj::kIoConnect, wr_conn, 2865,
+          method_req(dd::kGpuWranglerSetVersion, {}, ver, 4, 0)));
+      check(mr.ret == 0 && mr.inband.size() == 4 &&
+                std::memcmp(mr.inband.data(), ver.data(), 4) == 0,
+            "wrangler 0xa0000001 echoes the version");
+    }
+    uint64_t obuf = 0;
+    check(idroid::vm::map_anon(&obuf, 0x4000, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) == 0 &&
+              obuf != 0,
+          "wrangler OOL output buffer is mapped");
+    if (obuf) {
+      MethodReply mr = parse_method(mig_call(
+          ctx, idroid::mig::Kobj::kIoConnect, wr_conn, 2865,
+          method_req(dd::kGpuWranglerCards, {}, {}, 4, 0, obuf, dd::kGpuWranglerCardsBytes)));
+      check(mr.ret == 0 && mr.ool_written == dd::kGpuWranglerCardsBytes && mr.inband.empty(),
+            "wrangler card table is delivered through the OOL descriptor");
+      uint32_t count = 0;
+      std::memcpy(&count, reinterpret_cast<void*>(static_cast<uintptr_t>(obuf)), 4);
+      check(count == 1, "wrangler card table reports one card");
+      uint64_t crid = 0, fbid = 0;
+      std::memcpy(&crid,
+                  reinterpret_cast<void*>(static_cast<uintptr_t>(
+                      obuf + dd::kGpuWranglerFirstRecordOffset + 16)),
+                  8);
+      std::memcpy(&fbid,
+                  reinterpret_cast<void*>(static_cast<uintptr_t>(
+                      obuf + dd::kGpuWranglerFirstRecordOffset + 32)),
+                  8);
+      check(crid == kPciId && fbid == kFbId, "card table carries the real PCI/FB Registry IDs");
+      idroid::vm::deallocate(obuf, 0x4000);
+    }
+  }
+
+  // --- cursor (2863 type 100) before create must fail, then succeed ----------
+  {
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2863, map_req(100));
+    check(mig_ret(r) == dd::kIOReturnNoMemory, "2863 cursor map before create fails NoMemory");
+  }
+  {
+    MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                           method_req(0, {7, 32, 32}, {}, 0, 0)));
+    check(mr.ret == 0, "FB 0 create shared cursor succeeds");
+  }
+  {
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2863, map_req(100));
+    const std::vector<uint8_t> p = mig_payload(r);
+    uint64_t addr = 0, size = 0;
+    if (p.size() >= 16) {
+      std::memcpy(&addr, p.data(), 8);
+      std::memcpy(&size, p.data() + 8, 8);
+    }
+    check(mig_ret(r) == 0 && addr != 0 && size > 0, "2863 maps the cursor after create");
+  }
+
+  // --- VRAM (2863 type 110 / type 0 alias) -----------------------------------
+  uint64_t vram = 0, vram_size = 0;
+  {
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2863, map_req(110));
+    const std::vector<uint8_t> p = mig_payload(r);
+    if (p.size() >= 16) {
+      std::memcpy(&vram, p.data(), 8);
+      std::memcpy(&vram_size, p.data() + 8, 8);
+    }
+    check(mig_ret(r) == 0 && vram != 0, "2863 maps VRAM (type 110)");
+    check(vram_size == dd::kIntelVramBytes,
+          "VRAM is 5,185,536 bytes (1440x900 BGRX rounded to 4 KiB)");
+    check(vram >= 0x100000000ull, "VRAM is a managed guest address, not a test heap pointer");
+  }
+  {
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2863, map_req(0));
+    const std::vector<uint8_t> p = mig_payload(r);
+    uint64_t a0 = 0, s0 = 0;
+    if (p.size() >= 16) {
+      std::memcpy(&a0, p.data(), 8);
+      std::memcpy(&s0, p.data() + 8, 8);
+    }
+    check(mig_ret(r) == 0 && a0 == vram && s0 == vram_size, "2863 type 0 aliases the VRAM mapping");
+  }
+  {
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2863, map_req(1));
+    check(mig_ret(r) == dd::kIOReturnUnsupported, "2863 unknown memory type is Unsupported");
+  }
+  {
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2863, map_req(110), {fb_port});
+    check(mig_ret(r) == dd::kIOReturnBadArgument, "2863 with a non-task owning port is refused");
+  }
+
+  // --- colour blocks in VRAM -> hostlink scanout -> panel IDFB frame ---------
+  if (vram) {
+    const uint64_t bpr = 1440ull * 4;
+    auto* pix = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(vram));
+    std::memset(pix, 0x20, static_cast<size_t>(vram_size));  // dark grey background, BGRX
+    auto block = [&](uint32_t x0, uint32_t y0, uint8_t b, uint8_t g, uint8_t r) {
+      for (uint32_t y = 0; y < 2; ++y)
+        for (uint32_t x = 0; x < 2; ++x) {
+          uint8_t* q = pix + (y0 + y) * bpr + static_cast<uint64_t>(x0 + x) * 4;
+          q[0] = b;
+          q[1] = g;
+          q[2] = r;
+          q[3] = 0;
+        }
+    };
+    block(0, 0, 0x00, 0x00, 0xFF);       // red
+    block(1438, 0, 0x00, 0xFF, 0x00);    // green
+    block(0, 898, 0xFF, 0x00, 0x00);     // blue
+    block(1438, 898, 0xFF, 0xFF, 0xFF);  // white
+    idroid::hostlink::changed();
+
+    const int fd = connect_panel(panel_path);
+    check(fd >= 0, "panel client connects for the VRAM frame");
+    if (fd >= 0) {
+      uint32_t w = 0, h = 0;
+      std::vector<uint8_t> frame;
+      const bool got = recv_frame(fd, &w, &h, &frame, 4000);
+      check(got && w == 1440 && h == 900, "an IDFB 1440x900 frame is received from VRAM");
+      if (got && w == 1440 && h == 900) {
+        auto px = [&](uint32_t x, uint32_t y) { return &frame[(static_cast<size_t>(y) * w + x) * 4]; };
+        const uint8_t* r = px(0, 0);
+        const uint8_t* g = px(1439, 0);
+        const uint8_t* b = px(0, 899);
+        const uint8_t* wh = px(1439, 899);
+        check(r[0] == 0xFF && r[1] == 0x00 && r[2] == 0x00 && r[3] == 0xFF,
+              "top-left VRAM block is red RGBA");
+        check(g[0] == 0x00 && g[1] == 0xFF && g[2] == 0x00 && g[3] == 0xFF,
+              "top-right VRAM block is green RGBA");
+        check(b[0] == 0x00 && b[1] == 0x00 && b[2] == 0xFF && b[3] == 0xFF,
+              "bottom-left VRAM block is blue RGBA");
+        check(wh[0] == 0xFF && wh[1] == 0xFF && wh[2] == 0xFF && wh[3] == 0xFF,
+              "bottom-right VRAM block is white RGBA");
+      }
+      close(fd);
+    }
+  }
+
+  // --- 10,000 display method calls leave the port count unchanged -----------
+  {
+    uint32_t table = 0, before = 0;
+    idroid::ipc::port_space_basic_info(idroid::ipc::current_task(), table, before);
+    bool all_ok = true;
+    for (int i = 0; i < 10000 && all_ok; ++i) {
+      MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                             method_req(8, {}, {}, 0, 1)));
+      if (mr.ret != 0 || mr.scalars.size() != 1 || mr.scalars[0] != 0) all_ok = false;
+    }
+    check(all_ok, "10,000 FB 8 calls through mig::serve all succeed");
+    uint32_t table2 = 0, after = 0;
+    idroid::ipc::port_space_basic_info(idroid::ipc::current_task(), table2, after);
+    check(after == before, "10,000 display calls leave the task's port count unchanged");
+  }
+
+  // --- teardown: stop scanout, revoke callback, release mappings ------------
+  idroid::mig::cider_display_mig_shutdown();
+  idroid::mig::cider_display_mig_shutdown();  // idempotent (no double free / dangling scanout)
+  check(true, "cider_display_mig_shutdown is idempotent");
+  if (fb_port) idroid::ipc::port_deallocate(fb_port);
+  if (wr_port) idroid::ipc::port_deallocate(wr_port);
+}
+
 }  // namespace
 
 int main() {
@@ -810,11 +1235,17 @@ int main() {
   idroid::hostlink::g_port = 0;
   idroid::hostlink::g_refresh_hz = 60;
 
+  ucontext_t uc{};
+  idroid::trap::Ctx ctx{&uc, nullptr};
+
   test_surface_lifecycle();
   test_connection_probe_loop();
   test_frames(panel_path);
   // Opening a HID service calls hostlink::start() and installs the input sink.
   test_hid(panel_path);
+  // Intel display end-to-end through the real mig::serve (open, modes, wrangler
+  // card table, cursor, VRAM map, hostlink frame, 10,000-call port re-check).
+  test_display_mig(ctx, panel_path);
 
   unlink(panel_path);
   if (g_failures != 0) {

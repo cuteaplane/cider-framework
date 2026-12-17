@@ -53,6 +53,32 @@ if(CIDER_UPSTREAM_MOUNTED)
   set_property(GLOBAL APPEND PROPERTY CIDER_KERNEL_ADAPTER_TARGETS cider_display_devices)
 endif()
 
+# ---- kernel glue: narrow MIG pre-dispatch adapter (needs kernel headers) ----
+# The portable `cider_display_devices` above has no kernel dependency; this second
+# target is the only part that includes kernel/{iokit,ipc,vm,mig}.h and is what
+# kernel/mig.cpp's 2800..2899 block calls.  It is registered with the kernel
+# adapter aggregation so both the production `cider` and the standalone surface
+# test link the pre-dispatch entry points.
+add_library(cider_display_kernel_adapter STATIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/display_kernel_adapter.cpp"
+)
+target_link_libraries(cider_display_kernel_adapter PUBLIC cider_display_devices)
+target_include_directories(cider_display_kernel_adapter PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+  "${CIDER_PORTS_DIR}"
+  "${CIDER_KERNEL_DIR}"
+)
+target_compile_features(cider_display_kernel_adapter PUBLIC cxx_std_20)
+set_target_properties(cider_display_kernel_adapter PROPERTIES
+  CXX_EXTENSIONS ON
+  POSITION_INDEPENDENT_CODE ON
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(cider_display_kernel_adapter PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
+endif()
+set_property(GLOBAL APPEND PROPERTY CIDER_KERNEL_ADAPTER_TARGETS cider_display_kernel_adapter)
+
 # ---- standalone: byte-table test + full surface test -----------------------
 if(CIDER_DISPLAY_STANDALONE)
   enable_testing()

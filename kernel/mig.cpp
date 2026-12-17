@@ -1080,6 +1080,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       break;
   }
   if (rq.id >= 2800 && rq.id < 2900) {
+    // M1 Intel display pre-dispatch (IOFramebuffer / AppleGPUWrangler). Only a
+    // verified Intel display connection is served here; every other request,
+    // reply and port right is handed to iokit::serve unchanged below. Turned off
+    // with CIDER_DISPLAY_MIG=0, restoring the pre-existing path verbatim.
+    {
+      extern bool cider_display_mig_enabled();
+      extern bool cider_display_mig_serve(Kobj, const Request&, ReplySpec&);
+      if (cider_display_mig_enabled()) {
+        ReplySpec dp;
+        if (cider_display_mig_serve(kind, rq, dp)) {
+          *reply_notifier = dp.reply_notifier;
+          n = r.spec(dp);
+          return 0;
+        }
+      }
+    }
     ReplySpec sp;
     if (iokit::serve(kind, rq, sp)) {
       *reply_notifier = sp.reply_notifier;

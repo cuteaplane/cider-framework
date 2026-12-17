@@ -8,10 +8,12 @@ The module reuses the real upstream sources (`kernel/iosurface.cpp`,
 | File | Role |
 |---|---|
 | `intel_display.h` / `intel_display.cpp` | Portable Intel `IOFramebuffer` and `AppleGPUWrangler` prototype: the external-method byte tables, VRAM/cursor bookkeeping, EDID, and BGRX scanout. No kernel dependency; unit-testable on its own. |
+| `display_kernel_adapter.h` / `.cpp` | Kernel glue (`idroid::mig::cider_display_mig_{enabled,serve,shutdown}`): the managed-guest-VM `FbMemory` allocator (`vm::map_anon`/`vm::deallocate`), the narrow pre-dispatch that validates a live `IONDRVFramebuffer`/`AppleGPUWrangler` connection through the original `iokit::serve` 2817/2800/2801/2871 calls, the hostlink scanout wiring, and idempotent teardown. Only this target includes `kernel/*.h`. |
 | `intel_fb_test.cpp` | Byte-by-byte test table for the prototype (see below). |
-| `surface_display_test.cpp` | End-to-end `surface` test against the real kernel objects: IOSurface lifecycle, cross-process attachments, Mach-port passing, the 2817/2871 connection probe, colour-block frames through hostlink, and HID key/pointer injection through `IOHIDEventService`. |
+| `surface_display_test.cpp` | End-to-end `surface` test against the real kernel objects: IOSurface lifecycle, cross-process attachments, Mach-port passing, the 2817/2871 connection probe, colour-block frames through hostlink, HID key/pointer injection through `IOHIDEventService`, and the Intel display path through the real `mig::serve` (open, modes, wrangler card table, cursor, VRAM map, hostlink frame, 10,000-call port re-check). |
 | `intel_devices.json` | Minimal Intel guest device descriptions (IOHIDSystem, keyboard/pointer `IOHIDEventService`, `AppleGPUWrangler`, `IONDRVFramebuffer`, `AppleDisplay`, …) for task B's `IntelDeviceEntry` / `devices.json`. |
-| `CMakeLists.txt` | Build fragment: `cider_display_devices` (always) + the two tests (standalone only). |
+| `CMakeLists.txt` | Build fragment: `cider_display_devices` (portable) + `cider_display_kernel_adapter` (kernel glue, registered in `CIDER_KERNEL_ADAPTER_TARGETS`) always, and the two tests (standalone only). |
+
 
 ## The `surface` test (`surface_display_test.cpp`)
 
@@ -40,6 +42,29 @@ does (`idroid::shm/ipc/proc/fileport/memobj/iosurface/iokit/kevent` init, then
    event queue (2863), set the notification port (2818), then feed `IDKY` records through
    the real panel link: the queue carries `a` down then `a` up **in order**, and closing
    the link (disconnect) releases a still-held key with an **up** event.
+
+### M1: Intel display end-to-end through the real `mig::serve` (`display_kernel_adapter`)
+
+`test_display_mig` drives the *actual* `idroid::mig::serve` entry point (same `Request`/
+`ReplySpec` path `ipc::mach_msg` uses), with a synthetic registry carrying
+`IOPCIDevice → IONDRVFramebuffer (IOFramebuffer) → AppleGPUWrangler`:
+
+- open `IONDRVFramebuffer` / `AppleGPUWrangler` (2862) → `kIoConnect`; query mode 2/5/6 and
+  pixel info 1 (FB 5 = 1440×900); read the `0x23bc`-byte wrangler card table (0xa0000002)
+  through the **OOL** output descriptor, and check the record carries the real PCI/fb
+  Registry IDs (0x400/0x500), not port names;
+- cursor create (FB 0), `2863` cursor map before create fails `NoMemory`, then succeeds;
+  `2863` maps VRAM (type 110 / alias 0) at a **managed guest address** of exactly
+  `kIntelVramBytes` (5,185,536 bytes); a non-task port in the owning-task slot is refused;
+- draw four BGRX corner blocks into the mapped VRAM, `hostlink::changed()`, and read the
+  `IDFB` 1440×900 frame back over a real panel socket (BGRX→RGBA with alpha 255);
+- **10,000** FB 8 calls through `mig::serve` leave the task's port count unchanged (the
+  adapter's temporary 2817 service right and registry probes release on every path);
+- `cider_display_mig_shutdown()` stops scanout, revokes the callback and releases the
+  managed mappings; a second call is a no-op (no double free / dangling scanout).
+
+`CIDER_DISPLAY_MIG=0` disables the pre-dispatch entirely, restoring the pre-existing
+2800–2899 `iokit::serve` path verbatim.
 
 ## `intel_fb_test.cpp` byte tables
 
@@ -70,7 +95,7 @@ cmake --build /tmp/cider-p2d-build-gcc && ctest --test-dir /tmp/cider-p2d-build-
 ```
 
 Measured (this tree): **both compilers pass 2/2** — `intel_fb_test` 93 checks,
-`surface_display_test` 59 checks (`all N checks passed`). `intel_fb_test` also
+`surface_display_test` 93 checks (`all N checks passed`). `intel_fb_test` also
 runs directly with one `clang++`/`g++` invocation.
 
 ## CMake integration (for `integrator-2`)

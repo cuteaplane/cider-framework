@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Narrow MIG pre-dispatch adapter for the Intel IOFramebuffer / AppleGPUWrangler
+// prototype (M1).  `kernel/mig.cpp`'s 2800..2899 block calls
+// `cider_display_mig_serve` before `iokit::serve`; this file decides whether the
+// request is a validated Intel display external method and, if so, serves it with
+// the portable byte tables in intel_display.cpp.  Everything else returns false so
+// `iokit::serve` runs once, unchanged, with the original request/reply/rights.
+//
+// Verification of identity uses only the *original* iokit::serve sub-calls
+// (2817 -> service port, 2800 class, 2801 conforms, 2871 registry id), never a
+// recursion into mig::serve.  Every temporary send right is released on every
+// return path.
+
+#include "display_kernel_adapter.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <sys/mman.h>
+
+#include "hostlink.h"
+#include "intel_display.h"
+#include "iokit.h"
+#include "ipc.h"
+#include "mig.h"
+#include "vm.h"
+
+namespace dd = cider::devices::display;
+using idroid::mig::Kobj;
+using idroid::mig::ReplySpec;
+using idroid::mig::Request;
+
+namespace {
+
+std::mutex g_mu;
+dd::FbState g_fb;
+dd::GpuWranglerState g_wr;
+bool g_inited = false;
+bool g_scanout_set = false;
+
+// ---------------------------------------------------------------------------
+// Managed guest-VM allocator for FbMemory (the production half of the seam).
+// ---------------------------------------------------------------------------
+int32_t fb_vm_alloc(void*, uint64_t bytes, uint64_t* addr) {
+  if (!addr || bytes == 0) return dd::kIOReturnBadArgument;
+  uint64_t a = 0;
+  if (idroid::vm::map_anon(&a, bytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0 || !a)
+    return dd::kIOReturnNoMemory;
+  *addr = a;
+  return dd::kIOReturnSuccess;
+}
+
+void fb_vm_free(void*, uint64_t addr, uint64_t bytes) {
+  if (addr) idroid::vm::deallocate(addr, bytes);
+}
+
+void ensure_init_locked() {
+  if (g_inited) return;
+  g_fb.memory.ctx = nullptr;
+  g_fb.memory.alloc = fb_vm_alloc;
+  g_fb.memory.free = fb_vm_free;
+  g_wr.published = true;
+  g_wr.card_flags = dd::kGpuWranglerFlagsIntegrated;
+  g_wr.card_record_id = 0x100;
+  g_wr.fb_count = 1;
+  g_inited = true;
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers over the original iokit::serve sub-calls.
+// ---------------------------------------------------------------------------
+std::vector<uint8_t> cstr_payload(const char* s) {
+  std::vector<uint8_t> b;
+  uint32_t zero = 0, n = static_cast<uint32_t>(std::strlen(s) + 1);
+  b.insert(b.end(), reinterpret_cast<uint8_t*>(&zero), reinterpret_cast<uint8_t*>(&zero) + 4);
+  b.insert(b.end(), reinterpret_cast<uint8_t*>(&n), reinterpret_cast<uint8_t*>(&n) + 4);
+  b.insert(b.end(), s, s + n);
+  while (b.size() & 3) b.push_back(0);
+  return b;
+}
+
+uint32_t rp_u32(const ReplySpec& o, size_t off = 0) {
+  uint32_t v = 0;
+  if (o.payload.size() >= off + 4) std::memcpy(&v, o.payload.data() + off, 4);
+  return v;
+}
+
+uint64_t rp_u64(const ReplySpec& o, size_t off = 0) {
+  uint64_t v = 0;
+  if (o.payload.size() >= off + 8) std::memcpy(&v, o.payload.data() + off, 8);
+  return v;
+}
+
+bool raw_query(uint32_t id, uint64_t kdata, Kobj kind, const std::vector<uint8_t>& payload,
+               ReplySpec& out) {
+  Request rq{};
+  rq.id = id;
+  rq.kobj_data = kdata;
+  rq.data = payload.empty() ? nullptr : payload.data();
+  rq.data_size = static_cast<uint32_t>(payload.size());
+  return idroid::iokit::serve(kind, rq, out);
+}
+
+bool io_class(uint64_t node, std::string* cls) {
+  ReplySpec o;
+  if (!raw_query(2800, node, Kobj::kIoObject, {}, o)) return false;
+  if (o.payload.size() < 8) return false;
+  const uint32_t n = rp_u32(o, 4);
+  if (n == 0 || o.payload.size() < 8u + n) return false;
+  cls->assign(reinterpret_cast<const char*>(o.payload.data() + 8), n - 1);
+  return true;
+}
+
+bool io_conforms(uint64_t node, const char* c) {
+  ReplySpec o;
+  if (!raw_query(2801, node, Kobj::kIoObject, cstr_payload(c), o)) return false;
+  return rp_u32(o) != 0;
+}
+
+bool io_reg_id(uint64_t node, uint64_t* id) {
+  ReplySpec o;
+  if (!raw_query(2871, node, Kobj::kIoObject, {}, o)) return false;
+  if (o.payload.size() < 8) return false;
+  *id = rp_u64(o);
+  return true;
+}
+
+bool io_parent(uint64_t node, uint64_t* parent) {
+  ReplySpec it;
+  if (!raw_query(2814, node, Kobj::kIoObject, cstr_payload("IOService"), it)) return false;
+  if (it.ports.empty() || !it.ports[0]) return false;
+  const uint32_t ipport = it.ports[0];
+  uint64_t iidx = 0;
+  if (idroid::ipc::kobject_of(ipport, &iidx) != Kobj::kIoIterator) {
+    idroid::ipc::port_deallocate(ipport);
+    return false;
+  }
+  bool ok = false;
+  ReplySpec nx;
+  if (raw_query(2802, iidx, Kobj::kIoIterator, {}, nx) && !nx.ports.empty()) {
+    const uint32_t oport = nx.ports[0];
+    uint64_t pnode = 0;
+    if (oport && idroid::ipc::kobject_of(oport, &pnode) == Kobj::kIoObject && pnode != ~0ull) {
+      *parent = pnode;
+      ok = true;
+    }
+    if (oport) idroid::ipc::port_deallocate(oport);
+  }
+  idroid::ipc::port_deallocate(ipport);
+  return ok;
+}
+
+// A live connection's registry node via the original 2817, releasing the
+// service send right on every path.
+bool conn_node(uint64_t index, uint64_t* node) {
+  ReplySpec o;
+  Request rq{};
+  rq.id = 2817;
+  rq.kobj_data = index;
+  if (!idroid::iokit::serve(Kobj::kIoConnect, rq, o)) return false;
+  if (o.ports.empty() || !o.ports[0]) return false;
+  const uint32_t svc = o.ports[0];
+  uint64_t nd = 0;
+  const Kobj k = idroid::ipc::kobject_of(svc, &nd);
+  idroid::ipc::port_deallocate(svc);
+  if (k != Kobj::kIoObject || nd == ~0ull) return false;
+  *node = nd;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// FbState setup: managed VRAM, hostlink scanout registration, registry ids.
+// ---------------------------------------------------------------------------
+bool scanout_lock(idroid::hostlink::Picture* p);
+void scanout_unlock();
+
+void record_ids(uint64_t fb_node) {
+  uint64_t fid = 0;
+  if (g_wr.fb_registry_id == 0 && io_reg_id(fb_node, &fid) && fid) g_wr.fb_registry_id = fid;
+  if (g_wr.card_registry_id == 0) {
+    uint64_t p = 0;
+    if (io_parent(fb_node, &p)) {
+      uint64_t pid = 0;
+      if (io_reg_id(p, &pid) && pid) g_wr.card_registry_id = pid;
+    }
+  }
+  if (g_wr.card_registry_id == 0) g_wr.card_registry_id = g_wr.fb_registry_id;
+}
+
+bool ensure_fb_locked(uint64_t fb_node) {
+  if (g_fb.vram_addr == 0 &&
+      dd::fb_ensure(g_fb, dd::kIntelDisplayWidth, dd::kIntelDisplayHeight) != dd::kIOReturnSuccess)
+    return false;
+  if (!g_scanout_set) {
+    idroid::hostlink::set_scanout(scanout_lock, scanout_unlock);
+    g_scanout_set = true;
+  }
+  record_ids(fb_node);
+  return true;
+}
+
+// Fallback for a wrangler card query that precedes any framebuffer method: find
+// the framebuffer in the registry so the card table carries real Registry IDs.
+void discover_fb_locked() {
+  if (g_wr.fb_registry_id) return;
+  for (uint64_t i = 0; i < 256; ++i) {
+    std::string cls;
+    if (!io_class(i, &cls)) continue;
+    if (cls == "IONDRVFramebuffer" || cls == "IOFramebuffer") {
+      record_ids(i);
+      if (g_wr.fb_registry_id) return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// io_connect_method(2865) / io_connect_async_method(2866) argument reader and
+// reply writer, matching kernel/iokit.cpp's io_connect_method layout.
+// ---------------------------------------------------------------------------
+struct Reader {
+  const uint8_t* p;
+  const uint8_t* end;
+  bool bad = false;
+  explicit Reader(const Request& rq) : p(rq.data), end(rq.data + rq.data_size) {}
+  bool need(size_t n) {
+    if (bad || static_cast<size_t>(end - p) < n) {
+      bad = true;
+      return false;
+    }
+    return true;
+  }
+  uint32_t u32() {
+    uint32_t v = 0;
+    if (need(4)) {
+      std::memcpy(&v, p, 4);
+      p += 4;
+    }
+    return v;
+  }
+  uint64_t u64() {
+    uint64_t v = 0;
+    if (need(8)) {
+      std::memcpy(&v, p, 8);
+      p += 8;
+    }
+    return v;
+  }
+  std::vector<uint64_t> scalars() {
+    const uint32_t n = u32();
+    std::vector<uint64_t> v;
+    if (bad || !need(static_cast<size_t>(n) * 8)) return v;
+    v.resize(n);
+    if (n) std::memcpy(v.data(), p, static_cast<size_t>(n) * 8);
+    p += static_cast<size_t>(n) * 8;
+    return v;
+  }
+  std::vector<uint8_t> inband() {
+    const uint32_t n = u32();
+    std::vector<uint8_t> v;
+    if (bad) return v;
+    const uint32_t padded = (n + 3) & ~3u;
+    if (!need(padded)) return v;
+    v.assign(p, p + n);
+    p += padded;
+    return v;
+  }
+};
+
+bool serve_method_locked(bool is_fb, const Request& rq, ReplySpec& out) {
+  Reader rd(rq);
+  if (rq.id == 2866) {  // async: wake_port, reference[*:8]
+    const uint32_t nref = rd.u32();
+    for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
+  }
+  const uint32_t selector = rd.u32();
+  const std::vector<uint64_t> scalars = rd.scalars();
+  std::vector<uint8_t> inband = rd.inband();
+  const uint64_t ool_in = rd.u64();
+  const uint64_t ool_in_size = rd.u64();
+  const uint32_t inband_out = rd.u32();
+  const uint32_t scalar_out = rd.u32();
+  const uint64_t ool_addr = rd.u64();
+  const uint64_t ool_out = rd.u64();
+  if (rd.bad) {
+    out.ret = dd::kIOReturnBadArgument;
+    return true;
+  }
+  if (ool_in_size) {
+    if (!ool_in || ool_in_size > (64u << 20) || !idroid::vm::range_in_guest(ool_in, ool_in_size)) {
+      out.ret = dd::kIOReturnBadArgument;
+      return true;
+    }
+    inband.resize(static_cast<size_t>(ool_in_size));
+    std::memcpy(inband.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(ool_in)),
+                static_cast<size_t>(ool_in_size));
+  }
+  const bool use_ool = (ool_addr != 0 && ool_out != 0);
+  const uint64_t eff = use_ool ? ool_out : static_cast<uint64_t>(inband_out);
+  if (eff > (64u << 20)) {
+    out.ret = dd::kIOReturnBadArgument;
+    return true;
+  }
+  const uint32_t soc = scalar_out > 16 ? 16 : scalar_out;
+  dd::FbReply reply;
+  const int32_t r =
+      is_fb ? dd::fb_method(g_fb, selector, scalars, inband, static_cast<uint32_t>(eff), soc, reply)
+            : dd::gpu_wrangler_method(g_wr, selector, inband, static_cast<uint32_t>(eff), soc, reply);
+  if (r != dd::kIOReturnSuccess) {
+    out.ret = r;
+    return true;
+  }
+  const uint32_t outsc = static_cast<uint32_t>(reply.scalars.size());
+  if (use_ool && !reply.bytes.empty()) {
+    if (reply.bytes.size() > ool_out ||
+        !idroid::vm::range_in_guest(ool_addr, reply.bytes.size())) {
+      out.ret = dd::kIOReturnBadArgument;
+      return true;
+    }
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(ool_addr)), reply.bytes.data(),
+                reply.bytes.size());
+    out.inband(nullptr, 0);
+    out.u32(outsc);
+    if (outsc) out.append(reply.scalars.data(), static_cast<size_t>(outsc) * 8);
+    out.u64(reply.bytes.size());
+    return true;
+  }
+  if (reply.bytes.size() > eff) {
+    out.ret = dd::kIOReturnNoSpace;
+    return true;
+  }
+  out.inband(reply.bytes.data(), static_cast<uint32_t>(reply.bytes.size()));
+  out.u32(outsc);
+  if (outsc) out.append(reply.scalars.data(), static_cast<size_t>(outsc) * 8);
+  out.u64(0);
+  return true;
+}
+
+bool serve_2863_locked(uint64_t node, const Request& rq, ReplySpec& out) {
+  if (rq.data_size < 4) {
+    out.ret = dd::kIOReturnBadArgument;
+    return true;
+  }
+  uint32_t mtype = 0;
+  std::memcpy(&mtype, rq.data, 4);
+  // Owning task: when the client names one, it must be this task's, not another's.
+  if (rq.nports >= 1) {
+    uint64_t td = 0;
+    if (idroid::ipc::kobject_of(rq.ports[0], &td) != Kobj::kTask ||
+        static_cast<int>(td) != idroid::ipc::current_task()) {
+      out.ret = dd::kIOReturnBadArgument;
+      return true;
+    }
+  }
+  uint64_t a = 0, size = 0;
+  const int32_t r = dd::fb_map_memory(g_fb, mtype, &a, &size);
+  out.ret = r;
+  if (r == dd::kIOReturnSuccess) {
+    out.u64(a);
+    out.u64(size);
+  }
+  (void)node;
+  return true;
+}
+
+bool serve_impl(Kobj kind, const Request& rq, ReplySpec& out) {
+  if (kind != Kobj::kIoConnect) return false;
+  if (rq.id != 2863 && rq.id != 2865 && rq.id != 2866) return false;
+  uint64_t node = 0;
+  if (!conn_node(rq.kobj_data, &node)) return false;
+  std::string cls;
+  if (!io_class(node, &cls)) return false;
+  const bool is_fb = (cls == "IONDRVFramebuffer") || io_conforms(node, "IOFramebuffer");
+  const bool is_wr = (cls == "AppleGPUWrangler");
+  if (!is_fb && !is_wr) return false;
+  if (is_fb) {
+    if (!ensure_fb_locked(node)) {
+      out.ret = dd::kIOReturnNoMemory;
+      return true;
+    }
+  } else if (g_wr.fb_registry_id == 0) {
+    discover_fb_locked();
+  }
+  if (rq.id == 2863) {
+    if (!is_fb) return false;  // AppleGPUWrangler has no memory map
+    return serve_2863_locked(node, rq, out);
+  }
+  return serve_method_locked(is_fb, rq, out);
+}
+
+// ---------------------------------------------------------------------------
+// hostlink scanout: the guest writes BGRX into the managed VRAM; the link reads
+// it here (BGRX -> RGBA with alpha 255 happens inside kernel/hostlink.cpp).
+// ---------------------------------------------------------------------------
+bool scanout_lock(idroid::hostlink::Picture* p) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  dd::FbPicture pic;
+  if (!dd::fb_lock(g_fb, &pic)) return false;
+  p->pixels = pic.pixels;
+  p->width = pic.width;
+  p->height = pic.height;
+  p->bytes_per_row = pic.bytes_per_row;
+  p->rgba16f = pic.rgba16f;
+  return true;
+}
+
+void scanout_unlock() {}
+
+}  // namespace
+
+namespace idroid::mig {
+
+bool cider_display_mig_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("CIDER_DISPLAY_MIG");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+bool cider_display_mig_serve(Kobj kind, const Request& rq, ReplySpec& out) {
+  if (!cider_display_mig_enabled()) return false;
+  std::lock_guard<std::mutex> lk(g_mu);
+  ensure_init_locked();
+  return serve_impl(kind, rq, out);
+}
+
+void cider_display_mig_shutdown() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (g_scanout_set) {
+    idroid::hostlink::set_scanout(nullptr, nullptr);
+    g_scanout_set = false;
+  }
+  dd::fb_release(g_fb);
+  g_wr.fb_registry_id = 0;
+  g_wr.card_registry_id = 0;
+}
+
+}  // namespace idroid::mig
