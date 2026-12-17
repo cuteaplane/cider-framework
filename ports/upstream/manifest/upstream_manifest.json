@@ -5,8 +5,8 @@
   "upstream_commit": "b8ea48182cfe902732d334400d9440bcad430fc5",
   "upstream_commit_subject": "gpu: draw Core Animation's variable blurs with render passes (#2559)",
   "upstream_kernel_tree": "66f1da8bc4044a54d1fd5ac6b555ded124b8b045",
-  "downstream_baseline_commit": "ed6a5848355c912a6639372e4830fce7b8607672",
-  "downstream_snapshot_commit": "4d65be6698e69d267086fcf8742d39a0edc7b1c4",
+  "downstream_baseline_commit": "b67e18bbc583f436afe28425618fcccd135f83a3",
+  "downstream_snapshot_commit": "b64afd003e0fec24719b898e76fecf4dec733e2b",
   "source_root": "kernel",
   "compile_target": "cider_upstream_kernel_objs",
   "policy": {

@@ -25,8 +25,8 @@ from pathlib import Path
 
 UPSTREAM_COMMIT = "b8ea48182cfe902732d334400d9440bcad430fc5"
 UPSTREAM_KERNEL_TREE = "66f1da8bc4044a54d1fd5ac6b555ded124b8b045"
-DOWNSTREAM_BASELINE_COMMIT = "ed6a5848355c912a6639372e4830fce7b8607672"
-DOWNSTREAM_SNAPSHOT_COMMIT = "4d65be6698e69d267086fcf8742d39a0edc7b1c4"
+DOWNSTREAM_BASELINE_COMMIT = "b67e18bbc583f436afe28425618fcccd135f83a3"
+DOWNSTREAM_SNAPSHOT_COMMIT = "b64afd003e0fec24719b898e76fecf4dec733e2b"
 
 # Metadata transcribed from section 2 of upstream_kernel_reuse_plan.md.
 # Keep source order identical to the upstream CMakeLists.txt unit order.
