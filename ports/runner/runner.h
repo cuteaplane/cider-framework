@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Cider Framework Phase 1A `cider` runner.
+// Cider Framework Phase 1A/1B `cider` runner.
 //
-// Loading half (A5 + A4):
+// Loading half (A5 + A4, Phase 1B adds B2):
 //   read static Mach-O -> A5 parse/validate/ImagePlan/initial Darwin stack ->
 //   A4 atomic MAP_FIXED_NOREPLACE reservation of loadable segments, stack
 //   guard, stack and guest TSD page -> copy segments/stack -> final protects ->
 //   entry permission verification.
+//   With --root <rootfs> the Phase 1B loader selects FAT/FAT_64 x86_64 slices
+//   and dynamic LC_MAIN/LC_LOAD_DYLINKER images through B2, and static images
+//   through A5 on the selected slice; the rest of the memory plan is shared.
 //
-// Execution half (A6 + A2 + A1 + A3 + minimal bridge):
-//   A6 bind guest %gs TSD -> A2 prepare per-thread SUD -> A1 enter_guest ->
-//   SUD SIGSYS callback decodes via A3, dispatches BSD write/exit/mmap through
-//   the minimal adapter, encodes results via A3 (or redirects cleanly through
-//   A1's return stub for TrapAction::Exit) -> restore %gs, disable SUD, release
-//   VM and return the guest exit code.
+// Execution half (A6 + A2 + A1 + A3 + bridge):
+//   Phase 1A static mode (no --root): A6 bind guest %gs TSD -> A2 prepare
+//   per-thread SUD -> A1 enter_guest -> SUD SIGSYS callback decodes via A3,
+//   dispatches BSD write/exit/mmap through the minimal adapter, encodes via A3
+//   (or redirects cleanly through A1's return stub for TrapAction::Exit) ->
+//   restore %gs, disable SUD, release VM and return the guest exit code.
+//   Phase 1B rootfs mode (--root): B3 installs the 4 KiB Commpage at
+//   0x7FFFFFE00000 and backs sysctl; B4 ThreadLifecycle owns the TSD page,
+//   %gs binding and per-thread SUD lifecycle; B5 DarwinBridge serves BSD,
+//   Mach and machdep calls (files, mmap/mprotect/munmap, sysctl, getpid,
+//   machdep 0x3000003 TSD switch, mach_timebase_info) against the rootfs.
 
 #pragma once
 
@@ -60,6 +68,12 @@ struct LoadedImage {
   uint64_t stack_guard_start = 0;
   uint64_t stack_guard_size = 0;
   bool has_stack_guard = false;
+  // Phase 1B (--root) metadata.
+  bool phase1b = false;
+  bool dynamic_image = false;
+  bool from_fat = false;
+  std::string root;
+  std::string dylinker_path;
 };
 
 bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out,
@@ -76,12 +90,24 @@ api::GuestContext make_initial_guest_context(const api::ImagePlan& plan,
 // reservations created during the call have been released.
 bool load_image_file(const std::string& path, LoadedImage& out, std::string& error);
 
+// Phase 1B front-half load path used when `--root` is supplied: B2 selects a
+// FAT/FAT_64 x86_64 slice and parses dynamic LC_MAIN/LC_LOAD_DYLINKER images
+// (or A5 handles static slices), then the shared A4 mapping path maps segments,
+// stack and guest TSD page. `root` is the canonical guest root directory.
+bool load_image_file_phase1b(const std::string& path, const std::string& root,
+                             LoadedImage& out, std::string& error);
+
 // Runs the complete execution chain through A6/A2/A1/A3/minimal bridge and
 // returns the guest process exit code (or kExitExecutionError on failure).
 int execute_loaded(LoadedImage& loaded);
 
+// Phase 1B execution: installs the B3 Commpage, wires the B5 DarwinBridge
+// (rootfs, file/process/clock/sysctl/thread callbacks) and runs the guest
+// under B4 ThreadLifecycle (%gs TSD + per-thread SUD + A1 entry).
+int execute_loaded_phase1b(LoadedImage& loaded);
+
 // CLI entry point for the `cider` executable:
-//   cider [--load-only] <macho-path>
+//   cider [--load-only] [--root <rootfs-dir>] <macho-path>
 // Always writes the official 3-line banner to stderr first; guest stdout is
 // never touched by the runner front half.
 int cider_main(int argc, char** argv);

@@ -33,11 +33,10 @@ set_tests_properties(banner_test PROPERTIES
 )
 
 # Verified component tests mounted by the integrator.
-# Phase 1A: A1-A6. Phase 1B pre-integration wave: B1/B2/B3.
-# B2 publishes a standalone CMake manifest that unconditionally re-projects and
-# redefines cider_ports_api; the shared manifest mounts the same test source
-# against the integrated cider_image library instead.
-# B4/B5 are intentionally NOT mounted until their verifiers approve them.
+# Phase 1A: A1-A6. Phase 1B: B1/B2/B3 + full integration B4/B5.
+# B2 and B4 publish standalone CMake manifests that unconditionally
+# re-project/redefine cider_ports_api; the shared manifest mounts the same
+# test sources against the integrated targets instead.
 set(CIDER_VERIFIED_TEST_DIRS
   A1
   A2
@@ -47,6 +46,8 @@ set(CIDER_VERIFIED_TEST_DIRS
   A6
   B1
   B3
+  B5
+  Phase1B
 )
 
 foreach(test_dir IN LISTS CIDER_VERIFIED_TEST_DIRS)
@@ -69,4 +70,41 @@ if(NOT TARGET b2_loader_test)
   add_test(NAME b2_loader_test COMMAND b2_loader_test)
   set_tests_properties(b2_loader_test PROPERTIES TIMEOUT 30)
   message(STATUS "Cider tests: mounted verified test B2")
+endif()
+
+# B4 threads test mounted from the shared manifest: its standalone
+# tests/ports/B4/CMakeLists.txt unconditionally redefines cider_ports_api, so
+# reuse the same source list here against the existing interface target.
+if(NOT TARGET b4_threads_test)
+  find_package(Threads REQUIRED)
+  add_executable(b4_threads_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/B4/b4_threads_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/B4/guest_syscall.S"
+    "${CMAKE_CURRENT_SOURCE_DIR}/B4/live_simd.S"
+    "${CIDER_PORTS_DIR}/arch/x86_64/threads/signal_frame.cpp"
+    "${CIDER_PORTS_DIR}/arch/x86_64/threads/thread_lifecycle.cpp"
+    "${CIDER_PORTS_DIR}/arch/x86_64/tsd/features.cpp"
+    "${CIDER_PORTS_DIR}/arch/x86_64/tsd/gs.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/sud/dispatch.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/sud/restorer.S"
+  )
+  target_link_libraries(b4_threads_test PRIVATE cider_ports_api Threads::Threads)
+  target_include_directories(b4_threads_test PRIVATE
+    "${CIDER_PORTS_DIR}"
+    "${CIDER_PORTS_DIR}/arch/x86_64/threads"
+  )
+  target_compile_features(b4_threads_test PRIVATE cxx_std_20)
+  target_compile_definitions(b4_threads_test PRIVATE _GNU_SOURCE)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(b4_threads_test PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  # A2's SIGSYS handler runs with selector == BLOCK on sigreturn; avoid stack
+  # protector failure paths into libc from that context.
+  set_source_files_properties(
+    "${CIDER_PORTS_DIR}/host/linux/sud/dispatch.cpp"
+    PROPERTIES COMPILE_OPTIONS "-fno-stack-protector"
+  )
+  add_test(NAME b4_threads_test COMMAND b4_threads_test)
+  set_tests_properties(b4_threads_test PROPERTIES TIMEOUT 60)
+  message(STATUS "Cider tests: mounted verified test B4")
 endif()

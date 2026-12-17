@@ -9,9 +9,13 @@ target_link_libraries(cider_runner_core PUBLIC
   cider_ports_api
   cider_host_linux_vm
   cider_image
+  cider_arch_x86_64_cache
+  cider_arch_x86_64_machine
   cider_bridge_minimal
+  cider_bridge_darwin
   cider_arch_x86_64_tsd
   cider_sud
+  cider_arch_x86_64_threads
   cider_arch_x86_64_trap
   cider_x86_64_entry
 )
