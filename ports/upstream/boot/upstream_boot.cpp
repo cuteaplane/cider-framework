@@ -404,19 +404,19 @@ void sud_syscall_handler(cider::sud::SyscallFrame& frame, void* /*user_data*/) n
 
 int boot_main(const cider::runner::CliOptions& options) {
   if (!options.has_root) {
-    std::fprintf(stderr, "cider-upstream: --root <rootfs-dir> is required\n");
+    std::fprintf(stderr, "cider: --root <rootfs-dir> is required\n");
     return cider::runner::kExitUsage;
   }
   if (options.load_only) {
     std::fprintf(stderr,
-                 "cider-upstream: --load-only is not supported by the upstream "
+                 "cider: --load-only is not supported by the upstream "
                  "kernel boot path\n");
     return cider::runner::kExitUsage;
   }
 
   const std::string program = guest_program_path(options);
   if (program.empty()) {
-    std::fprintf(stderr, "cider-upstream: missing guest program path\n");
+    std::fprintf(stderr, "cider: missing guest program path\n");
     return cider::runner::kExitUsage;
   }
 
@@ -426,7 +426,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   const bool have_limits = idroid::fileport::raise_open_files(was, files);
   idroid::log_init();
   if (!have_limits) {
-    idroid::logf("cider-upstream: cannot read open-file limit");
+    idroid::logf("cider: cannot read open-file limit");
   }
 
   // 2. Independent writable view of the guest root carrying the macOS
@@ -435,7 +435,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   std::string view_root;
   std::string error;
   if (!prepare_identity_view(options.root_path, view_base, view_root, error)) {
-    std::fprintf(stderr, "cider-upstream: identity view failed: %s\n", error.c_str());
+    std::fprintf(stderr, "cider: identity view failed: %s\n", error.c_str());
     return cider::runner::kExitExecutionError;
   }
   idroid::path::set_shm_parent(view_base.c_str());
@@ -445,7 +445,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   const bool is_mac = idroid::identity::mac();
   if (!is_mac) {
     std::fprintf(stderr,
-                 "cider-upstream: identity view did not select macOS identity\n");
+                 "cider: identity view did not select macOS identity\n");
     return cider::runner::kExitExecutionError;
   }
   idroid::darwin::g_macos_ssv = is_mac;
@@ -493,7 +493,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   void* tsd_page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (tsd_page == MAP_FAILED) {
-    std::fprintf(stderr, "cider-upstream: guest TSD mmap failed: %s\n",
+    std::fprintf(stderr, "cider: guest TSD mmap failed: %s\n",
                  std::strerror(errno));
     return cider::runner::kExitExecutionError;
   }
@@ -501,7 +501,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   *static_cast<uint64_t*>(tsd_page) = tsd_base;  // gs:0 self pointer
   int gs_errno = 0;
   if (!cider::arch::x86_64::tsd::write_gs_base(tsd_base, &gs_errno)) {
-    std::fprintf(stderr, "cider-upstream: bind guest %%gs failed: %s\n",
+    std::fprintf(stderr, "cider: bind guest %%gs failed: %s\n",
                  std::strerror(gs_errno));
     return cider::runner::kExitExecutionError;
   }
@@ -512,7 +512,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   sud_options.user_data = nullptr;
   if (cider::sud::prepare_thread(sud_options, sud_error) != cider::sud::SudStatus::ok) {
     std::fprintf(stderr,
-                 "cider-upstream: SUD prepare failed: status=%d host_errno=%d\n",
+                 "cider: SUD prepare failed: status=%d host_errno=%d\n",
                  static_cast<int>(sud_error.status), sud_error.host_errno);
     return cider::runner::kExitExecutionError;
   }

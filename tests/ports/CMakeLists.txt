@@ -33,7 +33,7 @@ set_tests_properties(banner_test PROPERTIES
 )
 
 # Verified component tests mounted by the integrator.
-# Phase 1A: A1-A6. Phase 1B: B1/B2/B3 + full integration B4/B5.
+# Phase 1A: A1-A6. Phase 1B core: B1/B2/B3/B4/D2.
 # B2 and B4 publish standalone CMake manifests that unconditionally
 # re-project/redefine cider_ports_api; the shared manifest mounts the same
 # test sources against the integrated targets instead.
@@ -46,11 +46,7 @@ set(CIDER_VERIFIED_TEST_DIRS
   A6
   B1
   B3
-  B5
-  Phase1B
-  D1
   D2
-  D4
 )
 
 foreach(test_dir IN LISTS CIDER_VERIFIED_TEST_DIRS)
@@ -112,29 +108,50 @@ if(NOT TARGET b4_threads_test)
   message(STATUS "Cider tests: mounted verified test B4")
 endif()
 
-# D3 bsd_startup + shell test mounted from the shared manifest: its standalone
-# tests/ports/D3/CMakeLists.txt unconditionally calls project() and sets a
-# CACHE CIDER_PORTS_DIR, so reuse the same source/targets here.
-if(NOT TARGET d3_bsd_shell_test)
-  find_package(Threads REQUIRED)
-  add_executable(d3_bsd_shell_test
-    "${CMAKE_CURRENT_SOURCE_DIR}/D3/d3_bsd_shell_test.cpp"
+# Legacy B5/D1/D3/D4/Phase1B tests exercise the old self-bridge and the
+# `cider-legacy` runner. They are mounted only when the legacy comparison
+# targets are explicitly enabled; the default build exercises the upstream
+# kernel components above.
+if(CIDER_BUILD_LEGACY_BRIDGE)
+  set(CIDER_LEGACY_TEST_DIRS
+    B5
+    Phase1B
+    D1
+    D4
   )
-  target_include_directories(d3_bsd_shell_test PRIVATE "${CIDER_PORTS_DIR}")
-  target_link_libraries(d3_bsd_shell_test PRIVATE
-    cider_bsd_startup_darwin
-    cider_shell_darwin
-    cider_bridge_darwin
-    cider_arch_x86_64_machine
-    cider_host_linux_vm
-    cider_ports_api
-    Threads::Threads
-  )
-  target_compile_features(d3_bsd_shell_test PRIVATE cxx_std_20)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(d3_bsd_shell_test PRIVATE -Wall -Wextra -Wpedantic)
+  foreach(test_dir IN LISTS CIDER_LEGACY_TEST_DIRS)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${test_dir}/CMakeLists.txt")
+      add_subdirectory("${test_dir}" "${CMAKE_CURRENT_BINARY_DIR}/${test_dir}")
+      message(STATUS "Cider tests: mounted legacy test ${test_dir}")
+    else()
+      message(FATAL_ERROR "Cider legacy test directory is missing: ${test_dir}")
+    endif()
+  endforeach()
+
+  # D3 bsd_startup + shell test mounted from the shared manifest: its standalone
+  # tests/ports/D3/CMakeLists.txt unconditionally calls project() and sets a
+  # CACHE CIDER_PORTS_DIR, so reuse the same source/targets here.
+  if(NOT TARGET d3_bsd_shell_test)
+    find_package(Threads REQUIRED)
+    add_executable(d3_bsd_shell_test
+      "${CMAKE_CURRENT_SOURCE_DIR}/D3/d3_bsd_shell_test.cpp"
+    )
+    target_include_directories(d3_bsd_shell_test PRIVATE "${CIDER_PORTS_DIR}")
+    target_link_libraries(d3_bsd_shell_test PRIVATE
+      cider_bsd_startup_darwin
+      cider_shell_darwin
+      cider_bridge_darwin
+      cider_arch_x86_64_machine
+      cider_host_linux_vm
+      cider_ports_api
+      Threads::Threads
+    )
+    target_compile_features(d3_bsd_shell_test PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(d3_bsd_shell_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME d3_bsd_shell_test COMMAND d3_bsd_shell_test)
+    set_tests_properties(d3_bsd_shell_test PROPERTIES TIMEOUT 60)
+    message(STATUS "Cider tests: mounted legacy test D3")
   endif()
-  add_test(NAME d3_bsd_shell_test COMMAND d3_bsd_shell_test)
-  set_tests_properties(d3_bsd_shell_test PROPERTIES TIMEOUT 60)
-  message(STATUS "Cider tests: mounted verified test D3")
 endif()

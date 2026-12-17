@@ -56,20 +56,22 @@ function(cider_add_optional_subdirectory relative_dir)
   endif()
 endfunction()
 
-# Verified Phase 1A/1B components mounted by the integrator (B1-B5 approved).
-# Order respects link dependencies: VM/image/cache/machine/bridges/TSD/SUD/
-# threads/trap/entry then the `cider` runner that drives them end to end.
+# Phase 1B legacy self-bridge (minimal + darwin B5/D3/D4) and the legacy
+# `cider-legacy` runner are kept only as an explicit comparison target. The
+# default build uses the upstream-kernel `cider` runner and never links or
+# compiles the legacy bridge libraries.
+option(CIDER_BUILD_LEGACY_BRIDGE
+  "Build legacy Phase 1B self-bridge libraries and cider-legacy runner (comparison only)"
+  OFF)
+
+# Core Phase 1A/1B components shared by the upstream-kernel adapters (K1-K7).
+# Order respects link dependencies: VM/image/cache/machine/TSD/SUD/threads/
+# trap/entry, then the runner CLI front-end.
 set(CIDER_VERIFIED_COMPONENT_DIRS
   host/linux/vm
   arch/x86_64/image
   arch/x86_64/cache
   arch/x86_64/machine
-  bridge/minimal
-  bridge/darwin
-  bridge/darwin/bsd_startup
-  bridge/darwin/shell
-  bridge/darwin/mach_startup
-  bridge/darwin/thread_startup
   arch/x86_64/tsd
   host/linux/sud
   arch/x86_64/threads
@@ -82,13 +84,26 @@ foreach(component_dir IN LISTS CIDER_VERIFIED_COMPONENT_DIRS)
   cider_add_optional_subdirectory("${component_dir}")
 endforeach()
 
+if(CIDER_BUILD_LEGACY_BRIDGE)
+  set(CIDER_LEGACY_COMPONENT_DIRS
+    bridge/minimal
+    bridge/darwin
+    bridge/darwin/bsd_startup
+    bridge/darwin/shell
+    bridge/darwin/mach_startup
+    bridge/darwin/thread_startup
+  )
+  foreach(component_dir IN LISTS CIDER_LEGACY_COMPONENT_DIRS)
+    cider_add_optional_subdirectory("${component_dir}")
+  endforeach()
+endif()
+
 enable_testing()
 
 # Upstream kernel integration (K0): compiles the 34 selected upstream
-# kernel/*.cpp sources in place. Mounted after runner so the shared pure-host
-# `cider_runner_cli` front-end exists; the upstream targets are
-# EXCLUDE_FROM_ALL so the Phase 1A/1B default build stays unchanged until
-# K1-K7 adapters land.
+# kernel/*.cpp sources in place and, with K1-K7 adapters mounted by default,
+# builds the default `cider` runner directly from them. The upstream target
+# never links the legacy B5/D3/D4/minimal bridge.
 cider_add_optional_subdirectory("upstream")
 
 option(CIDER_BUILD_TESTS "Build Cider ports contract and component tests" ON)

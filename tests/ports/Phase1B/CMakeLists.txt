@@ -11,7 +11,7 @@ add_test(
   COMMAND
     ${Python3_EXECUTABLE}
     "${CMAKE_CURRENT_SOURCE_DIR}/phase1b_e2e.py"
-    --cider $<TARGET_FILE:cider>
+    --cider $<TARGET_FILE:cider-legacy>
     --work-dir "${CMAKE_CURRENT_BINARY_DIR}/work"
 )
 set_tests_properties(phase1b_e2e PROPERTIES TIMEOUT 60)

@@ -18,6 +18,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_library(cider_ports_api INTERFACE)
   target_include_directories(cider_ports_api INTERFACE "${CIDER_PORTS_DIR}")
   target_compile_features(cider_ports_api INTERFACE cxx_std_20)
+  set(CIDER_BUILD_LEGACY_BRIDGE ON)
   foreach(component_dir IN ITEMS
       host/linux/vm
       arch/x86_64/image
@@ -84,7 +85,7 @@ add_test(
   COMMAND
     ${Python3_EXECUTABLE}
     "${CMAKE_CURRENT_SOURCE_DIR}/d1_e2e.py"
-    --cider $<TARGET_FILE:cider>
+    --cider $<TARGET_FILE:cider-legacy>
     --work-dir "${CMAKE_CURRENT_BINARY_DIR}/work"
 )
 set_tests_properties(d1_e2e PROPERTIES TIMEOUT 60)

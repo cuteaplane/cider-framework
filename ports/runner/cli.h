@@ -3,10 +3,10 @@
 // Cider Framework shared host CLI front-end.
 //
 // Pure host-side argument parsing, startup banner, usage text and --root
-// validation. Shared by the legacy `cider` runner (which keeps the B5/D3/D4
-// self-bridge) and the new upstream-kernel `cider-upstream` boot entry so both
-// executables expose identical CLI semantics without pulling any bridge code
-// into the upstream target.
+// validation. Shared by the legacy `cider-legacy` runner (which keeps the
+// B5/D3/D4 self-bridge, built only with CIDER_BUILD_LEGACY_BRIDGE=ON) and the
+// default upstream-kernel `cider` boot entry so both executables expose
+// identical CLI semantics without pulling any bridge code into `cider`.
 
 #pragma once
 

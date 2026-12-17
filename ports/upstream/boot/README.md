@@ -1,7 +1,8 @@
 # Cider Framework · `ports/upstream/boot/`
 
-K0-owned host entry for the upstream-kernel production executable
-`cider-upstream`.
+K0-owned host entry for the default upstream-kernel production executable
+`cider` (emitted at `build/.../upstream/cider`). The compatibility custom
+target `cider-upstream` is retained for existing G1/G2 audit scripts.
 
 - `main.cpp` — thin `main()` that calls the shared pure-host CLI front-end
   (`cider_runner_cli`: banner, argument parsing, `--root` validation).
@@ -25,10 +26,12 @@ K0-owned host entry for the upstream-kernel production executable
   7. `proc::exec_image` (disk dyld + shared cache + KernelArgs stack);
      K2 `enter_process` flips the SUD selector to BLOCK immediately around
      A1 `enter_guest` and restores ALLOW on return.
-- `cider-upstream` links `$<TARGET_OBJECTS:cider_upstream_kernel_objs>`,
-  `cider_kernel_adapters` (optional K1–K7 adapter targets), `cider_runner_cli`
-  and `Threads::Threads`, and emits `cider-upstream.map` in the build dir.
-  It never links `cider_runner_core`, B5, D3, D4 or `minimal`.
+- `cider` links `$<TARGET_OBJECTS:cider_upstream_kernel_objs>`,
+  `cider_kernel_adapters` (K1–K7 adapter targets, mounted by default via
+  `CIDER_UPSTREAM_MOUNT_ADAPTERS=ON`), `cider_runner_cli` and
+  `Threads::Threads`, and emits `cider.map` in the build dir. It never links
+  `cider_runner_core`, B5, D3, D4 or `minimal`; the legacy self-bridge runner
+  is only built as `cider-legacy` with `-DCIDER_BUILD_LEGACY_BRIDGE=ON`.
 
 The source guest root is never written to: the view is a sibling directory
 named `.<root-basename>.cider-view` containing a `root/` mirror and the shared

@@ -1,6 +1,10 @@
 # Cider Framework · `ports/runner/`
 
-Phase 1A/1B 运行器（集成人唯一写入），构建产物 `build/ports/runner/cider`。
+共享的纯宿主 CLI 前端（`cider_runner_cli`）与旧 Phase 1A/1B 自写桥运行器。
+默认主运行器 `cider` 由 `ports/upstream/` 基于 34 个上游 `kernel/*.cpp` 与 K1–K7
+适配层构建（`build/.../upstream/cider`）；本目录的旧自写桥 runner 仅在显式配置
+`-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时构建为对照目标 `cider-legacy`（默认 `OFF`，
+不链接进默认构建）。以下旧 runner 说明保留作对照参考。
 
 ## CLI 与输出
 

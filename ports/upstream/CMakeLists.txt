@@ -175,13 +175,11 @@ message(STATUS
   "report ${_report_txt}")
 
 # --- Direct in-place upstream kernel object target ---
-# EXCLUDE_FROM_ALL keeps the existing Phase 1A/1B default build and 19/19
-# ctest green while K1-K7 land the neutral headers and adapters; G1 builds
-# this target explicitly for GCC and Clang.
+# Built by default: the production `cider` runner links these 34 objects plus
+# the K1-K7 adapters. No legacy bridge target is part of the default build.
 add_library(cider_upstream_kernel_objs OBJECT ${CIDER_KERNEL_SOURCE_PATHS})
 set_target_properties(cider_upstream_kernel_objs PROPERTIES
   CXX_EXTENSIONS ON
-  EXCLUDE_FROM_ALL TRUE
 )
 target_include_directories(cider_upstream_kernel_objs PRIVATE
   "${CIDER_UPSTREAM_KERNEL_DIR}")
@@ -200,12 +198,11 @@ target_compile_options(cider_upstream_kernel_objs PRIVATE
 # either via GLOBAL property CIDER_KERNEL_ADAPTER_TARGETS (preferred) or the
 # conventional target name cider_upstream_<module>.
 #
-# Default OFF while K1-K7 land their mount-safe CMakeLists: workers must only
-# define adapter libraries when CIDER_UPSTREAM_MOUNTED is ON (no standalone
-# test executables, no duplicate kernel object targets in the main build).
-# Enable with -DCIDER_UPSTREAM_MOUNT_ADAPTERS=ON for G1/G2 integration.
+# Default ON: the production `cider` runner links the upstream kernel objects
+# with the K1-K7 adapters. Standalone adapter builds (e.g. one K module) still
+# override this to OFF when they only want their own library target.
 option(CIDER_UPSTREAM_MOUNT_ADAPTERS
-  "Mount K1-K7 adapter subdirectories into the main Cider build" OFF)
+  "Mount K1-K7 adapter subdirectories into the main Cider build" ON)
 
 add_library(cider_kernel_adapters INTERFACE)
 target_include_directories(cider_kernel_adapters INTERFACE
@@ -260,33 +257,43 @@ if(_adapter_targets)
   endforeach()
 endif()
 
-# --- Host boot executable (production target; G2 links adapters) ---
-add_executable(cider-upstream
+# --- Host boot executable (default production target) ---
+# `cider` directly links the 34 upstream kernel objects + K1-K7 adapters and
+# never links the legacy B5/D3/D4/minimal bridge or cider_runner_core.
+add_executable(cider
   boot/main.cpp
   boot/upstream_boot.cpp
 )
-set_target_properties(cider-upstream PROPERTIES EXCLUDE_FROM_ALL TRUE)
-target_sources(cider-upstream PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
-add_dependencies(cider-upstream cider_upstream_kernel_objs)
-target_link_libraries(cider-upstream PRIVATE
+target_sources(cider PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+add_dependencies(cider cider_upstream_kernel_objs)
+target_link_libraries(cider PRIVATE
   cider_kernel_adapters
   cider_runner_cli
   Threads::Threads
 )
 if(TARGET cider_sud)
-  target_link_libraries(cider-upstream PRIVATE cider_sud)
+  target_link_libraries(cider PRIVATE cider_sud)
 endif()
 if(TARGET cider_arch_x86_64_tsd)
-  target_link_libraries(cider-upstream PRIVATE cider_arch_x86_64_tsd)
+  target_link_libraries(cider PRIVATE cider_arch_x86_64_tsd)
 endif()
-target_include_directories(cider-upstream PRIVATE
+target_include_directories(cider PRIVATE
   "${CIDER_PORTS_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CIDER_UPSTREAM_KERNEL_DIR}"
 )
-target_compile_features(cider-upstream PRIVATE cxx_std_20)
+target_compile_features(cider PRIVATE cxx_std_20)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(cider-upstream PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(cider PRIVATE -Wall -Wextra -Wpedantic)
 endif()
-target_link_options(cider-upstream PRIVATE
-  "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/cider-upstream.map")
+target_link_options(cider PRIVATE
+  "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/cider.map")
+
+# Without the adapters the kernel objects alone cannot link, so keep the
+# executable out of the default `all` target for G1-style kernel-only builds.
+if(NOT CIDER_UPSTREAM_MOUNT_ADAPTERS)
+  set_target_properties(cider PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
+# Backward-compatible target name used by existing G1/G2 audit scripts.
+add_custom_target(cider-upstream DEPENDS cider)
