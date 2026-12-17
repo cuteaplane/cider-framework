@@ -10,7 +10,11 @@
 //   - workq_kernreturn explicit ENOTSUP/EINVAL for unsupported/non-worker ops
 //     and worker-start failure (no fake wakeup);
 //   - fork reset of worker state and guest %gs reassertion;
-//   - QoS niceness entry points.
+//   - QoS niceness entry points;
+//   - workqueue concurrency (upstream 10075dd9): BlockingGuard paired enter/leave
+//     slot accounting and wake-of-fill-worker, the ncpu runnable-constrained cap,
+//     WakeBatch out-of-lock wake of an idle worker, and pthread_create-failure
+//     rollback (no leaked worker/port/stack/runnable-slot).
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -19,6 +23,7 @@
 #include "threads.h"
 
 #include <pthread.h>
+#include <semaphore.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -139,6 +144,53 @@ std::atomic<bool> g_wq_terminate{false};
 std::atomic<bool> g_wq_terminate_called{false};
 std::atomic<bool> g_wq_returned_after_terminate{false};
 
+// --- Workqueue concurrency-feature coordination (upstream 10075dd9) ----------
+// Deterministic host<->guest handshakes for the BlockingGuard / runnable-cap /
+// WakeBatch / create-rollback tests. The guest upcalls (test_wqthread) run on
+// real host worker threads; semaphores sequence the observations so no test
+// depends on an unstable sleep to "hope" a worker reached a state.
+std::atomic<int> g_conc_mode{0};      // 0=plain; 2=guard actor; 3=held occupier; 4=fill worker; 5=cap prober
+std::atomic<int> g_conc_active_enter{-1};  // g_active_constrained seen inside the guard
+std::atomic<int> g_conc_active_noop{-1};   // ... seen with a may_block=false guard
+std::atomic<int> g_cap_done{0};            // cap-prober upcalls that actually ran to completion
+sem_t g_conc_ready;     // actor reached its guest, before blocking
+sem_t g_conc_held;      // held occupier reached its guest
+sem_t g_conc_go;        // main -> actor: enter the blocking region
+sem_t g_conc_entered;   // actor: blocking region entered (slot released)
+sem_t g_conc_release;   // main -> actor: leave the blocking region
+sem_t g_conc_left;      // actor: blocking region left (slot re-accounted)
+sem_t g_conc_fill_run;  // fill worker: running (woken from the queued request)
+sem_t g_conc_fill_done; // main -> fill worker: finish
+sem_t g_conc_hold;      // held occupier wait / main releases it
+
+void conc_sem_init() {
+  sem_init(&g_conc_ready, 0, 0);
+  sem_init(&g_conc_held, 0, 0);
+  sem_init(&g_conc_go, 0, 0);
+  sem_init(&g_conc_entered, 0, 0);
+  sem_init(&g_conc_release, 0, 0);
+  sem_init(&g_conc_left, 0, 0);
+  sem_init(&g_conc_fill_run, 0, 0);
+  sem_init(&g_conc_fill_done, 0, 0);
+  sem_init(&g_conc_hold, 0, 0);
+}
+
+void conc_sem_wait(sem_t* s) {
+  while (sem_wait(s) != 0 && errno == EINTR) {
+  }
+}
+
+// Waits (bounded) until no worker host thread this test started is still live.
+// Done before every reset_after_fork() so a late-decrementing worker cannot race
+// the counter reset and corrupt g_active_workers for a following test.
+void drain_workers(int timeout_ms = 3000) {
+  for (int i = 0; i < timeout_ms; ++i) {
+    if (cider::upstream::threads::kill_stats().active == 0) return;
+    struct timespec ts{0, 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+}
+
 bool wait_for(const std::atomic<bool>& flag, int timeout_ms = 3000) {
   for (int i = 0; i < timeout_ms; ++i) {
     if (flag.load(std::memory_order_acquire)) return true;
@@ -232,6 +284,46 @@ extern "C" void guest_terminate_body(void* arg) {
 
 extern "C" void test_wqthread(uint64_t self, uint64_t port, uint64_t stack_bottom, uint64_t list,
                               uint64_t flags, uint64_t nevents) {
+  // Concurrency-feature guest body (mode != 0). Runs on a real constrained
+  // worker host thread with t_constrained_worker already set true by the
+  // adapter, which is exactly the thread-local BlockingGuard checks.
+  const int conc_mode = g_conc_mode.load(std::memory_order_acquire);
+  if (conc_mode == 2) {
+    // Blocking-guard actor: gate on the main thread, then enter a blocking wait.
+    using namespace idroid::threads;
+    sem_post(&g_conc_ready);
+    conc_sem_wait(&g_conc_go);
+    {
+      BlockingGuard guard;  // releases the runnable slot on construction
+      g_conc_active_enter.store(active_constrained_count(), std::memory_order_release);
+      {
+        BlockingGuard noop(false);  // may_block=false must be inert
+        g_conc_active_noop.store(active_constrained_count(), std::memory_order_release);
+      }
+      sem_post(&g_conc_entered);
+      conc_sem_wait(&g_conc_release);  // stay blocked so the slot stays released
+    }
+    sem_post(&g_conc_left);  // destructor re-accounted the slot
+    return;
+  }
+  if (conc_mode == 3) {
+    // Held occupier: occupies a runnable slot without blocking (stays alive).
+    sem_post(&g_conc_held);
+    conc_sem_wait(&g_conc_hold);
+    return;
+  }
+  if (conc_mode == 4) {
+    // Fill worker: the queued request that was woken into the freed slot.
+    sem_post(&g_conc_fill_run);
+    conc_sem_wait(&g_conc_fill_done);
+    return;
+  }
+  if (conc_mode == 5) {
+    // Cap prober: run and record completion so the test knows every admitted
+    // worker really started (its g_active_workers increment already happened).
+    g_cap_done.fetch_add(1, std::memory_order_acq_rel);
+    return;
+  }
   const uint64_t marker = 0xfeedfacecafebeefull;
   uint64_t gs_self = 0;
   uint64_t gs_port = 0;
@@ -810,6 +902,237 @@ void test_kill_others_drain() {
   cider::upstream::threads::set_kill_timeout_ms(2000);
 }
 
+// ============================ concurrency features ==========================
+// Deterministic coverage for the workqueue-concurrency semantics ported from
+// upstream 10075dd9 into ports/upstream/threads/threads_adapter.cpp.
+//
+// BlockingGuard: a constrained worker that enters a blocking host wait must
+// release its runnable concurrency slot (so queued work can run), and re-acquire
+// it on leaving. A may_block=false guard, or a non-constrained thread, is inert.
+void test_blocking_guard_accounting() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+  idroid::threads::reset_after_fork();
+  g_conc_mode.store(2);
+  g_conc_active_enter.store(-1);
+  g_conc_active_noop.store(-1);
+  g_max_active_constrained_override = 2;
+
+  // The adapter registers the paired enter/leave hooks at load time.
+  CHECK(g_blocking_enter != nullptr);
+  CHECK(g_blocking_leave != nullptr);
+
+  // A non-constrained thread (the main thread: t_constrained_worker is false)
+  // must never invoke the hooks; the guard is inert and cannot crash.
+  {
+    BlockingGuard inert;
+  }
+  CHECK(active_constrained_count() == 0);
+
+  st.wq_collect_events.store(0);
+  st.wq_collect_pending.store(false);
+  idroid::trap::Ctx c{};
+  uint64_t req[9] = {0x020, 0, 1, 0x100, 0, 0, 0, 0, 0};  // 1 constrained request
+  CHECK(workq_kernreturn(c, req).err == 0);
+  // Admitted synchronously: one runnable constrained worker, cap 2 not reached.
+  CHECK(active_constrained_count() == 1);
+  CHECK(cider::upstream::threads::workq_stats().pending == 0);
+
+  conc_sem_wait(&g_conc_ready);            // actor is in its guest, before blocking
+  CHECK(active_constrained_count() == 1);  // ... still runnable and counted
+
+  sem_post(&g_conc_go);                    // enter the blocking region
+  conc_sem_wait(&g_conc_entered);
+  CHECK(g_conc_active_enter.load() == 0);  // entering released the runnable slot
+  CHECK(g_conc_active_noop.load() == 0);   // may_block=false guard changed nothing
+  CHECK(active_constrained_count() == 0);  // observed from the main thread too
+
+  sem_post(&g_conc_release);
+  conc_sem_wait(&g_conc_left);
+  CHECK(active_constrained_count() == 1);  // leaving re-accounted the slot
+
+  drain_workers();
+  g_conc_mode.store(0);
+  g_max_active_constrained_override = 0;
+  idroid::threads::reset_after_fork();
+}
+
+// BlockingGuard + WakeBatch: a constrained worker that blocks frees the only
+// runnable slot and the queued constrained request is woken (out-of-lock batch
+// wake in wake_pending_after_block) to fill it, instead of staying stranded.
+void test_blocking_guard_fill_worker() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+  idroid::threads::reset_after_fork();
+  g_max_active_constrained_override = 2;  // cap 2 (the adapter clamps the cap to >= 2)
+
+  st.wq_collect_events.store(0);
+  st.wq_collect_pending.store(false);
+  idroid::trap::Ctx c{};
+  uint64_t one[9] = {0x020, 0, 1, 0x100, 0, 0, 0, 0, 0};  // one constrained request
+
+  // Admit the actor (fills slot 1/2). Wait until it has actually entered its
+  // guest and read its role before switching the mode for the next request.
+  g_conc_mode.store(2);  // actor
+  CHECK(workq_kernreturn(c, one).err == 0);
+  conc_sem_wait(&g_conc_ready);
+  CHECK(active_constrained_count() == 1);
+
+  // Admit a held occupier (fills slot 2/2) and confirm it entered.
+  g_conc_mode.store(3);  // held occupier
+  CHECK(workq_kernreturn(c, one).err == 0);
+  conc_sem_wait(&g_conc_held);
+  CHECK(active_constrained_count() == 2);  // both runnable slots occupied
+
+  // A third constrained request cannot run: it waits in the pending queue.
+  g_conc_mode.store(4);  // fill worker (this is the request that must be woken)
+  CHECK(workq_kernreturn(c, one).err == 0);
+  CHECK(active_constrained_count() == 2);
+  CHECK(cider::upstream::threads::workq_stats().pending == 1);
+  CHECK(cider::upstream::threads::workq_stats().workers == 2);
+
+  // The actor now blocks: it frees its runnable slot and wake_pending_after_block
+  // wakes the queued request into it (out-of-lock WakeBatch), so a fill worker runs
+  // without exceeding the cap.
+  sem_post(&g_conc_go);
+  conc_sem_wait(&g_conc_fill_run);  // the queued request was woken and is running
+  CHECK(active_constrained_count() == 2);                       // slot refilled, cap held
+  CHECK(cider::upstream::threads::workq_stats().pending == 0);  // no longer queued
+  CHECK(cider::upstream::threads::workq_stats().workers == 3);  // fill worker started
+
+  // When the actor leaves blocking it re-accounts its slot (soft cap may exceed 2).
+  conc_sem_wait(&g_conc_entered);
+  sem_post(&g_conc_release);
+  conc_sem_wait(&g_conc_left);
+  CHECK(active_constrained_count() == 3);
+
+  // Let the held occupier and the fill worker retire, then clean up.
+  sem_post(&g_conc_hold);
+  sem_post(&g_conc_fill_done);
+  drain_workers();
+  g_conc_mode.store(0);
+  g_max_active_constrained_override = 0;
+  idroid::threads::reset_after_fork();
+}
+
+// ncpu runnable cap: with more constrained requests than the cap, exactly `cap`
+// workers are runnable and the rest wait in the pending queue; the admission is
+// re-checked for several caps and never over-admits.
+void test_ncpu_runnable_cap() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+  st.wq_collect_events.store(0);
+  st.wq_collect_pending.store(false);
+  g_conc_mode.store(0);
+  idroid::trap::Ctx c{};
+  for (int cap = 2; cap <= 4; ++cap) {
+    idroid::threads::reset_after_fork();
+    const auto before = cider::upstream::threads::workq_stats();
+    g_max_active_constrained_override = cap;
+    g_cap_done.store(0);
+    g_conc_mode.store(5);  // cap prober: records that each admitted worker ran
+    const int extra = 3;
+    uint64_t req[9] = {0x020, 0, static_cast<uint64_t>(cap + extra), 0x100, 0, 0, 0, 0, 0};
+    CHECK(workq_kernreturn(c, req).err == 0);
+    const auto s = cider::upstream::threads::workq_stats();
+    CHECK(active_constrained_count() == cap);   // runnable workers == cap
+    CHECK(s.constrained == cap);                // live constrained == cap
+    CHECK(s.pending == extra);                  // the surplus queued, not admitted
+    CHECK(s.workers == cap);                    // exactly cap worker threads
+    CHECK(s.workers_started == before.workers_started + static_cast<uint64_t>(cap));
+    // Every admitted worker really started (so its live-count increment has
+    // happened), then wait for them to retire before the next reset.
+    CHECK(wait_until([&] { return g_cap_done.load() == cap; }));
+    drain_workers();
+    g_conc_mode.store(0);
+  }
+  g_max_active_constrained_override = 0;
+  idroid::threads::reset_after_fork();
+}
+
+// pthread_create failure rollback: a failed worker start must undo everything
+// new_worker() set up (constrained slot, active worker slot, kobject port, stack
+// mapping) so no g_active_constride / worker / port / stack leaks.
+void test_create_failure_rollback() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+  idroid::threads::reset_after_fork();
+  g_max_active_constrained_override = 8;
+  const auto before = cider::upstream::threads::workq_stats();
+  const int port_before = st.kobject_port_calls.load();
+  const int destroy_before = st.kobject_destroy_calls.load();
+  const int dealloc_port_before = st.port_deallocate_calls.load();
+  const int dealloc_vm_before = st.deallocate_calls.load();
+
+  g_fail_worker_create_count = 3;  // simulate 3 pthread_create failures
+  idroid::trap::Ctx c{};
+  uint64_t req[9] = {0x020, 0, 3, 0x100, 0, 0, 0, 0, 0};
+  CHECK(workq_kernreturn(c, req).err == 0);
+  CHECK(g_fail_worker_create_count == 0);  // every simulated failure consumed
+
+  const auto after = cider::upstream::threads::workq_stats();
+  CHECK(active_constrained_count() == 0);  // no runnable slot leaked
+  CHECK(after.constrained == 0);           // no constrained slot leaked
+  CHECK(after.pending == 0);               // nothing wrongly queued
+  CHECK(after.workers == before.workers);  // no half-live worker retained
+  CHECK(after.worker_start_failures == before.worker_start_failures + 3);
+  CHECK(after.workers_started == before.workers_started);  // not counted as started
+  CHECK(st.kobject_port_calls.load() == port_before + 3);       // ports allocated
+  CHECK(st.kobject_destroy_calls.load() == destroy_before + 3); // ... and released
+  CHECK(st.port_deallocate_calls.load() == dealloc_port_before + 3);
+  CHECK(st.deallocate_calls.load() == dealloc_vm_before + 3);   // stack unmapped
+
+  g_max_active_constrained_override = 0;
+  idroid::threads::reset_after_fork();
+}
+
+// WakeBatch idle reuse: a request that finds an idle worker records it in a
+// WakeBatch and flushes the futex wake after dropping g_wq_lock, so the parked
+// worker resumes and runs the new upcall (no lost/double wake), reusing the
+// existing host thread rather than spawning a second one.
+void test_wakebatch_idle_reuse() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+  idroid::threads::reset_after_fork();
+  g_conc_mode.store(0);
+  st.wq_collect_events.store(0);
+  st.wq_collect_pending.store(false);
+
+  // Park one idle worker (a kevent request with nothing to collect).
+  kevent_request(false);
+  CHECK(wait_until([] {
+    auto s = cider::upstream::threads::workq_stats();
+    return s.workers == 1 && s.idle == 1;
+  }));
+  CHECK(cider::upstream::threads::workq_stats().workers == 1);
+  CHECK(cider::upstream::threads::workq_stats().idle == 1);
+  CHECK(cider::upstream::threads::kill_stats().active >= 1);  // the host thread is live
+
+  // A constrained request must reuse that idle worker (WakeBatch push+flush):
+  // it wakes to run the guest upcall instead of a new worker being created.
+  idroid::trap::Ctx c{};
+  uint64_t req[9] = {0x020, 0, 1, 0x100, 0, 0, 0, 0, 0};
+  CHECK(workq_kernreturn(c, req).err == 0);
+  CHECK(wait_for(g_wq.done));  // the reused worker ran test_wqthread
+  const auto after = cider::upstream::threads::workq_stats();
+  CHECK(after.workers == 1);               // the existing worker was reused
+  CHECK(after.idle == 0);                  // it left the idle pool
+  CHECK(active_constrained_count() == 1);  // its runnable slot is accounted
+
+  drain_workers();
+  idroid::threads::reset_after_fork();
+}
+
 void test_qos() {
   using namespace idroid::threads;
   CHECK(g_qos_nice);
@@ -836,6 +1159,8 @@ int main() {
   int gs_err = 0;
   CHECK(cider::arch::x86_64::tsd::write_gs_base(main_tsd, &gs_err));
 
+  conc_sem_init();
+
   test_registration();
   test_thread_ctl_and_workq_open();
   test_host_thread_stack();
@@ -847,6 +1172,11 @@ int main() {
   test_fork_reset();
   test_exec_reset();
   test_kill_others_drain();
+  test_blocking_guard_accounting();
+  test_blocking_guard_fill_worker();
+  test_ncpu_runnable_cap();
+  test_create_failure_rollback();
+  test_wakebatch_idle_reuse();
   test_qos();
 
   std::printf("k6_threads_test: %d checks, %d failures\n", g_checks, g_failures);
