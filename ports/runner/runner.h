@@ -36,6 +36,7 @@
 #include "api/vm.h"
 #include "bridge/darwin/launch_facts.h"
 #include "host/linux/vm/layout.h"
+#include "runner/cli.h"
 
 namespace cider::runner {
 
@@ -49,11 +50,6 @@ inline constexpr uint64_t kDefaultGuestStackGuardSize = 4096ull;
 // Per-execution guest TSD backing page bound to %gs by A6.
 inline constexpr uint64_t kDefaultGuestTsdBase = 0x600000000ull;  // 24 GiB
 inline constexpr uint64_t kDefaultGuestTsdSize = 4096ull;
-
-inline constexpr int kExitOk = 0;
-inline constexpr int kExitImageError = 1;
-inline constexpr int kExitUsage = 2;
-inline constexpr int kExitExecutionError = 4;
 
 // Owns the loaded guest image state until execution completes.
 // GuestMemory owns all host mappings and unmaps them on destruction.

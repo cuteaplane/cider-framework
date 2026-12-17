@@ -2831,160 +2831,41 @@ int execute_loaded_dyld(LoadedImage& loaded) {
 }
 
 int cider_main(int argc, char** argv) {
-  // Startup banner always goes to stderr so guest stdout stays pristine.
-  if (!print_banner(stderr)) {
-    std::fprintf(stderr, "cider: failed to write startup banner\n");
-    return kExitImageError;
-  }
-
-  constexpr const char* kUsage =
-      "Usage: cider [--load-only] [--root <rootfs-dir>] [--dyld] <macho-path>\n"
-      "       cider --root <rootfs-dir> --dyld [--load-only] -- <guest-path> [args...]\n";
-  bool load_only = false;
-  bool has_root = false;
-  bool dyld_mode = false;
-  bool raw_args = false;
-  std::string root_arg;
-  std::vector<std::string> positional;
-  for (int i = 1; i < argc; ++i) {
-    const char* raw = argv[i];
-    if (raw == nullptr) {
-      continue;
-    }
-    if (raw_args) {
-      positional.emplace_back(raw);
-      continue;
-    }
-    const std::string_view arg(raw);
-    if (arg == "--help" || arg == "-h") {
-      std::fprintf(stderr, "%s", kUsage);
-      return kExitOk;
-    }
-    if (arg == "--load-only") {
-      load_only = true;
-      continue;
-    }
-    if (arg == "--dyld") {
-      dyld_mode = true;
-      continue;
-    }
-    if (arg == "--root") {
-      if (i + 1 >= argc || argv[i + 1] == nullptr) {
-        std::fprintf(stderr, "cider: --root requires a directory argument\n");
-        std::fprintf(stderr, "%s", kUsage);
-        return kExitUsage;
-      }
-      root_arg = argv[++i];
-      has_root = true;
-      continue;
-    }
-    if (arg.rfind("--root=", 0) == 0) {
-      root_arg = std::string(arg.substr(7));
-      has_root = true;
-      continue;
-    }
-    if (arg == "--") {
-      raw_args = true;
-      continue;
-    }
-    if (!arg.empty() && arg[0] == '-') {
-      std::fprintf(stderr, "cider: unknown option: %s\n", raw);
-      std::fprintf(stderr, "%s", kUsage);
-      return kExitUsage;
-    }
-    positional.emplace_back(raw);
-    if (dyld_mode) {
-      // Remaining tokens after the guest path belong verbatim to the guest.
-      raw_args = true;
-    }
-  }
-
-  if (positional.empty()) {
-    std::fprintf(stderr, "cider: missing %s\n",
-                 dyld_mode ? "guest path" : "Mach-O path");
-    std::fprintf(stderr, "%s", kUsage);
-    return kExitUsage;
-  }
-
-  std::string macho_path;
-  std::string guest_path;
-  std::vector<std::string> guest_args;
-  if (dyld_mode) {
-    if (!has_root) {
-      std::fprintf(stderr, "cider: --dyld requires --root <rootfs-dir>\n");
-      std::fprintf(stderr, "%s", kUsage);
-      return kExitUsage;
-    }
-    guest_path = positional.front();
-    if (guest_path.empty() || guest_path[0] != '/') {
-      std::fprintf(stderr,
-                   "cider: --dyld requires an absolute guest path after --\n");
-      std::fprintf(stderr, "%s", kUsage);
-      return kExitUsage;
-    }
-    guest_args.assign(positional.begin() + 1, positional.end());
-  } else {
-    if (positional.size() != 1) {
-      std::fprintf(stderr, "cider: expected exactly one Mach-O path\n");
-      return kExitUsage;
-    }
-    macho_path = positional.front();
-    if (macho_path.empty()) {
-      std::fprintf(stderr, "cider: missing Mach-O path\n");
-      std::fprintf(stderr, "%s", kUsage);
-      return kExitUsage;
-    }
-  }
-
-  std::string root_path;
-  if (has_root) {
-    if (root_arg.empty()) {
-      std::fprintf(stderr, "cider: --root requires a non-empty directory\n");
-      std::fprintf(stderr, "%s", kUsage);
-      return kExitUsage;
-    }
-    char resolved[PATH_MAX] = {};
-    if (::realpath(root_arg.c_str(), resolved) == nullptr) {
-      std::fprintf(stderr, "cider: invalid --root %s: %s\n", root_arg.c_str(),
-                   std::strerror(errno));
-      return kExitUsage;
-    }
-    struct stat root_stat {};
-    if (::stat(resolved, &root_stat) != 0 || !S_ISDIR(root_stat.st_mode)) {
-      std::fprintf(stderr, "cider: --root is not a directory: %s\n",
-                   root_arg.c_str());
-      return kExitUsage;
-    }
-    root_path = resolved;
+  CliOptions options;
+  int exit_code = kExitOk;
+  if (!prepare_cli(argc, argv, options, exit_code)) {
+    return exit_code;
   }
 
   LoadedImage loaded{};
   std::string error;
   bool loaded_ok = false;
-  if (dyld_mode) {
-    loaded_ok =
-        load_dyld_image(root_path, guest_path, guest_args, loaded, error);
-  } else if (has_root) {
-    loaded_ok = load_image_file_phase1b(macho_path, root_path, loaded, error);
+  if (options.dyld_mode) {
+    loaded_ok = load_dyld_image(options.root_path, options.guest_path,
+                                options.guest_args, loaded, error);
+  } else if (options.has_root) {
+    loaded_ok = load_image_file_phase1b(options.macho_path, options.root_path,
+                                        loaded, error);
   } else {
-    loaded_ok = load_image_file(macho_path, loaded, error);
+    loaded_ok = load_image_file(options.macho_path, loaded, error);
   }
   if (!loaded_ok) {
-    const std::string& display_path = dyld_mode ? guest_path : macho_path;
+    const std::string& display_path =
+        options.dyld_mode ? options.guest_path : options.macho_path;
     std::fprintf(stderr, "cider: %s: %s\n", display_path.c_str(), error.c_str());
     return kExitImageError;
   }
 
-  if (load_only) {
-    if (dyld_mode) {
+  if (options.load_only) {
+    if (options.dyld_mode) {
       print_dyld_preflight(loaded);
     }
     return kExitOk;
   }
-  if (dyld_mode) {
+  if (options.dyld_mode) {
     return execute_loaded_dyld(loaded);
   }
-  return has_root ? execute_loaded_phase1b(loaded) : execute_loaded(loaded);
+  return options.has_root ? execute_loaded_phase1b(loaded) : execute_loaded(loaded);
 }
 
 }  // namespace cider::runner

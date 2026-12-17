@@ -84,6 +84,13 @@ endforeach()
 
 enable_testing()
 
+# Upstream kernel integration (K0): compiles the 34 selected upstream
+# kernel/*.cpp sources in place. Mounted after runner so the shared pure-host
+# `cider_runner_cli` front-end exists; the upstream targets are
+# EXCLUDE_FROM_ALL so the Phase 1A/1B default build stays unchanged until
+# K1-K7 adapters land.
+cider_add_optional_subdirectory("upstream")
+
 option(CIDER_BUILD_TESTS "Build Cider ports contract and component tests" ON)
 if(CIDER_BUILD_TESTS)
   if(EXISTS "${CIDER_REPO_ROOT}/tests/ports/CMakeLists.txt")

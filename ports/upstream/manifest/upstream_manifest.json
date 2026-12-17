@@ -1,0 +1,423 @@
+{
+  "schema_version": 1,
+  "framework": "Cider Framework",
+  "upstream_repository": "tiann/iDroid",
+  "upstream_commit": "b8ea48182cfe902732d334400d9440bcad430fc5",
+  "upstream_commit_subject": "gpu: draw Core Animation's variable blurs with render passes (#2559)",
+  "upstream_kernel_tree": "66f1da8bc4044a54d1fd5ac6b555ded124b8b045",
+  "downstream_baseline_commit": "cf3789cc6007aac95a65d736648203135ba697b6",
+  "downstream_snapshot_commit": "3360008fbb5bb96f99481da1027091b41313d7c7",
+  "source_root": "kernel",
+  "compile_target": "cider_upstream_kernel_objs",
+  "policy": {
+    "compile_in_place": true,
+    "no_ports_copies": true,
+    "min_byte_identical_cpp": 24,
+    "direct_byte_identical_required": true,
+    "toolchains": [
+      "gcc-15.2.0",
+      "clang-21.1.8"
+    ]
+  },
+  "counts": {
+    "compiled_total": 34,
+    "direct": 24,
+    "patched": 10,
+    "excluded": 12,
+    "upstream_units_total": 46
+  },
+  "sources": [
+    {
+      "name": "log.cpp",
+      "path": "kernel/log.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "普通宿主上下文中输出，信号入口只记定长事件。",
+      "upstream_blob_sha1": "4cc0f19da68d2f5afde0fbbbdcec6e4a469836f9"
+    },
+    {
+      "name": "darwin.cpp",
+      "path": "kernel/darwin.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "复用 errno、标志和结构转换，核验 x86_64 LP64 布局。",
+      "upstream_blob_sha1": "09d840ab6d6e475b9f2441597dfc8b7e9c8d7e00"
+    },
+    {
+      "name": "cred.cpp",
+      "path": "kernel/cred.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "凭据随上游进程对象管理。",
+      "upstream_blob_sha1": "e27c5eb543a32b69191005bbbcae5305cc42b289"
+    },
+    {
+      "name": "path.cpp",
+      "path": "kernel/path.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "配置唯一客体根，测试绝对链接、相对链接和越根拒绝。",
+      "upstream_blob_sha1": "3857e55c5621d93c9046282e8a46164e32d9382e"
+    },
+    {
+      "name": "identity.cpp",
+      "path": "kernel/identity.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留设备资料和 macOS 模式识别，Intel CPU 身份集中到 B3。",
+      "upstream_blob_sha1": "25d2fdef1a139a0762031593885043003dcdb83b"
+    },
+    {
+      "name": "bsd.cpp",
+      "path": "kernel/bsd.cpp",
+      "classification": "patched",
+      "owner": "K1",
+      "patch_reason": "c.x()[29] 换 frame_pointer()；隔离 rewrite_tpidrro、ISA、AVC，固定映射走 A4。",
+      "verification_focus": "调用真实 idroid::trap::bsd/mach，与 K3 约定受管映射入口，与 K2 约定帧生命周期。",
+      "upstream_blob_sha1": "1666218330cd66086ab041126f77bc5685de1401"
+    },
+    {
+      "name": "bsd_aio.cpp",
+      "path": "kernel/bsd_aio.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留异步 I/O 和通知，接宿主线程工厂。",
+      "upstream_blob_sha1": "58036ec3db7dad632d5bb8c09568011e2d2fd83b"
+    },
+    {
+      "name": "bsd_lock.cpp",
+      "path": "kernel/bsd_lock.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留文件锁和竞争处理，测试 fork。",
+      "upstream_blob_sha1": "5416e76c78e07927582f90629d8d312fc1e4b834"
+    },
+    {
+      "name": "bsd_fd.cpp",
+      "path": "kernel/bsd_fd.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "共享文件表、状态锁与关闭生命周期。",
+      "upstream_blob_sha1": "8fdbb4d4bb64264fd5f62df7ef7aee91548ad920"
+    },
+    {
+      "name": "bsd_sysctl.cpp",
+      "path": "kernel/bsd_sysctl.cpp",
+      "classification": "patched",
+      "owner": "K4",
+      "patch_reason": "HWCAP_*、ARM 机型和 16384 架构项取 B3，保留通用 MIB、长度及拷贝处理。",
+      "verification_focus": "验证数字及名称查询；保留上游唯一 trap::copy_in/out 强定义。",
+      "upstream_blob_sha1": "ed557554f8bf114322486d5d0471413f05510ef4"
+    },
+    {
+      "name": "bsd_proc.cpp",
+      "path": "kernel/bsd_proc.cpp",
+      "classification": "patched",
+      "owner": "K3",
+      "patch_reason": "仅按高低地址过滤宿主 maps 会误收宿主映射，逐段查目标进程的客体映射表。",
+      "verification_focus": "进程映射快照，提供唯一固定映射事务。",
+      "upstream_blob_sha1": "993d53cd59e1ca52542965e9747eb66e913145ca"
+    },
+    {
+      "name": "bsd_fs.cpp",
+      "path": "kernel/bsd_fs.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV。",
+      "upstream_blob_sha1": "68782d1cf38bba3df7f7a0a4d6324eed0cd1b768"
+    },
+    {
+      "name": "bsd_net.cpp",
+      "path": "kernel/bsd_net.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "Android DNS 套接字不可达时已有 resolve4_linux_dns 分支。保留已连接时的否定答复。",
+      "upstream_blob_sha1": "b63e38d972a9f73c96b336498f2283e8a4ccd741"
+    },
+    {
+      "name": "bsd_if.cpp",
+      "path": "kernel/bsd_if.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "对照 Intel 路由消息偏移、打包和 MTU。",
+      "upstream_blob_sha1": "62b1d0a3a7f16c6923914c18a1e0a193a6461480"
+    },
+    {
+      "name": "bsd_misc.cpp",
+      "path": "kernel/bsd_misc.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "由公共时基常量统一时间换算。",
+      "upstream_blob_sha1": "7361e2090a330ed6f93cca63a1149fe7009e3b8d"
+    },
+    {
+      "name": "fileport.cpp",
+      "path": "kernel/fileport.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "核验私有 fd 上限、跨进程传递和回收。",
+      "upstream_blob_sha1": "0a91a02ed1e801dcccfc6a3149ebed9a9b49db99"
+    },
+    {
+      "name": "codesign.cpp",
+      "path": "kernel/codesign.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "解析头 FAT 选择复用 B2，保证签名与执行切片相同。",
+      "upstream_blob_sha1": "b2d3a3ca62f5c58d8dedb7f463dee07640cba132"
+    },
+    {
+      "name": "mach.cpp",
+      "path": "kernel/mach.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "接收正编号、八槽参数和真实 Ctx。验证消息向量及嵌套指针边界。",
+      "upstream_blob_sha1": "292e593780f7614328e3406b1712e69f9602cce7"
+    },
+    {
+      "name": "mig.cpp",
+      "path": "kernel/mig.cpp",
+      "classification": "patched",
+      "owner": "K4",
+      "patch_reason": "改 kb / 16、整段预留扣减、CPU 类型及子类型、host_page_size 和 note_copy；x86_64 下 MIG 202 返回 4096 与正确架构。",
+      "verification_focus": "验证 MIG 202 页面/CPU 字段与 host/task MIG 服务。",
+      "upstream_blob_sha1": "ed581353d8d691b771fba8dfc73bc49584b42f12"
+    },
+    {
+      "name": "ipc.cpp",
+      "path": "kernel/ipc.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "唯一端口和消息队列，保留 MIG 转发、权利转移和超时。",
+      "upstream_blob_sha1": "2a623902bdd8a91f58586b520d3e1769f480152f"
+    },
+    {
+      "name": "iosurface.cpp",
+      "path": "kernel/iosurface.cpp",
+      "classification": "patched",
+      "owner": "K7",
+      "patch_reason": "共享 surface 映射经 A4 预留校验，保留对象和引用管理。",
+      "verification_focus": "保留 IOKit/GPU/IOSurface 服务，先覆盖无显示设备和 CPU 路径。",
+      "upstream_blob_sha1": "83beb03a64034b9cac9caf08124e499808bde74c"
+    },
+    {
+      "name": "scaler.cpp",
+      "path": "kernel/scaler.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "CPU 像素转换，验证 stride、色彩和边界。",
+      "upstream_blob_sha1": "03183dc35169c4dc1c6255cb0a4986e0ee94ae7b"
+    },
+    {
+      "name": "gpu.cpp",
+      "path": "kernel/gpu.cpp",
+      "classification": "patched",
+      "owner": "K7",
+      "patch_reason": "区分私有保留区和客体映射，固定替换要求所有权证明。保留 GPU 协议。",
+      "verification_focus": "先覆盖无显示设备和 CPU 路径。",
+      "upstream_blob_sha1": "127b860d3721cb53499482ff1591af3a0e36838c"
+    },
+    {
+      "name": "shm.cpp",
+      "path": "kernel/shm.cpp",
+      "classification": "patched",
+      "owner": "K4",
+      "patch_reason": "cntvct_el0/yield 在 x86_64 下切换为 commpage::absolute_time()/pause；保留共享锁、futex 和退出协调。",
+      "verification_focus": "共享锁超时与时钟频率成对替换。",
+      "upstream_blob_sha1": "656a1132c83d89b3d666bc52781548d38a3d6aa6"
+    },
+    {
+      "name": "sem.cpp",
+      "path": "kernel/sem.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留信号量和唤醒，测中断、取消、超时。",
+      "upstream_blob_sha1": "4c08c379d7d066278124f45f0ccadf635de91ae6"
+    },
+    {
+      "name": "proc.cpp",
+      "path": "kernel/proc.cpp",
+      "classification": "patched",
+      "owner": "K5",
+      "patch_reason": "末端改为中性进程入口，补充稀疏映射统计。保留 exec、spawn、进程表和等待。",
+      "verification_focus": "承接 g_exe_path、映像及缓存接口，按上游 exec 次序接入 A1。",
+      "upstream_blob_sha1": "b4390fbe5c79f63c4c6fcc60984980481e50ea7d"
+    },
+    {
+      "name": "memobj.cpp",
+      "path": "kernel/memobj.cpp",
+      "classification": "patched",
+      "owner": "K3",
+      "patch_reason": "MREMAP_FIXED、MAP_FIXED、maps 枚举统一走受管映射接口。隔离 ARM 指令缓存通知。",
+      "verification_focus": "宿主哨兵页、读写权限、跨区间失败和回滚。",
+      "upstream_blob_sha1": "87adf0289e55cc499a2e9a5b35d8b95672e1e138"
+    },
+    {
+      "name": "iokit.cpp",
+      "path": "kernel/iokit.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "先验真实 Registry 服务，ARM 设备树片段及未接入外设不能作为 Intel 硬件能力宣称。",
+      "upstream_blob_sha1": "72fae6a32246ed7f06a7e0b1e02ce77124b3dfd4"
+    },
+    {
+      "name": "battery.cpp",
+      "path": "kernel/battery.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留状态和通知，宿主无数据时不启用采集。",
+      "upstream_blob_sha1": "d76114299461f8e70eb5b986fb014286a949d7fb"
+    },
+    {
+      "name": "sensors.cpp",
+      "path": "kernel/sensors.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留状态，定位等外设默认关闭。",
+      "upstream_blob_sha1": "6a68d22c95293a23bb1c29a6a81e880d2ce85736"
+    },
+    {
+      "name": "torch.cpp",
+      "path": "kernel/torch.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "初始化共享状态，缺后端时不发布可用设备。",
+      "upstream_blob_sha1": "8a4b4fb3f275e7225f1d496345b02bda200c1071"
+    },
+    {
+      "name": "wifi.cpp",
+      "path": "kernel/wifi.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留报告和事件，控制套接字显式启用。",
+      "upstream_blob_sha1": "fb555c105834c939ec61466699252d07bbb17a35"
+    },
+    {
+      "name": "hostlink.cpp",
+      "path": "kernel/hostlink.cpp",
+      "classification": "patched",
+      "owner": "K7",
+      "patch_reason": "GCC x86 无 __fp16，改用可移植半精度类型并加类型检查及二进制半精度转换测试。",
+      "verification_focus": "无显示设备和 CPU 路径。",
+      "upstream_blob_sha1": "dd16902a5611d76fbf4d6344e8b19fefa17f15b2"
+    },
+    {
+      "name": "kevent.cpp",
+      "path": "kernel/kevent.cpp",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
+      "verification_focus": "保留 kqueue、定时器、网络事件和工作队列通知。kMaxKnotes 是容量。",
+      "upstream_blob_sha1": "c23b1733d2c664cdd9f478da8d3a2e9fbb86e3e2"
+    }
+  ],
+  "excluded": [
+    {
+      "name": "main.cpp",
+      "path": "kernel/main.cpp",
+      "owner": "K0",
+      "reason": "入口、选项、ARM seccomp 和外设启动由 runner/boot 取代，复用初始化顺序。",
+      "upstream_blob_sha1": "0e455bb3f5a7e609c9de2e1b0008a8f561260a42"
+    },
+    {
+      "name": "avc.cpp",
+      "path": "kernel/avc.cpp",
+      "owner": "K7",
+      "reason": "两处 yield、x18、原子选项和固件地址表；禁用该回调路径和设备能力。",
+      "upstream_blob_sha1": "5c9a5789f8b6fe8e05ef4dacbab4ab7837cf17c3"
+    },
+    {
+      "name": "vm.cpp",
+      "path": "kernel/vm.cpp",
+      "owner": "K3",
+      "reason": "连续预留和位图不能直接扩到 47 位稀疏空间；由 A4 GuestMemory 承接，补跨进程共享和回收接口。",
+      "upstream_blob_sha1": "227e6c2baa7784a97aaf58c714656079441d1863"
+    },
+    {
+      "name": "loader.cpp",
+      "path": "kernel/loader.cpp",
+      "owner": "K5",
+      "reason": ".pc、ARM 切片及指令重写；由 A5/B1/B2/D1/D2 实现相同加载接口。",
+      "upstream_blob_sha1": "a35625494a52ff154633c76f6c24948bd506a305"
+    },
+    {
+      "name": "pacga.cpp",
+      "path": "kernel/pacga.cpp",
+      "owner": "K1",
+      "reason": "纯软件认证运算，Intel 客体不需要 ARM PACGA；编译期移除调用。",
+      "upstream_blob_sha1": "d02e36f64e7330bfb16d9c6d373bee3bf4b67c14"
+    },
+    {
+      "name": "commpage.cpp",
+      "path": "kernel/commpage.cpp",
+      "owner": "K4",
+      "reason": "HWCAP_FPHP 等 ARM 特征和页面布局改用 B3。",
+      "upstream_blob_sha1": "2fb1ec104c65a6563e4e3138df9e0c3440a3db37"
+    },
+    {
+      "name": "counter.cpp",
+      "path": "kernel/counter.cpp",
+      "owner": "K4",
+      "reason": "cntfrq_el0、isb、cntvct_el0 改用 B3 校准时钟。",
+      "upstream_blob_sha1": "0d6ef90e6e406355a9b94e4bc490fed27ce1a231"
+    },
+    {
+      "name": "signals.cpp",
+      "path": "kernel/signals.cpp",
+      "owner": "K2",
+      "reason": "glibc 与内核 sigcontext 类型重定义、ARM 信号帧；由 A2/B4 补 Darwin 信号语义。",
+      "upstream_blob_sha1": "4164e79cc6b3fa72340d50d9c46a929c961223f0"
+    },
+    {
+      "name": "isa_compat.cpp",
+      "path": "kernel/isa_compat.cpp",
+      "owner": "K1",
+      "reason": "fpsimd_context、.regs、ARM 指令仿真；Intel 在编译期移除调用。",
+      "upstream_blob_sha1": "50ddc25250ca4b01781b0f1113725b566d9c9e86"
+    },
+    {
+      "name": "entry.S",
+      "path": "kernel/entry.S",
+      "owner": "K2",
+      "reason": "bl、msr 和 x 寄存器不可汇编；由 A1/A2/A6 加受控访存入口。",
+      "upstream_blob_sha1": "d58defbcdabe380a2bbfe0103cc4168fafbb5fd6"
+    },
+    {
+      "name": "trap.cpp",
+      "path": "kernel/trap.cpp",
+      "owner": "K1",
+      "reason": ".pc、.regs、x16、PSTATE；由 A3 接真实分发器，保留重启、退出和信号约定。",
+      "upstream_blob_sha1": "2a10158bbd9341b5e23a76aeab16119cfd028184"
+    },
+    {
+      "name": "threads.cpp",
+      "path": "kernel/threads.cpp",
+      "owner": "K6",
+      "reason": "ARM 线程状态和入口；由 B4 承接生命周期，保留注册协议，优先从上游提取可共享的工作队列策略。",
+      "upstream_blob_sha1": "9d99a4989dc42d583259f16e61e7f56e22dd9fdc"
+    }
+  ]
+}

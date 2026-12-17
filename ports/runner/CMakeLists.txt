@@ -4,9 +4,20 @@
 # Mounted by ports/CMakeLists.txt after the verified A4 (vm) and A5 (image)
 # components are available. The executable is emitted at build/ports/runner/cider.
 
+# Shared pure-host CLI front-end (banner, argument parsing, --root validation).
+# Contains no bridge or kernel dependencies so both the legacy `cider` runner
+# and the upstream-kernel `cider-upstream` entry can link it.
+add_library(cider_runner_cli STATIC cli.cpp)
+target_link_libraries(cider_runner_cli PUBLIC cider_ports_api)
+target_compile_features(cider_runner_cli PUBLIC cxx_std_20)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(cider_runner_cli PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_library(cider_runner_core STATIC runner.cpp)
 target_link_libraries(cider_runner_core PUBLIC
   cider_ports_api
+  cider_runner_cli
   cider_host_linux_vm
   cider_image
   cider_arch_x86_64_cache
