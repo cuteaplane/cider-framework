@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -638,71 +639,216 @@ int main() {
             gtod_generation == cal.gtod_generation,
         "CommPage timebase block equals clock calibration snapshot");
 
+  std::printf("INFO: timebase source=%s tsc_reliable=%d guest_timebase_valid=%d "
+              "tsc_hz=%" PRIu64 " shift=%u scale=%u generation=%u\n",
+              cal.source == machine::ClockSource::kTsc ? "TSC" : "MONOTONIC_RAW",
+              cal.tsc_reliable ? 1 : 0, cal.guest_timebase_valid ? 1 : 0,
+              cal.tsc_hz, cal.nt_shift, cal.nt_scale, cal.nt_generation);
+
+  // Host clock-read policy follows the real invariant-TSC capability bit, and is
+  // independent of the guest-publishable timebase below.
   if (e7d(8)) {
-    check(cal.tsc_reliable && cal.source == machine::ClockSource::kTsc &&
-              cal.tsc_hz > 0 && nt_scale != 0 && nt_generation != 0,
-          "invariant TSC host calibrates reliably with valid timebase params");
-    if (cal.tsc_reliable) {
-      uint32_t expected_shift = 0;
-      uint64_t cycles = cal.tsc_hz;
-      while (cycles <= 1000000000ULL && expected_shift < 31) {
-        cycles <<= 1;
-        ++expected_shift;
+    check(cal.tsc_reliable && cal.source == machine::ClockSource::kTsc,
+          "invariant-TSC host reads its own clock from the TSC");
+  } else {
+    check(!cal.tsc_reliable &&
+              cal.source == machine::ClockSource::kMonotonicRaw,
+          "non-invariant host reads its own clock from CLOCK_MONOTONIC_RAW");
+  }
+
+  if (cal.guest_timebase_valid) {
+    check(nt_scale != 0 && nt_generation != 0 && nt_shift <= 31 &&
+              nt_tsc_base != 0 && nt_ns_base != 0,
+          "guest timebase published with non-zero generation and valid ratio");
+
+    uint32_t expected_shift = 0;
+    uint64_t cycles = cal.tsc_hz;
+    while (cycles <= 1000000000ULL && expected_shift < 31) {
+      cycles <<= 1;
+      ++expected_shift;
+    }
+    const uint32_t expected_scale = static_cast<uint32_t>(
+        (static_cast<u128>(1000000000ULL) << 32) / cycles);
+    check(nt_shift == expected_shift && nt_scale == expected_scale,
+          "nt_shift/nt_scale obey XNU fixed-point timebase derivation");
+
+    const uint64_t tsc_now = machine::rdtsc_ordered();
+    const uint64_t delta = tsc_now >= nt_tsc_base ? tsc_now - nt_tsc_base : 0;
+    const uint64_t formula_ns =
+        nt_ns_base + static_cast<uint64_t>(
+                         (((static_cast<u128>(delta) << nt_shift) * nt_scale) >>
+                          32));
+    const uint64_t mono_now = machine::monotonic_raw_now_ns();
+    const uint64_t skew =
+        formula_ns > mono_now ? formula_ns - mono_now : mono_now - formula_ns;
+    std::printf("INFO: CommPage nanotime=%" PRIu64
+                " CLOCK_MONOTONIC_RAW=%" PRIu64 " skew=%" PRIu64 " ns\n",
+                formula_ns, mono_now, skew);
+    check(skew <= 5000000ULL,
+          "guest timebase formula agrees with CLOCK_MONOTONIC_RAW (<=5ms)");
+
+    const uint64_t converted = machine::convert_tsc_to_ns(cal, tsc_now);
+    const uint64_t conversion_delta =
+        converted > formula_ns ? converted - formula_ns : formula_ns - converted;
+    check(conversion_delta <= 1,
+          "convert_tsc_to_ns matches CommPage timebase formula");
+  } else {
+    check(nt_scale == 0 && nt_generation == 0 && gtod_generation == 0,
+          "unstable/absent guest timebase leaves generation and ratio zero");
+  }
+
+  // ---------------- 4b. Injected calibration sample groups -----------------
+  {
+    using machine::TimebaseSampleGroup;
+    const uint64_t base_ns = 6000000;
+    const uint64_t stable_hz = 2500000000ULL;
+    auto make_stable = [&](uint64_t hz) {
+      std::array<TimebaseSampleGroup, 5> g{};
+      const uint64_t jitter[5] = {0, 300, 150, 600, 450};
+      for (int i = 0; i < 5; ++i) {
+        g[static_cast<size_t>(i)].ns_delta = base_ns;
+        g[static_cast<size_t>(i)].tsc_delta = hz * base_ns / 1000000000ULL + jitter[i];
       }
-      const uint32_t expected_scale = static_cast<uint32_t>(
-          (static_cast<u128>(1000000000ULL) << 32) / cycles);
-      check(nt_shift == expected_shift && nt_scale == expected_scale,
-            "nt_shift/nt_scale obey XNU fixed-point timebase derivation");
+      return g;
+    };
 
-      const uint64_t ns_start = machine::monotonic_raw_now_ns();
-      const uint64_t tsc_start = machine::rdtsc_ordered();
-      struct timespec req {};
-      req.tv_sec = 0;
-      req.tv_nsec = 15000000;
-      nanosleep(&req, nullptr);
-      const uint64_t tsc_end = machine::rdtsc_ordered();
-      const uint64_t ns_end = machine::monotonic_raw_now_ns();
-      const uint64_t measured_hz = static_cast<uint64_t>(
-          (static_cast<u128>(tsc_end - tsc_start) * 1000000000ULL) /
-          (ns_end - ns_start));
-      const uint64_t frequency_delta =
-          measured_hz > cal.tsc_hz ? measured_hz - cal.tsc_hz
-                                   : cal.tsc_hz - measured_hz;
-      std::printf("INFO: calibrated TSC=%" PRIu64
-                  " Hz independent=%" PRIu64 " Hz\n",
-                  cal.tsc_hz, measured_hz);
-      check(static_cast<u128>(frequency_delta) * 100 <=
-                static_cast<u128>(cal.tsc_hz) * 3,
-            "calibrated TSC frequency within 3% of independent measurement");
+    auto stable = make_stable(stable_hz);
+    auto noflag = machine::derive_timebase_from_samples(
+        stable.data(), stable.size(), /*tsc_base=*/0x100000000ULL,
+        /*ns_base=*/5000000000ULL, /*host_invariant_tsc=*/false);
+    check(noflag.guest_timebase_valid && !noflag.tsc_reliable &&
+              noflag.source == machine::ClockSource::kMonotonicRaw &&
+              noflag.nt_generation != 0 && noflag.nt_scale != 0 &&
+              noflag.nt_shift <= 31 && noflag.gtod_generation != 0 &&
+              noflag.tsc_base != 0 && noflag.nt_ns_base != 0,
+          "missing invariant flag + stable TSC publishes guest timebase only");
 
-      const uint64_t tsc_now = machine::rdtsc_ordered();
-      const uint64_t delta =
-          tsc_now >= nt_tsc_base ? tsc_now - nt_tsc_base : 0;
-      const uint64_t formula_ns =
-          nt_ns_base + static_cast<uint64_t>(
-                           (((static_cast<u128>(delta) << nt_shift) *
-                             nt_scale) >>
-                            32));
-      const uint64_t mono_now = machine::monotonic_raw_now_ns();
-      const uint64_t skew = formula_ns > mono_now ? formula_ns - mono_now
-                                                  : mono_now - formula_ns;
-      std::printf("INFO: CommPage nanotime=%" PRIu64
-                  " CLOCK_MONOTONIC_RAW=%" PRIu64 " skew=%" PRIu64 " ns\n",
-                  formula_ns, mono_now, skew);
-      check(skew <= 5000000ULL,
-            "CommPage timebase formula agrees with CLOCK_MONOTONIC_RAW");
+    auto normal = machine::derive_timebase_from_samples(
+        stable.data(), stable.size(), 0x100000000ULL, 5000000000ULL,
+        /*host_invariant_tsc=*/true);
+    check(normal.guest_timebase_valid && normal.tsc_reliable &&
+              normal.source == machine::ClockSource::kTsc &&
+              normal.nt_generation != 0 && normal.nt_scale != 0,
+          "normal invariant-TSC samples publish and use the TSC timebase");
 
-      const uint64_t converted = machine::convert_tsc_to_ns(cal, tsc_now);
-      const uint64_t conversion_delta =
-          converted > formula_ns ? converted - formula_ns
-                                 : formula_ns - converted;
-      check(conversion_delta <= 1,
-            "convert_tsc_to_ns matches CommPage timebase formula");
+    std::array<TimebaseSampleGroup, 5> drift{};
+    const uint64_t drift_hz[5] = {1000000000ULL, 1500000000ULL, 2000000000ULL,
+                                  2500000000ULL, 3000000000ULL};
+    for (int i = 0; i < 5; ++i) {
+      drift[static_cast<size_t>(i)].ns_delta = base_ns;
+      drift[static_cast<size_t>(i)].tsc_delta =
+          drift_hz[i] * base_ns / 1000000000ULL;
+    }
+    auto drifted = machine::derive_timebase_from_samples(
+        drift.data(), drift.size(), 0x100000000ULL, 5000000000ULL, false);
+    check(!drifted.guest_timebase_valid && !drifted.tsc_reliable &&
+              drifted.nt_generation == 0 && drifted.nt_scale == 0 &&
+              drifted.gtod_generation == 0,
+          "drifting TSC falls back with no bogus ratio or generation");
+
+    std::array<TimebaseSampleGroup, 5> zero_ns = stable;
+    zero_ns[2].ns_delta = 0;
+    auto zeroed = machine::derive_timebase_from_samples(
+        zero_ns.data(), zero_ns.size(), 0x100000000ULL, 5000000000ULL, false);
+    std::array<TimebaseSampleGroup, 5> slow = stable;
+    for (auto& g : slow) {
+      g.tsc_delta = 1000;  // ~166 kHz, far below kMinTscHz
+    }
+    auto too_slow = machine::derive_timebase_from_samples(
+        slow.data(), slow.size(), 0x100000000ULL, 5000000000ULL, false);
+    check(!zeroed.guest_timebase_valid && !too_slow.guest_timebase_valid,
+          "zero interval and implausible frequency are rejected");
+  }
+
+  // ---------------- 4c. Independent process reads the page (guest formula) --
+  if (cal.guest_timebase_valid) {
+    const pid_t child = ::fork();
+    if (child == 0) {
+      const uint8_t* const p = machine::commpage_base();
+      if (p == nullptr) ::_exit(10);
+      const uint64_t tsc_base =
+          read_commpage<uint64_t>(p, machine::kOffsetNtTscBase);
+      const uint32_t scale = read_commpage<uint32_t>(p, machine::kOffsetNtScale);
+      const uint32_t shift = read_commpage<uint32_t>(p, machine::kOffsetNtShift);
+      const uint64_t ns_base =
+          read_commpage<uint64_t>(p, machine::kOffsetNtNsBase);
+      const uint32_t gen =
+          read_commpage<uint32_t>(p, machine::kOffsetNtGeneration);
+      if (gen == 0 || scale == 0) ::_exit(11);  // zero generation would spin
+      uint64_t prev = 0;
+      uint64_t min_err = ~0ull;
+      uint64_t max_clean_err = 0;
+      uint64_t clean = 0;
+      bool ok = true;
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(1300);  // crosses 1s stamp
+      while (std::chrono::steady_clock::now() < deadline) {
+        const uint32_t g1 =
+            read_commpage<uint32_t>(p, machine::kOffsetNtGeneration);
+        const uint64_t mono1 = machine::monotonic_raw_now_ns();
+        const uint64_t tsc = machine::rdtsc_ordered();
+        const uint64_t mono2 = machine::monotonic_raw_now_ns();
+        if (g1 != gen) {
+          ok = false;
+          break;
+        }
+        const uint64_t d = tsc >= tsc_base ? tsc - tsc_base : 0;
+        const uint64_t ns =
+            ns_base +
+            static_cast<uint64_t>((((static_cast<u128>(d) << shift) * scale) >> 32));
+        if (prev != 0 && ns <= prev) {
+          ok = false;
+          break;
+        }
+        prev = ns;
+        // Only trust samples whose two monotonic reads were not split by a
+        // scheduling hiccup; the best-case error bounds the true skew.
+        const uint64_t window = mono2 >= mono1 ? mono2 - mono1 : 0;
+        const uint64_t mid = mono1 + window / 2;
+        const uint64_t err = ns > mid ? ns - mid : mid - ns;
+        if (err < min_err) min_err = err;
+        if (window <= 200000ULL) {
+          if (err > max_clean_err) max_clean_err = err;
+          ++clean;
+        }
+      }
+      if (!ok) ::_exit(12);
+      if (min_err > 5000000ULL) ::_exit(13);           // true skew too large
+      if (clean > 0 && max_clean_err > 5000000ULL) ::_exit(14);  // clean > 5ms
+      ::_exit(0);
+    } else if (child > 0) {
+      int status = 0;
+      bool timed_out = false;
+      const auto wait_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (true) {
+        const pid_t w = ::waitpid(child, &status, WNOHANG);
+        if (w == child || w < 0) break;
+        if (std::chrono::steady_clock::now() >= wait_deadline) {
+          ::kill(child, SIGKILL);
+          (void)::waitpid(child, &status, 0);
+          timed_out = true;
+          break;
+        }
+        const struct timespec nap = {0, 2 * 1000 * 1000};
+        ::nanosleep(&nap, nullptr);
+      }
+      const bool ok =
+          !timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      if (!ok) {
+        std::printf("FAIL: guest page loop status=%d timed_out=%d\n",
+                    WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                    timed_out ? 1 : 0);
+      }
+      check(ok,
+            "independent process reads page per guest formula: monotonic, "
+            "<=5ms, no spin, survives stamp expiry");
+    } else {
+      check(false, "cannot fork guest page loop process");
     }
   } else {
-    check(!cal.tsc_reliable && cal.source == machine::ClockSource::kMonotonicRaw &&
-              nt_scale == 0 && nt_generation == 0,
-          "non-invariant TSC host marks TSC unavailable and uses fallback");
+    std::printf("INFO: no stable guest timebase on this host; page-loop "
+                "regression not exercised\n");
   }
 
   // ---------------- 5. Sysctl replies and same-source consistency ----------

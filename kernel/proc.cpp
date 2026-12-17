@@ -1640,7 +1640,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
-  if (setexec) note_exec();
+  if (setexec) {
+    note_exec();
+    threads::kill_others();
+    threads::reset_after_fork();
+  }
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
 }

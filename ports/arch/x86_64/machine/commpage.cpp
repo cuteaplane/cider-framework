@@ -43,7 +43,8 @@ constexpr uint64_t kNsecPerSec = 1000000000ULL;
 constexpr uint64_t kSlowTscThreshold = 1000000000ULL;
 constexpr uint64_t kMinTscHz = 10000000ULL;
 constexpr uint64_t kMaxTscHz = 20000000000ULL;
-constexpr int kCalibrationSamples = 3;
+constexpr int kCalibrationSamples = 5;
+constexpr int kMinCalibrationGroups = 3;
 
 // XNU CPUFAMILY_INTEL_* constants from public mach/machine.h. Newer Intel
 // model IDs without a distinct public constant map to the latest public
@@ -604,12 +605,11 @@ uint64_t read_tsc_with(bool use_rdtscp) noexcept {
 
 ClockCalibration calibrate_clock_impl(bool invariant_tsc,
                                       bool rdtscp) noexcept {
-  ClockCalibration calibration = make_fallback_calibration();
-  if (!invariant_tsc) {
-    return calibration;
-  }
-
-  std::array<uint64_t, kCalibrationSamples> samples{};
+  // Collect several TSC-vs-monotonic windows regardless of the invariant bit.
+  // A preempted window is simply discarded; the derivation below decides whether
+  // the remaining samples are stable enough to publish a guest timebase.
+  std::array<TimebaseSampleGroup, kCalibrationSamples> groups{};
+  size_t count = 0;
   for (int i = 0; i < kCalibrationSamples; ++i) {
     const uint64_t ns_start = monotonic_raw_now_ns();
     const uint64_t tsc_start = read_tsc_with(rdtscp);
@@ -617,56 +617,27 @@ ClockCalibration calibrate_clock_impl(bool invariant_tsc,
     const uint64_t tsc_end = read_tsc_with(rdtscp);
     const uint64_t ns_end = monotonic_raw_now_ns();
     if (ns_end <= ns_start || tsc_end <= tsc_start) {
-      return calibration;
+      continue;
     }
-    const uint64_t delta_ns = ns_end - ns_start;
-    const uint64_t delta_tsc = tsc_end - tsc_start;
-    const uint64_t hz = static_cast<uint64_t>(
-        (static_cast<u128>(delta_tsc) * kNsecPerSec) / delta_ns);
-    if (hz < kMinTscHz || hz > kMaxTscHz) {
-      return calibration;
-    }
-    samples[static_cast<size_t>(i)] = hz;
+    groups[count].tsc_delta = tsc_end - tsc_start;
+    groups[count].ns_delta = ns_end - ns_start;
+    ++count;
+  }
+  if (count < static_cast<size_t>(kMinCalibrationGroups)) {
+    return make_fallback_calibration();
   }
 
-  std::sort(samples.begin(), samples.end());
-  const uint64_t minimum = samples.front();
-  const uint64_t median = samples[samples.size() / 2];
-  const uint64_t maximum = samples.back();
-  if (median == 0 ||
-      static_cast<u128>(maximum - minimum) * 100u >
-          static_cast<u128>(median) * 2u) {
-    return calibration;
-  }
-
-  uint32_t shift = 0;
-  uint64_t cycles = median;
-  while (cycles <= kSlowTscThreshold && shift < 31) {
-    ++shift;
-    cycles <<= 1;
-  }
-  const uint64_t scale64 = static_cast<uint64_t>(
-      (static_cast<u128>(kNsecPerSec) << 32) / cycles);
-  if (scale64 == 0 || scale64 > 0xFFFFFFFFULL) {
-    return calibration;
-  }
-
+  // Publish point: sample tsc and the monotonic clock at (as close as possible
+  // to) the same instant, then use the midpoint of the two TSC reads.
   const uint64_t tsc_before = read_tsc_with(rdtscp);
   const uint64_t ns_base = monotonic_raw_now_ns();
   const uint64_t tsc_after = read_tsc_with(rdtscp);
-
-  calibration.tsc_reliable = true;
-  calibration.source = ClockSource::kTsc;
-  calibration.tsc_hz = median;
-  calibration.tsc_base = tsc_before + (tsc_after - tsc_before) / 2;
-  calibration.nt_scale = static_cast<uint32_t>(scale64);
-  calibration.nt_shift = shift;
-  calibration.nt_ns_base = ns_base;
-  calibration.nt_generation = 1;
-  calibration.gtod_generation = 1;
-  calibration.gtod_ns_base = ns_base;
-  calibration.gtod_sec_base = 0;
-  return calibration;
+  if (tsc_after <= tsc_before || ns_base == 0) {
+    return make_fallback_calibration();
+  }
+  const uint64_t tsc_base = tsc_before + (tsc_after - tsc_before) / 2;
+  return derive_timebase_from_samples(groups.data(), count, tsc_base, ns_base,
+                                      invariant_tsc);
 }
 
 MachineInfo build_machine_info() noexcept {
@@ -722,7 +693,7 @@ uint8_t clamp_u8(uint32_t value) noexcept {
 // identical timebase to clock_now_ns() (TSC-converted when reliable, else
 // CLOCK_MONOTONIC_RAW), so the stamp agrees with what the guest reads back.
 uint64_t commpage_tick_now(const MachineInfo& info) noexcept {
-  if (info.clock.tsc_reliable && info.clock.nt_scale != 0) {
+  if (info.clock.guest_timebase_valid && info.clock.nt_scale != 0) {
     return convert_tsc_to_ns(info.clock, rdtsc_ordered());
   }
   return monotonic_raw_now_ns();
@@ -847,6 +818,7 @@ uint64_t monotonic_raw_now_ns() noexcept {
 ClockCalibration make_fallback_calibration() noexcept {
   ClockCalibration calibration{};
   calibration.tsc_reliable = false;
+  calibration.guest_timebase_valid = false;
   calibration.source = ClockSource::kMonotonicRaw;
   calibration.tsc_hz = 0;
   calibration.tsc_base = 0;
@@ -860,13 +832,88 @@ ClockCalibration make_fallback_calibration() noexcept {
   return calibration;
 }
 
+ClockCalibration derive_timebase_from_samples(
+    const TimebaseSampleGroup* groups, size_t group_count, uint64_t tsc_base,
+    uint64_t ns_base, bool host_invariant_tsc) noexcept {
+  ClockCalibration calibration = make_fallback_calibration();
+  if (groups == nullptr || group_count < static_cast<size_t>(kMinCalibrationGroups) ||
+      group_count > 8 || tsc_base == 0 || ns_base == 0) {
+    return calibration;
+  }
+
+  std::array<uint64_t, 8> hz{};
+  for (size_t i = 0; i < group_count; ++i) {
+    const uint64_t tsc_delta = groups[i].tsc_delta;
+    const uint64_t ns_delta = groups[i].ns_delta;
+    if (tsc_delta == 0 || ns_delta == 0) {
+      return calibration;  // non-positive interval: reject the whole batch
+    }
+    const uint64_t value = static_cast<uint64_t>(
+        (static_cast<u128>(tsc_delta) * kNsecPerSec) / ns_delta);
+    if (value < kMinTscHz || value > kMaxTscHz) {
+      return calibration;  // implausible frequency
+    }
+    hz[i] = value;
+  }
+  std::sort(hz.begin(), hz.begin() + static_cast<std::ptrdiff_t>(group_count));
+
+  const uint64_t median = hz[group_count / 2];
+  if (median == 0) {
+    return calibration;
+  }
+  // Trim one outlier on each side when there are enough groups, so a single
+  // preempted window cannot force a needless fallback on an otherwise stable TSC.
+  const uint64_t low = (group_count >= 5) ? hz[1] : hz[0];
+  const uint64_t high = (group_count >= 5) ? hz[group_count - 2] : hz[group_count - 1];
+  if (high < low ||
+      static_cast<u128>(high - low) * 100u > static_cast<u128>(median) * 2u) {
+    return calibration;  // drifting / unstable TSC
+  }
+
+  // XNU fixed-point timebase: shift the measured frequency above the slow-TSC
+  // threshold so the 32-bit scale cannot overflow, then
+  // scale = 2^32 * 1e9 / (hz << shift).
+  uint32_t shift = 0;
+  uint64_t cycles = median;
+  while (cycles <= kSlowTscThreshold && shift < 31) {
+    ++shift;
+    cycles <<= 1;
+  }
+  const uint64_t scale64 = static_cast<uint64_t>(
+      (static_cast<u128>(kNsecPerSec) << 32) / cycles);
+  if (scale64 == 0 || scale64 > 0xFFFFFFFFULL) {
+    return calibration;  // multiply/shift would overflow the published ABI
+  }
+
+  calibration.guest_timebase_valid = true;
+  calibration.tsc_hz = median;
+  calibration.tsc_base = tsc_base;
+  calibration.nt_scale = static_cast<uint32_t>(scale64);
+  calibration.nt_shift = shift;
+  calibration.nt_ns_base = ns_base;
+  calibration.nt_generation = 1;
+  calibration.gtod_generation = 1;
+  calibration.gtod_ns_base = ns_base;
+  calibration.gtod_sec_base = 0;
+  if (host_invariant_tsc) {
+    calibration.tsc_reliable = true;
+    calibration.source = ClockSource::kTsc;
+  } else {
+    // Host keeps reading CLOCK_MONOTONIC_RAW; only the guest timebase is
+    // published from the guest-visible TSC.
+    calibration.tsc_reliable = false;
+    calibration.source = ClockSource::kMonotonicRaw;
+  }
+  return calibration;
+}
+
 ClockCalibration calibrate_clock() noexcept {
   return machine_info().clock;
 }
 
 uint64_t convert_tsc_to_ns(const ClockCalibration& calibration,
                            uint64_t tsc) noexcept {
-  if (!calibration.tsc_reliable || calibration.nt_scale == 0) {
+  if (!calibration.guest_timebase_valid || calibration.nt_scale == 0) {
     return 0;
   }
   if (tsc <= calibration.tsc_base) {

@@ -32,6 +32,7 @@ enum class Status {
   unsafe,      // path/permission/ownership check failed
   not_found,   // the session directory does not exist
   not_owner,   // the session belongs to another user
+  busy,        // another live launcher already holds this session's exclusive lock
   io_error,    // a system call failed
 };
 
@@ -60,6 +61,48 @@ struct Session {
   uid_t owner = 0;
   pid_t owner_pid = 0;
 };
+
+// An advisory exclusive (flock) lock on a session directory, held for as long as
+// the owning process keeps the SessionLock alive. It is taken before any shared
+// memory is cleared, so a second launcher cannot take over an active session and
+// wipe the first launcher's shared memory. The kernel releases the lock when the
+// fd is closed - i.e. when the owning process (and thus its supervised guest
+// process tree) exits - even on SIGKILL, because flock tracks the open file
+// description rather than a cooperative unlock.
+class SessionLock {
+ public:
+  SessionLock() noexcept = default;
+  SessionLock(const SessionLock&) = delete;
+  SessionLock& operator=(const SessionLock&) = delete;
+  SessionLock(SessionLock&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
+  SessionLock& operator=(SessionLock&& other) noexcept {
+    if (this != &other) {
+      release();
+      fd_ = other.fd_;
+      other.fd_ = -1;
+    }
+    return *this;
+  }
+  ~SessionLock() { release(); }
+
+  bool held() const noexcept { return fd_ >= 0; }
+  int fd() const noexcept { return fd_; }
+  void release() noexcept;
+
+ private:
+  friend Status acquire_session_lock(const std::string&, SessionLock&, std::string&);
+  int fd_ = -1;
+};
+
+// Acquires the exclusive advisory lock `<session_dir>/.session.lock`. Returns
+// Status::busy when another live launcher already holds it (the caller must NOT
+// clear shared memory), Status::not_found/unsafe when the directory is unusable.
+// The lock is held until the returned SessionLock is destroyed or the owning
+// process exits.
+Status acquire_session_lock(const std::string& session_dir, SessionLock& out,
+                            std::string& error);
+Status acquire_session_lock(const Session& session, SessionLock& out,
+                            std::string& error);
 
 // $XDG_RUNTIME_DIR/cider, else /run/user/<uid>/cider, else /tmp/cider-<uid>.
 std::string default_base_dir();

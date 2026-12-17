@@ -29,6 +29,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <ucontext.h>
@@ -68,6 +69,7 @@
 #include "session/path_safety.h"
 #include "shm.h"
 #include "signals.h"
+#include "upstream/signal/signal_delivery.h"
 #include "threads.h"
 #include "torch.h"
 #include "trap.h"
@@ -285,6 +287,88 @@ bool read_guest_version(const std::string& root, std::string& version,
   return true;
 }
 
+// Reads a small regular file without following a final symlink. Returns false if
+// the path is missing, is not a regular file, or cannot be read.
+bool read_regular_file_nofollow(const std::string& path, std::string& out) {
+  out.clear();
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
+  struct stat st {};
+  bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+  char buf[4096];
+  while (ok) {
+    const ssize_t n = read(fd, buf, sizeof buf);
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    out.append(buf, static_cast<std::size_t>(n));
+    if (out.size() > 64 * 1024) break;
+  }
+  close(fd);
+  return ok;
+}
+
+// A preset identity is valid when it parses like idroid::identity::get() and
+// names a Mac: the fields fwprep writes (machine, board, target_type and the
+// SystemVersion-derived os_build/os_version) must be present and non-empty, and
+// machine must be a Mac model. Such a file is preserved byte-for-byte instead of
+// being overwritten with a fixed machine.
+bool identity_file_valid(const std::string& text, std::string& reason) {
+  bool has_machine = false;
+  bool has_board = false;
+  bool has_target = false;
+  bool has_build = false;
+  bool has_version = false;
+  std::string machine;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) nl = text.size();
+    const std::string line = text.substr(pos, nl - pos);
+    pos = nl >= text.size() ? text.size() : nl + 1;
+    const std::size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = line.substr(0, eq);
+    const std::string value = line.substr(eq + 1);
+    if (key == "machine") {
+      has_machine = !value.empty();
+      machine = value;
+    } else if (key == "board") {
+      has_board = !value.empty();
+    } else if (key == "target_type") {
+      has_target = !value.empty();
+    } else if (key == "os_build") {
+      has_build = !value.empty();
+    } else if (key == "os_version") {
+      has_version = !value.empty();
+    }
+  }
+  if (!has_machine || machine.rfind("Mac", 0) != 0) {
+    reason = "machine is not a Mac model";
+    return false;
+  }
+  if (!has_board) {
+    reason = "missing board";
+    return false;
+  }
+  if (!has_target) {
+    reason = "missing target_type";
+    return false;
+  }
+  if (!has_build) {
+    reason = "missing os_build";
+    return false;
+  }
+  if (!has_version) {
+    reason = "missing os_version";
+    return false;
+  }
+  return true;
+}
+
 std::string identity_content(const std::string& version, const std::string& build) {
   return "machine=MacBookPro18,3\n"
          "board=J313AP\n"
@@ -300,8 +384,17 @@ bool write_identity_file(const std::string& view_root, const std::string& versio
   const std::string identity_dir = view_root + "/System/Library/Caches/idroid";
   if (!mkdir_p(identity_dir, error)) return false;
   const std::string identity_path = identity_dir + "/identity";
-  // The view may have hardlinked an identity file from the source root; unlink
-  // it in the view first so the source inode is never modified.
+  // Preserve a valid preset identity (e.g. a MacBookPro16,2 file already in the
+  // guest root) byte-for-byte instead of overwriting it with a fixed machine.
+  std::string existing;
+  std::string reason;
+  if (read_regular_file_nofollow(identity_path, existing) &&
+      identity_file_valid(existing, reason)) {
+    return true;
+  }
+  // Legacy CLI fallback: only reached when there is truly no valid preset. The
+  // view may have hardlinked an identity file from the source root; unlink it in
+  // the view first so the source inode is never modified.
   unlink(identity_path.c_str());
   const std::string content = identity_content(version, build);
   int fd = open(identity_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -331,18 +424,62 @@ bool write_identity_file(const std::string& view_root, const std::string& versio
 // component is opened with O_NOFOLLOW from the session root, so a symbolic link
 // in the guest image is never followed and nothing can be written outside the
 // session directory.
+//
+// A valid preset identity (e.g. MacBookPro16,2 from the device tree) is kept
+// byte-for-byte. A present-but-invalid identity is an inconsistent import and is
+// never silently replaced. Only the legacy CLI boot (allow_fallback) writes the
+// fixed MacBookPro18,3 default when the session truly has no preset file.
 bool write_identity_file_in_session(const std::string& session_root,
                                     const std::string& version, const std::string& build,
-                                    std::string& error) {
+                                    bool allow_fallback, std::string& error) {
   const int root_fd = open(session_root.c_str(),
                            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (root_fd < 0) {
     error = "cannot open session root " + session_root + ": " + std::strerror(errno);
     return false;
   }
+  const std::string rel = "System/Library/Caches/idroid/identity";
+  // Preserve an existing valid preset identity byte-for-byte.
+  const int existing = openat(root_fd, rel.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (existing >= 0) {
+    struct stat st {};
+    std::string text;
+    bool readable = fstat(existing, &st) == 0 && S_ISREG(st.st_mode);
+    char buf[4096];
+    while (readable) {
+      const ssize_t n = read(existing, buf, sizeof buf);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        readable = false;
+        break;
+      }
+      text.append(buf, static_cast<std::size_t>(n));
+      if (text.size() > 64 * 1024) break;
+    }
+    close(existing);
+    std::string reason;
+    if (readable && identity_file_valid(text, reason)) {
+      close(root_fd);
+      return true;  // preserved without writing anything
+    }
+    error = "session identity is present but invalid (" +
+            (readable ? reason : std::string("unreadable")) + "): " + rel;
+    close(root_fd);
+    return false;
+  }
+  if (errno != ENOENT) {
+    error = "cannot inspect session identity: " + std::string(std::strerror(errno));
+    close(root_fd);
+    return false;
+  }
+  if (!allow_fallback) {
+    error = "session has no preset identity file (desktop boot requires one): " + rel;
+    close(root_fd);
+    return false;
+  }
   const std::string content = identity_content(version, build);
-  const bool ok = cider::session::write_file_at(
-      root_fd, "System/Library/Caches/idroid/identity", content, 0644, error);
+  const bool ok = cider::session::write_file_at(root_fd, rel, content, 0644, error);
   close(root_fd);
   return ok;
 }
@@ -350,8 +487,9 @@ bool write_identity_file_in_session(const std::string& session_root,
 // Phase 2: opens and validates a session directory prepared by the launcher.
 // The session root is the private writable copy, so the fixed-path hardlink
 // mirror (prepare_identity_view) is skipped entirely.
-bool prepare_session_view(const std::string& session_dir_in, std::string& view_base,
-                          std::string& view_root, std::string& error) {
+bool prepare_session_view(const std::string& session_dir_in, bool allow_identity_fallback,
+                          std::string& view_base, std::string& view_root,
+                          std::string& error) {
   const std::string session_dir = cider::session::strip_trailing_slashes(session_dir_in);
   if (!cider::session::check_session_dir(session_dir, error)) return false;
   view_base = session_dir;
@@ -368,7 +506,8 @@ bool prepare_session_view(const std::string& session_dir_in, std::string& view_b
   std::string version;
   std::string build;
   read_guest_version(view_root, version, build);
-  return write_identity_file_in_session(view_root, version, build, error);
+  return write_identity_file_in_session(view_root, version, build,
+                                        allow_identity_fallback, error);
 }
 
 // Phase 2: Intel device links. `hostlink::g_port` always starts at 0 so the
@@ -436,6 +575,50 @@ void clear_shm_dir() {
   closedir(dir);
 }
 
+// Exclusive single-instance lock for the running session, held until this
+// process (which supervises the whole guest process tree in-process) exits.
+// It takes the same `<session>/.session.lock` file that
+// cider::session::acquire_session_lock() uses, so a boot launcher and the
+// session tool contend correctly. It must be acquired BEFORE clear_shm_dir() so
+// a second launcher can never take over an active session and wipe the first
+// launcher's shared memory. flock is released by the kernel on process exit
+// (including SIGKILL), so no cooperative unlock is needed.
+int g_session_lock_fd = -1;
+
+bool acquire_boot_session_lock(const std::string& session_dir_in, std::string& error) {
+  const std::string dir = cider::session::strip_trailing_slashes(session_dir_in);
+  const int dir_fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (dir_fd < 0) {
+    error = "cannot open session directory " + dir + ": " + std::strerror(errno);
+    return false;
+  }
+  const int lock_fd = openat(dir_fd, ".session.lock",
+                             O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  close(dir_fd);
+  if (lock_fd < 0) {
+    error = std::string("cannot open session lock: ") + std::strerror(errno);
+    return false;
+  }
+  if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    const int err = errno;
+    close(lock_fd);
+    if (err == EWOULDBLOCK) {
+      error = "session is already in use by another launcher";
+    } else {
+      error = std::string("cannot lock session: ") + std::strerror(err);
+    }
+    return false;
+  }
+  // Keep the fd open for the process lifetime; the lock lives with it.
+  g_session_lock_fd = lock_fd;
+  const std::string pid_text = std::to_string(static_cast<long>(getpid())) + "\n";
+  const int trunc_rc = ftruncate(lock_fd, 0);
+  const ssize_t write_rc = pwrite(lock_fd, pid_text.data(), pid_text.size(), 0);
+  (void)trunc_rc;  // diagnostics only; the lock itself is already valid
+  (void)write_rc;
+  return true;
+}
+
 std::string guest_program_path(const cider::runner::CliOptions& options) {
   if (options.dyld_mode) return options.guest_path;
   const std::string& path = options.macho_path;
@@ -469,6 +652,14 @@ void sud_syscall_handler(cider::sud::SyscallFrame& frame, void* /*user_data*/) n
   g[REG_EFL] = static_cast<greg_t>(frame.rflags);
 
   idroid::trap::dispatch(&uc);
+
+  // Syscall-return delivery point: consume any Darwin signals queued while this
+  // thread was inside the host syscall and, for a caught/unblocked one, install a
+  // signal frame into the ucontext that is about to resume the guest. This is the
+  // deferred path paired with the host-signal-handler delivery.
+  if (idroid::ThreadHost* const th = idroid::current_thread()) {
+    (void)idroid_deliver_pending_signals(th, &uc);
+  }
 
   frame.rax = static_cast<uint64_t>(g[REG_RAX]);
   frame.rdi = static_cast<uint64_t>(g[REG_RDI]);
@@ -539,8 +730,22 @@ int boot_main(const cider::runner::CliOptions& options) {
   std::string view_root;
   std::string error;
   const bool session_mode = options.has_session_dir;
+  // Only the legacy CLI boot (default --boot-mode cli) may fall back to the fixed
+  // identity when a session truly has no preset file; a launchd desktop session
+  // requires a prepared preset identity.
+  const bool allow_identity_fallback =
+      options.boot_mode == cider::runner::BootMode::kCli;
   if (session_mode) {
-    if (!prepare_session_view(options.session_dir, view_base, view_root, error)) {
+    // Take the exclusive single-instance lock before touching shared memory, so a
+    // second launcher for the same active session is rejected here instead of
+    // after it has already wiped this session's shared memory. The lock lives
+    // until this process exits.
+    if (!acquire_boot_session_lock(options.session_dir, error)) {
+      std::fprintf(stderr, "cider: %s\n", error.c_str());
+      return cider::runner::kExitExecutionError;
+    }
+    if (!prepare_session_view(options.session_dir, allow_identity_fallback,
+                              view_base, view_root, error)) {
       std::fprintf(stderr, "cider: session view failed: %s\n", error.c_str());
       return cider::runner::kExitExecutionError;
     }

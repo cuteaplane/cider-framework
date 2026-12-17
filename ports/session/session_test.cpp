@@ -1164,6 +1164,106 @@ bool case_path_safety(std::string& detail) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Case 8: exclusive single-instance lock rejects a second launcher until exit
+// ---------------------------------------------------------------------------
+bool case_exclusive_lock(std::string& detail) {
+  const std::string root = g_tmp + "/case8";
+  cider::session::Session session;
+  if (!make_session(root + "/base", root + "/disk", "", session, detail)) {
+    return false;
+  }
+
+  int pipefd[2] = {-1, -1};
+  if (::pipe(pipefd) != 0) {
+    detail = "cannot create handshake pipe";
+    return false;
+  }
+
+  const pid_t holder = ::fork();
+  if (holder == 0) {
+    ::close(pipefd[0]);
+    cider::session::SessionLock lock;
+    std::string error;
+    const auto status = cider::session::acquire_session_lock(session, lock, error);
+    const char code = (status == cider::session::Status::ok) ? 'A' : 'X';
+    const ssize_t wrote = ::write(pipefd[1], &code, 1);
+    (void)wrote;
+    ::close(pipefd[1]);
+    if (status != cider::session::Status::ok) {
+      ::_exit(2);
+    }
+    // Hold the exclusive lock until killed (simulates a live launcher and its
+    // guest process tree running against this session).
+    for (int i = 0; i < 500; ++i) {
+      const struct timespec ts = {0, 20 * 1000 * 1000};
+      ::nanosleep(&ts, nullptr);
+    }
+    ::_exit(0);
+  }
+  ::close(pipefd[1]);
+  char code = 0;
+  const ssize_t got = ::read(pipefd[0], &code, 1);
+  ::close(pipefd[0]);
+  if (holder < 0 || got != 1 || code != 'A') {
+    if (holder > 0) {
+      ::kill(holder, SIGKILL);
+      int st = 0;
+      (void)wait_child(holder, st);
+    }
+    detail = "holder child could not acquire the session lock";
+    return false;
+  }
+
+  // While the holder lives, a second launcher must be refused with busy and the
+  // session directory must remain intact (its shared memory is not cleared).
+  cider::session::SessionLock probe;
+  std::string error;
+  const auto probe_status =
+      cider::session::acquire_session_lock(session, probe, error);
+  if (probe_status != cider::session::Status::busy || probe.held()) {
+    ::kill(holder, SIGKILL);
+    int st = 0;
+    (void)wait_child(holder, st);
+    detail = std::string("second launcher was not rejected as busy: status=") +
+             cider::session::status_name(probe_status);
+    return false;
+  }
+  if (!is_dir_path(session.layout.dir) || !is_dir_path(session.layout.logs)) {
+    ::kill(holder, SIGKILL);
+    int st = 0;
+    (void)wait_child(holder, st);
+    detail = "contended session directory was disturbed";
+    return false;
+  }
+
+  // After the holder exits the lock is released and a fresh acquire succeeds.
+  ::kill(holder, SIGKILL);
+  int st = 0;
+  (void)wait_child(holder, st);
+  cider::session::SessionLock after;
+  bool acquired = false;
+  for (int i = 0; i < 100 && !acquired; ++i) {
+    error.clear();
+    if (cider::session::acquire_session_lock(session, after, error) ==
+        cider::session::Status::ok) {
+      acquired = true;
+    } else {
+      const struct timespec ts = {0, 10 * 1000 * 1000};
+      ::nanosleep(&ts, nullptr);
+    }
+  }
+  if (!acquired) {
+    detail = "session lock was not released after the holder died: " + error;
+    return false;
+  }
+  after.release();
+
+  std::string destroy_error;
+  (void)cider::session::destroy_session(session, destroy_error);
+  return true;
+}
+
 int cider_session_self_test() {
   char tmpl[] = "/tmp/cider-session-selftest-XXXXXX";
   const char* created = ::mkdtemp(tmpl);
@@ -1185,6 +1285,7 @@ int cider_session_self_test() {
       {"concurrent-kill-cleanup", &case_concurrent_kill_cleanup},
       {"device-links", &case_device_links},
       {"path-safety", &case_path_safety},
+      {"exclusive-lock", &case_exclusive_lock},
   };
   int failed = 0;
   int passed = 0;

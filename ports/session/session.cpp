@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -446,6 +447,8 @@ const char* status_name(Status status) noexcept {
       return "not_found";
     case Status::not_owner:
       return "not_owner";
+    case Status::busy:
+      return "busy";
     case Status::io_error:
       return "io_error";
   }
@@ -480,9 +483,61 @@ std::string default_disk_base() {
   return {};
 }
 
+void SessionLock::release() noexcept {
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+}
+
+Status acquire_session_lock(const std::string& session_dir_in, SessionLock& out,
+                            std::string& error) {
+  out = SessionLock{};
+  error.clear();
+  const std::string dir = strip_trailing_slashes(session_dir_in);
+  if (dir.empty()) {
+    error = "empty session directory";
+    return Status::invalid;
+  }
+  const int dir_fd =
+      ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (dir_fd < 0) {
+    error = "cannot open session directory " + dir + ": " + std::strerror(errno);
+    return errno == ENOENT ? Status::not_found : Status::io_error;
+  }
+  const int lock_fd = ::openat(dir_fd, ".session.lock",
+                               O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  ::close(dir_fd);
+  if (lock_fd < 0) {
+    error = std::string("cannot open session lock: ") + std::strerror(errno);
+    return Status::io_error;
+  }
+  if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    const int err = errno;
+    ::close(lock_fd);
+    if (err == EWOULDBLOCK) {
+      // Another live launcher owns this session; the caller must not clear shm.
+      error = "session is already held by another launcher";
+      return Status::busy;
+    }
+    error = std::string("cannot lock session: ") + std::strerror(err);
+    return Status::io_error;
+  }
+  // Best-effort diagnostics only: record this launcher's PID in the lock file.
+  const std::string pid_text = std::to_string(static_cast<long>(::getpid())) + "\n";
+  (void)::ftruncate(lock_fd, 0);
+  (void)::pwrite(lock_fd, pid_text.data(), pid_text.size(), 0);
+  out.fd_ = lock_fd;
+  return Status::ok;
+}
+
+Status acquire_session_lock(const Session& session, SessionLock& out,
+                            std::string& error) {
+  return acquire_session_lock(session.layout.dir, out, error);
+}
+
 Status clone_tree(const std::string& src, const std::string& dst, CloneStats& stats,
-                  std::string& error) {
-  stats = CloneStats{};
+                  std::string& error) {  stats = CloneStats{};
   error.clear();
   struct stat st {};
   if (::lstat(src.c_str(), &st) != 0) {

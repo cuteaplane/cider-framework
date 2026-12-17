@@ -179,8 +179,20 @@ enum class ClockSource : uint8_t {
 
 // Timebase parameters exported in the Commpage time data block and used by
 // MonotonicClock.
+//
+// Two independent decisions are represented here:
+//   - Host clock-read policy (`tsc_reliable` / `source`): whether this process's
+//     own MonotonicClock may read the TSC directly. This still requires a real
+//     invariant-TSC capability bit.
+//   - Guest-publishable timebase (`guest_timebase_valid` plus the nt_* fields):
+//     whether a coherent tsc_base / nt_scale / nt_shift / nt_ns_base / non-zero
+//     nt_generation snapshot may be published in the Commpage for the guest's
+//     __commpage_gettimeofday. It can be valid even when the host keeps using
+//     CLOCK_MONOTONIC_RAW (no invariant bit), so a guest never spins on a zero
+//     generation while a stable guest-visible TSC timebase exists.
 struct ClockCalibration {
   bool tsc_reliable = false;
+  bool guest_timebase_valid = false;  // publishable NT timebase snapshot is valid
   ClockSource source = ClockSource::kMonotonicRaw;
   uint64_t tsc_hz = 0;         // calibrated TSC frequency, 0 in fallback mode
   uint64_t tsc_base = 0;       // _COMM_PAGE_NT_TSC_BASE
@@ -192,6 +204,29 @@ struct ClockCalibration {
   uint64_t gtod_ns_base = 0;
   uint64_t gtod_sec_base = 0;
 };
+
+// One calibration sample window: over that window the guest-visible TSC
+// advanced `tsc_delta` ticks while CLOCK_MONOTONIC_RAW advanced `ns_delta`
+// nanoseconds. Injecting these lets tests exercise the frequency/outlier/
+// multiply-shift checks without depending on the host CPU's TSC.
+struct TimebaseSampleGroup {
+  uint64_t tsc_delta = 0;
+  uint64_t ns_delta = 0;
+};
+
+// Pure, host-independent derivation of the published Commpage timebase from a
+// set of measured sample windows plus a single same-instant publish point
+// (tsc_base, ns_base). Tolerant of one scheduling outlier on each side when
+// there are five or more samples. `host_invariant_tsc` selects ONLY the host
+// clock-read policy (tsc_reliable / source); the guest timebase is published
+// whenever the samples are stable, even without the invariant-TSC bit.
+//
+// Returns make_fallback_calibration() (nt_generation == 0, nt_scale == 0) when
+// the samples are unstable, out of range or would overflow the ABI; it never
+// returns nt_generation != 0 together with an unusable scale.
+ClockCalibration derive_timebase_from_samples(
+    const TimebaseSampleGroup* groups, size_t group_count, uint64_t tsc_base,
+    uint64_t ns_base, bool host_invariant_tsc) noexcept;
 
 // Immutable per-process machine snapshot. Both the Commpage and sysctl read
 // this structure, so every shared field is single-source by construction.
@@ -262,8 +297,11 @@ uint64_t rdtsc_ordered() noexcept;
 uint64_t monotonic_raw_now_ns() noexcept;
 
 // Returns the process clock calibration. The TSC is calibrated once against
-// CLOCK_MONOTONIC_RAW; if it is not invariant or samples are unstable the
-// result falls back to CLOCK_MONOTONIC_RAW (tsc_reliable == false).
+// CLOCK_MONOTONIC_RAW. The host clock-read policy (tsc_reliable/source) requires
+// an invariant TSC; independently, a stable guest-visible TSC timebase is
+// published (guest_timebase_valid) even without the invariant bit so the guest
+// never spins on a zero generation. Unstable samples fall back to
+// CLOCK_MONOTONIC_RAW with no published timebase.
 ClockCalibration calibrate_clock() noexcept;
 
 ClockCalibration make_fallback_calibration() noexcept;
