@@ -71,7 +71,7 @@ COMBINED_SUBCASES = [
 
 # Per-case wall-clock budgets from plan section 5.  QEMU/combined get more.
 DEFAULT_TIMEOUT = 120
-QEMU_TIMEOUT = 600
+QEMU_TIMEOUT = 660
 COMBINED_TIMEOUT = 900
 AUDIT_TIMEOUT = 300
 
@@ -95,6 +95,15 @@ def new_run_id():
 def log(msg):
     sys.stdout.write(msg + "\n")
     sys.stdout.flush()
+
+
+def _safe_unlink(path):
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -150,14 +159,41 @@ def diff_snapshot(before, after):
 # --------------------------------------------------------------------------- #
 # external material probing (for the built-in case table)
 # --------------------------------------------------------------------------- #
-def _wayland_socket_ok():
-    name = os.environ.get("WAYLAND_DISPLAY")
+def _display_socket_exists(name):
     if not name:
         return False
     if os.path.isabs(name):
         return os.path.exists(name)
     rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
     return os.path.exists(os.path.join(rt, name))
+
+
+def _isolated_wayland_display():
+    """Return the isolated Wayland display/socket, or None.
+
+    The ambient desktop ``WAYLAND_DISPLAY`` is deliberately not accepted: a
+    user session compositor is not an isolated test compositor, and launching
+    the window client against it would interfere with the desktop.  Tests opt
+    in explicitly with ``CIDER_P2_WAYLAND_DISPLAY`` (a name under
+    ``XDG_RUNTIME_DIR``), ``CIDER_P2_WAYLAND_SOCKET`` (an absolute socket
+    path), or ``CIDER_P2_ISOLATED_WAYLAND=1`` (acknowledging that the ambient
+    ``WAYLAND_DISPLAY`` is a dedicated test compositor).
+    """
+    name = (os.environ.get("CIDER_P2_WAYLAND_DISPLAY") or "").strip()
+    if name and _display_socket_exists(name):
+        return name
+    sock = (os.environ.get("CIDER_P2_WAYLAND_SOCKET") or "").strip()
+    if sock and os.path.exists(sock):
+        return sock
+    if os.environ.get("CIDER_P2_ISOLATED_WAYLAND") == "1":
+        ambient = (os.environ.get("WAYLAND_DISPLAY") or "").strip()
+        if ambient and _display_socket_exists(ambient):
+            return ambient
+    return None
+
+
+def _wayland_socket_ok():
+    return _isolated_wayland_display() is not None
 
 
 def compute_available_external(build, root):
@@ -191,61 +227,118 @@ def compute_available_external(build, root):
 # --------------------------------------------------------------------------- #
 def builtin_registry(build, root):
     here = os.path.dirname(os.path.realpath(__file__))
+    repo_root = os.path.abspath(os.path.join(here, "..", "..", "..", ".."))
+    scripts = os.path.join(repo_root, "images", "linux")
     test_audit = os.path.join(here, "test_audit.py")
     check_self = os.path.realpath(__file__)
+
+    inv_args = ["inventory", "-root", "{root}", "-profile", "all"]
+    expect_build = (os.environ.get("CIDER_P2_EXPECT_BUILD") or "").strip()
+    if expect_build:
+        inv_args += ["-expect-build", expect_build]
+    session_dir = (os.environ.get("CIDER_P2_SESSION_DIR") or "").strip()
+    if session_dir:
+        inv_args += ["-session-dir", session_dir]
+
+    qemu_boot_args = [
+        "--out-dir", "{rundir}/qemu-boot",
+        "--kernel", "{kernel}", "--initrd", "{initrd}",
+        "--timeout", "540",
+    ]
+    qemu_guest_args = [
+        "--out-dir", "{rundir}/qemu-guest",
+        "--kernel", "{kernel}", "--initrd", "{initrd}",
+        "--guest-root", "{root}", "--cold-boots", "2",
+        "--timeout", "300",
+    ]
+    qemu_accel = (os.environ.get("CIDER_P2_QEMU_ACCEL") or "").strip()
+    if qemu_accel:
+        qemu_boot_args += ["--accel", qemu_accel]
+        qemu_guest_args += ["--accel", qemu_accel]
 
     cases = {}
 
     cases["session"] = dict(
         program_globs=["cider_session_test", "**/cider_session_test"],
         args=["--self-test"], timeout=DEFAULT_TIMEOUT, expected_exit=0,
-        expected_stdout=r"0 failed", required_checks=[],
+        expected_stdout=r"session self-test: [1-9]\d* passed, 0 failed",
+        required_checks=[],
+    )
+    cases["inventory"] = dict(
+        program_env="CIDER_P2_FWPREP",
+        program_globs=["fwprep", "**/fwprep"],
+        which="fwprep",
+        args=inv_args, timeout=DEFAULT_TIMEOUT, requires_root=True,
+        expected_exit=0, expected_stdout=r"", required_checks=[],
+        validator="inventory_report",
+    )
+    cases["mach"] = dict(
+        commands=[
+            dict(
+                name="mach_bootstrap_test",
+                program_globs=["mach_bootstrap_test", "**/mach_bootstrap_test"],
+                args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+                expected_stdout=r"mach_bootstrap_test: all [1-9]\d* checks passed",
+                required_checks=[],
+            ),
+            dict(
+                name="quarantine_381_test", optional=True,
+                program_globs=["quarantine_381_test", "**/quarantine_381_test"],
+                args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+                expected_stdout=r"", required_checks=[],
+            ),
+        ],
+    )
+    cases["surface"] = dict(
+        commands=[
+            dict(
+                name="intel_fb_test",
+                program_globs=["intel_fb_test", "**/intel_fb_test"],
+                args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+                expected_stdout=r"intel_fb_test: checks=[1-9]\d* failures=0",
+                required_checks=[],
+            ),
+            dict(
+                name="surface_display_test",
+                program_globs=["surface_display_test", "**/surface_display_test"],
+                args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+                expected_stdout=r"surface_display_test: all [1-9]\d* checks passed",
+                required_checks=[],
+            ),
+        ],
     )
     cases["panel"] = dict(
         program_globs=["panel", "**/panel"],
         args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
-        expected_stdout=r"0 failed test", required_checks=[],
-    )
-    cases["inventory"] = dict(
-        program_globs=["fwprep", "**/fwprep"],
-        args=["inventory", "-root", "{root}", "-profile", "all"],
-        timeout=DEFAULT_TIMEOUT, requires_root=True, expected_exit=0,
-        expected_stdout=r"", required_checks=[],
-    )
-    cases["mach"] = dict(
-        program_globs=["cider_mach_test", "**/cider_mach_test", "mach_test",
-                       "**/mach_test"],
-        args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
-        expected_stdout=r"", required_checks=[],
-    )
-    cases["surface"] = dict(
-        program_globs=["cider_surface_test", "**/cider_surface_test",
-                       "surface_test", "**/surface_test"],
-        args=[], timeout=DEFAULT_TIMEOUT, requires_root=True, expected_exit=0,
-        expected_stdout=r"", required_checks=[],
+        expected_stdout=r"[1-9]\d* checks, 0 failure\(s\), [1-9]\d* test case\(s\), 0 failed test\(s\)",
+        required_checks=[],
     )
     cases["pcm"] = dict(
-        program_globs=["cider_pcm_test", "**/cider_pcm_test", "pcm_test",
-                       "**/pcm_test"],
+        program_globs=["cider_pcm_test", "**/cider_pcm_test"],
         args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
-        expected_stdout=r"", required_checks=[],
+        expected_stdout=r"PCM TEST: [1-9]\d* checks, 0 failed",
+        run_id_required=True, required_checks=[],
     )
     cases["wayland"] = dict(
         program_globs=["cider-panel-wayland", "**/cider-panel-wayland"],
-        args=[], timeout=DEFAULT_TIMEOUT, external=["wayland-compositor"],
+        args=["--socket", "{panel_socket}",
+              "--connect-retries", "20", "--retry-delay-ms", "100"],
+        timeout=DEFAULT_TIMEOUT, external=["wayland-compositor"],
+        needs_isolated_wayland=True, use_panel_socket=True,
+        producer_env="CIDER_P2_PANEL_PRODUCER",
         expected_exit=0, expected_stdout=r"", required_checks=[],
     )
     cases["pipewire"] = dict(
-        program_globs=["cider_pipewire_test", "**/cider_pipewire_test",
-                       "cider-pipewire-test", "**/cider-pipewire-test"],
+        program_globs=["cider_pipewire_test", "**/cider_pipewire_test"],
         args=[], timeout=DEFAULT_TIMEOUT, external=["pipewire"],
-        expected_exit=0, expected_stdout=r"", required_checks=[],
+        expected_exit=0, expected_stdout=r"pipewire_test: OK",
+        run_id_required=True, required_checks=[],
     )
     cases["alsa"] = dict(
-        program_globs=["cider_alsa_test", "**/cider_alsa_test",
-                       "cider-alsa-test", "**/cider-alsa-test"],
+        program_globs=["cider_alsa_test", "**/cider_alsa_test"],
         args=[], timeout=DEFAULT_TIMEOUT, external=["alsa"],
-        expected_exit=0, expected_stdout=r"", required_checks=[],
+        expected_exit=0, expected_stdout=r"alsa_test: OK",
+        run_id_required=True, required_checks=[],
     )
     cases["services"] = dict(
         program_globs=["cider_services_test", "**/cider_services_test",
@@ -267,34 +360,31 @@ def builtin_registry(build, root):
         required_checks=[],
     )
     cases["qemu-boot"] = dict(
-        which="qemu-system-x86_64",
+        program=os.path.join(scripts, "run-qemu-boot.sh"),
+        interpreter="/bin/bash",
         external_programs=["qemu-system-x86_64"],
         external=["kernel-image", "initrd"],
-        args=["-machine", "q35", "-accel", "tcg", "-cpu", "max", "-m", "2048",
-              "-smp", "2", "-nodefaults", "-no-reboot", "-display", "none",
-              "-serial", "stdio", "-nic", "none", "-kernel", "{kernel}",
-              "-initrd", "{initrd}", "-append",
-              "console=ttyS0 rdinit=/init cider.test=boot"],
-        timeout=QEMU_TIMEOUT, expected_exit=0, expected_stdout=r"",
+        args=qemu_boot_args,
+        timeout=QEMU_TIMEOUT, expected_exit=0,
+        expected_stdout=r"RESULT: PASS qemu-boot token=[0-9a-f]{32} qemu_rc=0",
         required_checks=[],
     )
     cases["qemu-guest"] = dict(
-        which="qemu-system-x86_64",
+        program=os.path.join(scripts, "run-qemu-guest.sh"),
+        interpreter="/bin/bash",
         external_programs=["qemu-system-x86_64"],
         external=["kernel-image", "initrd"], requires_root=True,
-        args=["-machine", "q35", "-accel", "tcg", "-cpu", "max", "-m", "4096",
-              "-smp", "2", "-nodefaults", "-no-reboot", "-display", "none",
-              "-serial", "stdio", "-nic", "none", "-kernel", "{kernel}",
-              "-initrd", "{initrd}", "-append",
-              "console=ttyS0 rdinit=/init cider.test=guest"],
-        timeout=QEMU_TIMEOUT, expected_exit=0, expected_stdout=r"",
+        args=qemu_guest_args,
+        timeout=QEMU_TIMEOUT, expected_exit=0,
+        expected_stdout=r"RESULT: PASS qemu-guest .*cold_boots=2",
         required_checks=[],
     )
     cases["audit"] = dict(
         program=test_audit, interpreter=sys.executable,
         args=["--check", check_self],
         timeout=AUDIT_TIMEOUT, expected_exit=0,
-        expected_stdout=r"AUDIT SELFTEST: ALL PASS", required_checks=[],
+        expected_stdout=r"AUDIT SELFTEST: ALL PASS \([1-9]\d* subtests\)",
+        required_checks=[],
     )
 
     return {
@@ -315,6 +405,13 @@ def load_registry(path, build, root):
 # case resolution / execution
 # --------------------------------------------------------------------------- #
 def resolve_program(spec, build):
+    env_var = spec.get("program_env")
+    if env_var:
+        value = (os.environ.get(env_var) or "").strip()
+        if value:
+            if os.path.isfile(value) and os.access(value, os.X_OK):
+                return value
+            return None
     for pat in spec.get("program_globs", []) or []:
         full = pat if os.path.isabs(pat) else os.path.join(build, pat)
         for m in sorted(glob.glob(full, recursive=True)):
@@ -349,6 +446,10 @@ def build_argv(spec, prog, ctx):
         "{run_id}": ctx["run_id"],
         "{kernel}": os.environ.get("CIDER_P2_KERNEL", ""),
         "{initrd}": os.environ.get("CIDER_P2_INITRD", ""),
+        "{rundir}": ctx["rundir"],
+        "{repo}": ctx.get("repo_root", ""),
+        "{panel_socket}": ctx.get("panel_socket", ""),
+        "{socket}": ctx.get("panel_socket", ""),
     }
     for a in spec.get("args", []) or []:
         s = a
@@ -398,13 +499,148 @@ def validate_output(spec, output, rc, run_id):
     return issues, checks
 
 
-def run_case(name, spec, ctx):
-    res = {
-        "name": name, "status": None, "exit_code": None, "duration_s": 0.0,
-        "reason": "", "missing": [], "log": None, "checks": [],
-    }
+def _inventory_error_is_missing(reason):
+    """Classify an inventory error as absent material vs invalid evidence.
 
-    # 1. external material / required external programs
+    Missing items are reported as BLOCKED (external material to supply);
+    present-but-unusable/truncated/wrong-arch/wrong-build entries are FAIL.
+    """
+    r = (reason or "").lower()
+    if any(word in r for word in ("mismatch", "parse", "corrupt", "truncated",
+                                  "escape", "loop", "exceeds", "overlaps",
+                                  "duplicates", "legacy layout", "unexpected eof",
+                                  "not a regular file", "not a usable",
+                                  "stat:", "read:", "open for")):
+        return False
+    return any(phrase in r for phrase in (
+        "missing", "unavailable", "no_launch_jobs", "no usable intel",
+        "no intel shared cache", "not present", "root has no"))
+
+
+def validate_inventory_report(output, ctx):
+    """Parse and validate `fwprep inventory` JSON.
+
+    Returns ``(status, issues, missing, reason)`` where status is PASS, FAIL or
+    BLOCKED.  A corrupt/malformed report, wrong root, wrong build, present-but-
+    unusable item or escaping symlink is a FAIL (invalid evidence); a report of
+    absent required items or unresolved required dependencies is BLOCKED.
+    """
+    text = output.lstrip()
+    decoder = json.JSONDecoder()
+    try:
+        data, end = decoder.raw_decode(text)
+    except ValueError as exc:
+        return ("FAIL", ["inventory report is not valid JSON: %s" % exc], [], "")
+    tail = text[end:].strip()
+    if tail:
+        bad = [ln for ln in tail.splitlines() if not ln.startswith("wrote ")]
+        if bad:
+            return ("FAIL", ["unexpected output after inventory report: %r"
+                             % bad[:3]], [], "")
+    if not isinstance(data, dict):
+        return ("FAIL", ["inventory report is not a JSON object"], [], "")
+    for key in ("root", "ready", "profiles"):
+        if key not in data:
+            return ("FAIL", ["inventory report missing %r" % key], [], "")
+    if not isinstance(data["root"], str) or not data["root"]:
+        return ("FAIL", ["inventory report has an invalid root"], [], "")
+    if not isinstance(data["ready"], bool):
+        return ("FAIL", ["inventory report 'ready' is not a boolean"], [], "")
+    profiles = data["profiles"]
+    if not isinstance(profiles, list) or not profiles:
+        return ("FAIL", ["inventory report has no profiles"], [], [])
+    if ctx.get("root"):
+        try:
+            if os.path.realpath(data["root"]) != os.path.realpath(ctx["root"]):
+                return ("FAIL", [
+                    "inventory report root %r != requested root %r"
+                    % (data["root"], ctx["root"])], [], "")
+        except OSError:
+            pass
+
+    issues = []
+    missing = []
+    all_ready = True
+    seen = set()
+    for idx, prof in enumerate(profiles):
+        if not isinstance(prof, dict):
+            return ("FAIL", ["inventory profile #%d is not an object" % idx],
+                    [], "")
+        pname = prof.get("profile")
+        if not isinstance(pname, str) or not pname:
+            return ("FAIL", ["inventory profile #%d has an invalid name" % idx],
+                    [], "")
+        if pname in seen:
+            return ("FAIL", ["duplicate inventory profile %r" % pname], [], "")
+        seen.add(pname)
+        for key in ("ready", "missing", "errors",
+                    "unresolved_dependencies", "symlinks"):
+            if key not in prof:
+                return ("FAIL", ["inventory profile %s missing field %r"
+                                 % (pname, key)], [], "")
+        if not isinstance(prof["ready"], bool):
+            return ("FAIL", ["inventory profile %s 'ready' is not a boolean"
+                             % pname], [], "")
+        if not prof["ready"]:
+            all_ready = False
+        for key in ("missing", "errors", "unresolved_dependencies", "symlinks"):
+            if not isinstance(prof[key], list):
+                return ("FAIL", ["inventory profile %s field %r is not a list"
+                                 % (pname, key)], [], "")
+
+        for m in prof["missing"]:
+            if not isinstance(m, str):
+                return ("FAIL", ["inventory profile %s has a non-string missing "
+                                 "entry" % pname], [], "")
+            if m not in missing:
+                missing.append(m)
+        for dep in prof["unresolved_dependencies"]:
+            if not isinstance(dep, dict):
+                return ("FAIL", ["inventory profile %s has a malformed "
+                                 "unresolved_dependency" % pname], [], "")
+            if dep.get("required", True):
+                label = "unresolved:%s" % dep.get("dependency", "?")
+                if label not in missing:
+                    missing.append(label)
+        for err in prof["errors"]:
+            if not isinstance(err, dict):
+                return ("FAIL", ["inventory profile %s has a malformed error"
+                                 % pname], [], "")
+            reason = str(err.get("reason", ""))
+            if _inventory_error_is_missing(reason):
+                label = err.get("item") or err.get("path") or "missing-item"
+                if label not in missing:
+                    missing.append(label)
+                continue
+            issues.append("inventory error %s:%s (%s): %s" % (
+                pname, err.get("item", "?"), err.get("path", ""), reason))
+        for sym in prof["symlinks"]:
+            if not isinstance(sym, dict):
+                return ("FAIL", ["inventory profile %s has a malformed symlink "
+                                 "entry" % pname], [], "")
+            if sym.get("dangerous"):
+                issues.append("dangerous symlink %s:%s -> %s (%s)" % (
+                    pname, sym.get("path", "?"), sym.get("target", "?"),
+                    sym.get("reason", "")))
+
+    if issues:
+        return ("FAIL", issues, [], "")
+    if data["ready"] and not all_ready:
+        return ("FAIL", ["inventory report ready=true but a profile is not ready"],
+                [], "")
+    if missing:
+        reason = ("inventory reports missing required items: %s"
+                  % ", ".join(missing[:12]))
+        if len(missing) > 12:
+            reason += " (+%d more)" % (len(missing) - 12)
+        return ("BLOCKED", [], missing, reason)
+    if not data["ready"] or not all_ready:
+        return ("BLOCKED", [], ["guest-materials"],
+                "inventory reports root not ready")
+    return ("PASS", [], [], "")
+
+
+def _missing_external(spec, ctx):
     missing = []
     for e in spec.get("external", []) or []:
         if e not in ctx["avail_ext"]:
@@ -414,7 +650,97 @@ def run_case(name, spec, ctx):
             missing.append(ep)
     if spec.get("requires_root") and not ctx["root"]:
         missing.append("guest-root")
+    return missing
+
+
+def _make_env(spec, ctx):
+    env = os.environ.copy()
+    env["CIDER_P2_RUN_ID"] = ctx["run_id"]
+    env["CIDER_P2_BUILD"] = ctx["build"]
+    if ctx["root"]:
+        env["CIDER_P2_ROOT"] = ctx["root"]
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    if spec.get("needs_isolated_wayland") and ctx.get("wayland_display"):
+        env["WAYLAND_DISPLAY"] = ctx["wayland_display"]
+    return env
+
+
+def _stop_process_group(proc):
+    if proc is None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    if getattr(proc, "stdout", None) is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def _start_panel_producer(spec, ctx, env):
+    cmd = (os.environ.get(spec.get("producer_env") or "") or "").strip()
+    if not cmd:
+        return None, None, ""
+    sock = ctx.get("panel_socket", "")
+    p_env = env.copy()
+    p_env["CIDER_P2_PANEL_SOCKET"] = sock
+    try:
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", cmd], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, env=p_env, start_new_session=True)
+    except OSError as exc:
+        return None, "cannot start panel producer: %s" % exc, ""
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if sock and os.path.exists(sock):
+            return proc, None, ""
+        if proc.poll() is not None:
+            out = ""
+            try:
+                out = (proc.stdout.read() or b"").decode("utf-8", "replace")
+            except Exception:
+                pass
+            _stop_process_group(proc)
+            return None, ("panel producer exited rc=%d before creating %s: %s"
+                          % (proc.returncode, sock, out.strip()[-200:])), out
+        time.sleep(0.05)
+    _stop_process_group(proc)
+    return None, "panel producer did not create %s within 10s" % sock, ""
+
+
+def _run_single_command(name, spec, ctx):
+    res = {
+        "name": name, "status": None, "exit_code": None, "duration_s": 0.0,
+        "reason": "", "missing": [], "log": None, "checks": [],
+        "_output": "", "_ran": False,
+    }
+
+    # 1. external material / required external programs
+    missing = _missing_external(spec, ctx)
     if missing:
+        if spec.get("optional"):
+            res["status"] = "SKIP"
+            res["reason"] = "optional case skipped: missing " + ", ".join(missing)
+            return res
         res["status"] = "BLOCKED"
         res["missing"] = missing
         res["reason"] = "missing external material: " + ", ".join(missing)
@@ -422,9 +748,14 @@ def run_case(name, spec, ctx):
 
     # 2. resolve the required test program (missing -> FAIL)
     has_program_decl = bool(
-        spec.get("program_globs") or spec.get("program") or spec.get("which"))
+        spec.get("program_globs") or spec.get("program") or spec.get("which")
+        or spec.get("program_env"))
     prog = resolve_program(spec, ctx["build"])
     if prog is None and has_program_decl:
+        if spec.get("optional"):
+            res["status"] = "SKIP"
+            res["reason"] = "optional test program not present for %r" % name
+            return res
         res["status"] = "FAIL"
         res["reason"] = "missing required test program for case %r" % name
         return res
@@ -436,18 +767,41 @@ def run_case(name, spec, ctx):
         return res
 
     timeout = int(spec.get("timeout", DEFAULT_TIMEOUT))
+    env = _make_env(spec, ctx)
     logpath = os.path.join(ctx["rundir"], name + ".log")
-    env = os.environ.copy()
-    env["CIDER_P2_RUN_ID"] = ctx["run_id"]
-    env["CIDER_P2_BUILD"] = ctx["build"]
-    if ctx["root"]:
-        env["CIDER_P2_ROOT"] = ctx["root"]
-    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
     cwd = ctx["build"] if os.path.isdir(ctx["build"]) else None
     started = time.time()
     timed_out = False
     output = ""
+
+    producer = None
+    owned_sock = False
+    panel_sock = ctx.get("panel_socket", "")
+    if spec.get("use_panel_socket"):
+        owned_sock = bool(ctx.get("panel_socket_owned"))
+        if owned_sock:
+            _safe_unlink(panel_sock)
+        if spec.get("producer_env"):
+            producer, perr, pout = _start_panel_producer(spec, ctx, env)
+            if perr:
+                if owned_sock:
+                    _safe_unlink(panel_sock)
+                res["status"] = "BLOCKED"
+                res["missing"] = ["panel-socket"]
+                res["reason"] = perr
+                res["duration_s"] = round(time.time() - started, 3)
+                res["_output"] = pout
+                res["_ran"] = bool(pout)
+                if pout:
+                    try:
+                        with open(logpath, "w", encoding="utf-8") as fh:
+                            fh.write(pout)
+                        res["log"] = logpath
+                    except OSError:
+                        pass
+                return res
+
     try:
         proc = subprocess.Popen(
             argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -472,12 +826,22 @@ def run_case(name, spec, ctx):
         res["reason"] = "failed to launch case %r: %s" % (name, exc)
         res["duration_s"] = round(time.time() - started, 3)
         return res
+    finally:
+        if producer is not None:
+            _stop_process_group(producer)
+        if spec.get("use_panel_socket") and owned_sock:
+            _safe_unlink(panel_sock)
 
     res["duration_s"] = round(time.time() - started, 3)
     res["exit_code"] = rc
-    with open(logpath, "w", encoding="utf-8") as fh:
-        fh.write(output)
-    res["log"] = logpath
+    res["_output"] = output
+    res["_ran"] = True
+    try:
+        with open(logpath, "w", encoding="utf-8") as fh:
+            fh.write(output)
+        res["log"] = logpath
+    except OSError:
+        res["log"] = None
 
     if timed_out:
         res["status"] = "FAIL"
@@ -485,6 +849,10 @@ def run_case(name, spec, ctx):
         return res
 
     if rc == EXIT_BLOCKED:
+        if not re.search(r"77\s+BLOCKED", output):
+            res["status"] = "FAIL"
+            res["reason"] = "exited 77 without a '77 BLOCKED' diagnostic"
+            return res
         res["status"] = "BLOCKED"
         tail = "\n".join([ln for ln in output.strip().splitlines()[-4:]])
         res["reason"] = ("case self-reported BLOCKED (77): " +
@@ -501,9 +869,101 @@ def run_case(name, spec, ctx):
     if issues:
         res["status"] = "FAIL"
         res["reason"] = "; ".join(issues)
+        return res
+
+    validator = spec.get("validator")
+    if validator == "inventory_report":
+        vstatus, vissues, vmissing, vreason = validate_inventory_report(
+            output, ctx)
+        if vstatus == "FAIL":
+            res["status"] = "FAIL"
+            res["reason"] = "; ".join(vissues)
+            return res
+        if vstatus == "BLOCKED":
+            res["status"] = "BLOCKED"
+            res["missing"] = vmissing
+            res["reason"] = vreason
+            return res
+    elif validator:
+        res["status"] = "FAIL"
+        res["reason"] = "unknown validator %r" % validator
+        return res
+
+    res["status"] = "PASS"
+    res["reason"] = "ok"
+    return res
+
+
+def _run_multi_case(name, spec, ctx):
+    sub_results = []
+    chunks = []
+    missing = []
+    checks = []
+    reasons = []
+    duration = 0.0
+    had_fail = False
+    had_blocked = False
+    ran_any = False
+
+    for idx, sub in enumerate(spec.get("commands", []) or []):
+        subname = sub.get("name") or ("%s[%d]" % (name, idx))
+        r = _run_single_command(subname, sub, ctx)
+        output = r.pop("_output", "")
+        ran = r.pop("_ran", False)
+        sub_results.append((subname, r))
+        if r["status"] == "SKIP":
+            chunks.append("=== %s [SKIPPED] ===\n%s\n" % (subname, r["reason"]))
+            continue
+        ran_any = ran_any or ran
+        duration += r.get("duration_s", 0.0)
+        for m in r.get("missing", []) or []:
+            if m not in missing:
+                missing.append(m)
+        for c in r.get("checks", []) or []:
+            cc = dict(c)
+            cc["command"] = subname
+            checks.append(cc)
+        chunks.append("=== %s [%s] ===\n%s%s\n" % (
+            subname, r["status"] or "?", output,
+            "" if output.endswith("\n") or not output else "\n"))
+        if r["status"] == "FAIL":
+            had_fail = True
+            reasons.append("%s: %s" % (subname, r["reason"]))
+        elif r["status"] == "BLOCKED":
+            had_blocked = True
+            reasons.append("%s: %s" % (subname, r["reason"]))
+
+    if had_fail:
+        status, exit_code = "FAIL", EXIT_FAIL
+    elif had_blocked:
+        status, exit_code = "BLOCKED", EXIT_BLOCKED
     else:
-        res["status"] = "PASS"
-        res["reason"] = "ok"
+        status, exit_code = "PASS", EXIT_PASS
+
+    logpath = os.path.join(ctx["rundir"], name + ".log")
+    log_written = None
+    if ran_any:
+        try:
+            with open(logpath, "w", encoding="utf-8") as fh:
+                fh.write("".join(chunks))
+            log_written = logpath
+        except OSError:
+            log_written = None
+
+    return {
+        "name": name, "status": status, "exit_code": exit_code,
+        "duration_s": round(duration, 3),
+        "reason": "ok" if status == "PASS" else "; ".join(reasons),
+        "missing": missing, "log": log_written, "checks": checks,
+    }
+
+
+def run_case(name, spec, ctx):
+    if spec.get("commands"):
+        return _run_multi_case(name, spec, ctx)
+    res = _run_single_command(name, spec, ctx)
+    res.pop("_output", None)
+    res.pop("_ran", None)
     return res
 
 
@@ -586,6 +1046,15 @@ def main(argv):
     except OSError:
         pass
 
+    here = os.path.dirname(os.path.realpath(__file__))
+    repo_root = os.path.abspath(os.path.join(here, "..", "..", "..", ".."))
+
+    panel_socket = (os.environ.get("CIDER_P2_PANEL_SOCKET") or "").strip()
+    panel_socket_owned = False
+    if not panel_socket:
+        panel_socket = "/tmp/cider-p2h-panel-%s.sock" % run_id
+        panel_socket_owned = True
+
     if args.case_registry:
         registry = load_registry(args.case_registry, build, root)
     else:
@@ -605,6 +1074,10 @@ def main(argv):
     ctx = {
         "build": build, "root": root, "run_id": run_id,
         "rundir": rundir, "avail_ext": avail_ext,
+        "repo_root": repo_root,
+        "panel_socket": panel_socket,
+        "panel_socket_owned": panel_socket_owned,
+        "wayland_display": _isolated_wayland_display(),
     }
 
     log("Phase 2 acceptance driver")
@@ -626,6 +1099,8 @@ def main(argv):
         elif res["status"] != "PASS":
             extra = " [%s]" % res["reason"]
         log("[%-7s] %-10s %.2fs%s" % (tag, name, res["duration_s"], extra))
+    if panel_socket_owned:
+        _safe_unlink(panel_socket)
     after = snapshot_tree(root) if root else {}
     diff = diff_snapshot(before, after)
     read_only_violation = diff["total"] > 0

@@ -298,6 +298,195 @@ def t_unique_run_ids(fx, check, id1):
             "run_id must be unique per run: %r vs %r" % (id1, id2))
 
 
+def t_bogus_77_is_fail(fx, check):
+    prog = fx.program("import sys\nsys.exit(77)\n")
+    reg = fx.registry({"bogus": {
+        "program": prog, "timeout": 30, "expected_exit": 0,
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["bogus"])
+    _expect(rc == 1, "exit 77 without BLOCKED diagnostic should FAIL(1), "
+            "got %r\n%s" % (rc, out))
+
+
+def t_multi_command_pass(fx, check):
+    one = fx.program(
+        "import os\n"
+        "print('RUN_ID: ' + os.environ.get('CIDER_P2_RUN_ID','NONE'))\n"
+        "print('CHECK: a PASS')\n"
+        "print('RESULT: PASS')\n")
+    two = fx.program("print('second ok')\n")
+    reg = fx.registry({"multi": {"commands": [
+        {"name": "one", "program": one, "timeout": 30, "expected_exit": 0,
+         "expected_stdout": "RESULT: PASS", "required_checks": ["a"]},
+        {"name": "two", "program": two, "timeout": 30, "expected_exit": 0,
+         "expected_stdout": "second ok", "required_checks": []},
+    ]}})
+    rc, out, rep = fx.run(check, reg, ["multi"])
+    _expect(rc == 0, "multi-command PASS expected, got %r\n%s" % (rc, out))
+    c = _case_status(rep, "multi")
+    _expect(c and c["status"] == "PASS",
+            "multi-command case not PASS: %r" % (c,))
+
+
+def t_multi_command_second_fails(fx, check):
+    one = fx.program("print('first ok')\n")
+    two = fx.program("print('WRONG')\n")
+    reg = fx.registry({"multi": {"commands": [
+        {"name": "one", "program": one, "timeout": 30, "expected_exit": 0,
+         "expected_stdout": "first ok", "required_checks": []},
+        {"name": "two", "program": two, "timeout": 30, "expected_exit": 0,
+         "expected_stdout": "second ok", "required_checks": []},
+    ]}})
+    rc, out, rep = fx.run(check, reg, ["multi"])
+    _expect(rc == 1, "failing second command should FAIL(1), got %r\n%s"
+            % (rc, out))
+    c = _case_status(rep, "multi")
+    _expect(c["status"] == "FAIL" and "two:" in c["reason"],
+            "second command failure should be reported: %r" % (c,))
+
+
+def t_optional_command_missing(fx, check):
+    good = fx.program("print('ok')\n")
+    reg = fx.registry({"multi": {"commands": [
+        {"name": "req", "program": good, "timeout": 30, "expected_exit": 0,
+         "expected_stdout": "ok", "required_checks": []},
+        {"name": "opt", "optional": True,
+         "program": os.path.join(fx.progs, "not_built.py"),
+         "timeout": 30, "expected_exit": 0, "required_checks": []},
+    ]}})
+    rc, out, rep = fx.run(check, reg, ["multi"])
+    _expect(rc == 0, "optional missing program should still PASS, got %r\n%s"
+            % (rc, out))
+
+
+def t_missing_run_id_required(fx, check):
+    prog = fx.program("print('RESULT: PASS')\n")
+    reg = fx.registry({"rid": {
+        "program": prog, "timeout": 30, "expected_exit": 0,
+        "expected_stdout": "RESULT: PASS", "run_id_required": True,
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["rid"])
+    _expect(rc == 1, "missing required RUN_ID should be FAIL(1), got %r\n%s"
+            % (rc, out))
+    reason = _case_status(rep, "rid")["reason"]
+    _expect("missing RUN_ID" in reason, "reason should cite missing RUN_ID: %r"
+            % reason)
+
+
+def t_zero_checks_rejected(fx, check):
+    prog = fx.program("print('PCM TEST: 0 checks, 0 failed')\n")
+    reg = fx.registry({"zero": {
+        "program": prog, "timeout": 30, "expected_exit": 0,
+        "expected_stdout": r"PCM TEST: [1-9]\d* checks, 0 failed",
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["zero"])
+    _expect(rc == 1, "zero-check output should not PASS, got %r\n%s"
+            % (rc, out))
+
+
+def _inv_prog(fx, profile):
+    body = (
+        "import json, os\n"
+        "root = os.environ.get('CIDER_P2_ROOT', '')\n"
+        "prof = %s\n"
+        "print(json.dumps({'root': root, 'ready': bool(prof.get('ready')), "
+        "'profiles': [prof]}))\n" % repr(profile))
+    return fx.program(body)
+
+
+def _inv_profile(ready=True, missing=None, errors=None, unresolved=None,
+                 symlinks=None, name="cli"):
+    return {"profile": name, "ready": ready,
+            "missing": list(missing or []), "errors": list(errors or []),
+            "unresolved_dependencies": list(unresolved or []),
+            "symlinks": list(symlinks or [])}
+
+
+def _inv_root(fx):
+    root = os.path.join(fx.base, "inv-root")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def t_inventory_report_pass(fx, check):
+    root = _inv_root(fx)
+    prof = _inv_profile(ready=True)
+    prog = _inv_prog(fx, prof)
+    reg = fx.registry({"inv": {
+        "program": prog, "timeout": 30, "requires_root": True,
+        "expected_exit": 0, "validator": "inventory_report",
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["inv"], root=root)
+    _expect(rc == 0, "ready inventory report should PASS, got %r\n%s"
+            % (rc, out))
+
+
+def t_inventory_report_corrupt(fx, check):
+    root = _inv_root(fx)
+    prog = fx.program("print('{not valid json')\n")
+    reg = fx.registry({"inv": {
+        "program": prog, "timeout": 30, "requires_root": True,
+        "expected_exit": 0, "validator": "inventory_report",
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["inv"], root=root)
+    _expect(rc == 1, "corrupt inventory report should FAIL(1), got %r\n%s"
+            % (rc, out))
+    _expect("not valid JSON" in _case_status(rep, "inv")["reason"],
+            "reason should cite invalid JSON: %r"
+            % _case_status(rep, "inv")["reason"])
+
+
+def t_inventory_report_blocked(fx, check):
+    root = _inv_root(fx)
+    prof = _inv_profile(ready=False, missing=["/sbin/launchd"])
+    prog = _inv_prog(fx, prof)
+    reg = fx.registry({"inv": {
+        "program": prog, "timeout": 30, "requires_root": True,
+        "expected_exit": 0, "validator": "inventory_report",
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["inv"], root=root)
+    _expect(rc == 77, "missing required items should BLOCK(77), got %r\n%s"
+            % (rc, out))
+    c = _case_status(rep, "inv")
+    _expect(c["status"] == "BLOCKED" and "/sbin/launchd" in c["missing"],
+            "missing list should carry /sbin/launchd: %r" % (c,))
+
+
+def t_inventory_report_errors_fail(fx, check):
+    root = _inv_root(fx)
+    prof = _inv_profile(
+        ready=False, missing=[],
+        errors=[{"item": "dyld", "path": "usr/lib/dyld",
+                 "reason": "wrong architecture"}])
+    prog = _inv_prog(fx, prof)
+    reg = fx.registry({"inv": {
+        "program": prog, "timeout": 30, "requires_root": True,
+        "expected_exit": 0, "validator": "inventory_report",
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["inv"], root=root)
+    _expect(rc == 1, "inventory errors should FAIL(1), got %r\n%s"
+            % (rc, out))
+
+
+def t_inventory_report_dangerous_symlink(fx, check):
+    root = _inv_root(fx)
+    prof = _inv_profile(
+        ready=False, missing=[],
+        symlinks=[{"path": "usr/lib", "target": "/etc", "dangerous": True,
+                   "reason": "escapes inspected root"}])
+    prog = _inv_prog(fx, prof)
+    reg = fx.registry({"inv": {
+        "program": prog, "timeout": 30, "requires_root": True,
+        "expected_exit": 0, "validator": "inventory_report",
+        "required_checks": []}})
+    rc, out, rep = fx.run(check, reg, ["inv"], root=root)
+    _expect(rc == 1, "dangerous symlink should FAIL(1), got %r\n%s"
+            % (rc, out))
+    _expect("dangerous symlink" in _case_status(rep, "inv")["reason"],
+            "reason should cite dangerous symlink: %r"
+            % _case_status(rep, "inv")["reason"])
+
+
 # --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description="Phase 2 acceptance driver self-test")
@@ -350,6 +539,25 @@ def main():
     run("external-missing-blocked", lambda: t_external_missing(fx, check))
     run("blocked-self-report-77", lambda: t_blocked_self_report(fx, check))
     run("fail-dominates-blocked", lambda: t_fail_beats_blocked(fx, check))
+    run("bogus-exit-77-is-fail", lambda: t_bogus_77_is_fail(fx, check))
+    run("multi-command-pass", lambda: t_multi_command_pass(fx, check))
+    run("multi-command-second-fails",
+        lambda: t_multi_command_second_fails(fx, check))
+    run("optional-command-missing",
+        lambda: t_optional_command_missing(fx, check))
+    run("missing-required-run-id",
+        lambda: t_missing_run_id_required(fx, check))
+    run("zero-checks-rejected", lambda: t_zero_checks_rejected(fx, check))
+    run("inventory-report-pass",
+        lambda: t_inventory_report_pass(fx, check))
+    run("inventory-report-corrupt",
+        lambda: t_inventory_report_corrupt(fx, check))
+    run("inventory-report-blocked",
+        lambda: t_inventory_report_blocked(fx, check))
+    run("inventory-report-errors-fail",
+        lambda: t_inventory_report_errors_fail(fx, check))
+    run("inventory-report-dangerous-symlink",
+        lambda: t_inventory_report_dangerous_symlink(fx, check))
 
     # uniqueness across two successive positive runs
     pid = run("positive-pass-2", lambda: t_positive(fx, check))
