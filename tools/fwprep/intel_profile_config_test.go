@@ -116,6 +116,95 @@ func TestPrepareIntelSessionSuccess(t *testing.T) {
 	snapshotSame(t, before, snapshotIntelTree(t, src))
 }
 
+// PrepareIntelSession must pre-create the standard mount points and log directories
+// inside the writable session root copy -- and only there, never in the read-only
+// source root. launchd's boot tasks depend on these existing before boot.
+func TestPrepareIntelSessionSkeletonDirs(t *testing.T) {
+	src := makePrepareSource(t)
+	sess := makePrepareSession(t)
+	before := snapshotIntelTree(t, src)
+
+	if err := prepareSessionCmd([]string{"-root", src, "-session-dir", sess, "-expect-build", testProductBuild}); err != nil {
+		t.Fatalf("prepare-session failed: %v", err)
+	}
+
+	sessRoot := filepath.Join(sess, "root")
+	for _, rel := range intelSessionSkeletonDirs {
+		fi, err := os.Stat(filepath.Join(sessRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Errorf("session root missing %s: %v", rel, err)
+			continue
+		}
+		if !fi.IsDir() {
+			t.Errorf("session skeleton %s is not a directory", rel)
+		}
+		// The read-only source root must not gain the directory.
+		if _, err := os.Lstat(filepath.Join(src, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Errorf("read-only source root was modified: %s exists (err=%v)", rel, err)
+		}
+		if !withinIntelPath(sessRoot, filepath.Join(sessRoot, filepath.FromSlash(rel))) {
+			t.Errorf("session skeleton %s is not under the session root", rel)
+		}
+	}
+	snapshotSame(t, before, snapshotIntelTree(t, src))
+}
+
+// PrepareIntelSession must drop the SEP-only data-protection boot-task shim
+// (usr/libexec/init_data_protection -> seputil) on the Intel guest so launchd
+// skips the N/A task, while leaving real seputil and any genuine x86_64 program
+// untouched, and never touching the read-only source root.
+func TestPrepareIntelSessionDropsSEPBootTask(t *testing.T) {
+	t.Run("drops_seputil_symlink", func(t *testing.T) {
+		src := makePrepareSource(t)
+		sess := makePrepareSession(t)
+		before := snapshotIntelTree(t, src)
+
+		libexec := filepath.Join(sess, "root", "usr", "libexec")
+		if err := os.MkdirAll(libexec, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(libexec, "seputil"), []byte("arm64e"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("seputil", filepath.Join(libexec, "init_data_protection")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := prepareSessionCmd([]string{"-root", src, "-session-dir", sess}); err != nil {
+			t.Fatalf("prepare-session failed: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(libexec, "init_data_protection")); !os.IsNotExist(err) {
+			t.Errorf("SEP boot-task shim was not removed (err=%v)", err)
+		}
+		if _, err := os.Stat(filepath.Join(libexec, "seputil")); err != nil {
+			t.Errorf("real seputil must be left in place: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(src, "usr/libexec/init_data_protection")); !os.IsNotExist(err) {
+			t.Errorf("read-only source root was modified")
+		}
+		snapshotSame(t, before, snapshotIntelTree(t, src))
+	})
+
+	t.Run("keeps_regular_program", func(t *testing.T) {
+		src := makePrepareSource(t)
+		sess := makePrepareSession(t)
+		libexec := filepath.Join(sess, "root", "usr", "libexec")
+		if err := os.MkdirAll(libexec, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(libexec, "init_data_protection"), []byte("x86_64"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := prepareSessionCmd([]string{"-root", src, "-session-dir", sess}); err != nil {
+			t.Fatalf("prepare-session failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(libexec, "init_data_protection")); err != nil {
+			t.Errorf("a regular init_data_protection must be left untouched: %v", err)
+		}
+	})
+}
+
 func assertNoPrepareTemp(t *testing.T, sess string) {
 	t.Helper()
 	entries, err := os.ReadDir(sess)

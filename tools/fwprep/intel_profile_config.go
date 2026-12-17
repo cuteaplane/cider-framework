@@ -640,6 +640,26 @@ func PrepareIntelSession(sourceRoot, sessionDir, expectBuild string) error {
 		return fmt.Errorf("prepare-session: commit jobs diff: %w", err)
 	}
 
+	// Pre-create the standard mount points and log directories inside the writable
+	// session root copy. launchd's boot tasks (mount-phase, dirs_cleaner, the xpc
+	// launchd log, ...) expect them to exist; a minimal root copy that only carries
+	// the sealed System volume lacks them. Every component is created through
+	// mkdirUnderNoSymlink, so this can never follow a symlink out of the session root
+	// or touch the read-only source root.
+	if err := ensureIntelSessionSkeleton(targetRoot); err != nil {
+		return err
+	}
+
+	// The Intel guest has no SEP, so launchd's SEP-only data-protection boot task is
+	// not applicable. launchd's data-protection task carries no RequireRun, so when
+	// its program is absent it logs "optional boot task not present" and skips it
+	// naturally instead of trying to exec the ARM64e-only seputil (ENOEXEC on x86_64).
+	// Dropping the N/A shim from the writable session root copy is therefore the
+	// faithful non-Apple-Silicon SEP semantic, not a stub.
+	if err := dropIntelSEPBootTaskProgram(targetRoot); err != nil {
+		return err
+	}
+
 	marker, err := buildCiderPreparedMarker(srcResolved, targetRoot, idroidFinal, filepath.Join(invFinal, "jobs-diff.json"), build, version)
 	if err != nil {
 		return fmt.Errorf("prepare-session: build completion marker: %w", err)
@@ -824,6 +844,87 @@ func mkdirUnderNoSymlink(base, rel string) (string, error) {
 		return "", fmt.Errorf("prepare-session: %q resolves outside %q", cur, base)
 	}
 	return cur, nil
+}
+
+// intelSessionSkeletonDirs are the standard mount points and log directories a macOS
+// Intel session root needs before launchd runs. They are created (when absent) only
+// inside the writable session root copy, never the read-only source root.
+var intelSessionSkeletonDirs = []string{
+	"System/Volumes/VM",
+	"System/Volumes/Update",
+	"System/Volumes/Preboot",
+	"System/Volumes/Cryptexes/OS",
+	"private/var/log/com.apple.xpc.launchd",
+	"private/var/run",
+	"private/tmp",
+}
+
+// ensureIntelSessionSkeleton creates the standard mount points and log directories
+// under the writable session root copy. Each path is created one component at a time
+// with mkdirUnderNoSymlink, so it refuses to traverse or reuse a symlink and can
+// never escape targetRoot or write into the read-only source root.
+func ensureIntelSessionSkeleton(targetRoot string) error {
+	for _, rel := range intelSessionSkeletonDirs {
+		if _, err := mkdirUnderNoSymlink(targetRoot, rel); err != nil {
+			return fmt.Errorf("prepare-session: create %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+// intelSEPBootTaskProgram is the data-protection boot task's program on macOS:
+// normally a symlink to seputil, which Apple Silicon-only builds ship as an
+// ARM64e-only Mach-O that cannot execute on this x86_64 guest (ENOEXEC).
+const intelSEPBootTaskProgram = "usr/libexec/init_data_protection"
+
+// dropIntelSEPBootTaskProgram removes the SEP-only data-protection boot-task
+// program from the writable session root copy when it is the seputil shim.
+//
+// The Intel guest has no SEP (buildIntelRegistry publishes no AppleSEPManager), so
+// data-protection is not applicable. launchd's data-protection boot task has no
+// RequireRun, so when the program is absent launchd logs "optional boot task not
+// present" and skips it -- instead of exec'ing the ARM64e-only seputil and failing
+// with ENOEXEC. Only the seputil symlink is removed; real seputil is left in place,
+// and a regular (non-symlink) program is never touched: it may be a genuine x86_64
+// init_data_protection. Every usr/libexec component is checked to be a real
+// directory inside targetRoot, so this never follows a symlink out of the session.
+func dropIntelSEPBootTaskProgram(targetRoot string) error {
+	dir := targetRoot
+	for _, seg := range []string{"usr", "libexec"} {
+		dir = filepath.Join(dir, seg)
+		st, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("prepare-session: stat %s: %w", dir, err)
+		}
+		if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
+			return nil
+		}
+	}
+	target := filepath.Join(targetRoot, filepath.FromSlash(intelSEPBootTaskProgram))
+	st, err := os.Lstat(target)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("prepare-session: stat %s: %w", target, err)
+	}
+	if st.Mode()&fs.ModeSymlink == 0 {
+		return nil // a regular program (possibly a real x86_64 init_data_protection)
+	}
+	link, err := os.Readlink(target)
+	if err != nil {
+		return fmt.Errorf("prepare-session: readlink %s: %w", target, err)
+	}
+	if filepath.Base(link) != "seputil" {
+		return nil
+	}
+	if err := os.Remove(target); err != nil {
+		return fmt.Errorf("prepare-session: remove %s: %w", target, err)
+	}
+	return nil
 }
 
 func sha256Hex(b []byte) string {

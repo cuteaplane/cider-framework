@@ -398,8 +398,37 @@ func buildIntelRegistry(kernVersion string) *regNode {
 	// as an ARM device with a mobile panel.
 	intelStripMobileDefaults(reg)
 
+	// An Intel Mac has no Apple Silicon SEP: drop the SEP services buildMacRegistry
+	// publishes, or launchd schedules the ARM64e-only data-protection (seputil) task.
+	intelStripSEPManager(reg)
+
 	intelDiskLayout(reg)
 	return reg
+}
+
+// intelStripSEPManager removes the Apple SEP services buildMacRegistry publishes for
+// an Apple Silicon Mac. buildIntelRegistry reuses that function for the generic
+// services, so AppleSEPManager / its AppleSEPManagerUserClient come along even though
+// a 13-inch Intel MacBook Pro has no Apple Silicon SEP. Publishing the service makes
+// launchd schedule the data-protection boot task (/usr/libexec/seputil), which ships
+// only an ARM64e slice and fails with ENOEXEC on an x86_64 guest. Without it launchd
+// treats the device as a non-SEP Intel Mac and skips data-protection, the correct
+// x86_64 semantics. It collects the nodes to drop first so it never mutates a child
+// slice while iterating it.
+func intelStripSEPManager(reg *regNode) {
+	type drop struct{ parent, child *regNode }
+	var drops []drop
+	intelWalk(reg, func(parent, n *regNode) {
+		if parent == nil {
+			return
+		}
+		if n.name == "AppleSEPManager" || n.class == "AppleSEPManager" {
+			drops = append(drops, drop{parent, n})
+		}
+	})
+	for _, d := range drops {
+		intelRemoveChild(d.parent, d.child)
+	}
 }
 
 // intelStripMobileDefaults removes what buildMacRegistry adds for an Apple Silicon

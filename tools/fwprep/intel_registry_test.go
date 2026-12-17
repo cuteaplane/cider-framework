@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -229,6 +230,39 @@ func TestIntelAPFSMountsMatchKMacMounts(t *testing.T) {
 			if !intelUUIDForm.MatchString(string(v.(vStr))) {
 				t.Errorf("%s UUID %v is not a real UUID", bsd, v)
 			}
+		}
+	}
+}
+
+// TestIntelRegistryStripsSEPManager verifies the Intel profile runs with
+// non-Apple-Silicon SEP semantics. buildMacRegistry publishes AppleSEPManager (and
+// its AppleSEPManagerUserClient) for an Apple Silicon Mac; if buildIntelRegistry kept
+// them, launchd would schedule the ARM64e-only data-protection task (seputil) and
+// fail with ENOEXEC on an x86_64 guest.
+func TestIntelRegistryStripsSEPManager(t *testing.T) {
+	reg := buildIntelRegistry("")
+
+	var leftovers []string
+	walkIntel(reg, func(parent, n *regNode) {
+		if n.name == "AppleSEPManager" || n.class == "AppleSEPManager" {
+			leftovers = append(leftovers, "node "+n.name+"/"+n.class)
+		}
+		for _, p := range n.props {
+			if s, ok := p.v.(vStr); ok && strings.Contains(string(s), "AppleSEPManager") {
+				leftovers = append(leftovers, "property "+n.name+"."+p.k+"="+string(s))
+			}
+		}
+	})
+	if len(leftovers) > 0 {
+		t.Fatalf("Intel registry still publishes AppleSEPManager: %v", leftovers)
+	}
+
+	// Prove neither name survives anywhere in the serialized tree (node name, class,
+	// chain, or any string property value such as IOUserClientClass).
+	blob := serializeRegistry(nodeValue(reg))
+	for _, want := range []string{"AppleSEPManager", "AppleSEPManagerUserClient"} {
+		if bytes.Contains(blob, []byte(want)) {
+			t.Fatalf("serialized Intel registry still contains %q", want)
 		}
 	}
 }
