@@ -60,6 +60,8 @@ func main() {
 		err = sileoCmd(os.Args[2:])
 	case "inventory":
 		err = inventoryCmd(os.Args[2:])
+	case "prepare-session":
+		err = prepareSessionCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -85,6 +87,7 @@ func usage() {
        fwprep wifi -root DIR [-remove]
        fwprep sileo list
        fwprep sileo tar DOWNLOADS > JB.tar
-       fwprep inventory -root DIR [-profile cli|services|display|audio|all] [-expect-build BUILD] [-session-dir DIR] [-self-built NAME]`)
+       fwprep inventory -root DIR [-profile cli|services|display|audio|all] [-expect-build BUILD] [-session-dir DIR] [-self-built NAME]
+       fwprep prepare-session -root RO_ROOT -session-dir DIR [-expect-build BUILD]`)
 	os.Exit(2)
 }

@@ -135,7 +135,15 @@ var intelProfileSpecs = []IntelProfileSpec{
 			{Name: "launchd", Kind: IntelItemExecutable, Paths: []string{"/sbin/launchd"}},
 			{Name: "xpcproxy", Kind: IntelItemExecutable, Paths: []string{"/usr/libexec/xpcproxy"}},
 			{Name: "launchdaemons_dir", Kind: IntelItemDirectory, Paths: []string{"/System/Library/LaunchDaemons"}},
-			{Name: "launchd_job", Kind: IntelItemData, Paths: []string{"/System/Library/LaunchDaemons/com.apple.launchd.plist"}},
+			// The launchd job database is what PID 1 actually consumes. It is not a
+			// fixed file named after any one job: the authoritative at-boot form is
+			// the binary cache System/Library/xpc/launchd.plist, cross-checked below
+			// against the on-disk XML plists in LaunchDaemons/LaunchAgents. Requiring
+			// e.g. LaunchDaemons/com.apple.launchd.plist would falsely fail every
+			// real build that has no such file, so the item below only requires the
+			// cache to exist as a regular file; inspectIntelServicesDB decides whether
+			// the database is complete and consistent.
+			{Name: "launchd_cache", Kind: IntelItemData, Paths: []string{"/System/Library/xpc/launchd.plist"}},
 			{Name: "libxpc", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/libxpc.dylib"}},
 			{Name: "liblaunch", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/liblaunch.dylib"}},
 			{Name: "libdispatch", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/libdispatch.dylib"}},
@@ -269,6 +277,10 @@ type IntelProfileReport struct {
 	Unresolved      []IntelUnresolvedDependency `json:"unresolved_dependencies"`
 	Symlinks        []IntelSymlinkIssue         `json:"symlinks"`
 	Errors          []IntelInventoryError       `json:"errors"`
+	// ServicesJobs is the launchd job database reconciliation the services
+	// profile runs. It distils the binary cache and the on-disk plists into one
+	// verdict; nil for other profiles.
+	ServicesJobs *IntelServicesDBReport `json:"services_jobs,omitempty"`
 }
 
 // IntelProfileSetReport bundles every requested profile.
@@ -425,6 +437,24 @@ func InspectIntelProfile(root string, profile IntelProfile, opts IntelProfileOpt
 	}
 	for _, item := range spec.Optional {
 		rep.Items = append(rep.Items, inspect(item))
+	}
+
+	// The services profile additionally reconciles the two representations of
+	// the launchd job database. A root is only a complete service root when the
+	// binary cache is present, the root is not a Recovery stub, and the cache and
+	// the on-disk XML jobs agree (no conflicting job, no dangling program
+	// reference). Cache-only and dir-only jobs are recorded but tolerated, since
+	// real builds carry jobs in one representation only.
+	if spec.Profile == IntelProfileServices {
+		db, dbErr := inspectIntelServicesDB(root)
+		if dbErr != nil {
+			fail("launchd_jobs", intelLaunchdCacheRel, dbErr.Error())
+		} else {
+			rep.ServicesJobs = db
+			for _, reason := range db.FatalReasons() {
+				fail("launchd_jobs", intelLaunchdCacheRel, reason)
+			}
+		}
 	}
 
 	// Symlinks met on the way to each item path. Absolute links resolving

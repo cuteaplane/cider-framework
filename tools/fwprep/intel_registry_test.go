@@ -267,3 +267,57 @@ func TestInstallIntelRegistry(t *testing.T) {
 		t.Errorf("stamp = %q err=%v", b, err)
 	}
 }
+
+// generateIntelRegistry must produce the same triple as installIntelRegistry but
+// write it outside the source root, leaving the source byte-for-byte unchanged.
+func TestGenerateIntelRegistryOutsideSource(t *testing.T) {
+	src := t.TempDir()
+	kern := filepath.Join(src, "System/Library/Kernels/kernel")
+	if err := os.MkdirAll(filepath.Dir(kern), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kern, []byte("junk Darwin Kernel Version 25.6.0: Sat Nov 1 2025/RELEASE_X86_64 more\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSystemVersion(t, src, nil)
+	before := snapshotIntelTree(t, src)
+
+	out := filepath.Join(t.TempDir(), "idroid")
+	if err := generateIntelRegistry(src, out); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{identityFile, registryFile, registryStamp} {
+		if _, err := os.Stat(filepath.Join(out, name)); err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+	}
+	id, err := os.ReadFile(filepath.Join(out, identityFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(id, []byte("machine="+intelModel)) {
+		t.Errorf("identity lacks the model: %s", id)
+	}
+	if !bytes.Contains(id, []byte("kern_version=Darwin Kernel Version 25.6.0")) {
+		t.Errorf("identity lacks kern_version: %s", id)
+	}
+	if !bytes.Contains(id, []byte("os_build="+testProductBuild)) {
+		t.Errorf("identity lacks os_build: %s", id)
+	}
+	if _, err := readRegistry(filepath.Join(out, registryFile)); err != nil {
+		t.Errorf("generated registry.bin does not parse: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(out, registryStamp)); err != nil || string(b) != macRegistryVersion {
+		t.Errorf("stamp = %q err=%v", b, err)
+	}
+
+	after := snapshotIntelTree(t, src)
+	if len(before) != len(after) {
+		t.Fatalf("source gained/lost entries: %d -> %d", len(before), len(after))
+	}
+	for rel, want := range before {
+		if got := after[rel]; got != want {
+			t.Fatalf("source entry %q changed: %q -> %q", rel, want, got)
+		}
+	}
+}

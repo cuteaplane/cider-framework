@@ -11,8 +11,12 @@ package main
 // session. Nothing here ever writes to the root.
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"os"
@@ -21,6 +25,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
+
+	"github.com/blacktop/go-plist"
 )
 
 // IntelSessionSchemaVersion identifies the generated manifest layout.
@@ -467,4 +474,359 @@ func PopulateIntelSessionManifest(root string, m *IntelSessionManifest) []string
 		m.Devices = []IntelDeviceEntry{}
 	}
 	return warnings
+}
+
+// ---------------------------------------------------------------------------
+// Explicit session preparation (fwprep prepare-session).
+//
+// The read-only source root is never modified. Everything prepare-session
+// produces -- the Intel identity, registry.bin and version stamp, plus the
+// approved launchd job difference manifest -- is first written into a temporary
+// directory on the session's own filesystem, re-read to prove it is consistent,
+// and only then atomically committed into the private session's writable root
+// copy. The completion marker .cider-prepared is written last, so its presence
+// proves the whole set landed.
+// ---------------------------------------------------------------------------
+
+// ciderPreparedMarker names the file whose presence marks a prepared session root.
+const ciderPreparedMarker = ".cider-prepared"
+
+// prepareSessionSchemaVersion versions the marker and jobs-diff manifest.
+const prepareSessionSchemaVersion = 1
+
+// IntelPreparedJobs is the approved launchd job difference manifest written into
+// the session inventory. It is a read-only plan: it names what should change, not
+// the change itself, so the boot path can apply it to its own copy.
+type IntelPreparedJobs struct {
+	SchemaVersion int            `json:"schema_version"`
+	Root          string         `json:"root"`
+	Version       string         `json:"version"`
+	Diffs         []IntelJobDiff `json:"diffs"`
+}
+
+// ciderPreparedMarkerFile is the completion marker's content.
+type ciderPreparedMarkerFile struct {
+	SchemaVersion int               `json:"schema_version"`
+	SourceRoot    string            `json:"source_root"`
+	SessionRoot   string            `json:"session_root"`
+	Build         string            `json:"build"`
+	Version       string            `json:"version"`
+	RegistryStamp string            `json:"registry_stamp"`
+	Files         map[string]string `json:"files"`
+}
+
+// prepareSessionCmd implements `fwprep prepare-session`.
+func prepareSessionCmd(args []string) error {
+	fl := flag.NewFlagSet("prepare-session", flag.ContinueOnError)
+	root := fl.String("root", "", "verified read-only Intel macOS source root (never written)")
+	sessionDir := fl.String("session-dir", "", "private session directory to prepare")
+	expectBuild := fl.String("expect-build", "", "require this ProductBuildVersion in the source root")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" || *sessionDir == "" {
+		return fmt.Errorf("prepare-session: -root and -session-dir are required")
+	}
+	return PrepareIntelSession(*root, *sessionDir, *expectBuild)
+}
+
+// PrepareIntelSession validates the read-only source and the private session,
+// generates the Intel registry and the job difference plan outside the source,
+// re-reads them, and commits them into the session root copy atomically.
+func PrepareIntelSession(sourceRoot, sessionDir, expectBuild string) error {
+	if strings.TrimSpace(sourceRoot) == "" || strings.TrimSpace(sessionDir) == "" {
+		return fmt.Errorf("prepare-session: -root and -session-dir are required")
+	}
+	srcAbs, err := filepath.Abs(sourceRoot)
+	if err != nil {
+		return fmt.Errorf("prepare-session: resolve source root: %w", err)
+	}
+	srcResolved, err := filepath.EvalSymlinks(srcAbs)
+	if err != nil {
+		return fmt.Errorf("prepare-session: source root %q: %w", srcAbs, err)
+	}
+	if st, serr := os.Stat(srcResolved); serr != nil || !st.IsDir() {
+		return fmt.Errorf("prepare-session: source root %q is not a directory", srcResolved)
+	}
+	build, version, err := readIntelBuild(srcResolved)
+	if err != nil {
+		return fmt.Errorf("prepare-session: read source build: %w", err)
+	}
+	if expectBuild != "" && build != expectBuild {
+		return fmt.Errorf("prepare-session: source build %q != expected %q", build, expectBuild)
+	}
+
+	sessResolved, targetRoot, err := validatePrepareSessionDir(sessionDir, srcResolved)
+	if err != nil {
+		return err
+	}
+	if tbuild, _, terr := readIntelBuild(targetRoot); terr == nil && build != "" && tbuild != "" && tbuild != build {
+		return fmt.Errorf("prepare-session: session root build %q != source build %q", tbuild, build)
+	}
+
+	// A stale completion marker must not survive a new attempt: drop it first so
+	// an interrupted re-prepare cannot leave a session that claims to be prepared.
+	if err := os.Remove(filepath.Join(targetRoot, ciderPreparedMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("prepare-session: clear stale marker: %w", err)
+	}
+
+	// Generate everything under a temp dir on the session's filesystem.
+	tmp, err := os.MkdirTemp(sessResolved, ".cider-prepare-")
+	if err != nil {
+		return fmt.Errorf("prepare-session: temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmp)
+
+	idroidTmp := filepath.Join(tmp, "idroid")
+	if err := generateIntelRegistry(targetRoot, idroidTmp); err != nil {
+		return fmt.Errorf("prepare-session: generate registry: %w", err)
+	}
+	if err := verifyGeneratedRegistry(idroidTmp); err != nil {
+		return fmt.Errorf("prepare-session: verify registry: %w", err)
+	}
+
+	jobsRep, err := planIntelJobDiffs(targetRoot)
+	if err != nil {
+		return fmt.Errorf("prepare-session: plan job diffs: %w", err)
+	}
+	diffs := jobsRep.Diffs
+	if diffs == nil {
+		diffs = []IntelJobDiff{}
+	}
+	preparedJobs := IntelPreparedJobs{
+		SchemaVersion: prepareSessionSchemaVersion,
+		Root:          targetRoot,
+		Version:       jobsRep.Version,
+		Diffs:         diffs,
+	}
+	jobsBytes, err := json.MarshalIndent(preparedJobs, "", "  ")
+	if err != nil {
+		return fmt.Errorf("prepare-session: marshal jobs diff: %w", err)
+	}
+	jobsBytes = append(jobsBytes, '\n')
+	jobsTmp := filepath.Join(tmp, "inventory")
+	if err := os.MkdirAll(jobsTmp, 0o700); err != nil {
+		return fmt.Errorf("prepare-session: temp inventory dir: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(jobsTmp, "jobs-diff.json"), jobsBytes, 0o600); err != nil {
+		return fmt.Errorf("prepare-session: write temp jobs diff: %w", err)
+	}
+	// Re-read the manifest to prove the bytes on disk are the bytes we intended.
+	if got, rerr := os.ReadFile(filepath.Join(jobsTmp, "jobs-diff.json")); rerr != nil || !bytes.Equal(got, jobsBytes) {
+		return fmt.Errorf("prepare-session: jobs diff did not re-read consistently")
+	}
+
+	// Commit the registry triple into the writable session root copy.
+	idroidFinal, err := mkdirUnderNoSymlink(targetRoot, registryDir)
+	if err != nil {
+		return fmt.Errorf("prepare-session: prepare idroid dir: %w", err)
+	}
+	for _, name := range []string{identityFile, registryFile, registryStamp} {
+		b, rerr := os.ReadFile(filepath.Join(idroidTmp, name))
+		if rerr != nil {
+			return fmt.Errorf("prepare-session: read generated %s: %w", name, rerr)
+		}
+		if err := writeFileAtomicMode(filepath.Join(idroidFinal, name), b, 0o644); err != nil {
+			return fmt.Errorf("prepare-session: commit %s: %w", name, err)
+		}
+	}
+
+	// Commit the approved job difference manifest beside the inventory reports.
+	invFinal, err := mkdirUnderNoSymlink(sessResolved, "inventory")
+	if err != nil {
+		return fmt.Errorf("prepare-session: prepare inventory dir: %w", err)
+	}
+	if err := writeFileAtomicMode(filepath.Join(invFinal, "jobs-diff.json"), jobsBytes, 0o600); err != nil {
+		return fmt.Errorf("prepare-session: commit jobs diff: %w", err)
+	}
+
+	marker, err := buildCiderPreparedMarker(srcResolved, targetRoot, idroidFinal, filepath.Join(invFinal, "jobs-diff.json"), build, version)
+	if err != nil {
+		return fmt.Errorf("prepare-session: build completion marker: %w", err)
+	}
+	markerBytes, err := json.MarshalIndent(marker, "", "  ")
+	if err != nil {
+		return fmt.Errorf("prepare-session: marshal completion marker: %w", err)
+	}
+	markerBytes = append(markerBytes, '\n')
+	if err := writeFileAtomicMode(filepath.Join(targetRoot, ciderPreparedMarker), markerBytes, 0o644); err != nil {
+		return fmt.Errorf("prepare-session: write completion marker: %w", err)
+	}
+	return nil
+}
+
+// readIntelBuild reads ProductBuildVersion and ProductVersion from a root's
+// SystemVersion.plist without writing anything.
+func readIntelBuild(root string) (build, version string, err error) {
+	var sv struct {
+		ProductVersion      string
+		ProductBuildVersion string
+	}
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(intelSystemVersionRel)))
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := plist.Unmarshal(b, &sv); err != nil {
+		return "", "", err
+	}
+	return sv.ProductBuildVersion, sv.ProductVersion, nil
+}
+
+// validatePrepareSessionDir checks that sessionDir is a private, symlink-free
+// directory outside the read-only root and that it holds a writable root/ copy.
+func validatePrepareSessionDir(sessionDir, srcResolved string) (sessResolved, targetRoot string, err error) {
+	if !filepath.IsAbs(sessionDir) {
+		return "", "", fmt.Errorf("prepare-session: session directory %q is not absolute", sessionDir)
+	}
+	cleanSess := filepath.Clean(sessionDir)
+	if cleanSess == srcResolved || withinIntelPath(srcResolved, cleanSess) {
+		return "", "", fmt.Errorf("prepare-session: session directory %q is inside the read-only root %q", cleanSess, srcResolved)
+	}
+	st, err := os.Lstat(cleanSess)
+	if err != nil {
+		return "", "", fmt.Errorf("prepare-session: stat session dir: %w", err)
+	}
+	if st.Mode()&fs.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("prepare-session: session directory %q is a symlink", cleanSess)
+	}
+	if !st.IsDir() {
+		return "", "", fmt.Errorf("prepare-session: session directory %q is not a directory", cleanSess)
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return "", "", fmt.Errorf("prepare-session: session directory %q is not private (mode %04o, want no group/other access)", cleanSess, st.Mode().Perm())
+	}
+	if serr := intelCheckOwner(st); serr != nil {
+		return "", "", serr
+	}
+	sessResolved, err = filepath.EvalSymlinks(cleanSess)
+	if err != nil {
+		return "", "", fmt.Errorf("prepare-session: resolve session dir: %w", err)
+	}
+	if sessResolved == srcResolved || withinIntelPath(srcResolved, sessResolved) {
+		return "", "", fmt.Errorf("prepare-session: session directory resolves inside the read-only root: %q", sessResolved)
+	}
+	targetRoot = filepath.Join(sessResolved, "root")
+	tst, err := os.Lstat(targetRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("prepare-session: session has no writable root/ copy (run cider_session_test create): %w", err)
+	}
+	if tst.Mode()&fs.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("prepare-session: session root %q is a symlink", targetRoot)
+	}
+	if !tst.IsDir() {
+		return "", "", fmt.Errorf("prepare-session: session root %q is not a directory", targetRoot)
+	}
+	tresolved, err := filepath.EvalSymlinks(targetRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("prepare-session: resolve session root: %w", err)
+	}
+	if tresolved != targetRoot {
+		return "", "", fmt.Errorf("prepare-session: session root %q is reached through a symlink (%q)", targetRoot, tresolved)
+	}
+	if tresolved == srcResolved || withinIntelPath(srcResolved, tresolved) {
+		return "", "", fmt.Errorf("prepare-session: session root %q is inside the read-only root", tresolved)
+	}
+	return sessResolved, targetRoot, nil
+}
+
+// intelCheckOwner rejects a session directory owned by another user.
+func intelCheckOwner(st fs.FileInfo) error {
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		if int(sys.Uid) != os.Getuid() {
+			return fmt.Errorf("prepare-session: session directory is owned by uid %d, not the current uid %d", sys.Uid, os.Getuid())
+		}
+	}
+	return nil
+}
+
+// verifyGeneratedRegistry re-reads the generated triple and proves it is a usable
+// identity, an intact registry and the expected version stamp.
+func verifyGeneratedRegistry(dir string) error {
+	id, err := os.ReadFile(filepath.Join(dir, identityFile))
+	if err != nil {
+		return fmt.Errorf("read identity: %w", err)
+	}
+	if !bytes.Contains(id, []byte("machine="+intelModel+"\n")) && !bytes.Contains(id, []byte("machine="+intelModel)) {
+		return fmt.Errorf("identity does not name %s", intelModel)
+	}
+	if _, err := readRegistry(filepath.Join(dir, registryFile)); err != nil {
+		return fmt.Errorf("registry.bin: %w", err)
+	}
+	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
+	if err != nil {
+		return fmt.Errorf("read stamp: %w", err)
+	}
+	if string(stamp) != macRegistryVersion {
+		return fmt.Errorf("registry stamp %q != %q", strings.TrimSpace(string(stamp)), strings.TrimSpace(macRegistryVersion))
+	}
+	return nil
+}
+
+// buildCiderPreparedMarker records the source, session root, build and the
+// digests of every committed file so the boot path can re-check them.
+func buildCiderPreparedMarker(srcRoot, targetRoot, idroidDir, jobsManifestPath, build, version string) (*ciderPreparedMarkerFile, error) {
+	files := map[string]string{}
+	relIdroid := path.Join(registryDir)
+	for _, name := range []string{identityFile, registryFile, registryStamp} {
+		b, err := os.ReadFile(filepath.Join(idroidDir, name))
+		if err != nil {
+			return nil, err
+		}
+		files[path.Join(relIdroid, name)] = sha256Hex(b)
+	}
+	if b, err := os.ReadFile(jobsManifestPath); err == nil {
+		files["inventory/jobs-diff.json"] = sha256Hex(b)
+	}
+	stamp, _ := os.ReadFile(filepath.Join(idroidDir, registryStamp))
+	return &ciderPreparedMarkerFile{
+		SchemaVersion: prepareSessionSchemaVersion,
+		SourceRoot:    srcRoot,
+		SessionRoot:   targetRoot,
+		Build:         build,
+		Version:       version,
+		RegistryStamp: strings.TrimSpace(string(stamp)),
+		Files:         files,
+	}, nil
+}
+
+// mkdirUnderNoSymlink creates rel under base one component at a time, refusing
+// to traverse or reuse a symlink or a non-directory, so a prepared write can
+// never escape base through a link.
+func mkdirUnderNoSymlink(base, rel string) (string, error) {
+	base = filepath.Clean(base)
+	cur := base
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", fmt.Errorf("prepare-session: path %q escapes %q", rel, base)
+		}
+		cur = filepath.Join(cur, seg)
+		st, err := os.Lstat(cur)
+		switch {
+		case err == nil:
+			if st.Mode()&fs.ModeSymlink != 0 {
+				return "", fmt.Errorf("prepare-session: %q is a symlink", cur)
+			}
+			if !st.IsDir() {
+				return "", fmt.Errorf("prepare-session: %q is not a directory", cur)
+			}
+		case errors.Is(err, fs.ErrNotExist):
+			if err := os.Mkdir(cur, 0o700); err != nil {
+				return "", err
+			}
+		default:
+			return "", err
+		}
+	}
+	if !withinIntelPath(base, cur) {
+		return "", fmt.Errorf("prepare-session: %q resolves outside %q", cur, base)
+	}
+	return cur, nil
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }

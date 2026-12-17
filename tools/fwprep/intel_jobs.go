@@ -512,3 +512,215 @@ func sortedKeys(m map[string]string) []string {
 	sort.Strings(keys)
 	return keys
 }
+
+// IntelServicesDBReport reconciles the two representations of a root's launchd
+// job database: the binary System/Library/xpc/launchd.plist cache that launchd
+// reads at boot, and the on-disk XML plists under LaunchDaemons/LaunchAgents.
+// It reports how a services root's jobs line up (cache-only, dir-only,
+// consistent, conflicting, dangling) so the services profile can judge service
+// completeness from real build evidence instead of requiring one fixed file.
+type IntelServicesDBReport struct {
+	Root         string          `json:"root"`
+	Recovery     bool            `json:"recovery"`
+	CachePresent bool            `json:"cache_present"`
+	Daemons      int             `json:"daemons"`
+	Agents       int             `json:"agents"`
+	CacheOnly    int             `json:"cache_only"`
+	DiskOnly     int             `json:"dir_only"`
+	Consistent   int             `json:"consistent"`
+	Conflicts    int             `json:"conflicts"`
+	Dangling     int             `json:"dangling"`
+	Complete     bool            `json:"complete"`
+	Issues       []IntelJobIssue `json:"issues"`
+}
+
+// intelServicesDBFatalKinds are the discrepancies that make a services root
+// incomplete: they mean launchd would not run the jobs the build actually ships.
+// A cache-only or dir-only job is recorded but tolerated because real builds
+// routinely hold a job in only one of the two representations. A genuine
+// conflict (same job expressed differently) or a dangling program reference is
+// fatal, since launchd would start the wrong program or none at all.
+var intelServicesDBFatalKinds = map[string]bool{
+	"recovery_incomplete":    true,
+	"no_launch_jobs":         true,
+	"cache_missing":          true,
+	"missing_label":          true,
+	"label_mismatch":         true,
+	"program_mismatch":       true,
+	"same_name_diff_program": true,
+	"machservices_mismatch":  true,
+	"launchevents_mismatch":  true,
+	"duplicate_service":      true,
+	"dangling_reference":     true,
+}
+
+// FatalReasons returns one human-readable reason per incomplete condition.
+func (r *IntelServicesDBReport) FatalReasons() []string {
+	out := []string{}
+	for _, iss := range r.Issues {
+		if intelServicesDBFatalKinds[iss.Kind] {
+			out = append(out, fmt.Sprintf("%s: %s", iss.Kind, iss.Detail))
+		}
+	}
+	return out
+}
+
+// intelProgramPathMissing reports whether an absolute program path named by a
+// cache job does not exist as a regular file under root. Empty or relative
+// program strings (some XPC jobs carry no Program) are never treated as dangling.
+func intelProgramPathMissing(root, prog string) bool {
+	if prog == "" || !strings.HasPrefix(prog, "/") {
+		return false
+	}
+	rel := strings.TrimPrefix(prog, "/")
+	if rel == "" || strings.Contains(rel, "..") || hasControlByte(rel) {
+		return true
+	}
+	st, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return true
+	}
+	return st.IsDir()
+}
+
+// inspectIntelServicesDB reconciles the binary launchd cache and the on-disk job
+// plists. It is read-only and covers the five relationships a job can have:
+// cache-only, dir-only, both consistent, conflicting (same job differs), and a
+// dangling program reference. It also refuses to call a Recovery stub complete.
+func inspectIntelServicesDB(root string) (*IntelServicesDBReport, error) {
+	rep := &IntelServicesDBReport{Root: root, Issues: []IntelJobIssue{}}
+	rep.Recovery = intelRootLooksRecovery(root)
+
+	cache, cachePresent, err := intelLoadLaunchdCache(root)
+	if err != nil {
+		return nil, err
+	}
+	rep.CachePresent = cachePresent
+	daemons, err := intelLoadLaunchdDir(root, intelLaunchDaemonsDirRel)
+	if err != nil {
+		return nil, err
+	}
+	agents, err := intelLoadLaunchdDir(root, intelLaunchAgentsDirRel)
+	if err != nil {
+		return nil, err
+	}
+	dirJobs := map[string]map[string]any{}
+	for k, v := range daemons {
+		dirJobs[k] = v
+	}
+	for k, v := range agents {
+		dirJobs[k] = v
+	}
+
+	for key := range cache {
+		switch {
+		case strings.HasPrefix(key, "/"+intelLaunchDaemonsDirRel+"/"):
+			rep.Daemons++
+		case strings.HasPrefix(key, "/"+intelLaunchAgentsDirRel+"/"):
+			rep.Agents++
+		}
+	}
+
+	keys := map[string]bool{}
+	for k := range cache {
+		keys[k] = true
+	}
+	for k := range dirJobs {
+		keys[k] = true
+	}
+	ordered := make([]string, 0, len(keys))
+	for k := range keys {
+		ordered = append(ordered, k)
+	}
+	sort.Strings(ordered)
+
+	serviceOwners := map[string]map[string]bool{}
+	for _, key := range ordered {
+		cj, inCache := cache[key]
+		dj, inDir := dirJobs[key]
+		label := intelJobBaseLabel(key)
+		if inCache {
+			if l, _ := cj["Label"].(string); l != "" {
+				label = l
+			} else {
+				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "missing_label", Detail: "cache job " + key + " has no Label"})
+			}
+		}
+		switch {
+		case inCache && !inDir:
+			rep.CacheOnly++
+			rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "cache_only", Detail: "job is in the launchd cache but has no on-disk plist: " + key})
+		case inDir && !inCache:
+			rep.DiskOnly++
+			rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "dir_only", Detail: "on-disk plist is not registered in the launchd cache: " + key})
+		case inCache && inDir:
+			ca, da := intelJobAttrs(cj), intelJobAttrs(dj)
+			conflict := false
+			if ca.Label != da.Label {
+				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "label_mismatch", Detail: fmt.Sprintf("cache Label %q, dir Label %q", ca.Label, da.Label)})
+				conflict = true
+			}
+			if ca.Program != da.Program {
+				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "program_mismatch", Detail: fmt.Sprintf("cache program %q, dir program %q", ca.Program, da.Program)})
+				if ca.Label == da.Label && ca.Label != "" {
+					rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "same_name_diff_program", Detail: "same Label, different program"})
+				}
+				conflict = true
+			}
+			if !intelEqualStrings(ca.MachServices, da.MachServices) {
+				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "machservices_mismatch", Detail: fmt.Sprintf("cache %v, dir %v", ca.MachServices, da.MachServices)})
+				conflict = true
+			}
+			if !intelEqualStrings(ca.LaunchEvents, da.LaunchEvents) {
+				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "launchevents_mismatch", Detail: fmt.Sprintf("cache %v, dir %v", ca.LaunchEvents, da.LaunchEvents)})
+				conflict = true
+			}
+			if conflict {
+				rep.Conflicts++
+			} else {
+				rep.Consistent++
+			}
+		}
+		if inCache {
+			attrs := intelJobAttrs(cj)
+			if intelProgramPathMissing(root, attrs.Program) {
+				rep.Dangling++
+				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "dangling_reference", Detail: fmt.Sprintf("cache job %s names missing program %s", key, attrs.Program)})
+			}
+			for _, svc := range attrs.MachServices {
+				if serviceOwners[svc] == nil {
+					serviceOwners[svc] = map[string]bool{}
+				}
+				serviceOwners[svc][label] = true
+			}
+		}
+	}
+
+	for svc, owners := range serviceOwners {
+		if len(owners) > 1 {
+			names := make([]string, 0, len(owners))
+			for l := range owners {
+				names = append(names, l)
+			}
+			sort.Strings(names)
+			rep.Issues = append(rep.Issues, IntelJobIssue{Kind: "duplicate_service", Detail: fmt.Sprintf("Mach service %q claimed by %v", svc, names)})
+		}
+	}
+
+	if !cachePresent {
+		switch {
+		case rep.Recovery:
+			rep.Issues = append(rep.Issues, IntelJobIssue{Kind: "recovery_incomplete", Detail: "recovery root has no full launchd job cache; not a complete service root"})
+		case len(dirJobs) == 0:
+			rep.Issues = append(rep.Issues, IntelJobIssue{Kind: "no_launch_jobs", Detail: "no launchd.plist cache and no on-disk job directory"})
+		default:
+			rep.Issues = append(rep.Issues, IntelJobIssue{Kind: "cache_missing", Detail: "on-disk jobs exist but the binary launchd.plist cache is missing"})
+		}
+	} else if rep.Recovery {
+		rep.Issues = append(rep.Issues, IntelJobIssue{Kind: "recovery_incomplete", Detail: "recovery root carries only a partial job cache; not a complete service root"})
+	}
+
+	sortIssues(rep.Issues)
+	rep.Complete = cachePresent && !rep.Recovery && len(rep.FatalReasons()) == 0
+	return rep, nil
+}

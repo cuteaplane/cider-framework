@@ -557,3 +557,59 @@ func installIntelRegistry(root string) error {
 	}
 	return writeRegistryAndStamp(dir, nodeValue(buildIntelRegistry(version)), stampFor(dt))
 }
+
+// generateIntelRegistry regenerates the Intel identity, registry.bin and
+// registry.version that srcRoot names, writing the three files into outDir.
+// It reads the kernel version and SystemVersion from srcRoot but never writes
+// under srcRoot: installIntelRegistry runs against a throwaway skeleton whose
+// only read sources are symlinks into srcRoot, and only the three produced
+// files are copied out. This keeps the read-only source byte-for-byte unchanged
+// while reusing the exact production install path.
+func generateIntelRegistry(srcRoot, outDir string) error {
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		return err
+	}
+	skel, err := os.MkdirTemp("", "cider-regskel-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(skel)
+
+	kernelsDir := filepath.Join(skel, "System/Library/Kernels")
+	coreServicesDir := filepath.Join(skel, "System/Library/CoreServices")
+	for _, d := range []string{kernelsDir, coreServicesDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+	}
+	if src := filepath.Join(srcRoot, "System/Library/Kernels/kernel"); intelFileExists(src) {
+		if err := os.Symlink(src, filepath.Join(kernelsDir, "kernel")); err != nil {
+			return err
+		}
+	}
+	if src := filepath.Join(srcRoot, "System/Library/CoreServices/SystemVersion.plist"); intelFileExists(src) {
+		if err := os.Symlink(src, filepath.Join(coreServicesDir, "SystemVersion.plist")); err != nil {
+			return err
+		}
+	}
+	if err := installIntelRegistry(skel); err != nil {
+		return err
+	}
+	srcDir := filepath.Join(skel, registryDir)
+	for _, name := range []string{identityFile, registryFile, registryStamp} {
+		b, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			return fmt.Errorf("generate intel registry: read %s: %w", name, err)
+		}
+		if err := writeFileAtomicMode(filepath.Join(outDir, name), b, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// intelFileExists reports whether path is an existing regular file.
+func intelFileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}

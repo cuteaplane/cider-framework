@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -226,5 +227,175 @@ func TestIntelRootLooksRecoveryAndIncomplete(t *testing.T) {
 	}
 	if !hasIssue(rep.Issues, "recovery_incomplete") {
 		t.Errorf("recovery root lacks the incomplete issue: %v", rep.Issues)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The services job database: binary cache vs on-disk XML, five relationships.
+// ---------------------------------------------------------------------------
+
+func writeServicesProgram(t *testing.T, root, prog string) {
+	t.Helper()
+	rel := strings.TrimPrefix(prog, "/")
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func servicesDaemonJob(label, prog string) map[string]any {
+	return map[string]any{
+		"Label":        label,
+		"Program":      prog,
+		"MachServices": map[string]any{label + ".svc": true},
+	}
+}
+
+func writeServicesCache(t *testing.T, root string, jobs map[string]any) {
+	t.Helper()
+	writeJobPlist(t, root, intelLaunchdCacheRel, map[string]any{"LaunchDaemons": jobs}, true)
+}
+
+func TestInspectIntelServicesDBFiveRelationships(t *testing.T) {
+	t.Run("both_consistent", func(t *testing.T) {
+		root := t.TempDir()
+		job := servicesDaemonJob("com.example.foo", "/usr/libexec/foo")
+		writeServicesProgram(t, root, "/usr/libexec/foo")
+		writeServicesCache(t, root, map[string]any{"/System/Library/LaunchDaemons/com.example.foo.plist": job})
+		writeJobPlist(t, root, "System/Library/LaunchDaemons/com.example.foo.plist", job, false)
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if db.Consistent != 1 || db.CacheOnly != 0 || db.DiskOnly != 0 || db.Conflicts != 0 || db.Dangling != 0 {
+			t.Fatalf("relationship counts = %+v", db)
+		}
+		if !db.Complete || len(db.FatalReasons()) != 0 {
+			t.Fatalf("consistent database should be complete: %+v", db)
+		}
+	})
+
+	t.Run("cache_only", func(t *testing.T) {
+		root := t.TempDir()
+		job := servicesDaemonJob("com.example.foo", "/usr/libexec/foo")
+		writeServicesProgram(t, root, "/usr/libexec/foo")
+		writeServicesCache(t, root, map[string]any{"/System/Library/LaunchDaemons/com.example.foo.plist": job})
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if db.CacheOnly != 1 || db.DiskOnly != 0 || db.Conflicts != 0 {
+			t.Fatalf("relationship counts = %+v", db)
+		}
+		if !hasIssue(db.Issues, "cache_only") {
+			t.Fatalf("cache-only job not reported: %v", db.Issues)
+		}
+		// A cache-only job is normal on real builds: tolerated, still complete.
+		if !db.Complete {
+			t.Fatalf("cache-only should be tolerated: %+v", db.FatalReasons())
+		}
+	})
+
+	t.Run("dir_only", func(t *testing.T) {
+		root := t.TempDir()
+		writeServicesCache(t, root, map[string]any{}) // cache present but registers nothing
+		writeJobPlist(t, root, "System/Library/LaunchDaemons/com.example.bar.plist", servicesDaemonJob("com.example.bar", "/usr/libexec/bar"), false)
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if db.DiskOnly != 1 || db.CacheOnly != 0 {
+			t.Fatalf("relationship counts = %+v", db)
+		}
+		if !hasIssue(db.Issues, "dir_only") {
+			t.Fatalf("dir-only job not reported: %v", db.Issues)
+		}
+		if !db.Complete {
+			t.Fatalf("dir-only job should be tolerated in a cache-present root: %+v", db.FatalReasons())
+		}
+	})
+
+	t.Run("conflict", func(t *testing.T) {
+		root := t.TempDir()
+		writeServicesProgram(t, root, "/usr/libexec/foo")
+		writeServicesProgram(t, root, "/usr/libexec/foo2")
+		writeServicesCache(t, root, map[string]any{"/System/Library/LaunchDaemons/com.example.foo.plist": servicesDaemonJob("com.example.foo", "/usr/libexec/foo")})
+		writeJobPlist(t, root, "System/Library/LaunchDaemons/com.example.foo.plist", servicesDaemonJob("com.example.foo", "/usr/libexec/foo2"), false)
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if db.Conflicts != 1 || db.Consistent != 0 {
+			t.Fatalf("relationship counts = %+v", db)
+		}
+		if !hasIssue(db.Issues, "program_mismatch") || !hasIssue(db.Issues, "same_name_diff_program") {
+			t.Fatalf("conflict issues = %v", db.Issues)
+		}
+		if db.Complete {
+			t.Fatal("a conflicting database must not be complete")
+		}
+		if len(db.FatalReasons()) == 0 {
+			t.Fatal("conflict must have a fatal reason")
+		}
+	})
+
+	t.Run("dangling_reference", func(t *testing.T) {
+		root := t.TempDir()
+		writeServicesCache(t, root, map[string]any{"/System/Library/LaunchDaemons/com.example.foo.plist": servicesDaemonJob("com.example.foo", "/usr/libexec/missing")})
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if db.Dangling != 1 {
+			t.Fatalf("dangling = %+v", db)
+		}
+		if !hasIssue(db.Issues, "dangling_reference") {
+			t.Fatalf("dangling reference not reported: %v", db.Issues)
+		}
+		if db.Complete {
+			t.Fatal("a dangling program reference must not be complete")
+		}
+	})
+}
+
+func TestInspectIntelServicesDBRecovery(t *testing.T) {
+	root := t.TempDir()
+	writeServicesProgram(t, root, "/usr/libexec/foo")
+	writeServicesCache(t, root, map[string]any{"/System/Library/LaunchDaemons/com.example.foo.plist": servicesDaemonJob("com.example.foo", "/usr/libexec/foo")})
+	if err := os.MkdirAll(filepath.Join(root, "com.apple.recovery.boot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := inspectIntelServicesDB(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !db.Recovery || db.Complete {
+		t.Fatalf("recovery root must never be a complete service database: %+v", db)
+	}
+	if !hasIssue(db.Issues, "recovery_incomplete") {
+		t.Fatalf("recovery root lacks recovery_incomplete: %v", db.Issues)
+	}
+}
+
+func TestInspectIntelServicesDBNoCache(t *testing.T) {
+	root := t.TempDir()
+	writeJobPlist(t, root, "System/Library/LaunchDaemons/com.example.bar.plist", servicesDaemonJob("com.example.bar", "/usr/libexec/bar"), false)
+	db, err := inspectIntelServicesDB(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db.CachePresent || db.Complete {
+		t.Fatalf("a disk-only root has no cache and must be incomplete: %+v", db)
+	}
+	if !hasIssue(db.Issues, "cache_missing") {
+		t.Fatalf("cache_missing not reported: %v", db.Issues)
 	}
 }

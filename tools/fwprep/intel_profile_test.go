@@ -276,6 +276,100 @@ func findProfileReport(set *IntelProfileSetReport, profile IntelProfile) *IntelP
 	return nil
 }
 
+// The services profile must judge the launchd job database from real build
+// evidence, not by requiring a file named after one job. A synthetic root that
+// carries the binary cache (even an empty one) and no com.apple.launchd.plist is
+// still a ready services root.
+func TestIntelProfileServicesUsesLaunchdCache(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileServices)
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.launchd.plist")); !os.IsNotExist(err) {
+		t.Fatalf("makeProfileTestRoot unexpectedly created the old same-name plist (err=%v)", err)
+	}
+	rep, err := InspectIntelProfile(root, IntelProfileServices, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Ready {
+		t.Fatalf("services root with a launchd cache is not ready: missing=%v errors=%v", rep.Missing, rep.Errors)
+	}
+	var found *IntelItemReport
+	for i := range rep.Items {
+		if rep.Items[i].Name == "launchd_cache" {
+			found = &rep.Items[i]
+		}
+	}
+	if found == nil || !found.Valid || !found.Present {
+		t.Fatalf("launchd_cache item = %+v", found)
+	}
+	if rep.ServicesJobs == nil || !rep.ServicesJobs.Complete {
+		t.Fatalf("services job database not reconciled as complete: %+v", rep.ServicesJobs)
+	}
+}
+
+func TestIntelProfileServicesRecoveryNotReady(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileServices)
+	if err := os.MkdirAll(filepath.Join(root, "com.apple.recovery.boot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := InspectIntelProfile(root, IntelProfileServices, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("a Recovery root must not report a complete services profile")
+	}
+	if !hasInventoryErrorReason(rep.Errors, "launchd_jobs", "recovery_incomplete") {
+		t.Fatalf("recovery incompleteness not reported: %+v", rep.Errors)
+	}
+}
+
+func TestIntelProfileServicesConflictNotReady(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileServices)
+	writeServicesProgram(t, root, "/usr/libexec/foo")
+	writeServicesProgram(t, root, "/usr/libexec/foo2")
+	writeJobPlist(t, root, intelLaunchdCacheRel, map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.example.foo.plist": servicesDaemonJob("com.example.foo", "/usr/libexec/foo"),
+	}}, true)
+	writeJobPlist(t, root, "System/Library/LaunchDaemons/com.example.foo.plist", servicesDaemonJob("com.example.foo", "/usr/libexec/foo2"), false)
+
+	rep, err := InspectIntelProfile(root, IntelProfileServices, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("a conflicting job database must not report a ready services profile")
+	}
+	if !hasInventoryErrorReason(rep.Errors, "launchd_jobs", "program_mismatch") {
+		t.Fatalf("conflict not reported: %+v", rep.Errors)
+	}
+}
+
+func TestIntelProfileServicesNoCacheNotReady(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileServices)
+	if err := os.Remove(filepath.Join(root, filepath.FromSlash(intelLaunchdCacheRel))); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := InspectIntelProfile(root, IntelProfileServices, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("a services root without the launchd cache must not be ready")
+	}
+	if !slices.Contains(rep.Missing, intelLaunchdCacheRel) {
+		t.Fatalf("missing launchd cache not listed: %v", rep.Missing)
+	}
+}
+
+func hasInventoryErrorReason(errs []IntelInventoryError, item, reasonSubstr string) bool {
+	for _, e := range errs {
+		if e.Item == item && strings.Contains(e.Reason, reasonSubstr) {
+			return true
+		}
+	}
+	return false
+}
+
 // The launchd database turns into session job entries, minus the agents whose
 // hardware backend is absent.
 func TestIntelJobEntriesFromLaunchd(t *testing.T) {
