@@ -1,204 +1,201 @@
-<p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
-</p>
+<div align="center">
 
-<h1 align="center">iDroid</h1>
+# Cider Framework
 
-<p align="center">
-  Run unmodified iOS natively on Android, inside an ordinary app.<br>
-  No flashing. No root. No CPU emulation.
-</p>
+**One Linux base, two ways to run — Kext-less Intel macOS userland compatibility layer for x86_64 Linux.**
 
-<p align="center">
-  <a href="https://idroid.run/">Website</a> ·
-  <a href="https://github.com/tiann/iDroid/releases/latest">Download APK</a> ·
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Demo Video</a> ·
-  <a href="KNOWN-ISSUES.md">Known Issues</a> ·
-  <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
-</p>
+面向 `x86_64` Linux 的无 Kext macOS 兼容层与类 Brunch 硬件底座框架
+
+[![Stage](https://img.shields.io/badge/stage-alpha%200.1-orange.svg)](#当前实测状态与路线图)
+[![Arch](https://img.shields.io/badge/arch-x86__64%20Linux-blue.svg)](#环境要求)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-green.svg)](#许可证与贡献约定)
+
+</div>
 
 ---
 
-iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
-on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
-emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
+> [!WARNING]
+> **当前处于 `alpha 0.1` 早期原型阶段。**
+> 目前仅在主机 CLI 模式下实测通过原版 Intel macOS 15.8.3 的动态二进制与 Shell 管道（`dyld`、`uname`、`cat`、`sh`）。**Wayland/DRM 桌面呈现、PipeWire 音频、Metal→Vulkan GPU 加速以及独立可引导 Linux Base 均处于后续规划阶段，当前尚未完成。** 本仓库不包含任何 Apple 软件、系统镜像、固件或专有 SDK。
 
-> **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
-> software: the app downloads the firmware directly from Apple's servers onto your device.
+## 项目定位
 
-## Demo
+**Cider Framework**（主命令 `cider`）旨在探索一种**不依赖 Kext、不模拟 CPU 指令、不启动 XNU 内核**的 `x86_64` Linux 兼容执行方案：
 
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">
-    <img src="https://img.youtube.com/vi/Af5EwiU-crM/maxresdefault.jpg" alt="iOS 27.2 running on Android in an ordinary app" width="600">
-  </a>
-</p>
+- **Linux 承接全部硬件驱动**：由标准 Linux 内核及用户态基础设施（DRM/KMS、Vulkan、PipeWire、NetworkManager）直接管理显卡、网卡、声卡与外设，避开传统黑苹果对 Apple Kext 的依赖。
+- **用户态 `ikernel` 承接 Darwin 语义**：通过移植与适配自 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `ikernel`，在用户态处理 Darwin BSD 系统调用、Mach IPC、MIG 与 IOKit 服务请求，由宿主 `x86_64` CPU 原生执行未修改的 Intel macOS 用户态程序。
+- **同一套底座，两种运行形态（长期目标）**：日常全屏开机进入类 Brunch 的极简可引导 Linux Base（规划中），或直接在现有 Linux 桌面与开发容器中以窗口/CLI 方式运行（当前 CLI 原型已就绪）。
 
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Watch on YouTube Shorts: iOS 27.2 running on Android in an ordinary app</a>
-  · Interactive preview at <a href="https://idroid.run/">idroid.run</a>
-</p>
+## 启动欢迎语示例
 
-## What it can do
+`cider` 启动时始终先向 **`stderr`** 输出以下三行官方欢迎语，确保客体程序的 **`stdout`** 保持逐字节纯净（不被运行器日志污染）：
 
-- **Ordinary app, no flashing or root.** Your Android system and data stay untouched.
-  Switching away keeps iOS running in the background; force-stopping or uninstalling the app
-  shuts it down cleanly.
-- **Native speed.** iOS code runs directly on your phone's CPU with no instruction
-  translation. After initial setup, iOS boots to the Home Screen in under a minute.
-- **Hardware-accelerated graphics (up to 120 FPS).** Metal runs on your phone's GPU via
-  Vulkan at up to your screen's refresh rate. Devices without a supported GPU are not
-  supported; CPU rendering can be chosen there, and is slow.
-- **Full-screen touch, gestures, keys, and sound.** Displays edge-to-edge around camera
-  cutouts, supports iOS edge swipes (Home, Control Center) and Android volume keys, and
-  plays iOS audio through your speaker.
-- **Internet access.** iOS apps share your Android device's outbound network connection,
-  while internal listening services stay confined to loopback.
-- **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
-  iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
-  encrypted and will not run.) The same installer accepts IPA-format `.tipa` files.
-  For downloads inside iOS, install **iDroid Assistant** in Android settings
-  within iDroid, then share a file from Files to iDroid and confirm in iOS.
-  This does not provide TrollStore privileges.
-- **Browse an Android folder in Files (experimental).** Choose *Shared Android folder*
-  in iDroid settings and grant read access to one folder. In the iOS assistant, tap
-  *Connect or refresh Android folder*, then enable *iDroid* in *Files → Browse → … → Edit*.
-  Update the assistant in iDroid settings after upgrading the bundled provider.
-  Refresh from the assistant after changes. Stopping sharing blocks new reads but
-  does not erase copies already downloaded to iOS.
-
-## How it works
-
-Android phones and iPhones share the arm64 architecture, so iDroid replaces only the kernel:
-
-- **`ikernel` plays XNU.** Every system call iOS makes is intercepted via `seccomp` and
-  answered by `ikernel` (BSD calls, Mach IPC, IOKit, and more).
-- **Real processes.** Each iOS process runs as a Linux process inside the app's sandbox,
-  sharing kernel state through shared memory.
-- **Metal on your GPU.** On supported GPUs, Metal is translated to Vulkan through
-  [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and `metal2vulkan`, with CPU
-  rendering as fallback.
-- **Hardware described, not emulated.** The display, touch, volume keys, speaker, and motion
-  sensors (accelerometer, gyroscope, magnetometer, with device motion and which way up the
-  phone is held, so the screen turns with it) are exposed directly to iOS as its own devices.
-
-For technical details, see [docs/architecture.md](docs/architecture.md) and
-[gpu/README.md](gpu/README.md).
-
-## Requirements
-
-The in-app setup guide checks your device automatically. See
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) for current device and GPU compatibility.
-
-| Requirement | Details |
-| --- | --- |
-| **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
-| **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
-| **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Android 11 or later and a supported GPU ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#gpu)). Other devices are not supported: iOS starts there only once you choose CPU rendering, which is slow. |
-| **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
-
-## Getting started
-
-1. Download the latest `iDroid-*.apk` from
-   [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
-   Untested builds of the latest code, made at every change, are the
-   [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
-   **Settings → About and updates → Beta builds** to be offered them in the app.
-2. Follow the first-run setup guide:
-   - **Check device:** checks processor, kernel, memory, storage, and GPU.
-   - **Allow processes:** lifts Android's child-process ("phantom process") limit
-     (Developer options on Android 13+, ADB on Android 12) and allows background running.
-   - **Get firmware:** downloads the required firmware (~11 GB, resumable) from Apple's
-     servers, or lets you pick a local IPSW file already on your phone.
-   - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
-3. **Boot iOS.** The first boot takes a few minutes at the Apple logo, like setting up a
-   newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
-
-### Running in Docker
-
-You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
-(via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
-(on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
-
-```sh
-docker run --rm -it \
-  --platform linux/arm64 \
-  --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 \
-  -v idroid-data:/data \
-  ghcr.io/tiann/idroid:latest
+```text
+ALL Drivers OK!
+Hooray!
+Welcome to Cider Framework Environment alpha 0.1.<short-hash> !
 ```
 
-The image contains no Apple firmware: on first start, it downloads the required iOS
-firmware (~11 GB) from Apple's servers into the `idroid-data` volume and prepares the
-rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:8080 for the
-interactive web viewer. See [Dockerfile](Dockerfile) and
-[docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
-components.
+其中 `<short-hash>` 在 CMake 配置阶段自动通过 `git rev-parse --short HEAD` 注入为编译宏 `CIDER_GIT_HASH`；当无法获取 Git 提交哈希时自动回退为 `dev`。
 
-### Troubleshooting & bug reports
+## 架构概览与上游复用机制
 
-Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug
-report, long-press iDroid's icon → **Settings** → **Share logs** right after the problem
-(before reopening the app, as each boot overwrites the log) and attach the ZIP to a
-[bug report](https://github.com/tiann/iDroid/issues/new/choose).
+Cider 采用**“上游核心语义原地复用 + 下游最小架构/宿主底座”**的接轨策略，不复制上游 `.cpp` 实现，也不维护第二套内核逻辑。
 
-## Documentation
+```text
+  未修改的 Intel macOS 用户态 (x86_64 Mach-O / usr/lib/dyld / dyld_shared_cache)
+         │  原生 CPU 执行 · syscall / Mach trap
+         ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│  x86_64 & Linux 宿主底座 (ports/arch/x86_64/ · ports/host/linux/)          │
+│  ├─ SUD 系统调用拦截 (每线程 selector · 动态 1 MiB altstack · fork 重武装) │
+│  ├─ %gs / %fs 隔离   (保留宿主 glibc %fs · FSGSBASE/arch_prctl 切换客体 %gs)│
+│  ├─ 4 KiB 稀疏 VM    ([0, 2^47) 账本 · MAP_FIXED_NOREPLACE 原子事务与回滚)  │
+│  ├─ Commpage & 时钟  (0x7fffffe00000 4 KiB 只读页 · 与 sysctl/CpuProfile 同源)│
+│  └─ DSC & 装载器     (x86_64/x86_64h 共享缓存 · slide_info v2 · 磁盘 dyld)  │
+└────────────────────────────────────────────────────────────────────────────┘
+         │  版本化窄契约 (ports/api/) + K1–K7 适配层 (ports/upstream/)
+         ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│  上游 ikernel 核心 (直接原地编译 kernel/*.cpp，零旧桥依赖)                 │
+│  34 个上游编译单元 (26/34 与 tiann/iDroid 逐字节一致)                       │
+│  bsd · bsd_sysctl · bsd_proc · mach · mig · ipc · iokit · kevent · shm ... │
+└────────────────────────────────────────────────────────────────────────────┘
+```
 
-Want to build iDroid from source, inspect how it works, or contribute?
+### 上游核心复用约束
 
-| Document | Contents |
-| --- | --- |
-| [docs/building.md](docs/building.md) | Building from source, deploying from a computer, and host-side firmware setup |
-| [docs/development.md](docs/development.md) | Running tests, `ikernel` options, remote panel/audio tools, and debugging |
-| [docs/architecture.md](docs/architecture.md) | System internals, Android app details, host links, and repository layout |
-| [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build, tests, and frame-rate benchmarks |
-| [docs/gpu/README.md](docs/gpu/README.md) | GPU engineering notes and driver workarounds |
-| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Known issues, device requirements, and GPU support status |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Licensing rules, DCO sign-off, and clean-room policy |
+| 维度 | 当前实现与约束 |
+|---|---|
+| **原地编译复用** | 默认目标 `cider` 直接编译仓库根目录 `kernel/` 下的 **34 个**上游 `ikernel` 核心 `.cpp`（禁止向 `ports/` 拷贝实现文件） |
+| **字节级一致性** | **26/34** 个 `.cpp` 与上游 `tiann/iDroid` 逐字节一致（其中清单规定的 24 个直用文件 100% 未修改，其余仅含必要的最小平台接缝补丁） |
+| **排除与替换** | 12 个 ARM64 / Android 专属单元（`entry.S`、`pacga.cpp`、`isa_compat.cpp`、`avc.cpp`、`commpage.cpp`、`counter.cpp`、`vm.cpp`、`loader.cpp`、`signals.cpp`、`threads.cpp`、`trap.cpp`、`main.cpp`）由 `ports/` 的 `x86_64`/Linux 模块承接 |
+| **零旧桥主链路** | 默认构建完全不链接早期对照用的自写桥（`ports/bridge/{minimal,darwin}`）；旧桥仅在显式指定 `-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时作为 `cider-legacy` 对照目标构建 |
+| **可审计溯源** | `ports/upstream/manifest/upstream_manifest.json` 锁定上游 SHA 与逐文件 blob 哈希，CI 与本地可通过脚本核验 |
 
-## Legal
+## 当前实测状态与路线图
 
-iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
-iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.
+### 已实测验证的能力（`alpha 0.1`）
 
-This repository contains no firmware and no code of Apple's. `kernel/gen/` holds names of
-system calls and MIG routines taken from the tables in Apple's open-source XNU;
-`gpu/bundle/compat/` declares a few calls and records as those sources give them, and names
-one class of the firmware's IOGPU framework, for the link.
+以下结果均在 **Linux `x86_64`** 宿主上，使用 **GCC 15.2.0** 与 **Clang 21.1.8** 双工具链干净构建实测通过：
 
-The Android robot in the app's icon and boot picture is reproduced or modified from work
-created and shared by Google and used according to terms described in the
-[Creative Commons 3.0 Attribution License](https://creativecommons.org/licenses/by/3.0/).
-The apple is the project's own drawing.
+- **上游内核构建与符号审计（G2）**：
+  - `cider_upstream_kernel_objs` 34/34 编译通过，**26/34** `.cpp` 与上游逐字节一致；
+  - 最终 ELF 完整包含 `idroid::trap::{bsd,mach}`、`idroid::ipc::mach_msg`、`idroid::mig::serve`、`idroid::iokit::serve`、`idroid::kevent::kqueue_create` 强定义，未解析 `idroid::` 符号为 **0**，旧桥对象为 **0**；
+  - `ports` 默认核心组件与契约单元测试 **13/13 PASS**（旧自写桥 B5/D1/D3/D4/Phase1B 对照测试仅在 `-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时挂载）。
+- **上游真实服务链测试（G3）**：
+  - `ports/upstream/tests/g3_services_test.cpp` 在双工具链下 **36/36 checks PASS**（含源码行覆盖验证），覆盖 BSD `getpid` / `EBADF` / `sysctl`、`ipc::mach_msg → mig::serve`（MIG 202/206）、`mig::serve → iokit::serve`（Registry 根对象与名称）以及 `kevent` 管道可读事件。
+- **原版 Intel macOS 15.8.3 用户态实跑（G5）**：
+  - 基于本地只读提取的 macOS 15.8.3 `x86_64` 根文件系统视图（装载原版 `/usr/lib/dyld` 与 `dyld_shared_cache`，执行 `slide_info v2` 重定位）：
+    - `/usr/bin/uname -m` → exit `0`，`stdout` 精确输出 `x86_64\n`
+    - `/usr/bin/uname -s` → exit `0`，`stdout` 精确输出 `Darwin\n`
+    - `/bin/cat /System/Library/CoreServices/SystemVersion.plist` → exit `0`，`stdout` 与源文件 604 字节逐字节一致
+    - `/bin/sh -c 'printf "cider-ok\n"'` → exit `0`，`stdout` 精确输出 `cider-ok\n`
+    - `/bin/sh -c 'exit 7'` → exit `7`，`stdout` 为空
+    - `/bin/sh -c '/usr/bin/uname -m | /bin/cat'`（跨进程管道与 `fork`/`execve`）→ exit `0`，`stdout` 精确输出 `x86_64\n`
 
-## License
+### 后续路线图（规划中，尚未实现）
 
-Copyright (C) 2026 the iDroid authors (each commit's author, in the git history).
+| 阶段 | 规划内容 | 状态 |
+|---|---|---|
+| **Phase 1B 深化** | 扩展更多真实 Intel CLI 工具（如 `ls`、受控本地网络/`curl`）、ABI 差分回归与目标系统 profile 适配 | 🚧 进行中 |
+| **Phase 2 桌面与服务** | `launchd` 服务引导链、WindowServer / 输入与显示协议、Wayland 窗口呈现、PipeWire 音频输出 | 📋 规划中 |
+| **Phase 3 图形加速** | `x86_64` Metal guest bundle 适配、`reims-vgpu` / `metal2vulkan` 驱动的 Vulkan 硬件加速与延迟调优 | 📋 规划中 |
+| **Phase 4 可引导底座** | 类 Brunch 一体化可引导极简 Linux Base（UEFI + DRM/KMS 合成器 + 只读/写层本地装配工具 `cider-image`） | 📋 规划中 |
 
-iDroid is free software: you can redistribute it and/or modify it under the terms of the
-GNU General Public License as published by the Free Software Foundation, either version 3
-of the License, or (at your option) any later version ([LICENSE](LICENSE)). It is
-distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
-implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. Each source file
-names its license on its first line (`SPDX-License-Identifier`).
+## 环境要求
 
-As section 7(e) of the GPL allows, the license grants no rights under trademark law to the
-name "iDroid" or to the project's picture: a changed version takes a name and an icon of its
-own ([TRADEMARKS.md](TRADEMARKS.md)).
+| 组件 | 要求 |
+|---|---|
+| **CPU 架构** | `x86_64`（推荐支持 `FSGSBASE` 指令，缺失时自动回退至 `arch_prctl`） |
+| **Linux 内核** | **Linux ≥ 5.11**（需启用 **Syscall User Dispatch / SUD** 支持） |
+| **编译器** | 支持 C++20 的 **GCC ≥ 15** 或 **Clang ≥ 21** |
+| **构建与审计工具** | CMake ≥ 3.22、Ninja、Python 3、Git |
+| **客体材料（自备）** | 由用户自行合法取得并获准使用的 Intel macOS 用户态根文件系统目录（只读挂载） |
 
-Other people's work in the repository and in the app stays under its own license:
+## 构建、审计与运行
 
-- `gpu/patches/` holds changes to `reims-vgpu` and `metal2vulkan`, which are their authors'
-  under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches, and
-  `gpu/bundle/compat/` that the bundle's build uses, carry those licenses
-  (`GPL-2.0-or-later OR LGPL-3.0-or-later`). The app carries the two built from their
-  sources at the commits `gpu/sources.lock` pins, with these patches.
-- `tools/fwprep/aea/` is blacktop's, under the MIT license
-  ([its LICENSE](tools/fwprep/aea/LICENSE)).
+### 1. 构建默认 `cider` 运行器与运行单元测试
 
-Contributions are under the license of the files they change, signed off under the
-Developer Certificate of Origin: [CONTRIBUTING.md](CONTRIBUTING.md).
+```bash
+cmake -S ports -B build/ports -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build/ports
+ctest --test-dir build/ports --output-on-failure
+```
+
+- 默认主运行器输出位于 `build/ports/upstream/cider`。
+- 如需构建早期自写桥对照运行器 `cider-legacy`，可额外传入 `-DCIDER_BUILD_LEGACY_BRIDGE=ON`（默认 `OFF`）。
+
+### 2. 上游源码一致性和 G2 审计
+
+```bash
+# 校验 ports/upstream/manifest/upstream_manifest.json 与锁定上游 80d3073e 的逐文件 blob 哈希
+python3 ports/upstream/manifest/generate_manifest.py --check
+
+# 使用 GCC 15 和 Clang 21 在仓库外干净目录执行完整 G2 审计与测试
+ports/upstream/audit/verify_g1.sh both --g2 --run-tests
+
+# G6 默认目标完整验收：干净构建 + ctest + G2 审计 + G3 服务测试 + 100 轮原版回归
+ports/upstream/audit/verify_g6.sh both
+```
+
+### 3. 运行 G3 上游真实服务链测试
+
+```bash
+ports/upstream/tests/run_g3.sh both
+```
+
+### 4. 运行自备 Intel macOS 用户态程序
+
+`cider` 不会修改 `--root` 指向的原始根目录，而是在其同级旁侧自动创建 `.<dir-name>.cider-view` 独立可写工作视图：
+
+```bash
+# 查看用法（欢迎语与用法输出至 stderr）
+./build/ports/upstream/cider --help
+
+# 通过磁盘 /usr/lib/dyld 运行原版 Intel macOS 二进制与跨进程管道
+./build/ports/upstream/cider --root /path/to/macos-rootfs --dyld -- /usr/bin/uname -m
+./build/ports/upstream/cider --root /path/to/macos-rootfs --dyld -- /bin/sh -c '/usr/bin/uname -m | /bin/cat'
+```
+
+## 目录结构
+
+```text
+cider-framework/
+├── kernel/                   # 复用自 tiann/iDroid 的 ikernel 内核源码与生成表（原地编译 34 单元）
+├── ports/                    # Cider Framework x86_64 Linux 移植与上游接轨层
+│   ├── api/                  # 版本化跨层契约（exec / trap / vm / image / cpu）
+│   ├── arch/x86_64/          # x86_64 入口汇编、寄存器编解码、TSD(%gs)、Commpage、Mach-O 与 DSC 解析
+│   ├── host/linux/           # Linux SUD 系统调用分发与 4 KiB 稀疏虚拟内存管理器
+│   ├── upstream/             # 上游内核构建清单(manifest)、K1–K7 适配层、boot 入口、G2 审计与 G3 测试
+│   ├── runner/               # 共享纯宿主 CLI 前端（cider_runner_cli）与可选对照旧入口
+│   ├── bridge/               # 早期 Phase 1A/1B 自写桥（仅对照用途，默认不参与构建）
+│   └── gpu/                  # x86_64 GPU bundle 编译预检探针
+├── tools/
+│   └── fwprep/               # 固件与系统材料预处理/盘点工具（含 Intel 资产清单核验 intel_inventory.go）
+├── tests/                    # 契约、组件单元测试与兼容性测试套件
+└── gpu/                      # 上游 reims-vgpu / metal2vulkan 补丁与锁定配置（后续 Phase 3 使用）
+```
+
+## 致谢与法律声明
+
+### 致谢
+
+- 由衷感谢 **[`tiann/iDroid`](https://github.com/tiann/iDroid)** 项目及其 **`ikernel`** 设计，为本项目直接提供了核心 Darwin BSD、Mach IPC、MIG 与 IOKit 用户态内核语义实现。
+
+### 合规与无 Apple 软件声明
+
+- **仓库不含任何 Apple 软件**：本仓库不收录、不分发任何 Apple 操作系统镜像、固件、二进制文件、`dyld` 副本、共享缓存、设备树、密钥、证书或专有 SDK。
+- **清洁室原则**：所有系统接口定义仅基于公开 ABI、头文件常量与行为观察独立编写，不包含任何复制自 APSL 源码的实现。
+- **用户自备材料责任**：用户须确保对本地使用的客体系统材料拥有合法获取与使用授权；本项目的开源许可证不授予任何第三方专有软件的使用或再分发权利。
+
+### 商标声明
+
+- 本项目遵循上游 [`TRADEMARKS.md`](TRADEMARKS.md) 规范，使用独立的项目名称（**Cider Framework**）、命令名（`cider`）与标识资产，与 `tiann/iDroid` 上游及 Apple Inc. 不存在从属或官方背书关系。
+- macOS、Darwin、Apple 等名称与标识均为 Apple Inc. 的注册商标；Linux 为 Linus Torvalds 的注册商标。
+
+### 许可证与贡献约定
+
+- 本项目主体源码依据 **GNU General Public License v3.0 or later**（[`LICENSE`](LICENSE)，`SPDX-License-Identifier: GPL-3.0-or-later`）发布。
+- 仓库内特定第三方/兼容子目录保持各自许可证：`gpu/patches/` 与 `gpu/bundle/compat/` 为 `GPL-2.0-or-later OR LGPL-3.0-or-later`，`tools/fwprep/aea/` 为 `MIT`（详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)）。
+- 所有向本项目提交的变更均须遵守 [`CONTRIBUTING.md`](CONTRIBUTING.md) 中的 **Developer Certificate of Origin (DCO 1.1)**，在每次提交信息中附带 `Signed-off-by: Name <email>`。
