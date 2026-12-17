@@ -120,7 +120,7 @@ func TestVerifyIntelLaunchdMismatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"program_mismatch", "same_name_diff_program", "machservices_mismatch", "launchevents_mismatch", "duplicate_service"} {
+	for _, kind := range []string{"program_mismatch", "same_name_diff_program", "machservices_mismatch", "launchevents_mismatch", "duplicate_service_shared"} {
 		if !hasIssue(rep.Issues, kind) {
 			t.Errorf("missing issue %q: %v", kind, rep.Issues)
 		}
@@ -360,10 +360,180 @@ func TestInspectIntelServicesDBFiveRelationships(t *testing.T) {
 		if !hasIssue(db.Issues, "dangling_reference") {
 			t.Fatalf("dangling reference not reported: %v", db.Issues)
 		}
-		if db.Complete {
-			t.Fatal("a dangling program reference must not be complete")
+		// A job whose program was not installed is the normal state of a partial
+		// root: it is recorded as a warning, not a fatal error.
+		if !db.Complete || len(db.FatalReasons()) != 0 {
+			t.Fatalf("a dangling optional reference must not block completeness: %+v", db.FatalReasons())
+		}
+		if db.Warnings == 0 {
+			t.Fatal("the dangling reference should be counted as a warning")
 		}
 	})
+
+	t.Run("dangling_critical_reference", func(t *testing.T) {
+		root := t.TempDir()
+		critical := map[string]any{
+			"Label":        "com.example.spawner",
+			"Program":      "/usr/libexec/missing-spawner",
+			"MachServices": map[string]any{"com.apple.xpc.launchd.domain.system": true},
+		}
+		writeServicesCache(t, root, map[string]any{"/System/Library/LaunchDaemons/com.example.spawner.plist": critical})
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasIssue(db.Issues, "dangling_critical_reference") {
+			t.Fatalf("bootstrap-critical dangling reference not reported: %v", db.Issues)
+		}
+		if db.Complete || len(db.FatalReasons()) == 0 {
+			t.Fatalf("a bootstrap-critical job with no program must stay fatal: %+v", db)
+		}
+	})
+}
+
+// testServiceJob describes one cache job for the duplicate-service tests.
+type testServiceJob struct {
+	label    string
+	program  string
+	services []string
+}
+
+// duplicateServiceCache builds a cache with one job per path, each claiming the
+// Mach services it is given, and all programs present.
+func duplicateServiceCache(t *testing.T, root string, jobs map[string]testServiceJob) {
+	t.Helper()
+	cache := map[string]any{}
+	for key, job := range jobs {
+		writeServicesProgram(t, root, job.program)
+		ms := map[string]any{}
+		for _, svc := range job.services {
+			ms[svc] = true
+		}
+		cache[key] = map[string]any{"Label": job.label, "Program": job.program, "MachServices": ms}
+	}
+	writeServicesCache(t, root, cache)
+}
+
+// Mach service names are judged per launchd domain. The real 15.8.3 (24H241)
+// launchd.plist carries 41 cross-domain and 4 same-domain shared names, so only a
+// launchd/xpcproxy bootstrap conflict may block readiness.
+func TestInspectIntelServicesDBDomainAwareDuplicates(t *testing.T) {
+	t.Run("cross_domain_allowed", func(t *testing.T) {
+		root := t.TempDir()
+		duplicateServiceCache(t, root, map[string]testServiceJob{
+			"/System/Library/LaunchDaemons/com.example.foo.plist":      {label: "com.example.foo", program: "/usr/libexec/foo", services: []string{"com.example.shared"}},
+			"/System/Library/LaunchAgents/com.example.foo.agent.plist": {label: "com.example.foo.agent", program: "/usr/libexec/fooagent", services: []string{"com.example.shared"}},
+		})
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasIssue(db.Issues, "duplicate_service_cross_domain") {
+			t.Fatalf("cross-domain reuse not recorded: %v", db.Issues)
+		}
+		if hasIssue(db.Issues, "duplicate_service") {
+			t.Fatalf("cross-domain reuse must not be a conflict: %v", db.Issues)
+		}
+		if !db.Complete || len(db.FatalReasons()) != 0 {
+			t.Fatalf("a daemon/agent pair sharing a service name must stay complete: %+v", db.FatalReasons())
+		}
+		if db.DuplicateServices == 0 || db.Warnings == 0 {
+			t.Fatalf("duplicate/warning counters not updated: %+v", db)
+		}
+	})
+
+	t.Run("same_domain_shared_is_warning", func(t *testing.T) {
+		root := t.TempDir()
+		// The exact pair the real build ships: coreaudiod and audiomxd both claim
+		// com.apple.coremedia.systemcontroller.xpc in the system domain.
+		duplicateServiceCache(t, root, map[string]testServiceJob{
+			"/System/Library/LaunchDaemons/com.example.coreaudio.plist": {label: "com.example.coreaudio", program: "/usr/libexec/coreaudio", services: []string{"com.apple.coremedia.systemcontroller.xpc"}},
+			"/System/Library/LaunchDaemons/com.example.audiomx.plist":   {label: "com.example.audiomx", program: "/usr/libexec/audiomx", services: []string{"com.apple.coremedia.systemcontroller.xpc"}},
+		})
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasIssue(db.Issues, "duplicate_service_shared") {
+			t.Fatalf("same-domain shared service not recorded: %v", db.Issues)
+		}
+		if !db.Complete {
+			t.Fatalf("a shared ordinary service name must not block completeness: %+v", db.FatalReasons())
+		}
+	})
+
+	t.Run("same_domain_critical_conflict_fatal", func(t *testing.T) {
+		root := t.TempDir()
+		duplicateServiceCache(t, root, map[string]testServiceJob{
+			"/System/Library/LaunchDaemons/com.example.one.plist": {label: "com.example.one", program: "/usr/libexec/one", services: []string{"com.apple.xpc.launchd.domain.system"}},
+			"/System/Library/LaunchDaemons/com.example.two.plist": {label: "com.example.two", program: "/usr/libexec/two", services: []string{"com.apple.xpc.launchd.domain.system"}},
+		})
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasIssue(db.Issues, "duplicate_service") {
+			t.Fatalf("bootstrap-critical conflict not reported: %v", db.Issues)
+		}
+		if db.Complete || len(db.FatalReasons()) == 0 {
+			t.Fatalf("a bootstrap-critical conflict must stay fatal: %+v", db)
+		}
+	})
+
+	t.Run("same_label_variants_are_one_claim", func(t *testing.T) {
+		root := t.TempDir()
+		// com.apple.sysdiagnose and com.apple.sysdiagnose.darwinos carry the same
+		// Label and the same services in the real build: one job, two files.
+		duplicateServiceCache(t, root, map[string]testServiceJob{
+			"/System/Library/LaunchDaemons/com.example.diag.plist":          {label: "com.example.diag", program: "/usr/libexec/diag", services: []string{"com.example.diag.svc"}},
+			"/System/Library/LaunchDaemons/com.example.diag.darwinos.plist": {label: "com.example.diag", program: "/usr/libexec/diag", services: []string{"com.example.diag.svc"}},
+		})
+
+		db, err := inspectIntelServicesDB(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, kind := range []string{"duplicate_service", "duplicate_service_shared"} {
+			if hasIssue(db.Issues, kind) {
+				t.Fatalf("%s reported for two files of the same Label: %v", kind, db.Issues)
+			}
+		}
+		if !db.Complete {
+			t.Fatalf("two files of the same Label are one claim: %+v", db.FatalReasons())
+		}
+	})
+}
+
+// The fatal and warning kind lists must stay disjoint: a kind is either recorded
+// only or it blocks readiness, never both.
+func TestIntelServicesDBIssueKindClassification(t *testing.T) {
+	for kind := range intelServicesDBWarningKinds {
+		if intelServicesDBFatalKinds[kind] {
+			t.Errorf("%q is both fatal and a warning", kind)
+		}
+	}
+	for _, kind := range []string{
+		"cache_only", "dir_only", "dangling_reference",
+		"duplicate_service_shared", "duplicate_service_cross_domain",
+	} {
+		if !intelServicesDBWarningKinds[kind] {
+			t.Errorf("%q should be a warning", kind)
+		}
+	}
+	for _, kind := range []string{
+		"duplicate_service", "dangling_critical_reference", "cache_missing",
+		"recovery_incomplete", "no_launch_jobs", "program_mismatch",
+		"same_name_diff_program", "missing_label", "label_mismatch",
+		"machservices_mismatch", "launchevents_mismatch",
+	} {
+		if !intelServicesDBFatalKinds[kind] {
+			t.Errorf("%q should be fatal", kind)
+		}
+	}
 }
 
 func TestInspectIntelServicesDBRecovery(t *testing.T) {

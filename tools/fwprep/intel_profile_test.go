@@ -344,6 +344,73 @@ func TestIntelProfileServicesConflictNotReady(t *testing.T) {
 	}
 }
 
+// Both tolerance rules the real 15.8.3 (24H241) root needs: a Mach service claimed
+// in both the system and the user domain, and the missing program of an optional
+// agent that this root did not install. The profile must stay ready and record the
+// findings as warnings, not errors.
+func TestIntelProfileServicesToleratedFindingsStayReady(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileServices)
+	writeServicesProgram(t, root, "/usr/libexec/daemon")
+	daemon := map[string]any{
+		"Label":        "com.example.daemon",
+		"Program":      "/usr/libexec/daemon",
+		"MachServices": map[string]any{"com.example.shared": true},
+	}
+	agent := map[string]any{
+		"Label":        "com.example.agent",
+		"Program":      "/usr/libexec/not-installed-agent",
+		"MachServices": map[string]any{"com.example.shared": true},
+	}
+	writeJobPlist(t, root, intelLaunchdCacheRel, map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.example.daemon.plist": daemon,
+		"/System/Library/LaunchAgents/com.example.agent.plist":   agent,
+	}}, true)
+
+	rep, err := InspectIntelProfile(root, IntelProfileServices, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Ready {
+		t.Fatalf("a root with only tolerated findings must stay ready: errors=%+v", rep.Errors)
+	}
+	if len(rep.Errors) != 0 {
+		t.Fatalf("tolerated findings must not become errors: %+v", rep.Errors)
+	}
+	if rep.ServicesJobs == nil || !rep.ServicesJobs.Complete {
+		t.Fatalf("services job database should be complete: %+v", rep.ServicesJobs)
+	}
+	if rep.ServicesJobs.Dangling != 1 || rep.ServicesJobs.DuplicateServices == 0 || rep.ServicesJobs.Warnings < 2 {
+		t.Fatalf("tolerated findings not counted: %+v", rep.ServicesJobs)
+	}
+	if !hasIssue(rep.ServicesJobs.Issues, "duplicate_service_cross_domain") || !hasIssue(rep.ServicesJobs.Issues, "dangling_reference") {
+		t.Fatalf("tolerated findings not recorded: %v", rep.ServicesJobs.Issues)
+	}
+}
+
+// A second claim on launchd's own bootstrap namespace stays fatal.
+func TestIntelProfileServicesCriticalConflictNotReady(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileServices)
+	writeServicesProgram(t, root, "/usr/libexec/one")
+	writeServicesProgram(t, root, "/usr/libexec/two")
+	one := map[string]any{"Label": "com.example.one", "Program": "/usr/libexec/one", "MachServices": map[string]any{"com.apple.xpc.launchd.domain.system": true}}
+	two := map[string]any{"Label": "com.example.two", "Program": "/usr/libexec/two", "MachServices": map[string]any{"com.apple.xpc.launchd.domain.system": true}}
+	writeJobPlist(t, root, intelLaunchdCacheRel, map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.example.one.plist": one,
+		"/System/Library/LaunchDaemons/com.example.two.plist": two,
+	}}, true)
+
+	rep, err := InspectIntelProfile(root, IntelProfileServices, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("a bootstrap-critical duplicate must not report a ready services profile")
+	}
+	if !hasInventoryErrorReason(rep.Errors, "launchd_jobs", "duplicate_service") {
+		t.Fatalf("critical conflict not reported: %+v", rep.Errors)
+	}
+}
+
 func TestIntelProfileServicesNoCacheNotReady(t *testing.T) {
 	root := makeProfileTestRoot(t, IntelProfileServices)
 	if err := os.Remove(filepath.Join(root, filepath.FromSlash(intelLaunchdCacheRel))); err != nil {

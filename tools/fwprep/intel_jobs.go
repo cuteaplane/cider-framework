@@ -237,6 +237,130 @@ func intelRootLooksRecovery(root string) bool {
 	return false
 }
 
+// The launchd domains a job can belong to. launchd keeps one job database per
+// domain: LaunchDaemons are the system domain, LaunchAgents the user (per-session)
+// domain. The same Mach service name in both is the normal design, because each
+// domain registers its own bootstrap for that name, so a cross-domain reuse is
+// recorded as a warning, not a conflict. (Measured on the real 15.8.3 (24H241)
+// /System/Library/xpc/launchd.plist, 410 daemon and 426 agent cache jobs: of its
+// 45 duplicate service names, 41 are claimed across the two domains and 4 within
+// one domain — coreaudiod/audiomxd, proactived/duetexpertd, and the two
+// session-exclusive UserNotificationCenterAgent jobs.)
+const (
+	intelDomainSystem = "system"
+	intelDomainUser   = "user"
+	intelDomainOther  = "other"
+)
+
+// intelLaunchdJobDomain classifies the launchd domain of a job from its path, the
+// way launchd does: the directory that holds the plist decides the domain.
+func intelLaunchdJobDomain(key string) string {
+	switch filepath.Base(filepath.ToSlash(filepath.Dir(key))) {
+	case "LaunchDaemons":
+		return intelDomainSystem
+	case "LaunchAgents":
+		return intelDomainUser
+	}
+	return intelDomainOther
+}
+
+// intelBootstrapCriticalService reports whether a Mach service belongs to
+// launchd/xpcproxy's own bootstrap namespace, the one used to spawn and bootstrap
+// every other process. A second claim on such a name would break process spawning
+// and stays fatal. Ordinary shared names are not fatal: the real 24H241 build
+// itself ships com.apple.coremedia.systemcontroller.xpc claimed by both
+// coreaudiod and audiomxd, and com.apple.proactive.* claimed by both proactived
+// and duetexpertd, so those are recorded as warnings instead.
+func intelBootstrapCriticalService(svc string) bool {
+	return svc == "com.apple.xpcproxy" || strings.HasPrefix(svc, "com.apple.xpc.launchd.")
+}
+
+// intelServiceClaim is one job's claim on a Mach service name, qualified by the
+// launchd domain of the claiming job. Two representations of the same job (same
+// Label in the same domain) collapse into one claim, so a job listed twice under
+// different paths is not reported as a conflict with itself.
+type intelServiceClaim struct {
+	Label  string
+	Domain string
+}
+
+// intelDuplicateServiceIssues groups the Mach service names of the cache jobs by
+// claimant and returns one issue per name that more than one job claims. It
+// distinguishes the three cases the real build exhibits:
+//
+//   - cross-domain reuse (system daemon and user agent): duplicate_service_cross_domain,
+//     a warning, since each domain has its own bootstrap;
+//   - same-domain sharing of an ordinary name (coreaudiod/audiomxd, proactived/
+//     duetexpertd in 24H241): duplicate_service_shared, a warning, since macOS
+//     ships it and launchd treats a repeated registration as on-demand only;
+//   - same-domain claim on a launchd/xpcproxy bootstrap name: duplicate_service,
+//     fatal, since it breaks process spawning.
+func intelDuplicateServiceIssues(cache map[string]map[string]any) []IntelJobIssue {
+	claims := map[string]map[intelServiceClaim]bool{}
+	for key, job := range cache {
+		label, _ := job["Label"].(string)
+		if label == "" {
+			label = intelJobBaseLabel(key)
+			if label == "" {
+				continue
+			}
+		}
+		domain := intelLaunchdJobDomain(key)
+		for _, svc := range intelJobAttrs(job).MachServices {
+			if claims[svc] == nil {
+				claims[svc] = map[intelServiceClaim]bool{}
+			}
+			claims[svc][intelServiceClaim{Label: label, Domain: domain}] = true
+		}
+	}
+
+	shared := make([]string, 0, len(claims))
+	for svc, owners := range claims {
+		if len(owners) > 1 {
+			shared = append(shared, svc)
+		}
+	}
+	sort.Strings(shared)
+
+	issues := make([]IntelJobIssue, 0, len(shared))
+	for _, svc := range shared {
+		names := make([]string, 0, len(claims[svc]))
+		domains := map[string]bool{}
+		for claim := range claims[svc] {
+			names = append(names, fmt.Sprintf("%s (%s)", claim.Label, claim.Domain))
+			domains[claim.Domain] = true
+		}
+		sort.Strings(names)
+		switch {
+		case len(domains) > 1:
+			issues = append(issues, IntelJobIssue{
+				Kind:   "duplicate_service_cross_domain",
+				Detail: fmt.Sprintf("Mach service %q is registered in more than one launchd domain: %v", svc, names),
+			})
+		case intelBootstrapCriticalService(svc):
+			issues = append(issues, IntelJobIssue{
+				Kind:   "duplicate_service",
+				Detail: fmt.Sprintf("bootstrap-critical Mach service %q claimed twice in the %s domain: %v", svc, intelOnlyDomain(domains), names),
+			})
+		default:
+			issues = append(issues, IntelJobIssue{
+				Kind:   "duplicate_service_shared",
+				Detail: fmt.Sprintf("Mach service %q shared by jobs in the %s domain (real builds ship this): %v", svc, intelOnlyDomain(domains), names),
+			})
+		}
+	}
+	return issues
+}
+
+// intelOnlyDomain returns the single domain in set, for messages built from a
+// claims map already known to hold exactly one domain.
+func intelOnlyDomain(set map[string]bool) string {
+	for d := range set {
+		return d
+	}
+	return intelDomainOther
+}
+
 // verifyIntelLaunchd parses both representations and reports the discrepancies.
 func verifyIntelLaunchd(root string) (*IntelJobsReport, error) {
 	rep := &IntelJobsReport{
@@ -349,27 +473,8 @@ func verifyIntelLaunchd(root string) (*IntelJobsReport, error) {
 		}
 	}
 
-	// Duplicate Mach service names across different jobs.
-	serviceOwners := map[string]map[string]bool{}
-	for _, job := range cache {
-		label, _ := job["Label"].(string)
-		for _, svc := range intelJobAttrs(job).MachServices {
-			if serviceOwners[svc] == nil {
-				serviceOwners[svc] = map[string]bool{}
-			}
-			serviceOwners[svc][label] = true
-		}
-	}
-	for svc, owners := range serviceOwners {
-		if len(owners) > 1 {
-			names := make([]string, 0, len(owners))
-			for l := range owners {
-				names = append(names, l)
-			}
-			sort.Strings(names)
-			rep.Issues = append(rep.Issues, IntelJobIssue{Kind: "duplicate_service", Detail: fmt.Sprintf("Mach service %q claimed by %v", svc, names)})
-		}
-	}
+	// Duplicate Mach service names, qualified by launchd domain.
+	rep.Issues = append(rep.Issues, intelDuplicateServiceIssues(cache)...)
 
 	sortIssues(rep.Issues)
 	return rep, nil
@@ -519,39 +624,64 @@ func sortedKeys(m map[string]string) []string {
 // It reports how a services root's jobs line up (cache-only, dir-only,
 // consistent, conflicting, dangling) so the services profile can judge service
 // completeness from real build evidence instead of requiring one fixed file.
+//
+// FatalReasons keeps only conditions that would actually stop launchd from
+// running the jobs the build ships. Conditions macOS itself exhibits are
+// recorded in Issues and counted in Warnings instead: a job present in only one
+// representation, a dangling program reference to a job whose program was not
+// installed (843 of them in a partial 24H241 extraction), a Mach service shared
+// by several jobs in one domain, and the same Mach service claimed in both the
+// system and the user domain.
 type IntelServicesDBReport struct {
-	Root         string          `json:"root"`
-	Recovery     bool            `json:"recovery"`
-	CachePresent bool            `json:"cache_present"`
-	Daemons      int             `json:"daemons"`
-	Agents       int             `json:"agents"`
-	CacheOnly    int             `json:"cache_only"`
-	DiskOnly     int             `json:"dir_only"`
-	Consistent   int             `json:"consistent"`
-	Conflicts    int             `json:"conflicts"`
-	Dangling     int             `json:"dangling"`
-	Complete     bool            `json:"complete"`
-	Issues       []IntelJobIssue `json:"issues"`
+	Root              string          `json:"root"`
+	Recovery          bool            `json:"recovery"`
+	CachePresent      bool            `json:"cache_present"`
+	Daemons           int             `json:"daemons"`
+	Agents            int             `json:"agents"`
+	CacheOnly         int             `json:"cache_only"`
+	DiskOnly          int             `json:"dir_only"`
+	Consistent        int             `json:"consistent"`
+	Conflicts         int             `json:"conflicts"`
+	Dangling          int             `json:"dangling"`
+	DuplicateServices int             `json:"duplicate_services"`
+	Warnings          int             `json:"warnings"`
+	Complete          bool            `json:"complete"`
+	Issues            []IntelJobIssue `json:"issues"`
 }
 
 // intelServicesDBFatalKinds are the discrepancies that make a services root
 // incomplete: they mean launchd would not run the jobs the build actually ships.
 // A cache-only or dir-only job is recorded but tolerated because real builds
 // routinely hold a job in only one of the two representations. A genuine
-// conflict (same job expressed differently) or a dangling program reference is
-// fatal, since launchd would start the wrong program or none at all.
+// conflict (same job expressed differently), a damaged plist (surfaced as a load
+// error, not an issue), a dangling program of a bootstrap-critical job and a
+// second claim on a launchd/xpcproxy bootstrap service are fatal. A dangling
+// program of an ordinary job, and service names shared across domains or by
+// several jobs in one domain, are warnings: the real 24H241 build ships all of
+// them, so treating them as fatal would call every real root incomplete.
 var intelServicesDBFatalKinds = map[string]bool{
-	"recovery_incomplete":    true,
-	"no_launch_jobs":         true,
-	"cache_missing":          true,
-	"missing_label":          true,
-	"label_mismatch":         true,
-	"program_mismatch":       true,
-	"same_name_diff_program": true,
-	"machservices_mismatch":  true,
-	"launchevents_mismatch":  true,
-	"duplicate_service":      true,
-	"dangling_reference":     true,
+	"recovery_incomplete":         true,
+	"no_launch_jobs":              true,
+	"cache_missing":               true,
+	"missing_label":               true,
+	"label_mismatch":              true,
+	"program_mismatch":            true,
+	"same_name_diff_program":      true,
+	"machservices_mismatch":       true,
+	"launchevents_mismatch":       true,
+	"duplicate_service":           true,
+	"dangling_critical_reference": true,
+}
+
+// intelServicesDBWarningKinds documents the non-fatal discrepancies reported
+// above but not blocking readiness. It is used by the tests to keep the record
+// list and the fatal list in sync.
+var intelServicesDBWarningKinds = map[string]bool{
+	"cache_only":                     true,
+	"dir_only":                       true,
+	"dangling_reference":             true,
+	"duplicate_service_shared":       true,
+	"duplicate_service_cross_domain": true,
 }
 
 // FatalReasons returns one human-readable reason per incomplete condition.
@@ -563,6 +693,18 @@ func (r *IntelServicesDBReport) FatalReasons() []string {
 		}
 	}
 	return out
+}
+
+// intelJobClaimsBootstrapCriticalService reports whether a job claims one of the
+// launchd/xpcproxy bootstrap services, i.e. whether its program is needed before
+// any other process can spawn.
+func intelJobClaimsBootstrapCriticalService(attrs IntelJobAttrs) bool {
+	for _, svc := range attrs.MachServices {
+		if intelBootstrapCriticalService(svc) {
+			return true
+		}
+	}
+	return false
 }
 
 // intelProgramPathMissing reports whether an absolute program path named by a
@@ -586,7 +728,10 @@ func intelProgramPathMissing(root, prog string) bool {
 // inspectIntelServicesDB reconciles the binary launchd cache and the on-disk job
 // plists. It is read-only and covers the five relationships a job can have:
 // cache-only, dir-only, both consistent, conflicting (same job differs), and a
-// dangling program reference. It also refuses to call a Recovery stub complete.
+// dangling program reference. Only a conflict, a damaged plist, or a
+// launchd/xpcproxy bootstrap-critical dangling/duplicate conflict blocks
+// completeness; the rest are reported as warnings. It also refuses to call a
+// Recovery stub complete.
 func inspectIntelServicesDB(root string) (*IntelServicesDBReport, error) {
 	rep := &IntelServicesDBReport{Root: root, Issues: []IntelJobIssue{}}
 	rep.Recovery = intelRootLooksRecovery(root)
@@ -634,7 +779,6 @@ func inspectIntelServicesDB(root string) (*IntelServicesDBReport, error) {
 	}
 	sort.Strings(ordered)
 
-	serviceOwners := map[string]map[string]bool{}
 	for _, key := range ordered {
 		cj, inCache := cache[key]
 		dj, inDir := dirJobs[key]
@@ -685,27 +829,23 @@ func inspectIntelServicesDB(root string) (*IntelServicesDBReport, error) {
 			attrs := intelJobAttrs(cj)
 			if intelProgramPathMissing(root, attrs.Program) {
 				rep.Dangling++
-				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: "dangling_reference", Detail: fmt.Sprintf("cache job %s names missing program %s", key, attrs.Program)})
-			}
-			for _, svc := range attrs.MachServices {
-				if serviceOwners[svc] == nil {
-					serviceOwners[svc] = map[string]bool{}
+				// A missing program of an ordinary job is the normal state of a
+				// root that carries the job cache but not every optional agent
+				// binary; it is recorded as a warning. A bootstrap-critical job
+				// with no program cannot spawn anything, so that stays fatal.
+				kind := "dangling_reference"
+				if intelJobClaimsBootstrapCriticalService(attrs) {
+					kind = "dangling_critical_reference"
 				}
-				serviceOwners[svc][label] = true
+				rep.Issues = append(rep.Issues, IntelJobIssue{Label: label, Kind: kind, Detail: fmt.Sprintf("cache job %s names missing program %s", key, attrs.Program)})
 			}
 		}
 	}
 
-	for svc, owners := range serviceOwners {
-		if len(owners) > 1 {
-			names := make([]string, 0, len(owners))
-			for l := range owners {
-				names = append(names, l)
-			}
-			sort.Strings(names)
-			rep.Issues = append(rep.Issues, IntelJobIssue{Kind: "duplicate_service", Detail: fmt.Sprintf("Mach service %q claimed by %v", svc, names)})
-		}
-	}
+	// Mach service names are judged per launchd domain: a daemon/agent pair is
+	// the normal design, several jobs in one domain share ordinary names in the
+	// real build, and only a bootstrap-critical conflict is fatal.
+	rep.Issues = append(rep.Issues, intelDuplicateServiceIssues(cache)...)
 
 	if !cachePresent {
 		switch {
@@ -721,6 +861,14 @@ func inspectIntelServicesDB(root string) (*IntelServicesDBReport, error) {
 	}
 
 	sortIssues(rep.Issues)
+	for _, iss := range rep.Issues {
+		if strings.HasPrefix(iss.Kind, "duplicate_service") {
+			rep.DuplicateServices++
+		}
+	}
+	// Warnings counts every recorded discrepancy that does not block readiness,
+	// so a report can say "complete, with N tolerated findings".
+	rep.Warnings = len(rep.Issues) - len(rep.FatalReasons())
 	rep.Complete = cachePresent && !rep.Recovery && len(rep.FatalReasons()) == 0
 	return rep, nil
 }
