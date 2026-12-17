@@ -90,7 +90,7 @@ bool enter_guest_thread(const GuestThreadEntry& entry, uint64_t* saved_host_gs,
   entry::GuestExit exit{};
   api::ExecError error{};
   const api::ExecStatus st =
-      entry::enter_guest(req, exit, error, entry::EntryMode::call_frame);
+      entry::enter_guest(req, exit, error, entry::EntryMode::thread_entry);
   if (saved_host_gs != nullptr) *saved_host_gs = saved_gs;
   if (st != api::ExecStatus::ok) {
     if (host_errno != nullptr) *host_errno = error.host_errno;

@@ -39,7 +39,8 @@ bool apply_entry_to_ucontext(ucontext_t& uc, const GuestThreadEntry& entry) noex
 bool entry_from_ucontext(const ucontext_t& uc, GuestThreadEntry& out) noexcept;
 
 // Binds the calling host thread's guest %gs base via A6, then enters guest code
-// through A1 call_frame (which builds the return stub and loads rdi..r9/r10).
+// through A1 thread_entry (which builds the return stub and loads rdi..r9/r10,
+// entering the Darwin thread-start stub with rsp % 16 == 0).
 // Returns when guest code returns to the A1 return stub. `saved_host_gs` (when
 // non-null) receives the previous host GS base to restore after the guest
 // invocation; on failure GS is restored before returning false.

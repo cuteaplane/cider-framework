@@ -21,10 +21,15 @@ namespace api = cider::api;
 extern "C" {
 void cider_test_guest_compute();
 void cider_test_guest_process_start();
+void cider_test_guest_thread_entry();
 extern uint64_t cider_test_guest_rsp;
 extern uint64_t cider_test_guest_process_rsp;
 extern uint64_t cider_test_guest_process_argc;
 extern uint64_t cider_test_guest_process_argv0;
+extern uint64_t cider_test_guest_thread_rsp;
+extern uint64_t cider_test_guest_thread_rsp_mod16;
+extern uint64_t cider_test_guest_movaps_ok;
+extern uint64_t cider_test_guest_movaps_out[2];
 void run_with_host_sentinels(entry::EntryCallState* state, void* report);
 }
 
@@ -301,6 +306,57 @@ void test_process_start_mode() {
         "process_start invalid entry mode rejected");
 }
 
+// Darwin thread-entry ABI: EntryMode::thread_entry must enter the guest stub with
+// rsp % 16 == 0 (unlike call_frame's rsp % 16 == 8), so a 16-byte `movaps` spill
+// onto the entry stack succeeds instead of faulting #GP.
+void test_thread_entry_mode() {
+  StackMapping stack;
+  check(stack.allocate(64 * 1024), "mmap thread_entry stack");
+  if (!stack.ok) {
+    return;
+  }
+  std::memset(stack.base, 0xA5, stack.size);
+  const uint64_t stack_pointer = stack.top_aligned(64);
+  check((stack_pointer & 0xFull) == 0, "thread_entry stack_pointer 16-byte aligned");
+
+  cider_test_guest_thread_rsp = 0;
+  cider_test_guest_thread_rsp_mod16 = 0xdead;
+  cider_test_guest_movaps_ok = 0;
+  cider_test_guest_movaps_out[0] = 0;
+  cider_test_guest_movaps_out[1] = 0;
+
+  api::EnterRequest req{};
+  req.contract_version = api::kExecContractVersion;
+  req.arch_slice = api::ArchSlice::x86_64;
+  req.flags = api::kEnterFlagNone;
+  req.entry_rip = reinterpret_cast<uint64_t>(&cider_test_guest_thread_entry);
+  req.stack_pointer = stack_pointer;
+  req.status_flags = 0x2ull;
+  req.args = {1, 2, 3, 4, 5, 6, 7, 8};
+
+  entry::GuestExit out{};
+  api::ExecError err{};
+  const api::ExecStatus st =
+      entry::enter_guest(req, out, err, entry::EntryMode::thread_entry);
+  check(st == api::ExecStatus::ok, "thread_entry enter_guest ok");
+  check(err.status == api::ExecStatus::ok, "thread_entry error.status ok");
+
+  // The stub is entered at stack_pointer - 32 (a multiple of 16 => rsp % 16 == 0)
+  // with the A1 return stub installed at [entry_rsp].
+  check_eq_u64(cider_test_guest_thread_rsp, stack_pointer - 32,
+               "thread_entry guest entry rsp == stack_pointer - 32");
+  check((cider_test_guest_thread_rsp & 0xFull) == 0,
+        "thread_entry guest entry rsp % 16 == 0");
+  check_eq_u64(cider_test_guest_thread_rsp_mod16, 0,
+               "thread_entry first instruction sees rsp % 16 == 0");
+  check_eq_u64(cider_test_guest_movaps_ok, 1,
+               "thread_entry aligned movaps spill did not fault");
+  check_eq_u64(cider_test_guest_movaps_out[0], 0x0123456789abcdefull,
+               "thread_entry movaps round-trip low");
+  check_eq_u64(cider_test_guest_movaps_out[1], 0xfedcba9876543210ull,
+               "thread_entry movaps round-trip high");
+}
+
 void test_validation() {
   StackMapping stack;
   check(stack.allocate(64 * 1024), "mmap validation stack");
@@ -450,6 +506,7 @@ int main() {
   test_layout();
   test_guest_compute_and_stack();
   test_process_start_mode();
+  test_thread_entry_mode();
   test_validation();
   test_host_sentinels();
 
@@ -457,6 +514,6 @@ int main() {
     std::fprintf(stderr, "A1 entry test FAILED (%d failures)\n", g_failures);
     return 1;
   }
-  std::printf("A1 entry test PASSED: layout, call_frame compute/stack, process_start ABI, validation, host sentinels\n");
+  std::printf("A1 entry test PASSED: layout, call_frame compute/stack, process_start ABI, thread_entry ABI, validation, host sentinels\n");
   return 0;
 }

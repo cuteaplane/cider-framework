@@ -115,6 +115,32 @@ cider_test_guest_process_start:
     jmp cider_x86_64_guest_return_stub
 .size cider_test_guest_process_start, .-cider_test_guest_process_start
 
+// Darwin thread-entry ABI sample: entered with rsp % 16 == 0 (EntryMode::
+// thread_entry). Records the observed stack pointer, proves the first
+// instruction sees a 16-byte-aligned rsp, performs a 16-byte `movaps` spill onto
+// the entry stack (which #GPs if rsp were only 8-aligned), then returns through
+// the A1-installed return stub.
+.p2align 4
+.globl cider_test_guest_thread_entry
+.type cider_test_guest_thread_entry, @function
+cider_test_guest_thread_entry:
+    movq %rsp, cider_test_guest_thread_rsp(%rip)
+    movq %rsp, %rax
+    andl $15, %eax
+    movq %rax, cider_test_guest_thread_rsp_mod16(%rip)
+
+    subq $16, %rsp
+    movdqa cider_test_guest_pattern(%rip), %xmm0
+    movaps %xmm0, (%rsp)
+    movaps (%rsp), %xmm1
+    movdqa %xmm1, cider_test_guest_movaps_out(%rip)
+    addq $16, %rsp
+    movq $1, cider_test_guest_movaps_ok(%rip)
+
+    // Return to the A1 return stub that thread_entry installed at [entry_rsp].
+    ret
+.size cider_test_guest_thread_entry, .-cider_test_guest_thread_entry
+
 .bss
 .align 8
 .globl cider_test_guest_rsp
@@ -144,9 +170,42 @@ cider_test_guest_process_argv0:
     .zero 8
 .size cider_test_guest_process_argv0, 8
 
+.align 8
+.globl cider_test_guest_thread_rsp
+.type cider_test_guest_thread_rsp, @object
+cider_test_guest_thread_rsp:
+    .zero 8
+.size cider_test_guest_thread_rsp, 8
+
+.align 8
+.globl cider_test_guest_thread_rsp_mod16
+.type cider_test_guest_thread_rsp_mod16, @object
+cider_test_guest_thread_rsp_mod16:
+    .zero 8
+.size cider_test_guest_thread_rsp_mod16, 8
+
+.align 8
+.globl cider_test_guest_movaps_ok
+.type cider_test_guest_movaps_ok, @object
+cider_test_guest_movaps_ok:
+    .zero 8
+.size cider_test_guest_movaps_ok, 8
+
+.align 16
+.globl cider_test_guest_movaps_out
+.type cider_test_guest_movaps_out, @object
+cider_test_guest_movaps_out:
+    .zero 16
+.size cider_test_guest_movaps_out, 16
+
 .section .rodata
 .align 4
 cider_test_guest_mxcsr:
     .long 0x1F80
+
+.align 16
+cider_test_guest_pattern:
+    .quad 0x0123456789abcdef
+    .quad 0xfedcba9876543210
 
 .section .note.GNU-stack,"",@progbits

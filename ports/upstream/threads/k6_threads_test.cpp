@@ -44,6 +44,22 @@
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 
+// Guest-side thread-entry trampolines (guest_thread_entry_probe.S), registered
+// as the Darwin thread entries. Each is entered through A1 thread_entry with
+// rsp % 16 == 0, records that alignment, performs a 16-byte `movaps` stack
+// spill (which would SIGSEGV if the entry stack were misaligned by 8, i.e. the
+// old call_frame behaviour), then calls the corresponding C observer with a
+// correct SysV frame. The probe symbols let the tests prove the alignment.
+// Declared at global scope so they keep the C linkage of the assembly symbols.
+extern "C" {
+void k6_thread_start_entry();
+void k6_wqthread_entry();
+extern uint64_t k6_probe_entry_rsp;
+extern uint64_t k6_probe_rsp_mod16;
+extern uint64_t k6_probe_movaps_ok;
+extern uint64_t k6_probe_movaps_out[2];
+}
+
 namespace {
 
 int g_checks = 0;
@@ -273,8 +289,8 @@ void setup_registration() {
   g_reg.tsd_offset = 0x100;
   g_reg.mach_thread_self_offset = 0x108;
   g_reg.pthread_size = 0x4000;
-  g_reg.thread_start = reinterpret_cast<uint64_t>(&test_thread_start);
-  g_reg.wqthread = reinterpret_cast<uint64_t>(&test_wqthread);
+  g_reg.thread_start = reinterpret_cast<uint64_t>(&k6_thread_start_entry);
+  g_reg.wqthread = reinterpret_cast<uint64_t>(&k6_wqthread_entry);
 }
 
 void test_registration() {
@@ -486,7 +502,7 @@ void test_workqueue() {
   CHECK(wait_for(g_wq.done));
   CHECK(g_wq.restart_checked.load());
   CHECK(g_wq.restart_err.load() == 0);
-  CHECK(g_wq.restart_rip.load() == reinterpret_cast<uint64_t>(&test_wqthread));
+  CHECK(g_wq.restart_rip.load() == reinterpret_cast<uint64_t>(&k6_wqthread_entry));
   CHECK(g_wq.restart_rdi.load() == g_wq.self.load());
   CHECK(g_wq.restart_rsi.load() == g_wq.port.load());
   CHECK(g_wq.restart_rdx.load() == g_wq.stack_bottom.load());
@@ -612,6 +628,64 @@ void test_workqueue_terminate() {
     return cider::upstream::threads::kill_stats().active <= active_before;
   }));
   g_wq_terminate.store(false);
+  idroid::threads::reset_after_fork();
+}
+
+// M2 stack-alignment regression: a Darwin thread entry is really entered through
+// the guest assembly stub (guest_thread_entry_probe.S, mirroring
+// `_thread_start`/`_start_wqthread`) with rsp % 16 == 0 at its first
+// instruction, and a 16-byte `movaps` spill onto the entry stack does not fault.
+// Covers both the bsdthread_create (`_thread_start`) and workqueue
+// (`_start_wqthread`) entries.
+void test_thread_entry_alignment() {
+  using namespace idroid::threads;
+  reset_obs();
+  setup_registration();
+  auto& st = cider::k6_test::stubs();
+
+  auto reset_probe = [] {
+    k6_probe_entry_rsp = 0xffffffffffffffffull;
+    k6_probe_rsp_mod16 = 0xffffffffffffffffull;
+    k6_probe_movaps_ok = 0;
+    k6_probe_movaps_out[0] = 0;
+    k6_probe_movaps_out[1] = 0;
+  };
+  auto check_probe = [] {
+    CHECK(k6_probe_entry_rsp != 0xffffffffffffffffull);
+    CHECK((k6_probe_entry_rsp & 0xFull) == 0);  // observed entry rsp is 16-aligned
+    CHECK(k6_probe_rsp_mod16 == 0);             // rsp % 16 == 0 at first instruction
+    CHECK(k6_probe_movaps_ok == 1);             // aligned movaps spill did not fault
+    CHECK(k6_probe_movaps_out[0] == 0x0123456789abcdefull);
+    CHECK(k6_probe_movaps_out[1] == 0xfedcba9876543210ull);
+  };
+
+  // 1) bsdthread_create -> `_thread_start` entry.
+  reset_probe();
+  ThreadObs& t = g_tobs[0];
+  uint64_t tsd = alloc_tsd(0x0f0e0d0c0b0a0908ull);
+  uint64_t stack_top = alloc_guest_stack();
+  CHECK(tsd != 0 && stack_top != 0);
+  const uint64_t pthread = tsd - g_reg.tsd_offset;
+  uint64_t a[9] = {reinterpret_cast<uint64_t>(&guest_noop),
+                   reinterpret_cast<uint64_t>(&t), stack_top, pthread,
+                   kFlagCustom, 0, 0, 0, 0};
+  idroid::trap::Ctx c{};
+  CHECK(bsdthread_create(c, a).err == 0);
+  CHECK(wait_for(t.done));
+  CHECK(t.entered.load());
+  check_probe();
+
+  // 2) workqueue -> `_start_wqthread` entry.
+  idroid::threads::reset_after_fork();
+  reset_obs();
+  st.wq_collect_events.store(1);
+  st.wq_collect_pending.store(false);
+  reset_probe();
+  kevent_request(false);
+  CHECK(wait_for(g_wq.done));
+  CHECK(g_wq.calls.load() >= 1);
+  check_probe();
+
   idroid::threads::reset_after_fork();
 }
 
@@ -769,6 +843,7 @@ int main() {
   test_bsdthread_terminate();
   test_workqueue();
   test_workqueue_terminate();
+  test_thread_entry_alignment();
   test_fork_reset();
   test_exec_reset();
   test_kill_others_drain();

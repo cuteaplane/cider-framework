@@ -37,6 +37,23 @@ inline constexpr uint64_t kGuestReturnSlotOffset = 0;
 inline constexpr uint64_t kGuestArg6SlotOffset = 8;
 inline constexpr uint64_t kGuestArg7SlotOffset = 16;
 
+// Darwin thread-entry frame created below the caller-supplied (16-byte aligned)
+// stack pointer for EntryMode::thread_entry. XNU's bsdthread_create / workqueue
+// ABI enters `_thread_start` / `_start_wqthread` with rsp % 16 == 0: those stubs
+// begin `push 0; push rbp; mov rbp,rsp; sub $0x10,rsp; call ...`, supplying the
+// missing return-address slot themselves. Entering them at rsp % 16 == 8 (the
+// call_frame convention) shifts every subsequent frame by 8 bytes and makes the
+// callee's `movaps %xmm0,-0x60(%rbp)` fault with #GP. Reserve a multiple of 16
+// (so rsp % 16 == 0) while still installing the A1 return stub and stack-arg
+// slots below the stack top (all writes stay strictly below the guest stack top,
+// so the pthread_t/self region is never touched):
+//   [guest_rsp + 0]  = guest return stub address
+//   [guest_rsp + 8]  = 7th guest argument  (unused by thread entries)
+//   [guest_rsp + 16] = 8th guest argument  (unused by thread entries)
+//   guest_rsp % 16 == 0
+//   [guest_rsp - 128, guest_rsp) stays available as the guest red zone.
+inline constexpr uint64_t kThreadEntryFrameReserve = 32;  // multiple of 16 -> rsp % 16 == 0
+
 // User-visible arithmetic flags passed into the guest (CF, PF, AF, ZF, SF, OF
 // and the reserved bit 1). DF/TF/IF/IOPL and system bits are masked out.
 inline constexpr uint64_t kGuestStatusFlagsMask = 0x8D7ull;
@@ -49,9 +66,18 @@ inline constexpr uint64_t kGuestStatusFlagsMask = 0x8D7ull;
 //                  (16-byte aligned), [rsp] == argc, [rsp+8] == argv[0], and
 //                  A1 never writes to the guest stack. Guest exits through
 //                  SYS_exit; the backend redirects to the A1 return stub.
+//   thread_entry:  Darwin bsdthread_create/workqueue thread ABI: the guest entry
+//                  point (`_thread_start` / `_start_wqthread`) is entered with
+//                  rsp % 16 == 0 (return stub + stack args 6/7 installed at
+//                  rsp = aligned-32). The entry stub builds its own
+//                  `push 0; push rbp` frame, so it must see rsp % 16 == 0; a
+//                  call_frame (rsp % 16 == 8) entry shifts the frame by 8 and
+//                  makes the callee's 16-byte-aligned `movaps` spill fault.
+//                  Guest exits through bsdthread_terminate/SYS_exit.
 enum class EntryMode : uint64_t {
   call_frame = 0,
   process_start = 1,
+  thread_entry = 2,
 };
 
 // Guest entry/exit captures.
@@ -108,6 +134,8 @@ static_assert(offsetof(EntryCallState, entry_mode) == 128,
               "EntryCallState entry_mode offset changed");
 static_assert(kGuestFrameReserve % 16 == 8,
               "guest entry frame reserve must yield rsp % 16 == 8");
+static_assert(kThreadEntryFrameReserve % 16 == 0,
+              "Darwin thread-entry frame reserve must yield rsp % 16 == 0");
 static_assert(kHostRedZoneBytes == 128, "System V AMD64 red zone is 128 bytes");
 
 // Assembly entry point implemented in enter.S.  Saves the host context,
@@ -137,6 +165,10 @@ extern thread_local EntryCallState* cider_entry_active_state;
 //     returns via `ret` to the A1 return stub.
 //   mode == process_start: Darwin _start ABI (rsp == request.stack_pointer,
 //     [rsp] == argc, [rsp+8] == argv[0]); guest exits via SYS_exit/backend.
+//   mode == thread_entry: Darwin bsdthread_create/workqueue thread ABI; the
+//     guest entry stub is entered with rsp % 16 == 0 (return stub + stack
+//     args installed at request.stack_pointer - 32); guest exits via
+//     bsdthread_terminate/SYS_exit or returns to the A1 return stub.
 // Does not touch FS/GS (TSD setup belongs to A6). On failure `error.status`
 // matches the returned ExecStatus and `out` is zeroed.
 api::ExecStatus enter_guest(const api::EnterRequest& request,

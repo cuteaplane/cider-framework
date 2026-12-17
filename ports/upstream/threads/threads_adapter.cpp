@@ -184,8 +184,9 @@ void publish_tsd_port(const GuestRegs& r, uint32_t port) {
   (void)idroid_guest_store32(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), port);
 }
 
-// Enter guest code on this host thread through the A1 call_frame entry, with the
-// SUD selector held at BLOCK for exactly the duration of the guest invocation so
+// Enter guest code on this host thread through the A1 thread_entry (the Darwin
+// bsdthread_create/workqueue ABI: rsp % 16 == 0 at the thread-start stub), with
+// the SUD selector held at BLOCK for exactly the duration of the guest invocation so
 // that every guest syscall traps to the per-thread dispatcher installed by
 // cider_host_thread_sud_begin(). This is the x86_64 port of enter_guest_thread()
 // plus the SUD bracket; the guest %gs TSD rebind happens first with the selector
@@ -230,7 +231,7 @@ bool enter_guest_thread_dispatch(const cider::arch::x86_64::threads::GuestThread
   // instruction; the %gs bind above already completed under ALLOW.
   if (sud_armed) cider::sud::set_selector(cider::sud::Selector::block);
   const cider::api::ExecStatus st =
-      entry_ns::enter_guest(req, exit, error, entry_ns::EntryMode::call_frame);
+      entry_ns::enter_guest(req, exit, error, entry_ns::EntryMode::thread_entry);
   if (sud_armed) cider::sud::set_selector(cider::sud::Selector::allow);
   if (saved_host_gs != nullptr) *saved_host_gs = saved_gs;
   if (st != cider::api::ExecStatus::ok) {

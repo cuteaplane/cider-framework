@@ -18,6 +18,11 @@
 //       ENTRY_MODE_PROCESS_START (1): Darwin _start ABI; guest rsp is exactly
 //         state->stack_pointer (16-byte aligned), [rsp] == argc,
 //         [rsp+8] == argv[0]; A1 never writes the guest stack.
+//       ENTRY_MODE_THREAD_ENTRY (2): Darwin bsdthread_create/workqueue thread
+//         ABI; the entry stub (`_thread_start`/`_start_wqthread`) is entered
+//         with rsp % 16 == 0 (return stub + stack args installed at rsp =
+//         aligned-32). The stub builds its own `push 0; push rbp` frame, so it
+//         must see rsp % 16 == 0 or the callee's aligned `movaps` spills fault.
 //   - Loads SysV argument registers from state->args, mirrors arg3 into r10
 //     (Darwin syscall register convention), installs masked status flags and
 //     jumps to state->entry_rip.
@@ -50,6 +55,9 @@
 .endif
 .if (ENTRY_GUEST_FRAME_RESERVE & 15) != 8
 .error "ENTRY_GUEST_FRAME_RESERVE must leave guest rsp % 16 == 8"
+.endif
+.if (ENTRY_THREAD_ENTRY_FRAME_RESERVE & 15) != 0
+.error "ENTRY_THREAD_ENTRY_FRAME_RESERVE must leave guest rsp % 16 == 0"
 .endif
 .if ENTRY_GUEST_STATUS_FLAGS_MASK != 0x8d7
 .error "ENTRY_GUEST_STATUS_FLAGS_MASK changed without updating enter.S tests"
@@ -89,12 +97,36 @@ cider_x86_64_enter_asm:
 
     // Select guest stack convention from state->entry_mode.
     cmpq $ENTRY_MODE_CALL_FRAME, ENTRY_STATE_OFF_ENTRY_MODE(%r11)
-    jne .Lcider_process_start_entry
+    je .Lcider_call_frame_entry
+    cmpq $ENTRY_MODE_THREAD_ENTRY, ENTRY_STATE_OFF_ENTRY_MODE(%r11)
+    je .Lcider_thread_entry
+    jmp .Lcider_process_start_entry
 
+.Lcider_call_frame_entry:
     // call_frame: build the aligned guest call frame below state->stack_pointer.
     movq ENTRY_STATE_OFF_STACK_POINTER(%r11), %rax
     andq $-16, %rax
     subq $ENTRY_GUEST_FRAME_RESERVE, %rax
+    leaq cider_x86_64_guest_return_stub(%rip), %rdx
+    movq %rdx, ENTRY_GUEST_RET_SLOT_OFFSET(%rax)
+    movq ENTRY_STATE_OFF_ARG6(%r11), %rdx
+    movq %rdx, ENTRY_GUEST_ARG6_SLOT_OFFSET(%rax)
+    movq ENTRY_STATE_OFF_ARG7(%r11), %rdx
+    movq %rdx, ENTRY_GUEST_ARG7_SLOT_OFFSET(%rax)
+    movq %rax, %rbx
+    jmp .Lcider_guest_enter_common
+
+.Lcider_thread_entry:
+    // thread_entry: Darwin bsdthread_create/workqueue ABI. The entry stub
+    // (`_thread_start` / `_start_wqthread`) expects rsp % 16 == 0 so that its
+    // own `push 0; push rbp` frame keeps the callee's 16-byte-aligned `movaps`
+    // spills aligned. Reserve a multiple of 16 (32) so rsp % 16 == 0, while
+    // still installing the A1 return stub and stack-arg slots below the stack
+    // top (they are unused by thread entries but keep the return path uniform,
+    // and every write stays strictly below the guest stack top).
+    movq ENTRY_STATE_OFF_STACK_POINTER(%r11), %rax
+    andq $-16, %rax
+    subq $ENTRY_THREAD_ENTRY_FRAME_RESERVE, %rax
     leaq cider_x86_64_guest_return_stub(%rip), %rdx
     movq %rdx, ENTRY_GUEST_RET_SLOT_OFFSET(%rax)
     movq ENTRY_STATE_OFF_ARG6(%r11), %rdx

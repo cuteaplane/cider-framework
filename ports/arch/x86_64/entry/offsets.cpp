@@ -19,6 +19,11 @@ static_assert(kGuestFrameReserve == 24);
 static_assert(kGuestReturnSlotOffset == 0);
 static_assert(kGuestArg6SlotOffset == 8);
 static_assert(kGuestArg7SlotOffset == 16);
+static_assert(kThreadEntryFrameReserve == 32);
+static_assert(kThreadEntryFrameReserve % 16 == 0,
+              "thread-entry reserve must keep rsp % 16 == 0");
+static_assert(kThreadEntryFrameReserve + kHostRedZoneBytes <= 4096,
+              "thread-entry guest frame + red zone must fit comfortably in a page");
 static_assert(kGuestFrameReserve + kHostRedZoneBytes <= 4096,
               "guest entry frame + red zone must fit comfortably in a page");
 
@@ -107,7 +112,8 @@ api::ExecStatus enter_guest(const api::EnterRequest& request,
     return status;
   };
 
-  if (mode != EntryMode::call_frame && mode != EntryMode::process_start) {
+  if (mode != EntryMode::call_frame && mode != EntryMode::process_start &&
+      mode != EntryMode::thread_entry) {
     return fail(api::ExecStatus::invalid_argument, 7);
   }
   if (request.contract_version != api::kExecContractVersion) {
@@ -219,8 +225,10 @@ int main(int argc, char** argv) {
   emit_symbol(out, "ENTRY_STATE_OFF_ENTRY_MODE", offsetof(EntryCallState, entry_mode));
   emit_symbol(out, "ENTRY_MODE_CALL_FRAME", static_cast<uint64_t>(EntryMode::call_frame));
   emit_symbol(out, "ENTRY_MODE_PROCESS_START", static_cast<uint64_t>(EntryMode::process_start));
+  emit_symbol(out, "ENTRY_MODE_THREAD_ENTRY", static_cast<uint64_t>(EntryMode::thread_entry));
 
   emit_symbol(out, "ENTRY_GUEST_FRAME_RESERVE", kGuestFrameReserve);
+  emit_symbol(out, "ENTRY_THREAD_ENTRY_FRAME_RESERVE", kThreadEntryFrameReserve);
   emit_symbol(out, "ENTRY_GUEST_RET_SLOT_OFFSET", kGuestReturnSlotOffset);
   emit_symbol(out, "ENTRY_GUEST_ARG6_SLOT_OFFSET", kGuestArg6SlotOffset);
   emit_symbol(out, "ENTRY_GUEST_ARG7_SLOT_OFFSET", kGuestArg7SlotOffset);

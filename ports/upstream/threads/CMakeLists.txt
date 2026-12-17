@@ -93,6 +93,7 @@ if(CIDER_THREADS_STANDALONE OR CIDER_UPSTREAM_THREADS_BUILD_TESTS)
   add_executable(k6_threads_test
     k6_threads_test.cpp
     test_stubs.cpp
+    guest_thread_entry_probe.S
   )
   target_include_directories(k6_threads_test PRIVATE
     "${CIDER_PORTS_DIR}"
