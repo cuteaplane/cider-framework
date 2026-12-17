@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Cider Framework Phase 1A upstream lock.
-# Downstream development baseline recorded from the read-only upstream checkout.
+# Downstream development baseline synchronized from upstream tiann/iDroid.
 
 [upstream]
 repository = /home/cuteaplane/.gemini/antigravity/scratch/weishu-idroid-ikernel/iDroid
 remote = upstream
 baseline_ref = main
-baseline_sha = b8ea48182cfe902732d334400d9440bcad430fc5
+fetched_from = https://github.com/tiann/iDroid.git
+previous_baseline_sha = b8ea48182cfe902732d334400d9440bcad430fc5
+baseline_sha = 80d3073e06673199a72c81adf46e987ec5813162
 
 [contract]
 protocol_version = 1

@@ -210,5 +210,21 @@ host scripts. To add a new patch to the shared cache:
   `/System/Library/xpc/launchd.plist`. A plist dropped into `LaunchDaemons` is ignored. To
   add a permanent iDroid daemon, use `fwprep job`; to inject a temporary job for one test
   boot, see `scripts/test-audio.sh`.
+- **Launch daemons of packages (experimental):** with the Sileo setting on, the app runs
+  `fwprep job -packages`, which copies the jobs packages have put in
+  `/var/jb/Library/LaunchDaemons/*.plist` into that cache (`tools/fwprep/pkgjobs.go`), under
+  keys in `/System/Library/LaunchDaemons/`: launchd starts no job whose key is elsewhere. A
+  job starts at the boot after its package is installed (there is no `launchctl load`) and
+  runs as root unless it names a user. One that takes the label or a Mach service of
+  another job in the cache, or has no label or program, is left out; `files/fwprep-job.log`
+  names each job taken and each left out, with the reason. With the setting off, and in a
+  safe boot, none of them is in the cache.
+- **Tweaks in daemons (experimental):** with tweak injection on, `ikernel` loads the
+  injector into SpringBoard and the apps, and into the daemons a tweak's filter names
+  under `Executables`. The same `fwprep job -packages` lists those names in
+  `/System/Library/Caches/idroid/tweak-daemons`, which `ikernel` reads when it starts, so
+  a tweak installed later reaches a daemon at the next boot. Never `launchd` or iDroid's own
+  daemons. A daemon that crashes three times with tweaks starts without them until the next
+  boot (`ikernel.log` says so).
 - **Unsigned guest binaries:** `dyld` refuses unsigned code in the root; an ad hoc signature
   (`codesign -s -`) is enough.

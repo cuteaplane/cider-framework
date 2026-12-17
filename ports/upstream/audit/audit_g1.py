@@ -336,6 +336,25 @@ def check_sources(audit: Audit, repo: Path, build_dir: Path | None):
         )
 
 
+def git_commit_kernel_blobs(repo: Path, git: str, commit: str):
+    """Resolve <commit>:kernel and its per-file blob hashes from repo's git objects."""
+    cp_tree = run([git, "-C", str(repo), "rev-parse", f"{commit}:kernel"])
+    if cp_tree.returncode != 0:
+        return None, None
+    cp_ls = run([git, "-C", str(repo), "ls-tree", "-r", commit, "kernel/"])
+    if cp_ls.returncode != 0:
+        return cp_tree.stdout.strip(), None
+    blobs = {}
+    for line in cp_ls.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        meta, path = line.split("\t", 1)
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == "blob":
+            blobs[Path(path).name] = parts[2]
+    return cp_tree.stdout.strip(), blobs
+
+
 def check_blob_hashes(audit: Audit, repo: Path, upstream: Path):
     kernel_dir = repo / "kernel"
     manifest: dict = {}
@@ -351,6 +370,9 @@ def check_blob_hashes(audit: Audit, repo: Path, upstream: Path):
         for s in manifest.get("sources", [])
         if isinstance(s, dict)
     }
+    git = shutil.which("git")
+    upstream_commit = manifest.get("upstream_commit", "")
+    git_source_blobs = None
 
     upstream_tree = None
     if upstream.is_dir():
@@ -359,24 +381,44 @@ def check_blob_hashes(audit: Audit, repo: Path, upstream: Path):
             audit.ok(
                 "blob.upstream_tree",
                 f"upstream kernel tree == {expected_tree} "
-                f"(upstream_commit={manifest.get('upstream_commit', '?')[:12]})",
+                f"(upstream_commit={upstream_commit[:12]})",
             )
-        elif upstream_tree == UPSTREAM_KERNEL_TREE:
-            audit.warn(
-                "blob.upstream_tree",
-                f"upstream dir is the older baseline {UPSTREAM_KERNEL_TREE}, "
-                f"manifest expects {expected_tree}; using manifest per-file hashes",
-            )
+        elif upstream_tree == UPSTREAM_KERNEL_TREE and git and upstream_commit:
+            repo_tree, repo_blobs = git_commit_kernel_blobs(repo, git, upstream_commit)
+            if repo_tree == expected_tree and repo_blobs is not None:
+                audit.ok(
+                    "blob.upstream_tree",
+                    f"upstream kernel tree == {expected_tree} "
+                    f"(upstream_commit={upstream_commit[:12]}, verified in repo git object "
+                    f"store; local read-only checkout is the older baseline {UPSTREAM_KERNEL_TREE})",
+                )
+                git_source_blobs = repo_blobs
+            else:
+                audit.warn(
+                    "blob.upstream_tree",
+                    f"upstream dir is the older baseline {UPSTREAM_KERNEL_TREE}, "
+                    f"manifest expects {expected_tree}; using manifest per-file hashes",
+                )
         else:
             audit.fail(
                 "blob.upstream_tree",
                 f"upstream tree {upstream_tree} != manifest {expected_tree}",
             )
+    elif git and upstream_commit:
+        repo_tree, repo_blobs = git_commit_kernel_blobs(repo, git, upstream_commit)
+        if repo_tree == expected_tree and repo_blobs is not None:
+            audit.ok(
+                "blob.upstream_tree",
+                f"upstream kernel tree == {expected_tree} "
+                f"(upstream_commit={upstream_commit[:12]}, verified in repo git object store)",
+            )
+            git_source_blobs = repo_blobs
+        else:
+            audit.warn("blob.upstream_tree", f"upstream kernel directory missing: {upstream}; using manifest hashes")
     else:
         audit.warn("blob.upstream_tree", f"upstream kernel directory missing: {upstream}; using manifest hashes")
 
     # Cross-check the repo baseline commit from the manifest if git is available.
-    git = shutil.which("git")
     if git:
         baseline_commit = manifest.get(
             "downstream_baseline_commit", "cf3789cc6007aac95a65d736648203135ba697b6"
@@ -405,17 +447,20 @@ def check_blob_hashes(audit: Audit, repo: Path, upstream: Path):
         if not repo_file.exists():
             missing.append(name)
             continue
-        expected_hash = manifest_hashes.get(name)
-        if expected_hash is None and up_file.exists():
-            expected_hash = git_blob_sha1(up_file)
+        # Authoritative upstream blob source: git object store for the locked
+        # commit when the local read-only checkout is older, else the matching
+        # upstream checkout, finally the manifest per-file hashes.
+        source_hash = None
+        if git_source_blobs is not None:
+            source_hash = git_source_blobs.get(name)
+        elif upstream_tree == expected_tree and up_file.exists():
+            source_hash = git_blob_sha1(up_file)
+        if source_hash is not None and manifest_hashes.get(name) != source_hash:
+            manifest_mismatch.append(name)
+        expected_hash = manifest_hashes.get(name) or source_hash
         if expected_hash is None:
             missing.append(name)
             continue
-        # If the upstream checkout matches the manifest tree, it must agree
-        # with the manifest blob hash for each file.
-        if upstream_tree == expected_tree and up_file.exists():
-            if git_blob_sha1(up_file) != expected_hash:
-                manifest_mismatch.append(name)
         if git_blob_sha1(repo_file) == expected_hash:
             unchanged.append(name)
         else:

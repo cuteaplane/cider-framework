@@ -68,6 +68,7 @@ if(CIDER_SIGNAL_STANDALONE OR CIDER_UPSTREAM_SIGNAL_BUILD_TESTS)
   enable_testing()
   add_executable(k2_signal_test
     tests/k2_signal_test.cpp
+    tests/k2_ipc_stubs.cpp
     "${CIDER_KERNEL_DIR}/log.cpp"
   )
   target_include_directories(k2_signal_test PRIVATE

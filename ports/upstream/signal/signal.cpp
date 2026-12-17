@@ -41,7 +41,9 @@
 #include "arch/x86_64/tsd/guest_tsd.h"
 #include "darwin.h"
 #include "host/linux/sud/selector.h"
+#include "ipc.h"
 #include "log.h"
+#include "mig.h"
 #include "vm.h"
 
 namespace idroid {
@@ -127,6 +129,14 @@ ThreadHost* live_find(uint32_t port) {
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
+  }
+  // task_threads can hand out another name for a thread whose own name was dropped:
+  // it names the same port, whose stable key the thread keeps.
+  uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return nullptr;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (th && __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE) == key) return th;
   }
   return nullptr;
 }
@@ -424,6 +434,33 @@ ThreadHost* current_thread() {
 }
 
 bool thread_registered(const ThreadHost* th) { return live_has(th); }
+
+uint32_t live_threads(LiveThread* out, uint32_t max) {
+  if (!out || !max) return 0;
+  // Held while the blocks are read: a thread that ends meanwhile keeps its block
+  // until this is released, matching the upstream signals.cpp contract.
+  RetiredHold h;
+  uint32_t n = 0;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || n >= max) continue;
+    uint32_t port = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+    if (!port) continue;
+    uint64_t key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (!key) {
+      uint64_t derived = ipc::kobject_key(port, mig::Kobj::kThread);
+      if (derived) {
+        uint64_t expected = 0;
+        key = __atomic_compare_exchange_n(&th->thread_port_key, &expected, derived, false,
+                                          __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                  ? derived
+                  : expected;
+      }
+    }
+    if (key) out[n++] = {port, key};
+  }
+  return n;
+}
 
 ThreadHost* thread_prepare() {
   if (g_tls_th && g_tls_th->magic == ThreadHost::kMagic) return g_tls_th;

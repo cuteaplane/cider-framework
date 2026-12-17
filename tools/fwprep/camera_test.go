@@ -278,3 +278,42 @@ func TestCameraPadProfile(t *testing.T) {
 		}
 	}
 }
+
+func TestCameraVGADataPreset(t *testing.T) {
+	for _, lens := range []cameraLens{{Width: 2304, Height: 1728}, {Width: 640, Height: 480}, {Width: 320, Height: 240}} {
+		presets := map[string]any{"AVCaptureSessionPreset640x480": map[string]any{}, "High": map[string]any{}, "Photo": map[string]any{}}
+		source, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{map[string]any{
+			"uniqueName": "Front Camera", "MultiStream": map[string]any{"AVCaptureSessionPresets": presets},
+		}}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(source, map[string]cameraLens{"Front Camera": lens})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			AVCaptureDevices []struct {
+				MultiStream struct {
+					AVCaptureSessionPresets map[string]struct{ DeviceFormat string }
+					AVCaptureDeviceFormats  map[string]struct {
+						Width, Height       int
+						CaptureStreamFormat string
+					}
+				}
+			}
+		}
+		if _, err := plist.Unmarshal(out, &result); err != nil {
+			t.Fatal(err)
+		}
+		m := result.AVCaptureDevices[0].MultiStream
+		sensor := fmt.Sprintf("%dx%d", lens.Width, lens.Height)
+		vga := m.AVCaptureDeviceFormats[m.AVCaptureSessionPresets["AVCaptureSessionPreset640x480"].DeviceFormat]
+		if vga.Width != min(lens.Width, 640) || vga.Height != min(lens.Height, 480) || vga.CaptureStreamFormat != sensor {
+			t.Fatalf("%s VGA format = %+v", sensor, vga)
+		}
+		if m.AVCaptureSessionPresets["Photo"].DeviceFormat != sensor || (lens.Width >= 1280 && m.AVCaptureSessionPresets["High"].DeviceFormat != "720p30") {
+			t.Fatalf("other presets changed: %+v", m.AVCaptureSessionPresets)
+		}
+	}
+}

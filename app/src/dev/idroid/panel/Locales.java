@@ -13,7 +13,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 
 /**
  * This device's languages, region, clock format, appearance and text size, motion
@@ -57,7 +56,7 @@ final class Locales {
             StringBuilder kbs = new StringBuilder();
             for (int i = 0; i < all.size(); i++) {
                 Locale k = all.get(i);
-                String lang = k.getLanguage(), region = k.getCountry();
+                String lang = iosLang(k), region = k.getCountry();
                 if (!lang.matches("[a-z]{2,3}") || !region.matches("[A-Z]{2}") || !SIMPLE_KEYBOARDS.contains(lang)) continue;
                 if (kbs.length() > 0) kbs.append(',');
                 kbs.append(lang).append('_').append(region);
@@ -80,7 +79,7 @@ final class Locales {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-locale.log"))
                     .start();
-            if (!p.waitFor(15, TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 15)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep locale failed (files/fwprep-locale.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot hand Android's locale to iOS", e);
@@ -138,9 +137,17 @@ final class Locales {
             "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "nb", "fi", "pl", "cs", "sk", "hu", "ro",
             "tr", "ru", "uk", "el", "hr", "ca", "id", "ms", "vi"));
 
+    /** ISO 639 code for iOS: older Android/JDK runtimes return legacy "in" for Indonesian. */
+    private static String iosLang(Locale l) {
+        String lang = l.getLanguage();
+        if (lang.isEmpty()) return "";
+        return "in".equals(lang) ? "id" : lang;
+    }
+
     /** iOS's AppleLocale: language, script, region as en_US or zh-Hans_CN. */
     static String iosLocale(Locale l) {
-        String s = l.getLanguage().isEmpty() ? "en" : l.getLanguage();
+        String s = iosLang(l);
+        if (s.isEmpty()) s = "en";
         if (!l.getScript().isEmpty()) s += "-" + l.getScript();
         if (!l.getCountry().isEmpty()) s += "_" + l.getCountry();
         return s;

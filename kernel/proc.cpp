@@ -14,6 +14,7 @@
 #include "torch.h"
 #include "wifi.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -22,6 +23,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -51,6 +53,8 @@ namespace idroid::proc {
 const char* g_guest_env[16];
 bool g_guest_env_all[16];
 int g_nguest_env = 0;
+bool g_sileo_enabled = false;
+bool g_tweaks_enabled = false;
 const char* g_panel_env = nullptr;
 namespace {
 
@@ -69,13 +73,16 @@ pid_t fork_guest() {
   gpu::before_fork();
   iosurface::before_fork();
   vm::before_fork();
+  trap::open_before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   probes_after_fork();
+  trap::open_after_fork(child == 0);
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
+    trap::reset_fd_slots_after_fork();
     path::fork_child();
   }
   iosurface::after_fork(child == 0);
@@ -122,7 +129,13 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool tweak_injected;            // managed opt-in injector applied by ikernel
+  uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
+                                  // daemon a tweak names (by the name it was started under)
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
+  bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
+  uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
+  bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
@@ -132,6 +145,10 @@ struct Proc {
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
 
+constexpr int kMaxTweakDaemons = 64;
+// A daemon that crashed this often with tweaks starts without them until the next boot.
+constexpr uint32_t kTweakDaemonCrashes = 3;
+
 struct Table {
   Transfers transfers;
   shm::Lock lock;
@@ -140,6 +157,17 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
+  std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
+  bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
+  char sb_culprit[256];                    // culprit tweak .dylib name(s) recorded before safe mode
+  // The daemons tweaks ask to be loaded into (load_tweak_daemons), each with the times it
+  // crashed with them in this boot.
+  uint32_t tweak_daemon_count;
+  struct TweakDaemon {
+    char name[48];  // the executable's name, as a tweak's filter gives it
+    std::atomic<uint32_t> crashes;
+  } tweak_daemons[kMaxTweakDaemons];
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -318,7 +346,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit", "loopback"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -331,12 +359,51 @@ void* shared_slot(const char* name, size_t size) {
   return nullptr;
 }
 
+// The daemons tweaks are loaded into, besides SpringBoard and the apps: those a tweak's
+// filter names by executable. fwprep lists them before the boot (tools/fwprep/pkgjobs.go),
+// one name a line; a tweak installed later reaches a daemon at the next boot.
+void load_tweak_daemons() {
+  if (!g || !g_tweaks_enabled) return;
+  char hp[path::kMax];
+  if (path::resolve("/System/Library/Caches/idroid/tweak-daemons", true, hp) != 0) return;
+  int fd = open(hp, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[kMaxTweakDaemons * 48];
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return;
+  buf[n] = 0;
+  for (char* line = buf; line && *line && g->tweak_daemon_count < kMaxTweakDaemons;) {
+    char* nl = strchr(line, '\n');
+    if (nl) *nl = 0;
+    // Never launchd, which every process hangs on, nor iDroid's own daemons.
+    if (*line && !strchr(line, '/') && strlen(line) < sizeof g->tweak_daemons[0].name &&
+        strcmp(line, "launchd") != 0 && strncmp(line, "idroid-", 7) != 0) {
+      snprintf(g->tweak_daemons[g->tweak_daemon_count++].name, sizeof g->tweak_daemons[0].name, "%s", line);
+      logf("ikernel: tweaks may be loaded into %s", line);
+    }
+    line = nl ? nl + 1 : nullptr;
+  }
+}
+
+// The entry, counted from 1, of the daemon a program is started as, if tweaks ask for it
+// (0: they do not).
+uint8_t tweak_daemon(const char* gpath) {
+  if (!g || !g->tweak_daemon_count) return 0;
+  const char* base = strrchr(gpath, '/');
+  base = base ? base + 1 : gpath;
+  for (uint32_t i = 0; i < g->tweak_daemon_count; ++i)
+    if (strcmp(g->tweak_daemons[i].name, base) == 0) return static_cast<uint8_t>(i + 1);
+  return 0;
+}
+
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
+  shared_slot("loopback", sizeof(shm::Lock));
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -356,6 +423,44 @@ void init_first(int32_t pid) {
 }
 
 int32_t self_pid() { return self().pid; }
+
+void post_signal(int32_t pid, int dsig) {
+  if (!g || dsig < 1 || dsig >= 32) return;
+  bool posted = false;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (p && p->sig_watched) {
+      p->sig_posted[dsig]++;
+      posted = true;
+    }
+  }
+  if (posted) shm::wake_all(&g->events);  // its watcher consumes the count under the kevent lock
+}
+
+uint32_t signal_posts(int32_t pid, int dsig) {
+  if (!g || dsig < 1 || dsig >= 32) return 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p ? p->sig_posted[dsig] : 0;
+}
+
+void set_signal_watched(bool on) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  self().sig_watched = on;
+}
+
+// Sets this process's signal watch and returns its count of `dsig` posts so far, under one
+// lock: reading the count and setting the watch apart would drop a post that lands between
+// them, before the watch exists.
+uint32_t watch_signal(int32_t dsig) {
+  if (!g || dsig < 1 || dsig >= 32) return 0;
+  shm::Hold h(g->lock);
+  self().sig_watched = true;
+  return self().sig_posted[dsig];
+}
+
 Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
@@ -419,17 +524,214 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
+  // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
+  for (int depth = 0; g_sileo_enabled && depth < 4; ++depth) {
+    char host_path[path::kMax];
+    if (path::resolve(path_buf, true, host_path) != 0) break;
+    int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) break;
+    char hdr[256];
+    ssize_t n = read(sfd, hdr, sizeof hdr - 1);
+    close(sfd);
+    if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;
+    hdr[n] = '\0';
+    char* nl = strpbrk(hdr, "\r\n");
+    if (nl) *nl = '\0';
+    char* p = hdr + 2;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (!*p) break;
+    char* interp = p;
+    while (*p && *p != ' ' && *p != '\t') ++p;
+    char* opt = nullptr;
+    if (*p) {
+      *p++ = '\0';
+      while (*p == ' ' || *p == '\t') ++p;
+      if (*p) {
+        opt = p;
+        char* end = opt + strlen(opt);
+        while (end > opt && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+      }
+    }
+    const char* resolved_interp = interp;
+    char check_host[path::kMax];
+    if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0) {
+      if (strcmp(interp, "/bin/sh") == 0 &&
+          path::resolve("/var/jb/bin/sh", true, check_host) == 0 && access(check_host, R_OK) == 0) {
+        resolved_interp = "/var/jb/bin/sh";
+      } else if (strcmp(interp, "/bin/bash") == 0 &&
+                 path::resolve("/var/jb/bin/bash", true, check_host) == 0 && access(check_host, R_OK) == 0) {
+        resolved_interp = "/var/jb/bin/bash";
+      } else if (strcmp(interp, "/usr/bin/env") == 0 &&
+                 path::resolve("/var/jb/usr/bin/env", true, check_host) == 0 && access(check_host, R_OK) == 0) {
+        resolved_interp = "/var/jb/usr/bin/env";
+      }
+    }
+    int extra = opt ? 2 : 1;
+    int tail = argc > 1 ? argc - 1 : 0;
+    int new_argc = extra + 1 + tail;
+    char** new_argv = static_cast<char**>(calloc(static_cast<size_t>(new_argc + 1), sizeof(char*)));
+    if (!new_argv) break;
+    int idx = 0;
+    new_argv[idx++] = strdup(resolved_interp);
+    if (opt) new_argv[idx++] = strdup(opt);
+    new_argv[idx++] = strdup(path_buf);
+    for (int i = 1; i < argc; ++i) new_argv[idx++] = argv[i];
+    if (argc > 0) free(argv[0]);
+    free(argv);
+    argv = new_argv;
+    argc = new_argc;
+    snprintf(path_buf, sizeof path_buf, "%s", resolved_interp);
+  }
+
   ipc::set_reclaim_buffer(0, 0);
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
+  // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
+  // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
+  // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
+  {
+    self().tweak_injected = false;
+    self().tweak_daemon = 0;
+    bool safe_mode_env = false;
+    int insert_idx = -1;
+    for (int i = 0; i < nenv; ++i) {
+      if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+        insert_idx = i;
+      } else if (strcmp(envp[i], "_SafeMode=1") == 0 || strcmp(envp[i], "_MSSafeMode=1") == 0) {
+        safe_mode_env = true;
+      }
+    }
+
+    auto is_tweak_target = [](const char* p) -> bool {
+      if (strcmp(p, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) return true;
+      if (!strstr(p, ".app/")) return false;
+      return strncmp(p, "/Applications/", 14) == 0 ||
+             strncmp(p, "/System/Applications/", 21) == 0 ||
+             strncmp(p, "/var/containers/Bundle/Application/", 35) == 0 ||
+             strncmp(p, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+             strncmp(p, "/var/jb/Applications/", 21) == 0 ||
+             strncmp(p, "/private/var/jb/Applications/", 29) == 0;
+    };
+    auto host_exists = [](const char* gpath) -> bool {
+      char hp[path::kMax];
+      return path::resolve(gpath, true, hp) == 0 && access(hp, R_OK) == 0;
+    };
+    auto dir_has_dylib = [](const char* gdir) -> bool {
+      char hp[path::kMax];
+      if (path::resolve(gdir, true, hp) != 0) return false;
+      DIR* dir = opendir(hp);
+      if (!dir) return false;
+      bool found = false;
+      while (dirent* e = readdir(dir)) {
+        size_t l = strlen(e->d_name);
+        if (l > 6 && strcmp(e->d_name + l - 6, ".dylib") == 0) {
+          found = true;
+          break;
+        }
+      }
+      closedir(dir);
+      return found;
+    };
+
+    const bool tweaks_opt_in = g_tweaks_enabled && g_sileo_enabled;
+    const bool is_springboard =
+        strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
+    const bool safe_mode_active =
+        tweaks_opt_in && g && g->sb_tweak_crashes.load(std::memory_order_acquire) >= 2;
+    if (tweaks_opt_in && is_springboard && g) {
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      g->sb_last_exec_ns.store(now_ns, std::memory_order_release);
+      uint32_t crashes = g->sb_tweak_crashes.load(std::memory_order_acquire);
+      if (crashes >= 2) {
+        char culprit[256] = {};
+        bool exact = false;
+        {
+          shm::Hold h(g->lock);
+          snprintf(culprit, sizeof culprit, "%s", g->sb_culprit);
+          exact = g->sb_culprit_exact;
+        }
+        logf("ikernel: SpringBoard crashed %u times with tweaks (culprit: %s); booting SpringBoard in safe mode",
+             crashes, culprit[0] ? culprit : "unknown");
+        char dir_hp[path::kMax], part_hp[path::kMax], final_hp[path::kMax];
+        if (path::resolve("/private/var/idroid", true, dir_hp) == 0) mkdir(dir_hp, 0755);
+        if (path::resolve("/private/var/idroid/safe-mode.txt.part", false, part_hp) == 0 &&
+            path::resolve("/private/var/idroid/safe-mode.txt", false, final_hp) == 0) {
+          int sfd = open(part_hp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+          if (sfd >= 0) {
+            char msg[384];
+            int n = snprintf(msg, sizeof msg, "crashes=%u\nexact=%d\nculprit=%s\n",
+                             crashes, exact ? 1 : 0, culprit[0] ? culprit : "unknown");
+            if (n > 0) (void)write(sfd, msg, static_cast<size_t>(n));
+            close(sfd);
+            rename(part_hp, final_hp);
+          }
+        }
+      }
+    }
+
+    // A daemon a tweak's filter names, unless it has kept crashing with tweaks in this boot.
+    const uint8_t daemon = tweaks_opt_in && self().pid != 1 ? tweak_daemon(path_buf) : 0;
+    const bool daemon_target =
+        daemon && g->tweak_daemons[daemon - 1].crashes.load(std::memory_order_acquire) < kTweakDaemonCrashes;
+    if (tweaks_opt_in && !safe_mode_env && !safe_mode_active && (is_tweak_target(path_buf) || daemon_target) &&
+        !host_exists("/var/mobile/.eksafemode") &&
+        !host_exists("/var/jb/var/mobile/.eksafemode") &&
+        !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
+      const char* injector = nullptr;
+      if (host_exists("/var/jb/usr/lib/TweakInject.dylib"))
+        injector = "/var/jb/usr/lib/TweakInject.dylib";
+      else if (host_exists("/var/jb/usr/lib/ellekit/libinjector.dylib"))
+        injector = "/var/jb/usr/lib/ellekit/libinjector.dylib";
+      if (injector && (dir_has_dylib("/var/jb/usr/lib/TweakInject") ||
+                       dir_has_dylib("/var/jb/Library/MobileSubstrate/DynamicLibraries"))) {
+        bool injected = false;
+        if (insert_idx >= 0) {
+          if (strstr(envp[insert_idx] + 22, injector) != nullptr) {
+            injected = true;
+          } else {
+            size_t need = strlen(envp[insert_idx]) + 1 + strlen(injector) + 1;
+            char* updated = static_cast<char*>(malloc(need));
+            if (updated) {
+              snprintf(updated, need, "%s:%s", envp[insert_idx], injector);
+              free(envp[insert_idx]);
+              envp[insert_idx] = updated;
+              injected = true;
+            }
+          }
+        } else {
+          char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+          if (new_envp) {
+            envp = new_envp;
+            size_t need = 22 + strlen(injector) + 1;
+            char* entry = static_cast<char*>(malloc(need));
+            if (entry) {
+              snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", injector);
+              envp[nenv++] = entry;
+              envp[nenv] = nullptr;
+              injected = true;
+            }
+          }
+        }
+        if (injected) {
+          self().tweak_injected = true;
+          // Its crashes count for the name it was found under, which a link's target does not have.
+          if (daemon_target) self().tweak_daemon = daemon;
+        }
+      }
+    }
+  }
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(resolved, '/');
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
     log_program(base ? base + 1 : resolved);
+    ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
   }
 
+  trap::end_open_exec();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
@@ -539,19 +841,69 @@ void stay_if_ending() {
   while (true) pause();  // (until the host ends the process)
 }
 
+void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
+  if (!g || !dylib_name || !dylib_name[0]) return;
+  if (!self().tweak_injected ||
+      strcmp(self().path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") != 0)
+    return;
+  shm::Hold h(g->lock);
+  if (g->sb_culprit_exact && !from_backtrace) return;
+  snprintf(g->sb_culprit, sizeof g->sb_culprit, "%s", dylib_name);
+  g->sb_culprit_exact = from_backtrace;
+}
+
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+    if (Table::TweakDaemon* daemon =
+            self().tweak_injected && self().tweak_daemon ? &g->tweak_daemons[self().tweak_daemon - 1] : nullptr) {
+      // launchd starts a crashed daemon again; one that crashes with tweaks every time
+      // would keep whatever waits for it waiting.
+      int sig = status & 0x7f;
+      if (sig == 4 || sig == 5 || sig == 6 || sig == 10 || sig == 11) {
+        uint32_t n = daemon->crashes.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n <= kTweakDaemonCrashes)
+          logf("ikernel: %s crashed on signal %d with tweaks (%u/%u)%s", daemon->name, sig, n, kTweakDaemonCrashes,
+               n == kTweakDaemonCrashes ? "; it starts without them until the next boot" : "");
+      }
+    }
+    if (self().tweak_injected &&
+        strcmp(self().path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
+      int sig = status & 0x7f;
+      if (sig == 4 || sig == 5 || sig == 6 || sig == 10 || sig == 11) {
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        const int64_t started = g->sb_last_exec_ns.load(std::memory_order_acquire);
+        if (started > 0 && now_ns - started < 60LL * 1000000000LL) {
+          uint32_t n = g->sb_tweak_crashes.fetch_add(1, std::memory_order_acq_rel) + 1;
+          logf("ikernel: SpringBoard crashed on signal %d with tweaks (%u/2 before safe mode)",
+               sig, n);
+        } else {
+          g->sb_tweak_crashes.store(0, std::memory_order_release);
+          shm::Hold h(g->lock);
+          g->sb_culprit[0] = 0;
+          g->sb_culprit_exact = false;
+        }
+      } else if (status == 0) {
+        g->sb_tweak_crashes.store(0, std::memory_order_release);
+        shm::Hold h(g->lock);
+        g->sb_culprit[0] = 0;
+        g->sb_culprit_exact = false;
+      }
+    }
     {
       shm::Hold h(g->lock);
       self().status = status;
       self().exited = true;  // its task slot may be reused; the entry waits for the reaper
-      if (Proc* parent = by_pid(self().ppid))
+      if (Proc* parent = by_pid(self().ppid)) {
         __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
+      }
     }
+    // (SIGCHLD is posted by the parent's own reaping, once this child is really gone.)
     shm::wake_all(&g->events);
     torch::on_process_exit();
     ipc::task_destroy(self().task, self().pid);
@@ -671,11 +1023,37 @@ bool is_early_shed_appex(const char* path) {
          bundle.find("Complication") != std::string_view::npos;
 }
 
+ShedLevels shed_levels(long total_kb) {
+  ShedLevels l{12, 12, 6};
+  if (total_kb <= 0) return l;
+  // Floors in bytes: with a MemTotal of 10 GB or more, 12% and 6% are already above them.
+  constexpr long kOndemandFloorKb = 1200L * 1024, kSevereFloorKb = 600L * 1024;
+  l.ondemand_pct = std::max(l.ondemand_pct, (kOndemandFloorKb * 100 + total_kb - 1) / total_kb);
+  // Kept under the interactive level, so a helper of the page in use goes after Share.appex.
+  l.severe_pct = std::min(l.interactive_pct - 1,
+                          std::max(l.severe_pct, (kSevereFloorKb * 100 + total_kb - 1) / total_kb));
+  return l;
+}
+
+int shed_tier(const char* path, long pct, const ShedLevels& levels) {
+  if (!path) return -1;
+  const std::string_view gp(path);
+  if (gp.find(".appex/") != std::string_view::npos) {
+    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
+    if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
+    return pct < levels.interactive_pct ? 0 : -1;
+  }
+  if (pct < levels.severe_pct && !is_protected_daemon(path) && gp.find(".app/") == std::string_view::npos &&
+      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
+    return 1;  // a non-core system daemon binary, never an app or protected daemon
+  return -1;
+}
+
 bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                        int tier0_appex_count) {
   if (total_kb <= 0) return false;
   long pct = avail_kb * 100 / total_kb;
-  if (pct < 12) return true;
+  if (pct < shed_levels(total_kb).ondemand_pct) return true;
   if (pct >= 35 || tier0_appex_count <= 16) return false;
   long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
                           ? (swap_total_kb - swap_free_kb)
@@ -720,10 +1098,11 @@ void shed_under_pressure() {
   // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
   // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
   // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6).
-  const bool low_mem = pct < 12;
+  // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
+  // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
+  const ShedLevels levels = shed_levels(total_kb);
   int early_appex = 0;
-  if (!low_mem && pct < 35) {
+  if (pct >= levels.ondemand_pct && pct < 35) {
     shm::Hold h(g->lock);
     for (const auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
@@ -733,7 +1112,7 @@ void shed_under_pressure() {
   const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
   if (!shed_tier0) return;
-  const bool severe = pct < 6;
+  const bool severe = pct < levels.severe_pct;
 
   struct Victim {
     int32_t pid;
@@ -747,23 +1126,8 @@ void shed_under_pressure() {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const std::string_view gp(p.path);
-      int tier;
-      if (gp.find(".appex/") != std::string_view::npos) {
-        if (is_webkit_helper(gp)) {
-          if (!severe) continue;
-          tier = 1;  // active WebKit helper: only shed under severe memory pressure
-        } else if (low_mem || is_early_shed_appex(p.path)) {
-          tier = 0;  // on-demand extension: shed first, restarted when asked again
-        } else {
-          continue;  // interactive extension (e.g. Share.appex, Folder.appex): spare above 12%
-        }
-      } else if (severe && !is_protected_daemon(p.path) &&
-               gp.find(".app/") == std::string_view::npos &&
-               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
-        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
-      else
-        continue;
+      const int tier = shed_tier(p.path, pct, levels);
+      if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
@@ -819,9 +1183,9 @@ void shed_under_pressure() {
 
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
 // kernel) never gets to say so. Its parent finds out here: called from time to time in
-// every process that has children, it marks those that have died exited (EVFILT_PROC
-// then tells the guest, which reaps them) and ends their tasks. Returns whether this
-// process has children that run.
+// every process that has children, it marks those that have died exited (EVFILT_PROC then
+// tells the guest, which reaps them), ends their tasks and posts SIGCHLD for each of them.
+// Returns whether this process has children that run.
 bool poll_children() {
   struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
@@ -830,7 +1194,9 @@ bool poll_children() {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
-      if (!p.used || p.exited || p.ppid != self().pid || p.host_pid <= 0) continue;
+      // A child that already said it ended is waited for here too: its SIGCHLD is posted once
+      // it is really gone, as XNU does when it becomes waitable.
+      if (!p.used || p.ppid != self().pid || p.host_pid <= 0) continue;
       kids[n++] = {k, p.host_pid, p.pid};
     }
   }
@@ -843,20 +1209,33 @@ bool poll_children() {
       continue;
     }
     int task = -1;
+    bool posted = false;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
-      if (!p.used || p.exited || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
-      // It ended without saying so: by a signal of the host's (the guest's own faults and
-      // exits are reported by the process itself).
-      logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
-           si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
-      p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
-      p.exited = true;
-      task = take_task(p);
+      if (!p.used || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
+      if (!p.exited) {
+        // It ended without saying so: by a signal of the host's (the guest's own faults and
+        // exits are reported by the process itself).
+        logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
+             si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+        p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
+        p.exited = true;
+        task = take_task(p);
+      }
+      // SIGCHLD once for this child, whichever place learns of it first.
+      if (!p.sigchld_posted) {
+        p.sigchld_posted = true;
+        posted = true;
+      }
     }
+    // A zombie the guest has not reaped yet stays here, and WNOWAIT keeps reporting it on every
+    // pass; only the pass that learns of it releases, posts and wakes, so the watcher does not
+    // spin on it until the guest reaps it with wait4.
+    if (task < 0 && !posted) continue;
     if (task >= 0) ipc::task_destroy(task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
+    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     shm::wake_all(&g->events);
   }
   if (self().pid == 1) shed_under_pressure();
@@ -866,17 +1245,33 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  char hpath[path::kMax], canonical[path::kMax];
+  const char* gpath = reinterpret_cast<const char*>(a[1]);
+  bool resolved = false;
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
     // (psa_flags, as below) no process is made.
     const uint64_t attr = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[1] : 0;
     short psa_flags = 0;
     if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
-    if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
+    if (!(psa_flags & 0x40)) {
+      // With Sileo support enabled, a container app such as a terminal may
+      // posix_spawn a jailbreak binary under /var/jb (NewTerm's shell lives
+      // there, and without this it surfaces as "Exec format error").
+      // fork() itself stays denied for container apps, as apps probe for
+      // that failure.
+      bool jb_spawn = false;
+      if (g_sileo_enabled && path::resolve(gpath, true, hpath, canonical) == 0) {
+        resolved = true;
+        jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
+                   !strncmp(canonical, "/private/var/jb/", 16);
+      }
+      if (!jb_spawn) return trap::Sys::fail(d::EPERM_);
+    }
   }
-  char hpath[path::kMax], canonical[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+  if (!resolved) {
+    if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+  }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;
@@ -956,8 +1351,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
+  if (want_setpgroup && spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
+  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   if (want_setpgroup) {
-    if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
     if (setexec) {
       // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
       // Check before changing credentials, ports or files, and never enter the new image.
@@ -1074,6 +1470,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
   }
+  if (!setexec) ipc::set_task_comm(slot, spawn_path);
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
   if (pa) {
@@ -1090,10 +1487,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
       else if (type == 2) {                                             // PSPA_AU_SESSION
         uint64_t asid = 0;
-        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
-          shm::Hold h(g->lock);
+        shm::Hold h(g->lock);
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid)
           g->procs[pslot].asid = static_cast<int32_t>(asid);
-        }
       } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
@@ -1113,14 +1509,21 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     return finish(trap::Sys::fail(d::err(e)));
   }
   if (host > 0) {
+    bool published = false;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid) {
         p.host_pid = host;
+        published = true;
         kevent::watch_processes();
       }
     }
+    // The watcher may already be asleep having seen no child (its host pid was still zero at
+    // its last poll, and the wake above ran before this one). Wake it now that the pid is
+    // published, so it polls this child and keeps timed polling while it runs, instead of
+    // blocking until an unrelated process event.
+    if (published) shm::wake_all(&g->events);
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
       if (pr.err) {
@@ -1191,9 +1594,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-            int nfd = open(hp, lflags, mode);
+            int nfd = trap::spawn_open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
-              if (dup2(nfd, fd) >= 0) {
+              if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
                 if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
               }
@@ -1202,11 +1605,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
+        case 1: trap::close_guest_slot(fd); break;                                      // CLOSE
         case 2: {  // DUP2
           int nfd;
           memcpy(&nfd, act + 8, 4);
-          if (dup2(fd, nfd) >= 0 && fd != nfd) {
+          if (trap::replace_guest_slot(fd, nfd, 0) >= 0 && fd != nfd) {
             if (setexec) kevent::fd_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
             trap::necp_duplicated(fd, nfd);
@@ -1226,7 +1629,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
-        close(fd);
+        trap::close_guest_slot(fd);
       }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
@@ -1291,12 +1694,17 @@ trap::Sys fork() {
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
-    shm::Hold h(g->lock);
-    Proc& p = g->procs[pslot];
-    if (p.used && p.pid == pid) {
-      p.host_pid = host;
-      kevent::watch_processes();
+    bool published = false;
+    {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[pslot];
+      if (p.used && p.pid == pid) {
+        p.host_pid = host;
+        published = true;
+        kevent::watch_processes();
+      }
     }
+    if (published) shm::wake_all(&g->events);  // as in posix_spawn: wake the watcher for this child
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
@@ -1330,6 +1738,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[0]);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
   const char* added[18];
   const int nadded = guest_env(canonical, added);
@@ -1358,9 +1767,26 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result) {
+  // Serialize the decision and commit with other setters and fork's credential snapshot.
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  uint32_t& real = gid ? cr.rgid : cr.ruid;
+  uint32_t& eff = gid ? cr.egid : cr.euid;
+  uint32_t& saved = gid ? cr.svgid : cr.svuid;
+  idroid::cred::Ids ids{real, eff, saved};
+  if (!idroid::cred::set_ids(ids, which, a, b, cr.euid == 0)) return false;
+  if (real != ids.real) real = ids.real;
+  if (eff != ids.eff) eff = ids.eff;
+  if (saved != ids.saved) saved = ids.saved;
+  *result = cr;
+  return true;
+}
+
 bool assumed_identity() { return assumed(); }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
+  shm::Hold h(g->lock);
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {
     if (!assumed()) return d::EPERM_;
@@ -1391,6 +1817,12 @@ bool sandboxed(int32_t pid) {
       !strcmp(p->path, "/usr/libexec/locationd"))
     return false;
   return p && p->sandboxed;
+}
+
+bool tweak_injected(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p && p->tweak_injected;
 }
 
 void set_container(int32_t pid, const char* path) {
@@ -1433,19 +1865,28 @@ uint32_t persona_of_pid(int32_t pid) {
 }
 
 int32_t asid() {
-  int32_t v = self().asid;
+  int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);
   return v ? v : 100000;
 }
 
 void set_asid(int32_t id) {
   shm::Hold h(g->lock);
-  self().asid = id ? id : 100000;
+  __atomic_store_n(&self().asid, id ? id : 100000, __ATOMIC_RELAXED);
 }
 
 int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+bool audit_session_in_use(int32_t asid) {
+  // Same process -> IPC order as spawn. A port handed to a child must
+  // never disappear between the port lookup and publication in the child.
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && p.asid == asid) return true;
+  return ipc::audit_session_has_port(asid);
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -1593,6 +2034,36 @@ bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]) {
   ids[0] = p->coalition_id[0] ? p->coalition_id[0] : 1;
   ids[1] = p->coalition_id[1] ? p->coalition_id[1] : 2;
   return true;
+}
+
+// The type a coalition id carries here: kCoalitionResource or kCoalitionJetsam, -1 when no live
+// process is in it.
+int coalition_type_of(uint64_t cid) {
+  if (!cid) return -1;
+  shm::Hold h(g->lock);
+  int type = -1;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    if (p.coalition_id[0] && p.coalition_id[0] == cid) type = kCoalitionResource;
+    if (p.coalition_id[1] && p.coalition_id[1] == cid) return kCoalitionJetsam;
+  }
+  return type;
+}
+
+// coalition_policy_set(cid, flavor, value): set a jetsam coalition's Darwin-background policy,
+// which XNU applies to its tasks. Nothing here throttles tasks by coalition, so the policy is
+// only recorded as asked; the answer is the errno a system without the feature gives: ESRCH where
+// no process is in the coalition, ENOTSUP where it is a resource coalition, and EINVAL where the
+// flavor or the value is not one of the two the call knows.
+int coalition_policy_set(uint64_t cid, uint32_t flavor, uint32_t value) {
+  int type = coalition_type_of(cid);
+  if (type < 0) return ESRCH;
+  if (type != kCoalitionJetsam) return ENOTSUP;
+  if (flavor != kCoalitionPolicySuppress) return EINVAL;
+  if (value > kCoalitionPolicySuppressDarwinBg) return EINVAL;
+  ILOG(kLoad, "coalition policy %u for coalition %llu from pid %d", value,
+       static_cast<unsigned long long>(cid), self().pid);
+  return 0;
 }
 
 int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out) {
@@ -1828,6 +2299,7 @@ void reap_auto_reaped_children() {
     if (r <= 0) break;
     int32_t out_pid = 0;
     int reap_task = -1;
+    bool posted = false;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
@@ -1837,10 +2309,16 @@ void reap_auto_reaped_children() {
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
+          // SIGCHLD once for this child, whichever place learns of it first.
+          if (!p->sigchld_posted) {
+            p->sigchld_posted = true;
+            posted = true;
+          }
         }
       }
     }
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
+    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   }
 }
@@ -1870,6 +2348,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (r == 0) return trap::Sys::ok(0);
     int32_t out_pid = 0;
     int reap_task = -1;
+    bool posted = false;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
@@ -1879,9 +2358,14 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
+          if (!p->sigchld_posted) {
+            p->sigchld_posted = true;
+            posted = true;
+          }
         }
       }
     }
+    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
@@ -1928,7 +2412,8 @@ int terminate_process(int32_t gpid) {
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
-  int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
+  int dsig = static_cast<int>(a[1]);
+  int sig = darwin_signal_to_linux(dsig);
   if (gpid == -1) {
     ILOG(kMissing, "kill to all processes (-1)");
     return trap::Sys::ok();
@@ -1938,7 +2423,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     // Deliver individually to live guest host_pids in the group so host processes are never hit.
     int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
     pid_t targets[kMaxProcs];
-    int ntargets = 0;
+    int32_t gpids[kMaxProcs];
+    int ntargets = 0, nposts = 0;
     {
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
@@ -1947,12 +2433,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
           shm::wake_all(&p.suspend_seq);
         }
+        // Posted to every live target of the group, as XNU does (a signal a process ignores
+        // still posts its note), whether or not it is delivered below.
+        gpids[nposts++] = p.pid;
         if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-            !guest_signal_is_caught(static_cast<int>(a[1])))
+            !guest_signal_is_caught(dsig))
           continue;
-        targets[ntargets++] = p.host_pid;
+        targets[ntargets] = p.host_pid;
+        ++ntargets;
       }
     }
+    // Post first, so a group that holds only this process still fires its note even when the
+    // signal is not delivered to it below (XNU posts an ignored signal's note). A zero signal
+    // only probes, so it posts nothing and still answers ESRCH for a group that holds nobody.
+    if (sig != 0) for (int i = 0; i < nposts; ++i) post_signal(gpids[i], dsig);
     if (ntargets == 0) return trap::Sys::fail(d::ESRCH_);
     if (sig == 0) return trap::Sys::ok();
     int sent = 0;
@@ -1969,21 +2463,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
+    if (sig == 0) return trap::Sys::ok();
+    // A fork/spawn reservation has a guest PID before it has a host PID.
+    // Passing zero to Linux kill would signal the caller's entire process group.
     hpid = p->host_pid;
-  }
-  if (sig == 0) return trap::Sys::ok();
-  if (sig == SIGCONT) {
-    // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-    Proc* p;
-    {
-      shm::Hold h(g->lock);
-      p = by_pid(gpid);
-    }
-    if (p && p->suspend_count > 0) {
+    if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
+    if (sig == SIGCONT && p->suspend_count > 0) {
+      // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
       __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->suspend_seq);
     }
   }
+  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
+  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
+  post_signal(gpid, dsig);
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
       !guest_signal_is_caught(static_cast<int>(a[1]))) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
