@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/cider-logo.svg" alt="Cider Framework Logo" width="128" height="128" />
+
 # Cider Framework
 
 **Kext-less Intel macOS userland compatibility layer for x86_64 Linux.**

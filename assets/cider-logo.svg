@@ -1,0 +1,50 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#F7F2FA"/>
+
+  <!-- main C -->
+  <path
+    d="M256 120
+       C181 120 120 181 120 256
+       C120 331 181 392 256 392
+       C306 392 352 365 376 322
+       C382 312 379 300 369 294
+       C359 288 347 291 341 301
+       C323 334 291 352 256 352
+       C203 352 160 309 160 256
+       C160 203 203 160 256 160
+       C291 160 323 178 341 211
+       C347 221 359 224 369 218
+       C379 212 382 200 376 190
+       C352 147 306 120 256 120Z"
+    fill="#D75B42"/>
+
+  <!-- inner hole -->
+  <circle cx="256" cy="256" r="82" fill="#F7F2FA"/>
+
+  <!-- seeds -->
+  <ellipse cx="230" cy="256" rx="14" ry="24" transform="rotate(-32 230 256)" fill="#8D4E41"/>
+  <ellipse cx="282" cy="256" rx="14" ry="24" transform="rotate(32 282 256)" fill="#8D4E41"/>
+
+  <!-- code chevron -->
+  <path
+    d="M316 224L356 256L316 288"
+    stroke="#5C6BC0"
+    stroke-width="18"
+    stroke-linecap="round"
+    stroke-linejoin="round"/>
+
+  <!-- leaf -->
+  <path
+    d="M246 118
+       C255 92 282 73 314 72
+       C311 102 291 127 262 135
+       C252 138 244 131 246 118Z"
+    fill="#66BB6A"/>
+
+  <!-- leaf vein -->
+  <path
+    d="M261 122L296 89"
+    stroke="#2E7D32"
+    stroke-width="7"
+    stroke-linecap="round"/>
+</svg>
