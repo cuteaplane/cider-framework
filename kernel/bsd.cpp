@@ -36,7 +36,14 @@
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#endif
 #include "cpu_topo.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "fileport.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -543,6 +550,7 @@ Sys do_mmap(const uint64_t* a) {
     return Sys::fail(d::err(e));
   }
   if (code) {
+#ifdef __aarch64__
     struct stat st;
     if (fstat(fd, &st) == 0 && st.st_size > off) {
       uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
@@ -550,6 +558,7 @@ Sys do_mmap(const uint64_t* a) {
       loader::rewrite_tpidrro(addr, bytes);
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
     }
+#endif
     mprotect(r, len, prot);
   }
   vm::mark(addr, len, true);
@@ -1883,7 +1892,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           int pfd[2];
           if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
           // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
-          static int g_fsevents_wr[8];
+          [[maybe_unused]] static int g_fsevents_wr[8];
           static int g_fsevents_n = 0;
           if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
           int32_t rfd = pfd[0];
@@ -2492,7 +2501,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       logf("ikernel: %s (pid %d %s) namespace %llu code %#llx: %s", bsd_name(n), proc::self_pid(), g_exe_path,
            (unsigned long long)a[n == B_abort_with_payload ? 0 : 1],
            (unsigned long long)a[n == B_abort_with_payload ? 1 : 2], str ? gstr(str) : "");
-      log_guest_frames(c.x()[29]);
+      log_guest_frames(c.frame_pointer());
       log_crash_messages();
       proc::on_exit(6);
       _exit(134);

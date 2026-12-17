@@ -10,6 +10,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <sys/types.h>
 #include <ucontext.h>
 
 namespace idroid {
@@ -21,7 +22,16 @@ namespace idroid::trap {
 struct Ctx {
   ucontext_t* uc;
   ThreadHost* th;
+#if defined(__aarch64__)
   uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
+  uint64_t frame_pointer() const { return uc->uc_mcontext.regs[29]; }
+#elif defined(__x86_64__)
+  uint64_t frame_pointer() const {
+    return static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RBP]);
+  }
+#else
+  uint64_t frame_pointer() const { return 0; }
+#endif
 };
 
 // A BSD result: err == 0 -> v0 (and v1 for the calls that return two values).

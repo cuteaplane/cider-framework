@@ -29,6 +29,9 @@
 #include "signals.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
+#if defined(__x86_64__)
+#include "../ports/upstream/machine/machine_abi.h"
+#endif
 
 namespace idroid { extern char g_exe_path[1024]; }
 
@@ -46,6 +49,20 @@ constexpr uint32_t MACH_MSG_TYPE_MOVE_SEND = 17;
 constexpr uint32_t MACH_MSG_TYPE_MOVE_SEND_ONCE = 18;
 constexpr uint32_t MACH_MSG_TYPE_COPY_SEND = 19;
 constexpr uint32_t MACH_MSG_PORT_DESCRIPTOR = 0;
+
+#if defined(__x86_64__)
+constexpr uint32_t kCpuType = machine::kCpuType;
+constexpr uint32_t kCpuSubtype = machine::kCpuSubtype;
+constexpr uint32_t kGuestPage = machine::kGuestPageSize;
+constexpr uint32_t kKibPerGuestPage = machine::kKibPerGuestPage;
+constexpr uint32_t kMaxThreadStateWords = 256;
+#else
+constexpr uint32_t kCpuType = 0x0100000Cu;
+constexpr uint32_t kCpuSubtype = 2u;
+constexpr uint32_t kGuestPage = 0x4000u;
+constexpr uint32_t kKibPerGuestPage = 16u;
+constexpr uint32_t kMaxThreadStateWords = 132;
+#endif
 
 const char* routine_name(uint32_t id) {
   for (const auto& m : gen::kMigNames)
@@ -356,7 +373,7 @@ uint32_t vm_stats(int32_t* out, uint32_t cap) {
     unsigned long long kb = 0;
     while (fgets(line, sizeof line, f)) {
       if (sscanf(line, "%31s %llu", key, &kb) != 2) continue;
-      uint32_t pages = static_cast<uint32_t>(kb / 16);
+      uint32_t pages = static_cast<uint32_t>(kb / kKibPerGuestPage);
       if (!strcmp(key, "MemFree:")) v[0] = pages;
       else if (!strcmp(key, "Active:")) v[1] = pages;
       else if (!strcmp(key, "Inactive:")) v[2] = pages;
@@ -377,7 +394,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   switch (flavor) {
     case 1: {  // HOST_BASIC_INFO
       int32_t v[12] = {ncpu(), ncpu(), static_cast<int32_t>(memsize() > 0x80000000ull ? 0x80000000u : memsize()),
-                       0x0100000C, 2, 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
+                       static_cast<int32_t>(kCpuType), static_cast<int32_t>(kCpuSubtype), 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
       uint64_t mm = memsize();
       memcpy(&v[10], &mm, 8);
       uint32_t n = cap < 12 ? cap : 12;
@@ -400,8 +417,8 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       return 1;
     }
     case 12: {  // HOST_PREFERRED_USER_ARCH
-      out[0] = 0x0100000C;
-      out[1] = 2;
+      out[0] = static_cast<int32_t>(kCpuType);
+      out[1] = static_cast<int32_t>(kCpuSubtype);
       return 2;
     }
     default: {
@@ -568,7 +585,7 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
       put64(0, vsize);            // virtual_size
       put32(8, 256);              // region_count
-      put32(12, vm::kPage);       // page_size
+      put32(12, kGuestPage);       // page_size
       put64(16, rss);             // resident_size
       put64(24, rss_peak);        // resident_size_peak
       put64(48, rss);             // internal
@@ -720,7 +737,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (flavor == 1) {  // PROCESSOR_BASIC_INFO
         words.clear();
         for (int i = 0; i < count; ++i)
-          words.insert(words.end(), {0x0100000c, 2, 1, uint32_t(i), uint32_t(i == 0)});
+          words.insert(words.end(), {kCpuType, kCpuSubtype, 1, uint32_t(i), uint32_t(i == 0)});
       } else {  // PROCESSOR_CPU_LOAD_INFO
         words.assign(count * 4, 0);
         processor_load(words.data(), count);
@@ -748,7 +765,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_page_size: {
-      uint64_t ps = 16384;
+      uint64_t ps = kGuestPage;
       n = r.simple(KERN_SUCCESS, &ps, 8);
       return 0;
     }
@@ -1269,8 +1286,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         uint32_t words = cnt < 16 ? 12 : 16;
         if (words == 16 && self_task) {
           long host_page = sysconf(_SC_PAGESIZE);
-          if (host_page > 0 && vm::kPage >= static_cast<uint64_t>(host_page)) {
-            uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);
+          if (host_page > 0 && kGuestPage >= static_cast<uint64_t>(host_page)) {
+            uint64_t per = kGuestPage / static_cast<uint64_t>(host_page);
             uint64_t scan_lo = vm::round_down(lo);
             uint64_t scan_hi = vm::round_up(hi);
             uint64_t max_bytes = 64ull << 20;
@@ -1457,8 +1474,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
-      uint32_t reply[1 + 132] = {};  // flavor 17 (ARM_NEON_STATE64) answers 132 words
-      if (count > 132) count = 132;
+      uint32_t reply[1 + kMaxThreadStateWords] = {};  // arm64: 132 words; x86_64: AVX-512 state
+      if (count > kMaxThreadStateWords) count = kMaxThreadStateWords;
       int kr = thread_get_state_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));

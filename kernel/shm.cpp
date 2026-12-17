@@ -122,11 +122,21 @@ bool leave_outer_lock() {
 }
 
 inline uint64_t ticks() {
+#if defined(__x86_64__)
+  return commpage::absolute_time();
+#else
   uint64_t t;
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
   return t;
+#endif
 }
-inline uint64_t tick_rate() { return commpage::host_frequency(); }
+inline uint64_t tick_rate() {
+#if defined(__x86_64__)
+  return commpage::frequency();
+#else
+  return commpage::host_frequency();
+#endif
+}
 
 // Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
 // a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
@@ -168,7 +178,11 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
+#if defined(__x86_64__)
+        asm volatile("pause" ::: "memory");
+#else
         asm volatile("yield");
+#endif
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;

@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -213,6 +214,15 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
+#if defined(__aarch64__)
+using Half = __fp16;
+#else
+using Half = _Float16;
+#endif
+static_assert(sizeof(Half) == 2, "half-precision type must be 16 bits");
+static_assert(std::bit_cast<uint16_t>(static_cast<Half>(1.0f)) == 0x3c00,
+              "half-precision type must use IEEE 754 binary16 encoding");
+
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
 uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   auto lock = g_scanout_lock.load();
@@ -234,7 +244,7 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
     if (p.rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
-        __fp16 ch[4];
+        Half ch[4];
         memcpy(ch, s, sizeof ch);
         for (int c = 0; c < 3; ++c) {
           float v = ch[c];

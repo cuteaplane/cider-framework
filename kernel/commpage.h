@@ -7,8 +7,14 @@ namespace idroid::commpage {
 // Maps and fills both commpages. Call after vm::reserve_all().
 void install();
 // mach_timebase_info: ticks * numer / denom = nanoseconds.
+#if defined(__x86_64__)
+// x86_64 uses B3's unified nanosecond clock: 1:1 timebase at 1 GHz.
+inline constexpr uint64_t kTimebaseNumer = 1, kTimebaseDenom = 1;
+inline constexpr uint64_t kFrequency = 1000000000ull;
+#else
 inline constexpr uint64_t kTimebaseNumer = 125, kTimebaseDenom = 3;
 inline constexpr uint64_t kFrequency = 24000000;
+#endif
 struct Scale {
   uint64_t mul_int;
   uint64_t mul_frac;

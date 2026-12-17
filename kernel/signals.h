@@ -59,6 +59,11 @@ struct ThreadHost {
   uint32_t fast_fpsr;
   uint32_t fast_fpcr;
 };
+// The ThreadHost field order is shared by every target: shared kernel
+// translation units must never see different fields depending on the target
+// macro. Only the host signal-context assertions and tail offsets (which
+// depend on the host ucontext_t size) are architecture-specific.
+#if defined(__aarch64__)
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
@@ -75,6 +80,32 @@ static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
 static_assert(__builtin_offsetof(mcontext_t, pc) == 264);
 static_assert(__builtin_offsetof(mcontext_t, pstate) == 272);
 static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
+#elif defined(__x86_64__)
+// x86_64 Linux/glibc ucontext_t: uc_mcontext is at +40; mcontext_t::gregs at +0
+// (23 gregs, 184 bytes), fpregs at +184. Common ThreadHost offsets stay fixed.
+static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
+static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
+static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
+static_assert(__builtin_offsetof(ThreadHost, tmp_x16) == 72);
+static_assert(__builtin_offsetof(ThreadHost, pending_sigs) == 80);
+static_assert(__builtin_offsetof(ThreadHost, guest_sigmask) == 84);
+static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
+static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
+static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
+// ucontext_t is 968 bytes on x86_64 Linux/glibc, so the tail begins earlier
+// than on aarch64 while the field order stays identical.
+static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 1672);
+static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 40);
+static_assert(__builtin_offsetof(mcontext_t, gregs) == 0);
+static_assert(__builtin_offsetof(mcontext_t, fpregs) == 184);
+static_assert(sizeof(((mcontext_t*)nullptr)->gregs) == 23 * sizeof(greg_t));
+static_assert(__builtin_offsetof(mcontext_t, gregs) + REG_RIP * sizeof(greg_t) == 128);
+static_assert(__builtin_offsetof(mcontext_t, gregs) + REG_RSP * sizeof(greg_t) == 120);
+static_assert(__builtin_offsetof(mcontext_t, gregs) + REG_RBP * sizeof(greg_t) == 80);
+static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
+#else
+#error "signals.h: unsupported architecture for ThreadHost layout assertions"
+#endif
 
 // Sets up the calling host thread to run guest code: alternate stack with its
 // ThreadHost, pointer-authentication keys off. Returns the block.
@@ -155,10 +186,15 @@ extern uint32_t g_probe_after;
 void probe_tick();  // every trap: arms the probes at the program's 2000th
 void install_seccomp();
 
+// Neutral x86_64 guest process entry: enter guest code at `pc` with the
+// Darwin process_start stack pointer `sp` ([rsp] = argc). Replaces the
+// ARM-only idroid_enter_guest_regs call on x86_64.
+[[noreturn]] void enter_process(uint64_t pc, uint64_t sp);
+
 }  // namespace idroid
 
 // regs: x0..x7, sp, pc, x18
-extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
+extern "C" [[noreturn]] void idroid_enter_guest_regs(const uint64_t* regs);
 // Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
 extern "C" void idroid_fast_svc_entry();
 // Store one word at a checked guest address, returning -1 on SIGSEGV/SIGBUS.
