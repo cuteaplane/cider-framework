@@ -1,0 +1,77 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Cider Framework Phase 2 task G: /init (Linux PID 1, BusyBox ash).
+#
+# Mounts proc/sysfs/devtmpfs/tmpfs, loads optional modules (overlay), prepares
+# /run, then execs /bin/cider_driver (static C, becomes PID 1) which runs the
+# tests as an unprivileged user and powers the VM off.
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+echo "[cider-init] /init starting as PID $$"
+uname -a 2>/dev/null || true
+
+mkdir -p /proc /sys /dev /run /tmp /mnt /etc /home/cider /root 2>/dev/null || true
+
+if ! mount -t proc proc /proc; then
+  echo "[cider-init] ERROR: mount proc failed errno=$?"
+fi
+if ! mount -t sysfs sysfs /sys; then
+  echo "[cider-init] ERROR: mount sysfs failed errno=$?"
+fi
+if ! mount -t devtmpfs devtmpfs /dev; then
+  echo "[cider-init] ERROR: mount devtmpfs failed errno=$?"
+fi
+# devtmpfs usually supplies /dev/console and /dev/null; create fallbacks so
+# early error output still works if devtmpfs is unavailable.
+[ -c /dev/console ] || mknod /dev/console c 5 1 2>/dev/null || true
+[ -c /dev/null ] || mknod /dev/null c 1 3 2>/dev/null || true
+
+# /run hosts the guest sessions and the OverlayFS upper/work dirs; give the
+# tmpfs enough room for the read-only guest copy plus session mirrors.
+if ! mount -t tmpfs -o mode=0755,nosuid,nodev,size=90% tmpfs /run; then
+  echo "[cider-init] ERROR: mount tmpfs /run failed errno=$?"
+fi
+if ! mount -t tmpfs -o mode=1777,nosuid,nodev,size=64m tmpfs /tmp; then
+  echo "[cider-init] ERROR: mount tmpfs /tmp failed errno=$?"
+fi
+
+mkdir -p /run/cider /run/cider/home /dev/pts /dev/shm 2>/dev/null || true
+chmod 0755 /run/cider /run/cider/home 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+hostname cider-vm 2>/dev/null || true
+
+KREL="$(uname -r)"
+# Keep kernel informational console chatter off the serial line while the
+# driver emits structured CIDER_RESULT lines (errors at level <=4 still print).
+echo 4 > /proc/sys/kernel/printk 2>/dev/null || true
+MODDIR="/lib/modules/${KREL}"
+if [ -f "${MODDIR}/modules.dep" ]; then
+  echo "[cider-init] loading overlay module (kver=${KREL})"
+  if modprobe overlay; then
+    echo "[cider-init] modprobe overlay ok"
+  else
+    echo "[cider-init] WARN: modprobe overlay failed; trying insmod"
+    insmod "${MODDIR}/kernel/fs/overlayfs/overlay.ko" || \
+      echo "[cider-init] ERROR: cannot load overlay module"
+  fi
+else
+  echo "[cider-init] no modules.dep under ${MODDIR}; overlay may be built-in"
+fi
+
+if grep -q overlay /proc/filesystems 2>/dev/null; then
+  echo "[cider-init] overlay filesystem available"
+else
+  echo "[cider-init] WARN: overlay filesystem not registered"
+fi
+
+echo "[cider-init] mounts ready; exec /bin/cider_driver"
+exec /bin/cider_driver
+echo "[cider-init] ERROR: exec /bin/cider_driver failed"
+# If exec fails as PID 1, halt so the test harness fails fast instead of
+# leaving a silent kernel panic.
+sync
+poweroff -f 2>/dev/null || reboot -f 2>/dev/null || true
+while true; do sleep 3600; done
