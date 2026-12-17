@@ -29,6 +29,7 @@
 
 #include <linux/prctl.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 
@@ -155,7 +156,7 @@ struct ThreadState {
   uint64_t recursion_count;
   uint64_t unexpected_count;
   stack_t previous_altstack;
-  alignas(64) uint8_t alt_stack_mem[cider::sud::kDefaultAltStackSize];
+  void* alt_stack_mem = nullptr;
 };
 
 thread_local ThreadState g_thread_state
@@ -179,7 +180,7 @@ bool restore_previous_altstack(ThreadState& st, int32_t& host_errno) noexcept {
   const bool restore_previous =
       st.has_previous_altstack != 0 &&
       (st.previous_altstack.ss_flags & SS_DISABLE) == 0 &&
-      st.previous_altstack.ss_sp != static_cast<void*>(st.alt_stack_mem);
+      st.previous_altstack.ss_sp != st.alt_stack_mem;
   if (restore_previous) {
     ss = st.previous_altstack;
     ss.ss_flags &= ~SS_ONSTACK;
@@ -214,7 +215,7 @@ SudStatus install_handler_once(SudError& error) noexcept {
         KernelSigaction action{};
         action.handler = &cider_sud_sigsys_handler;
         action.flags = static_cast<unsigned long>(SA_SIGINFO | SA_ONSTACK |
-                                                  SA_RESTORER);
+                                                  SA_RESTORER | SA_NODEFER);
         action.restorer = &cider_sud_sigreturn_restorer;
         action.mask = 0;
 
@@ -260,7 +261,7 @@ extern "C" void cider_sud_sigsys_handler(int signo, siginfo_t* info,
     return;
   }
 
-  if (st.in_handler != 0) {
+  if (st.in_handler > 8) {
     ++st.recursion_count;
     compiler_fence();
     st.selector = previous_selector;
@@ -292,9 +293,9 @@ extern "C" void cider_sud_sigsys_handler(int signo, siginfo_t* info,
   frame.rsp = static_cast<uint64_t>(gregs[REG_RSP]);
   frame.rflags = static_cast<uint64_t>(gregs[REG_EFL]);
 
-  st.in_handler = 1;
+  ++st.in_handler;
   st.handler(frame, st.user_data);
-  st.in_handler = 0;
+  --st.in_handler;
 
   // Step 2: write all callback changes back to the signal frame first.
   gregs[REG_RAX] = static_cast<greg_t>(frame.rax);
@@ -335,8 +336,9 @@ ThreadInfo thread_info() noexcept {
   info.selector_address =
       const_cast<const void*>(static_cast<const volatile void*>(&st.selector));
   info.selector = static_cast<Selector>(st.selector);
-  info.alt_stack_base = static_cast<const void*>(st.alt_stack_mem);
-  info.alt_stack_size = sizeof(st.alt_stack_mem);
+  info.alt_stack_base = st.alt_stack_mem;
+  info.alt_stack_size =
+      st.alt_stack_mem != nullptr ? cider::sud::kDefaultAltStackSize : 0;
   info.handled_count = st.handled_count;
   info.recursion_count = st.recursion_count;
   info.unexpected_count = st.unexpected_count;
@@ -433,8 +435,18 @@ SudStatus prepare_thread(const ThreadOptions& options,
   }
 
   stack_t new_stack{};
-  new_stack.ss_sp = static_cast<void*>(st.alt_stack_mem);
-  new_stack.ss_size = sizeof(st.alt_stack_mem);
+  if (st.alt_stack_mem == nullptr) {
+    void* alt_mem = ::mmap(nullptr, cider::sud::kDefaultAltStackSize,
+                           PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (alt_mem == MAP_FAILED) {
+      set_error(error, SudStatus::altstack_failed, errno);
+      return error.status;
+    }
+    st.alt_stack_mem = alt_mem;
+  }
+  new_stack.ss_sp = st.alt_stack_mem;
+  new_stack.ss_size = cider::sud::kDefaultAltStackSize;
   new_stack.ss_flags = 0;
   result = raw_syscall2(SYS_sigaltstack, reinterpret_cast<long>(&new_stack),
                         0L);
@@ -466,6 +478,59 @@ SudStatus prepare_thread(const ThreadOptions& options,
   st.handler = options.handler;
   st.user_data = options.user_data;
   st.in_handler = 0;
+  st.configured = 1;
+  st.selector = kAllow;
+  compiler_fence();
+  return SudStatus::ok;
+}
+
+SudStatus rearm_after_fork_child(SudError& error) noexcept {
+  error = SudError{};
+  ThreadState& st = g_thread_state;
+  if (st.configured == 0 || st.handler == nullptr) {
+    return SudStatus::ok;
+  }
+
+  // The fork child resumes inside the inherited SIGSYS callback with the
+  // selector in ALLOW. Disable any inherited registration, then enable a
+  // fresh SUD registration for this task using the same selector byte.
+  st.selector = kAllow;
+  compiler_fence();
+  (void)raw_syscall5(
+      SYS_prctl, static_cast<long>(PR_SET_SYSCALL_USER_DISPATCH),
+      static_cast<long>(PR_SYS_DISPATCH_OFF), 0L, 0L, 0L);
+
+  const AllowedRegion region = allowed_region();
+  const uintptr_t base = reinterpret_cast<uintptr_t>(region.base);
+  const uintptr_t selector_addr =
+      reinterpret_cast<uintptr_t>(&st.selector);
+  if (base == 0 || (base & 0xfffU) != 0 || region.size != 4096 ||
+      (selector_addr >= base && selector_addr < base + region.size)) {
+    set_error(error, SudStatus::layout_invalid, 0, region.size);
+    return error.status;
+  }
+
+  const long tid = raw_syscall0(SYS_gettid);
+  if (is_syscall_error(tid)) {
+    set_error(error, SudStatus::thread_query_failed, syscall_errno(tid));
+    return error.status;
+  }
+
+  const long enable = raw_syscall5(
+      SYS_prctl, static_cast<long>(PR_SET_SYSCALL_USER_DISPATCH),
+      static_cast<long>(PR_SYS_DISPATCH_ON), static_cast<long>(base),
+      static_cast<long>(region.size),
+      reinterpret_cast<long>(&st.selector));
+  if (is_syscall_error(enable)) {
+    const int32_t err = syscall_errno(enable);
+    const SudStatus status = (err == ENOSYS || err == EOPNOTSUPP)
+                                 ? SudStatus::unsupported
+                                 : SudStatus::prctl_failed;
+    set_error(error, status, err);
+    return error.status;
+  }
+
+  st.owner_tid = tid;
   st.configured = 1;
   st.selector = kAllow;
   compiler_fence();
@@ -509,6 +574,10 @@ SudStatus teardown_thread(SudError& error) noexcept {
   st.owner_tid = 0;
   st.selector = kAllow;
   compiler_fence();
+  if (st.alt_stack_mem != nullptr) {
+    ::munmap(st.alt_stack_mem, cider::sud::kDefaultAltStackSize);
+    st.alt_stack_mem = nullptr;
+  }
 
   if (status != SudStatus::ok) {
     set_error(error, status, first_errno);

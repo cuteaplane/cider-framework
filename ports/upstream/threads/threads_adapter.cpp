@@ -35,6 +35,7 @@
 #include "arch/x86_64/threads/guest_thread.h"
 #include "arch/x86_64/tsd/guest_tsd.h"
 #include "darwin.h"
+#include "host/linux/sud/selector.h"
 #include "ipc.h"
 #include "kevent.h"
 #include "lock.h"
@@ -564,6 +565,11 @@ void reset_after_fork() {
     // the %gs base so it matches ThreadHost::tsd.
     if (ThreadHost* th = current_thread(); th != nullptr && th->tsd != 0)
       (void)cider::arch::x86_64::tsd::write_gs_base(th->tsd);
+    // Linux does not carry the parent's SUD registration into the child task.
+    // Re-arm it here (inside the inherited SIGSYS callback) so guest syscalls
+    // in the child continue to dispatch instead of executing as raw Linux
+    // syscalls. No-op for threads that were never SUD-prepared.
+    (void)cider::sud::rearm_after_fork_child();
   }
 }
 

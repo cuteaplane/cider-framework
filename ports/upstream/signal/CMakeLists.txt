@@ -28,6 +28,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "${CMAKE_CURRENT_BINARY_DIR}/entry")
 endif()
 
+if(NOT TARGET cider_ports_api)
+  add_library(cider_ports_api INTERFACE)
+  target_include_directories(cider_ports_api INTERFACE "${CIDER_PORTS_DIR}")
+  target_compile_features(cider_ports_api INTERFACE cxx_std_20)
+endif()
+if(NOT TARGET cider_arch_x86_64_tsd)
+  add_subdirectory("${CIDER_PORTS_DIR}/arch/x86_64/tsd"
+                   "${CMAKE_CURRENT_BINARY_DIR}/tsd")
+endif()
+
 if(NOT TARGET cider_sud)
   add_subdirectory("${CIDER_PORTS_DIR}/host/linux/sud"
                    "${CMAKE_CURRENT_BINARY_DIR}/sud")
@@ -51,7 +61,7 @@ endif()
 if(TARGET cider_x86_64_entry)
   target_link_libraries(cider_upstream_signal PUBLIC cider_x86_64_entry)
 endif()
-target_link_libraries(cider_upstream_signal PUBLIC cider_sud Threads::Threads)
+target_link_libraries(cider_upstream_signal PUBLIC cider_sud cider_arch_x86_64_tsd Threads::Threads)
 
 option(CIDER_UPSTREAM_SIGNAL_BUILD_TESTS "Build K2 signal module tests" OFF)
 if(CIDER_SIGNAL_STANDALONE OR CIDER_UPSTREAM_SIGNAL_BUILD_TESTS)

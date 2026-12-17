@@ -16,7 +16,7 @@
 namespace cider::sud {
 
 inline constexpr uint32_t kSudContractVersion = 1;
-inline constexpr std::size_t kDefaultAltStackSize = 64 * 1024;
+inline constexpr std::size_t kDefaultAltStackSize = 1024 * 1024;
 
 enum class Selector : uint8_t {
   allow = 0,  // SYSCALL_DISPATCH_FILTER_ALLOW
@@ -106,6 +106,20 @@ SudStatus prepare_thread(const ThreadOptions& options, SudError& error) noexcept
 inline SudStatus prepare_thread(const ThreadOptions& options) noexcept {
   SudError error{};
   return prepare_thread(options, error);
+}
+
+// Re-arms SUD in a fork child from inside the inherited SIGSYS handler
+// callback. The child has a copied ThreadState (configured=1, handler valid)
+// and the inherited alternate signal stack is already installed; Linux does
+// not carry the parent's SUD registration into the new task. This re-enables
+// SUD for the child task without touching in_handler, the handler callback or
+// the active alternate stack, leaving the selector in ALLOW so the enclosing
+// handler can finish its ucontext write and restore BLOCK on return.
+SudStatus rearm_after_fork_child(SudError& error) noexcept;
+
+inline SudStatus rearm_after_fork_child() noexcept {
+  SudError error{};
+  return rearm_after_fork_child(error);
 }
 
 // Disables SUD for this thread and restores the previous alternate stack.

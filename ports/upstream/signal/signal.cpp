@@ -38,6 +38,7 @@
 #include <linux/futex.h>
 
 #include "arch/x86_64/entry/state.h"
+#include "arch/x86_64/tsd/guest_tsd.h"
 #include "darwin.h"
 #include "host/linux/sud/selector.h"
 #include "log.h"
@@ -1160,6 +1161,32 @@ void log_crash_messages() {}
 // ---------------------------------------------------------------------------
 
 [[noreturn]] void enter_process(uint64_t pc, uint64_t sp) {
+  // A new guest image starts with a valid guest TSD page. The first process
+  // gets one from the boot path; after execve the old image's TSD is gone
+  // (K6 reset_after_fork clears it), so allocate a fresh zeroed page and bind
+  // %gs before entering the on-disk dyld. dyld/libsystem read %gs:0x8 on entry.
+  ThreadHost* th = current_thread();
+  uint64_t tsd_base = th != nullptr ? th->tsd : 0;
+  if (tsd_base == 0) {
+    void* tsd_page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tsd_page == MAP_FAILED) {
+      logf("ikernel: enter_process: guest TSD mmap failed: errno %d", errno);
+      _exit(126);
+    }
+    tsd_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tsd_page));
+    *static_cast<uint64_t*>(tsd_page) = tsd_base;  // gs:0 self pointer
+    if (th != nullptr) th->tsd = tsd_base;
+  }
+  int gs_err = 0;
+  uint64_t gs_now = 0;
+  if (!cider::arch::x86_64::tsd::read_gs_base(gs_now, &gs_err) || gs_now != tsd_base) {
+    if (!cider::arch::x86_64::tsd::write_gs_base(tsd_base, &gs_err)) {
+      logf("ikernel: enter_process: bind guest %%gs failed: errno %d", gs_err);
+      _exit(126);
+    }
+  }
+
   cider::api::EnterRequest req{};
   req.contract_version = cider::api::kExecContractVersion;
   req.arch_slice = cider::api::ArchSlice::x86_64;
@@ -1167,7 +1194,7 @@ void log_crash_messages() {}
   req.entry_rip = pc;
   req.stack_pointer = sp;
   req.status_flags = 0x2;  // reserved RFLAGS bit 1; arithmetic flags clear
-  req.tsd_base = 0;
+  req.tsd_base = tsd_base;
   req.args = {};
   cider::arch::x86_64::entry::GuestExit exit{};
   cider::api::ExecError err{};
