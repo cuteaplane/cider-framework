@@ -23,10 +23,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-UPSTREAM_COMMIT = "b8ea48182cfe902732d334400d9440bcad430fc5"
-UPSTREAM_KERNEL_TREE = "66f1da8bc4044a54d1fd5ac6b555ded124b8b045"
-DOWNSTREAM_BASELINE_COMMIT = "b67e18bbc583f436afe28425618fcccd135f83a3"
-DOWNSTREAM_SNAPSHOT_COMMIT = "b64afd003e0fec24719b898e76fecf4dec733e2b"
+UPSTREAM_COMMIT = "80d3073e06673199a72c81adf46e987ec5813162"
+UPSTREAM_KERNEL_TREE = "ba9e9bd14809a7b96f014042801d470571f4f0f9"
+DOWNSTREAM_BASELINE_COMMIT = "80d3073e06673199a72c81adf46e987ec5813162"
+DOWNSTREAM_SNAPSHOT_COMMIT = "75491525b617ca40a1ff440f566c4c82caae4199"
 
 # Metadata transcribed from section 2 of upstream_kernel_reuse_plan.md.
 # Keep source order identical to the upstream CMakeLists.txt unit order.
@@ -349,6 +349,18 @@ def run_git(repo: Path, *args: str) -> str:
     return cp.stdout
 
 
+def object_source(preferred: Path, repo: Path, commit: str) -> Path:
+    """Return a git dir that contains `commit`: the preferred read-only
+    upstream checkout when it has the commit, otherwise the downstream repo
+    object store (the fetched upstream history merged into main)."""
+    try:
+        run_git(preferred, "cat-file", "-e", f"{commit}^{{commit}}")
+        return preferred
+    except RuntimeError:
+        run_git(repo, "cat-file", "-e", f"{commit}^{{commit}}")
+        return repo
+
+
 def upstream_blobs(upstream: Path) -> dict[str, str]:
     out = run_git(upstream, "ls-tree", "-r", UPSTREAM_COMMIT, "kernel/")
     blobs: dict[str, str] = {}
@@ -364,13 +376,14 @@ def upstream_blobs(upstream: Path) -> dict[str, str]:
 
 
 def build_manifest(repo: Path, upstream: Path) -> dict:
-    tree = run_git(upstream, "rev-parse", f"{UPSTREAM_COMMIT}:kernel").strip()
+    source = object_source(upstream, repo, UPSTREAM_COMMIT)
+    tree = run_git(source, "rev-parse", f"{UPSTREAM_COMMIT}:kernel").strip()
     if tree != UPSTREAM_KERNEL_TREE:
         raise RuntimeError(
             f"upstream kernel tree mismatch: got {tree}, expected {UPSTREAM_KERNEL_TREE}"
         )
-    subject = run_git(upstream, "log", "-1", "--format=%s", UPSTREAM_COMMIT).strip()
-    blobs = upstream_blobs(upstream)
+    subject = run_git(source, "log", "-1", "--format=%s", UPSTREAM_COMMIT).strip()
+    blobs = upstream_blobs(source)
 
     if len(SOURCES) != 34:
         raise RuntimeError(f"expected 34 compiled sources, got {len(SOURCES)}")
