@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -792,6 +794,10 @@ func testUUID(seed string) [16]byte {
 }
 
 func writeSharedCacheFamily(t *testing.T, root, arch string, suffixes []string) testCacheFamily {
+	return writeSharedCacheFamilyWithImages(t, root, arch, suffixes, nil)
+}
+
+func writeSharedCacheFamilyWithImages(t *testing.T, root, arch string, suffixes, images []string) testCacheFamily {
 	t.Helper()
 	fam := testCacheFamily{
 		arch:     arch,
@@ -816,7 +822,7 @@ func writeSharedCacheFamily(t *testing.T, root, arch string, suffixes []string) 
 		t.Fatal(err)
 	}
 	mainPath := filepath.Join(root, filepath.FromSlash(fam.mainRel))
-	if err := os.WriteFile(mainPath, testMainCacheFile(arch, fam.mainUUID, symbolUUID, fam.subcaches), 0o644); err != nil {
+	if err := os.WriteFile(mainPath, testMainCacheFileWithImages(arch, fam.mainUUID, symbolUUID, fam.subcaches, images), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, spec := range fam.subcaches {
@@ -829,8 +835,19 @@ func writeSharedCacheFamily(t *testing.T, root, arch string, suffixes []string) 
 }
 
 func testMainCacheFile(arch string, uuid, symbolUUID [16]byte, subcaches []testSubcacheSpec) []byte {
+	return testMainCacheFileWithImages(arch, uuid, symbolUUID, subcaches, nil)
+}
+
+// testImageTableOffset sits between the subcache array and the mapping entry.
+const testImageTableOffset = 0x600
+
+func testMainCacheFileWithImages(arch string, uuid, symbolUUID [16]byte, subcaches []testSubcacheSpec, images []string) []byte {
 	buf := make([]byte, testMainCacheFileSize)
 	hdr := testCacheHeader(arch, uuid, symbolUUID, testSubcacheArrayOffset, uint32(len(subcaches)), true)
+	if len(images) > 0 {
+		binary.LittleEndian.PutUint32(hdr[dyldHeaderOffsetImagesOffset:dyldHeaderOffsetImagesOffset+4], testImageTableOffset)
+		binary.LittleEndian.PutUint32(hdr[dyldHeaderOffsetImagesCount:dyldHeaderOffsetImagesCount+4], uint32(len(images)))
+	}
 	copy(buf, hdr)
 	// One valid dyld_cache_mapping_info: address, size, fileOffset, maxProt, initProt.
 	m := buf[dyldCacheHeaderSize : dyldCacheHeaderSize+dyldMappingInfoSize]
@@ -846,7 +863,26 @@ func testMainCacheFile(arch string, uuid, symbolUUID [16]byte, subcaches []testS
 		binary.LittleEndian.PutUint64(e[16:24], spec.vmOffset)
 		copy(e[24:56], []byte(spec.suffix))
 	}
+	writeTestImageTable(buf, images)
 	return buf
+}
+
+// writeTestImageTable appends a dyld_cache_image_info table and its path strings.
+func writeTestImageTable(buf []byte, images []string) {
+	if len(images) == 0 {
+		return
+	}
+	pos := testImageTableOffset + len(images)*dyldCacheImageInfoSize
+	for i, image := range images {
+		e := buf[testImageTableOffset+i*dyldCacheImageInfoSize:][:dyldCacheImageInfoSize]
+		binary.LittleEndian.PutUint64(e[0:8], 0x7ff800000000+uint64(i)*0x1000)
+		binary.LittleEndian.PutUint32(e[24:28], uint32(pos))
+		copy(buf[pos:], image)
+		pos += len(image) + 1
+		if pos >= len(buf) {
+			panic("test image table does not fit in the synthetic cache file")
+		}
+	}
 }
 
 func testSubcacheFile(arch string, uuid [16]byte) []byte {
@@ -923,4 +959,504 @@ func hasInventoryError(errs []IntelInventoryError, itemContains, reasonContains 
 		}
 	}
 	return false
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 task B: per-profile inventory tests.
+// ---------------------------------------------------------------------------
+
+// testMacho64WithDeps builds a thin x86_64 Mach-O whose load commands declare
+// dylib references and rpaths, so dependency resolution can be exercised.
+func testMacho64WithDeps(cpuType, cpuSubtype uint32, deps, rpaths []string) []byte {
+	body := make([]byte, 0, 512)
+	ncmds := 0
+	appendCmd := func(cmd, nameOffset uint32, name string) {
+		size := int(nameOffset) + len(name) + 1
+		if size%8 != 0 {
+			size += 8 - size%8
+		}
+		c := make([]byte, size)
+		binary.LittleEndian.PutUint32(c[0:4], cmd)
+		binary.LittleEndian.PutUint32(c[4:8], uint32(size))
+		binary.LittleEndian.PutUint32(c[8:12], nameOffset)
+		copy(c[nameOffset:], name)
+		body = append(body, c...)
+		ncmds++
+	}
+	for _, dep := range deps {
+		appendCmd(intelLCLoadDylib, 24, dep)
+	}
+	for _, rp := range rpaths {
+		appendCmd(intelLCRPath, 12, rp)
+	}
+	buf := make([]byte, machoHeaderSize64+len(body))
+	binary.LittleEndian.PutUint32(buf[0:4], 0xfeedfacf) // MH_MAGIC_64
+	binary.LittleEndian.PutUint32(buf[4:8], cpuType)
+	binary.LittleEndian.PutUint32(buf[8:12], cpuSubtype)
+	binary.LittleEndian.PutUint32(buf[12:16], 2) // MH_EXECUTE
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(ncmds))
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(len(body)))
+	copy(buf[machoHeaderSize64:], body)
+	return buf
+}
+
+func writeTestFileAt(t *testing.T, root, rel string, data []byte) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(intelRelPath(rel)))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Lstat(p); err == nil && st.IsDir() {
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeTestDirAt(t *testing.T, root, rel string) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(intelRelPath(rel)))
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// makeProfileTestRoot builds a synthetic Intel root that satisfies every item
+// of the given profiles (required and optional), including their cache images.
+func makeProfileTestRoot(t *testing.T, profiles ...IntelProfile) string {
+	t.Helper()
+	root := t.TempDir()
+	writeTestSystemVersion(t, root, nil)
+	writeTestDyldFile(t, root, testFatMachO([]testFatSlice{
+		{cpuType: machCPUTypeArm64, cpuSubtype: machCPUSubtypeArm64E, data: testMacho64Slice(machCPUTypeArm64, machCPUSubtypeArm64E)},
+		{cpuType: machCPUTypeX86_64, cpuSubtype: 3, data: testMacho64Slice(machCPUTypeX86_64, 3)},
+	}))
+	images := []string{}
+	for _, profile := range profiles {
+		spec, ok := IntelProfileSpecFor(profile)
+		if !ok {
+			t.Fatalf("no spec for profile %q", profile)
+		}
+		items := append([]IntelProfileItem{}, spec.Required...)
+		items = append(items, spec.Optional...)
+		for _, item := range items {
+			switch item.Kind {
+			case IntelItemCacheImage:
+				images = append(images, item.Paths[0])
+			case IntelItemDirectory:
+				writeTestDirAt(t, root, item.Paths[0])
+			case IntelItemData:
+				writeTestFileAt(t, root, item.Paths[0], []byte("<plist version=\"1.0\"><dict/></plist>"))
+			default:
+				writeTestFileAt(t, root, item.Paths[0], testMacho64Slice(machCPUTypeX86_64, 3))
+			}
+		}
+	}
+	writeSharedCacheFamilyWithImages(t, root, "x86_64", []string{".01", ".symbols"}, normalizeSorted(images))
+	return root
+}
+
+func profileItemByName(t *testing.T, profile IntelProfile, name string) IntelProfileItem {
+	t.Helper()
+	spec, ok := IntelProfileSpecFor(profile)
+	if !ok {
+		t.Fatalf("no spec for profile %q", profile)
+	}
+	for _, item := range append(append([]IntelProfileItem{}, spec.Required...), spec.Optional...) {
+		if item.Name == name {
+			return item
+		}
+	}
+	t.Fatalf("profile %q has no item %q", profile, name)
+	return IntelProfileItem{}
+}
+
+func snapshotIntelTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	snap := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		snap[filepath.ToSlash(rel)] = fmt.Sprintf("%v|%d|%d", info.Mode(), info.Size(), info.ModTime().UnixNano())
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func TestIntelProfileReadyThenMissing(t *testing.T) {
+	cases := []struct {
+		profile     IntelProfile
+		removeItem  string
+		missingPath string
+	}{
+		{IntelProfileCLI, "shell", "bin/sh"},
+		{IntelProfileServices, "launchd", "sbin/launchd"},
+		{IntelProfileDisplay, "windowserver", "System/Library/CoreServices/WindowServer"},
+		{IntelProfileAudio, "coreaudiod", "usr/sbin/coreaudiod"},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.profile), func(t *testing.T) {
+			root := makeProfileTestRoot(t, tc.profile)
+			rep, err := InspectIntelProfile(root, tc.profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rep.Ready {
+				t.Fatalf("%s root not ready: missing=%v optional=%v errors=%v unresolved=%v",
+					tc.profile, rep.Missing, rep.OptionalMissing, rep.Errors, rep.Unresolved)
+			}
+			if len(rep.Missing) != 0 {
+				t.Fatalf("%s ready but missing=%v", tc.profile, rep.Missing)
+			}
+			if rep.Build != testProductBuild || rep.Version != testProductVersion {
+				t.Fatalf("%s build/version = %q/%q", tc.profile, rep.Build, rep.Version)
+			}
+			if rep.CacheImageCount == 0 {
+				t.Fatalf("%s has no cache images", tc.profile)
+			}
+
+			item := profileItemByName(t, tc.profile, tc.removeItem)
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(intelRelPath(item.Paths[0])))); err != nil {
+				t.Fatal(err)
+			}
+			rep2, err := InspectIntelProfile(root, tc.profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep2.Ready {
+				t.Fatalf("%s root still ready after removing %s", tc.profile, tc.removeItem)
+			}
+			if !slices.Contains(rep2.Missing, tc.missingPath) {
+				t.Fatalf("%s missing = %v, want %q", tc.profile, rep2.Missing, tc.missingPath)
+			}
+		})
+	}
+}
+
+func TestIntelProfileCacheImageAbsent(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileDisplay)
+	// Rewrite the x86_64 cache without the IOKit image.
+	images := []string{
+		"/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+		"/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface",
+		"/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+	}
+	writeSharedCacheFamilyWithImages(t, root, "x86_64", []string{".01", ".symbols"}, images)
+	rep, err := InspectIntelProfile(root, IntelProfileDisplay, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("display profile without IOKit cache image reported ready")
+	}
+	if !slices.Contains(rep.Missing, "System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") {
+		t.Fatalf("missing = %v, want IOKit image", rep.Missing)
+	}
+}
+
+func TestIntelProfileArm64SliceRejected(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileCLI)
+	writeTestFileAt(t, root, "bin/sh", testMacho64Slice(machCPUTypeArm64, 0))
+	rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("cli profile with arm64-only shell reported ready")
+	}
+	var shell IntelItemReport
+	for _, item := range rep.Items {
+		if item.Name == "shell" {
+			shell = item
+		}
+	}
+	if shell.Valid || shell.Missing {
+		t.Fatalf("arm64 shell item = %+v, want present but invalid", shell)
+	}
+	if !slices.Equal(shell.Archs, []string{"arm64"}) {
+		t.Fatalf("shell archs = %v", shell.Archs)
+	}
+	if !hasInventoryError(rep.Errors, "shell", "no x86_64/x86_64h slice") {
+		t.Fatalf("arm64 rejection not reported: %+v", rep.Errors)
+	}
+	if len(rep.Missing) != 0 {
+		t.Fatalf("present arm64 file must not be listed missing: %v", rep.Missing)
+	}
+}
+
+func TestIntelProfileBuildMismatch(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileCLI)
+	rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{ExpectedBuild: "24H241"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("profile with mismatched build reported ready")
+	}
+	if !hasInventoryError(rep.Errors, "system_build", "build mismatch") {
+		t.Fatalf("build mismatch not reported: %+v", rep.Errors)
+	}
+	// The matching build must be accepted.
+	ok, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{ExpectedBuild: testProductBuild})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok.Ready {
+		t.Fatalf("profile with matching build not ready: %v/%v", ok.Missing, ok.Errors)
+	}
+}
+
+func TestIntelProfileSharedCacheMissingSubcache(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileCLI)
+	sub := intelSharedCacheDirRel + "/dyld_shared_cache_x86_64.01"
+	if err := os.Remove(filepath.Join(root, filepath.FromSlash(sub))); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Ready {
+		t.Fatal("cli profile with missing cache subcache reported ready")
+	}
+	if !slices.Contains(rep.Missing, sub) {
+		t.Fatalf("missing = %v, want %q", rep.Missing, sub)
+	}
+}
+
+func TestIntelProfileDangerousSymlink(t *testing.T) {
+	t.Run("escaping_relative_link", func(t *testing.T) {
+		root := makeProfileTestRoot(t, IntelProfileCLI)
+		real := filepath.Join(root, "bin", "sh.real")
+		if err := os.Rename(filepath.Join(root, "bin", "sh"), real); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../../../outside/sh", filepath.Join(root, "bin", "sh")); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Ready {
+			t.Fatal("profile with escaping symlink reported ready")
+		}
+		found := false
+		for _, s := range rep.Symlinks {
+			if s.Path == "bin/sh" && s.Dangerous {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("dangerous symlink not reported: %+v", rep.Symlinks)
+		}
+	})
+
+	t.Run("absolute_inside_root_allowed", func(t *testing.T) {
+		root := makeProfileTestRoot(t, IntelProfileCLI)
+		real := filepath.Join(root, "bin", "sh.real")
+		if err := os.Rename(filepath.Join(root, "bin", "sh"), real); err != nil {
+			t.Fatal(err)
+		}
+		// A guest absolute link that stays inside the inspected root.
+		if err := os.Symlink("/bin/sh.real", filepath.Join(root, "bin", "sh")); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Ready {
+			t.Fatalf("profile with absolute inside-root link not ready: missing=%v errors=%v symlinks=%+v",
+				rep.Missing, rep.Errors, rep.Symlinks)
+		}
+		recorded := false
+		for _, s := range rep.Symlinks {
+			if s.Path == "bin/sh" {
+				if s.Dangerous {
+					t.Fatalf("absolute inside-root link marked dangerous: %+v", s)
+				}
+				recorded = true
+			}
+		}
+		if !recorded {
+			t.Fatalf("absolute symlink was not recorded: %+v", rep.Symlinks)
+		}
+	})
+}
+
+func TestIntelProfileOptionalDiagnosticsDoNotBlock(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileCLI, IntelProfileAudio)
+	for _, diag := range []struct {
+		profile IntelProfile
+		name    string
+	}{
+		{IntelProfileCLI, "launchctl"},
+		{IntelProfileAudio, "afplay"},
+		{IntelProfileAudio, "say"},
+	} {
+		item := profileItemByName(t, diag.profile, diag.name)
+		for _, candidate := range item.Paths {
+			p := filepath.Join(root, filepath.FromSlash(intelRelPath(candidate)))
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+	}
+	cli, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cli.Ready {
+		t.Fatalf("cli not ready without diagnostic launchctl: missing=%v errors=%v", cli.Missing, cli.Errors)
+	}
+	if !slices.Contains(cli.OptionalMissing, "bin/launchctl") {
+		t.Fatalf("missing diagnostic not recorded: %v", cli.OptionalMissing)
+	}
+	audio, err := InspectIntelProfile(root, IntelProfileAudio, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !audio.Ready {
+		t.Fatalf("audio not ready without diagnostic afplay/say: missing=%v errors=%v", audio.Missing, audio.Errors)
+	}
+	if !slices.Contains(audio.OptionalMissing, "usr/bin/afplay") {
+		t.Fatalf("missing afplay not recorded: %v", audio.OptionalMissing)
+	}
+}
+
+func TestIntelProfileSelfBuiltClientSatisfiesItem(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileAudio)
+	hal := filepath.Join(root, filepath.FromSlash("System/Library/Audio/Plug-Ins/HAL"))
+	if err := os.RemoveAll(hal); err != nil {
+		t.Fatal(err)
+	}
+	withBuilt := IntelProfileOptions{SelfBuilt: []string{"hal_plugins_dir"}}
+	rep, err := InspectIntelProfile(root, IntelProfileAudio, withBuilt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Ready {
+		t.Fatalf("audio profile with self-built HAL not ready: missing=%v errors=%v", rep.Missing, rep.Errors)
+	}
+	var halItem IntelItemReport
+	for _, item := range rep.Items {
+		if item.Name == "hal_plugins_dir" {
+			halItem = item
+		}
+	}
+	if halItem.SatisfiedBy == "" {
+		t.Fatalf("self-built HAL item not marked satisfied: %+v", halItem)
+	}
+	// Without the declaration it must fail.
+	plain, err := InspectIntelProfile(root, IntelProfileAudio, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Ready {
+		t.Fatal("audio profile without HAL dir reported ready without self-built declaration")
+	}
+}
+
+func TestIntelProfileUnresolvedDependency(t *testing.T) {
+	t.Run("missing_dylib", func(t *testing.T) {
+		root := makeProfileTestRoot(t, IntelProfileCLI)
+		writeTestFileAt(t, root, "bin/sh", testMacho64WithDeps(machCPUTypeX86_64, 3, []string{"/usr/lib/libMissing.dylib"}, nil))
+		rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Ready {
+			t.Fatal("cli with unresolved dependency reported ready")
+		}
+		if len(rep.Unresolved) != 1 || rep.Unresolved[0].Dependency != "/usr/lib/libMissing.dylib" || !rep.Unresolved[0].Required {
+			t.Fatalf("unresolved = %+v", rep.Unresolved)
+		}
+	})
+
+	t.Run("cache_dependency_resolved", func(t *testing.T) {
+		root := makeProfileTestRoot(t, IntelProfileCLI)
+		writeTestFileAt(t, root, "bin/sh", testMacho64WithDeps(machCPUTypeX86_64, 3, []string{"/usr/lib/libSystem.B.dylib"}, nil))
+		rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Ready {
+			t.Fatalf("cli with cache-resolved dependency not ready: unresolved=%+v", rep.Unresolved)
+		}
+		if len(rep.Unresolved) != 0 {
+			t.Fatalf("unresolved = %+v", rep.Unresolved)
+		}
+	})
+
+	t.Run("rpath_dependency_resolved", func(t *testing.T) {
+		root := makeProfileTestRoot(t, IntelProfileCLI)
+		writeTestFileAt(t, root, "opt/guest/lib/libfoo.dylib", testMacho64Slice(machCPUTypeX86_64, 3))
+		writeTestFileAt(t, root, "bin/sh", testMacho64WithDeps(
+			machCPUTypeX86_64, 3,
+			[]string{"@rpath/libfoo.dylib"},
+			[]string{"/opt/guest/lib"},
+		))
+		rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Ready {
+			t.Fatalf("cli with rpath-resolved dependency not ready: unresolved=%+v", rep.Unresolved)
+		}
+	})
+}
+
+func TestIntelProfileReadOnly(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfiles()...)
+	before := snapshotIntelTree(t, root)
+	for _, profile := range IntelProfiles() {
+		if _, err := InspectIntelProfile(root, profile, IntelProfileOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := snapshotIntelTree(t, root)
+	if len(before) != len(after) {
+		t.Fatalf("inspection changed the file tree: %d -> %d entries", len(before), len(after))
+	}
+	for rel, want := range before {
+		if got, ok := after[rel]; !ok || got != want {
+			t.Fatalf("inspection modified %q: %q -> %q", rel, want, got)
+		}
+	}
+}
+
+func TestIntelProfileJSONShape(t *testing.T) {
+	root := makeProfileTestRoot(t, IntelProfileCLI)
+	rep, err := InspectIntelProfile(root, IntelProfileCLI, IntelProfileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := MarshalIntelProfileJSON(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{
+		`"profile": "cli"`, `"ready": true`, `"build": "` + testProductBuild + `"`,
+		`"missing": []`, `"unresolved_dependencies": []`, `"symlinks": []`, `"items": [`,
+	} {
+		if !bytes.Contains(raw, []byte(field)) {
+			t.Errorf("JSON report lacks %s\n%s", field, raw)
+		}
+	}
 }

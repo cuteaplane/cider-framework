@@ -58,6 +58,8 @@ func main() {
 		err = wifiCmd(os.Args[2:])
 	case "sileo":
 		err = sileoCmd(os.Args[2:])
+	case "inventory":
+		err = inventoryCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -82,6 +84,7 @@ func usage() {
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]
        fwprep sileo list
-       fwprep sileo tar DOWNLOADS > JB.tar`)
+       fwprep sileo tar DOWNLOADS > JB.tar
+       fwprep inventory -root DIR [-profile cli|services|display|audio|all] [-expect-build BUILD] [-session-dir DIR] [-self-built NAME]`)
 	os.Exit(2)
 }

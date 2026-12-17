@@ -101,7 +101,9 @@ type IntelMachOSlice struct {
 	Size         uint64 `json:"size"`
 }
 
-// IntelMachOInfo describes the Mach-O/FAT container at /usr/lib/dyld.
+// IntelMachOInfo describes one Mach-O/FAT container. It is used for
+// /usr/lib/dyld and for every profile executable and dylib, so the load-command
+// fields are only filled in when a 64-bit slice can be parsed.
 type IntelMachOInfo struct {
 	Path      string            `json:"path"`
 	Valid     bool              `json:"valid"`
@@ -109,6 +111,12 @@ type IntelMachOInfo struct {
 	Magic     string            `json:"magic,omitempty"`
 	Slices    []IntelMachOSlice `json:"slices"`
 	HasX86_64 bool              `json:"has_x86_64"`
+
+	// InstallName is the LC_ID_DYLIB name; Dependencies lists every
+	// LC_LOAD_DYLIB/weak/reexport/upward/lazy reference of the x86_64 slice.
+	InstallName  string            `json:"install_name,omitempty"`
+	Dependencies []IntelMachODylib `json:"dependencies,omitempty"`
+	RPaths       []string          `json:"rpaths,omitempty"`
 }
 
 // IntelSubcache describes one declared dyld shared-cache subcache file.
@@ -365,10 +373,28 @@ func inspectSystemVersion(root, rel string) (*IntelSystemVersion, []string, []In
 	return info, nil, errs
 }
 
-// inspectDyld parses /usr/lib/dyld. It accepts a thin 64-bit Mach-O or a FAT
-// container, validates each slice's bounds and header, and requires at least
-// one CPU_TYPE_X86_64 slice.
+// inspectDyld parses /usr/lib/dyld and requires at least one CPU_TYPE_X86_64
+// slice.
 func inspectDyld(abs, rel string) (*IntelMachOInfo, error) {
+	info, err := inspectMachOFile(abs, rel)
+	if err != nil {
+		return info, err
+	}
+	if !info.HasX86_64 {
+		archs := make([]string, 0, len(info.Slices))
+		for _, sl := range info.Slices {
+			archs = append(archs, sl.Architecture)
+		}
+		return info, fmt.Errorf("dyld has no CPU_TYPE_X86_64 slice (detected: %s)", strings.Join(archs, ", "))
+	}
+	return info, nil
+}
+
+// inspectMachOFile parses a thin 64-bit Mach-O or a FAT container: it validates
+// every slice's bounds and header, records the slice table and reads the
+// load-command dependencies of the x86_64 slice when one is present. It does
+// not require x86_64; callers decide what architectures they accept.
+func inspectMachOFile(abs, rel string) (*IntelMachOInfo, error) {
 	info := &IntelMachOInfo{
 		Path:   rel,
 		Slices: []IntelMachOSlice{},
@@ -394,27 +420,169 @@ func inspectDyld(abs, rel string) (*IntelMachOInfo, error) {
 		return info, fmt.Errorf("read Mach-O magic: %w", err)
 	}
 
+	var parseErr error
 	switch {
 	case bytes.Equal(magic, []byte{0xCA, 0xFE, 0xBA, 0xBE}):
-		return inspectFatDyld(f, info, size, binary.BigEndian, false, "FAT_MAGIC")
+		_, parseErr = inspectFatMachO(f, info, size, binary.BigEndian, false, "FAT_MAGIC")
 	case bytes.Equal(magic, []byte{0xCA, 0xFE, 0xBA, 0xBF}):
-		return inspectFatDyld(f, info, size, binary.BigEndian, true, "FAT_MAGIC_64")
+		_, parseErr = inspectFatMachO(f, info, size, binary.BigEndian, true, "FAT_MAGIC_64")
 	case bytes.Equal(magic, []byte{0xBE, 0xBA, 0xFE, 0xCA}):
-		return inspectFatDyld(f, info, size, binary.LittleEndian, false, "FAT_CIGAM")
+		_, parseErr = inspectFatMachO(f, info, size, binary.LittleEndian, false, "FAT_CIGAM")
 	case bytes.Equal(magic, []byte{0xBF, 0xBA, 0xFE, 0xCA}):
-		return inspectFatDyld(f, info, size, binary.LittleEndian, true, "FAT_CIGAM_64")
+		_, parseErr = inspectFatMachO(f, info, size, binary.LittleEndian, true, "FAT_CIGAM_64")
 	case bytes.Equal(magic, []byte{0xCF, 0xFA, 0xED, 0xFE}):
-		return inspectThinDyld(f, info, size, binary.LittleEndian, 0, uint64(size), "MH_MAGIC_64")
+		_, parseErr = inspectThinMachO(f, info, size, binary.LittleEndian, 0, uint64(size), "MH_MAGIC_64")
 	case bytes.Equal(magic, []byte{0xFE, 0xED, 0xFA, 0xCF}):
-		return inspectThinDyld(f, info, size, binary.BigEndian, 0, uint64(size), "MH_CIGAM_64")
+		_, parseErr = inspectThinMachO(f, info, size, binary.BigEndian, 0, uint64(size), "MH_CIGAM_64")
 	case bytes.Equal(magic, []byte{0xCE, 0xFA, 0xED, 0xFE}), bytes.Equal(magic, []byte{0xFE, 0xED, 0xFA, 0xCE}):
-		return info, fmt.Errorf("dyld is a 32-bit Mach-O (MH_MAGIC); need 64-bit MH_MAGIC_64")
+		return info, fmt.Errorf("32-bit Mach-O (MH_MAGIC); need 64-bit MH_MAGIC_64")
 	default:
 		return info, fmt.Errorf("unsupported Mach-O magic %x", magic)
 	}
+	if parseErr != nil {
+		return info, parseErr
+	}
+	if err := readMachOLoadCommands(f, info, size); err != nil {
+		return info, err
+	}
+	return info, nil
 }
 
-func inspectThinDyld(f *os.File, info *IntelMachOInfo, size int64, bo binary.ByteOrder, offset, sliceSize uint64, magicName string) (*IntelMachOInfo, error) {
+// Mach-O load command numbers (public mach-o/loader.h).
+const (
+	intelLCLoadDylib       uint32 = 0x0000000C
+	intelLCIDDylib         uint32 = 0x0000000D
+	intelLCLoadWeakDylib   uint32 = 0x80000018
+	intelLCRPath           uint32 = 0x8000001C
+	intelLCReexportDylib   uint32 = 0x8000001F
+	intelLCLazyLoadDylib   uint32 = 0x00000020
+	intelLCLoadUpwardDylib uint32 = 0x80000023
+
+	maxLoadCommands      = 4096
+	maxLoadCommandsBytes = 4 << 20
+	maxDylibNameLen      = 1024
+)
+
+// readMachOLoadCommands records the install name, rpaths and dylib references of
+// the x86_64 slice (the first x86_64 slice for FAT files).
+func readMachOLoadCommands(f *os.File, info *IntelMachOInfo, fileSize int64) error {
+	var slice *IntelMachOSlice
+	for i := range info.Slices {
+		if info.Slices[i].CPUType == machCPUTypeX86_64 {
+			slice = &info.Slices[i]
+			break
+		}
+	}
+	if slice == nil {
+		return nil
+	}
+	if slice.Size < machoHeaderSize64 || slice.Offset > uint64(fileSize) ||
+		slice.Size > uint64(fileSize)-slice.Offset {
+		return fmt.Errorf("slice at offset 0x%x is out of bounds", slice.Offset)
+	}
+	hdr := make([]byte, machoHeaderSize64)
+	if _, err := f.ReadAt(hdr, int64(slice.Offset)); err != nil {
+		return fmt.Errorf("read Mach-O header: %w", err)
+	}
+	ncmds := binary.LittleEndian.Uint32(hdr[16:20])
+	sizeofcmds := binary.LittleEndian.Uint32(hdr[20:24])
+	if ncmds == 0 {
+		return nil
+	}
+	if ncmds > maxLoadCommands {
+		return fmt.Errorf("load command count %d exceeds limit %d", ncmds, maxLoadCommands)
+	}
+	if sizeofcmds < 8 || sizeofcmds > maxLoadCommandsBytes {
+		return fmt.Errorf("load command area size %d is out of range", sizeofcmds)
+	}
+	if uint64(sizeofcmds) > slice.Size-machoHeaderSize64 {
+		return fmt.Errorf("load commands (%d bytes) extend past the slice (%d bytes)", sizeofcmds, slice.Size)
+	}
+	raw := make([]byte, sizeofcmds)
+	if _, err := f.ReadAt(raw, int64(slice.Offset)+machoHeaderSize64); err != nil {
+		return fmt.Errorf("read load commands: %w", err)
+	}
+	pos := 0
+	for i := uint32(0); i < ncmds; i++ {
+		if pos+8 > len(raw) {
+			return fmt.Errorf("load command %d is truncated", i)
+		}
+		cmd := binary.LittleEndian.Uint32(raw[pos : pos+4])
+		cmdsize := binary.LittleEndian.Uint32(raw[pos+4 : pos+8])
+		if cmdsize < 8 || pos+int(cmdsize) > len(raw) {
+			return fmt.Errorf("load command %d has invalid size %d", i, cmdsize)
+		}
+		body := raw[pos : pos+int(cmdsize)]
+		switch cmd {
+		case intelLCLoadDylib, intelLCLoadWeakDylib, intelLCReexportDylib, intelLCLoadUpwardDylib, intelLCLazyLoadDylib, intelLCIDDylib:
+			if cmdsize < 24 {
+				return fmt.Errorf("dylib command %d is too small (%d bytes)", i, cmdsize)
+			}
+			name, err := machoDylibName(body, i)
+			if err != nil {
+				return err
+			}
+			if cmd == intelLCIDDylib {
+				info.InstallName = name
+			} else {
+				info.Dependencies = append(info.Dependencies, IntelMachODylib{
+					Kind: machoDylibKind(cmd),
+					Name: name,
+				})
+			}
+		case intelLCRPath:
+			if cmdsize < 12 {
+				return fmt.Errorf("rpath command %d is too small (%d bytes)", i, cmdsize)
+			}
+			name, err := machoDylibName(body, i)
+			if err != nil {
+				return err
+			}
+			info.RPaths = append(info.RPaths, name)
+		}
+		pos += int(cmdsize)
+	}
+	return nil
+}
+
+func machoDylibName(body []byte, index uint32) (string, error) {
+	nameOff := binary.LittleEndian.Uint32(body[8:12])
+	if nameOff < 12 || int(nameOff) >= len(body) {
+		return "", fmt.Errorf("dylib command %d name offset %d is out of range", index, nameOff)
+	}
+	raw := body[nameOff:]
+	if idx := bytes.IndexByte(raw, 0); idx >= 0 {
+		raw = raw[:idx]
+	}
+	if len(raw) == 0 {
+		return "", fmt.Errorf("dylib command %d has an empty name", index)
+	}
+	if len(raw) > maxDylibNameLen {
+		return "", fmt.Errorf("dylib command %d name is too long (%d bytes)", index, len(raw))
+	}
+	name := string(raw)
+	if hasControlByte(name) {
+		return "", fmt.Errorf("dylib command %d name contains control characters", index)
+	}
+	return name, nil
+}
+
+func machoDylibKind(cmd uint32) string {
+	switch cmd {
+	case intelLCLoadWeakDylib:
+		return "weak"
+	case intelLCReexportDylib:
+		return "reexport"
+	case intelLCLoadUpwardDylib:
+		return "upward"
+	case intelLCLazyLoadDylib:
+		return "lazy"
+	default:
+		return "load"
+	}
+}
+
+func inspectThinMachO(f *os.File, info *IntelMachOInfo, size int64, bo binary.ByteOrder, offset, sliceSize uint64, magicName string) (*IntelMachOInfo, error) {
 	info.Format = "thin"
 	info.Magic = magicName
 	if sliceSize < machoHeaderSize64 || offset > uint64(size) || sliceSize > uint64(size)-offset {
@@ -435,13 +603,10 @@ func inspectThinDyld(f *os.File, info *IntelMachOInfo, size int64, bo binary.Byt
 	}
 	info.Slices = append(info.Slices, sl)
 	info.HasX86_64 = cpuType == machCPUTypeX86_64
-	if !info.HasX86_64 {
-		return info, fmt.Errorf("dyld has no CPU_TYPE_X86_64 slice (detected: %s)", sl.Architecture)
-	}
 	return info, nil
 }
 
-func inspectFatDyld(f *os.File, info *IntelMachOInfo, size int64, bo binary.ByteOrder, fat64 bool, magicName string) (*IntelMachOInfo, error) {
+func inspectFatMachO(f *os.File, info *IntelMachOInfo, size int64, bo binary.ByteOrder, fat64 bool, magicName string) (*IntelMachOInfo, error) {
 	info.Format = "fat"
 	info.Magic = magicName
 	if size < fatHeaderSize {
@@ -517,16 +682,9 @@ func inspectFatDyld(f *os.File, info *IntelMachOInfo, size int64, bo binary.Byte
 			Offset:       offset,
 			Size:         sliceSize,
 		})
-	}
-	archs := make([]string, 0, len(info.Slices))
-	for _, sl := range info.Slices {
-		archs = append(archs, sl.Architecture)
-		if sl.CPUType == machCPUTypeX86_64 {
+		if sliceCPU == machCPUTypeX86_64 {
 			info.HasX86_64 = true
 		}
-	}
-	if !info.HasX86_64 {
-		return info, fmt.Errorf("dyld FAT has no CPU_TYPE_X86_64 slice (detected: %s)", strings.Join(archs, ", "))
 	}
 	return info, nil
 }
