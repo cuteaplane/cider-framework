@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Phase 2 independent acceptance driver (task H).
+
+A single, reproducible front end for every Phase 2 case.  Each invocation:
+
+  * allocates a fresh unique ``run_id`` (never reuses evidence from a prior run),
+  * executes every selected case in isolation with a hard per-case timeout and a
+    dedicated log path keyed by ``run_id``,
+  * validates the case against an explicit expectation (exit code, output
+    pattern, run-id marker and a list of mandatory sub-checks),
+  * snapshots the read-only source directory (``--root``) before and after the
+    whole run and fails if anything under it changed,
+  * aggregates all results into the three-state contract and writes a JSON
+    report carrying the ``run_id``.
+
+Exit status (aggregate):
+
+  0   PASS     every selected case passed with complete evidence
+  1   FAIL     any case failed / crashed / timed out / produced the wrong
+               output / reused stale logs / skipped a mandatory check / wrote to
+               the read-only source dir / a required test program was missing
+               (FAIL always dominates BLOCKED)
+  77  BLOCKED  external material, SDK, dev package, compositor or backend is
+               missing; the missing list and the results of the cases that did
+               run are still reported (never an "all pass" for a blocked group)
+
+Usage::
+
+    check --build <DIR> [--root <DIR>] [--json-out <FILE>] <case> [<case> ...]
+
+Supported case names::
+
+    session inventory mach surface panel pcm audit wayland pipewire alsa
+    qemu-boot services display coreaudio qemu-guest combined
+
+``--case-registry FILE`` replaces the built-in case table with a JSON registry;
+the ``audit`` self-test uses it to point the very same engine at artificial
+counter-examples.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_BLOCKED = 77
+EXIT_USAGE = 2
+
+CASE_NAMES = [
+    "session", "inventory", "mach", "surface", "panel", "pcm", "audit",
+    "wayland", "pipewire", "alsa", "qemu-boot", "services", "display",
+    "coreaudio", "qemu-guest", "combined",
+]
+
+COMBINED_SUBCASES = [
+    "session", "inventory", "mach", "surface", "panel", "pcm", "wayland",
+    "pipewire", "alsa", "qemu-boot", "services", "display", "coreaudio",
+    "qemu-guest",
+]
+
+# Per-case wall-clock budgets from plan section 5.  QEMU/combined get more.
+DEFAULT_TIMEOUT = 120
+QEMU_TIMEOUT = 600
+COMBINED_TIMEOUT = 900
+AUDIT_TIMEOUT = 300
+
+
+# --------------------------------------------------------------------------- #
+# small helpers
+# --------------------------------------------------------------------------- #
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def new_run_id():
+    """Unique, sortable, human-readable run identifier."""
+    return "%s-%s-%s" % (
+        time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+        os.getpid(),
+        uuid.uuid4().hex[:12],
+    )
+
+
+def log(msg):
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+# --------------------------------------------------------------------------- #
+# read-only source-directory snapshot
+# --------------------------------------------------------------------------- #
+def snapshot_tree(root):
+    """Cheap but tamper-evident snapshot: metadata for every entry.
+
+    ``st_ctime_ns`` changes on any content write even if ``mtime`` is restored,
+    so a sneaky same-size overwrite is still detected without hashing large
+    caches.  Symlinks are recorded as links (never followed).
+    """
+    snap = {}
+    if not root:
+        return snap
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        return snap
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            rel = os.path.relpath(p, root)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            kind = "link" if os.path.islink(p) else "dir"
+            snap[rel] = (kind, st.st_mode, st.st_ino, st.st_mtime_ns,
+                         st.st_ctime_ns, 0)
+        for f in sorted(filenames):
+            p = os.path.join(dirpath, f)
+            rel = os.path.relpath(p, root)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            kind = "link" if os.path.islink(p) else "file"
+            snap[rel] = (kind, st.st_mode, st.st_ino, st.st_mtime_ns,
+                         st.st_ctime_ns, st.st_size)
+    return snap
+
+
+def diff_snapshot(before, after):
+    added = sorted(set(after) - set(before))
+    removed = sorted(set(before) - set(after))
+    changed = sorted(k for k in set(before) & set(after)
+                     if before[k] != after[k])
+    return {"added": added, "removed": removed, "changed": changed,
+            "total": len(added) + len(removed) + len(changed)}
+
+
+# --------------------------------------------------------------------------- #
+# external material probing (for the built-in case table)
+# --------------------------------------------------------------------------- #
+def _wayland_socket_ok():
+    name = os.environ.get("WAYLAND_DISPLAY")
+    if not name:
+        return False
+    if os.path.isabs(name):
+        return os.path.exists(name)
+    rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    return os.path.exists(os.path.join(rt, name))
+
+
+def compute_available_external(build, root):
+    avail = set()
+    if _wayland_socket_ok():
+        avail.add("wayland-compositor")
+    if any(shutil.which(x) for x in ("pipewire", "pw-cli", "pipewire-pulse")):
+        avail.add("pipewire")
+    if os.path.isdir("/dev/snd") or any(
+            shutil.which(x) for x in ("aplay", "speaker-test")):
+        avail.add("alsa")
+    if shutil.which("qemu-system-x86_64"):
+        avail.add("qemu-system-x86_64")
+    k = os.environ.get("CIDER_P2_KERNEL")
+    if k and os.path.isfile(k):
+        avail.add("kernel-image")
+    i = os.environ.get("CIDER_P2_INITRD")
+    if i and os.path.isfile(i):
+        avail.add("initrd")
+    if root and os.path.isdir(root):
+        for rel in ("usr/sbin/coreaudiod", "System/Library/CoreServices/coreaudiod",
+                    "usr/libexec/coreaudiod"):
+            if os.path.exists(os.path.join(root, rel)):
+                avail.add("coreaudio")
+                break
+    return avail
+
+
+# --------------------------------------------------------------------------- #
+# built-in case table
+# --------------------------------------------------------------------------- #
+def builtin_registry(build, root):
+    here = os.path.dirname(os.path.realpath(__file__))
+    test_audit = os.path.join(here, "test_audit.py")
+    check_self = os.path.realpath(__file__)
+
+    cases = {}
+
+    cases["session"] = dict(
+        program_globs=["cider_session_test", "**/cider_session_test"],
+        args=["--self-test"], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+        expected_stdout=r"0 failed", required_checks=[],
+    )
+    cases["panel"] = dict(
+        program_globs=["panel", "**/panel"],
+        args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+        expected_stdout=r"0 failed test", required_checks=[],
+    )
+    cases["inventory"] = dict(
+        program_globs=["fwprep", "**/fwprep"],
+        args=["inventory", "-root", "{root}", "-profile", "all"],
+        timeout=DEFAULT_TIMEOUT, requires_root=True, expected_exit=0,
+        expected_stdout=r"", required_checks=[],
+    )
+    cases["mach"] = dict(
+        program_globs=["cider_mach_test", "**/cider_mach_test", "mach_test",
+                       "**/mach_test"],
+        args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+        expected_stdout=r"", required_checks=[],
+    )
+    cases["surface"] = dict(
+        program_globs=["cider_surface_test", "**/cider_surface_test",
+                       "surface_test", "**/surface_test"],
+        args=[], timeout=DEFAULT_TIMEOUT, requires_root=True, expected_exit=0,
+        expected_stdout=r"", required_checks=[],
+    )
+    cases["pcm"] = dict(
+        program_globs=["cider_pcm_test", "**/cider_pcm_test", "pcm_test",
+                       "**/pcm_test"],
+        args=[], timeout=DEFAULT_TIMEOUT, expected_exit=0,
+        expected_stdout=r"", required_checks=[],
+    )
+    cases["wayland"] = dict(
+        program_globs=["cider-panel-wayland", "**/cider-panel-wayland"],
+        args=[], timeout=DEFAULT_TIMEOUT, external=["wayland-compositor"],
+        expected_exit=0, expected_stdout=r"", required_checks=[],
+    )
+    cases["pipewire"] = dict(
+        program_globs=["cider_pipewire_test", "**/cider_pipewire_test",
+                       "cider-pipewire-test", "**/cider-pipewire-test"],
+        args=[], timeout=DEFAULT_TIMEOUT, external=["pipewire"],
+        expected_exit=0, expected_stdout=r"", required_checks=[],
+    )
+    cases["alsa"] = dict(
+        program_globs=["cider_alsa_test", "**/cider_alsa_test",
+                       "cider-alsa-test", "**/cider-alsa-test"],
+        args=[], timeout=DEFAULT_TIMEOUT, external=["alsa"],
+        expected_exit=0, expected_stdout=r"", required_checks=[],
+    )
+    cases["services"] = dict(
+        program_globs=["cider_services_test", "**/cider_services_test",
+                       "services_test", "**/services_test"],
+        args=[], timeout=DEFAULT_TIMEOUT, requires_root=True, expected_exit=0,
+        expected_stdout=r"", required_checks=[],
+    )
+    cases["display"] = dict(
+        program_globs=["cider_display_test", "**/cider_display_test",
+                       "display_test", "**/display_test"],
+        args=[], timeout=DEFAULT_TIMEOUT, requires_root=True, expected_exit=0,
+        expected_stdout=r"", required_checks=[],
+    )
+    cases["coreaudio"] = dict(
+        program_globs=["cider_coreaudio_test", "**/cider_coreaudio_test",
+                       "coreaudio_test", "**/coreaudio_test"],
+        args=[], timeout=DEFAULT_TIMEOUT, requires_root=True,
+        external=["coreaudio"], expected_exit=0, expected_stdout=r"",
+        required_checks=[],
+    )
+    cases["qemu-boot"] = dict(
+        which="qemu-system-x86_64",
+        external_programs=["qemu-system-x86_64"],
+        external=["kernel-image", "initrd"],
+        args=["-machine", "q35", "-accel", "tcg", "-cpu", "max", "-m", "2048",
+              "-smp", "2", "-nodefaults", "-no-reboot", "-display", "none",
+              "-serial", "stdio", "-nic", "none", "-kernel", "{kernel}",
+              "-initrd", "{initrd}", "-append",
+              "console=ttyS0 rdinit=/init cider.test=boot"],
+        timeout=QEMU_TIMEOUT, expected_exit=0, expected_stdout=r"",
+        required_checks=[],
+    )
+    cases["qemu-guest"] = dict(
+        which="qemu-system-x86_64",
+        external_programs=["qemu-system-x86_64"],
+        external=["kernel-image", "initrd"], requires_root=True,
+        args=["-machine", "q35", "-accel", "tcg", "-cpu", "max", "-m", "4096",
+              "-smp", "2", "-nodefaults", "-no-reboot", "-display", "none",
+              "-serial", "stdio", "-nic", "none", "-kernel", "{kernel}",
+              "-initrd", "{initrd}", "-append",
+              "console=ttyS0 rdinit=/init cider.test=guest"],
+        timeout=QEMU_TIMEOUT, expected_exit=0, expected_stdout=r"",
+        required_checks=[],
+    )
+    cases["audit"] = dict(
+        program=test_audit, interpreter=sys.executable,
+        args=["--check", check_self],
+        timeout=AUDIT_TIMEOUT, expected_exit=0,
+        expected_stdout=r"AUDIT SELFTEST: ALL PASS", required_checks=[],
+    )
+
+    return {
+        "cases": cases,
+        "available_external": sorted(compute_available_external(build, root)),
+    }
+
+
+def load_registry(path, build, root):
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if "cases" not in data or not isinstance(data["cases"], dict):
+        raise SystemExit("case registry %r has no 'cases' object" % path)
+    return data
+
+
+# --------------------------------------------------------------------------- #
+# case resolution / execution
+# --------------------------------------------------------------------------- #
+def resolve_program(spec, build):
+    for pat in spec.get("program_globs", []) or []:
+        full = pat if os.path.isabs(pat) else os.path.join(build, pat)
+        for m in sorted(glob.glob(full, recursive=True)):
+            if "CMakeFiles" in m:
+                continue
+            if os.path.isfile(m) and os.access(m, os.X_OK):
+                return m
+    prog = spec.get("program")
+    if prog:
+        prog = prog if os.path.isabs(prog) else os.path.join(build, prog)
+        if os.path.isfile(prog):
+            return prog
+    which = spec.get("which")
+    if which:
+        found = shutil.which(which)
+        if found:
+            return found
+    return None
+
+
+def build_argv(spec, prog, ctx):
+    argv = []
+    interp = spec.get("interpreter")
+    if interp:
+        argv.append(interp)
+    if prog is None:
+        return None
+    argv.append(prog)
+    subst = {
+        "{build}": ctx["build"],
+        "{root}": ctx["root"] or "",
+        "{run_id}": ctx["run_id"],
+        "{kernel}": os.environ.get("CIDER_P2_KERNEL", ""),
+        "{initrd}": os.environ.get("CIDER_P2_INITRD", ""),
+    }
+    for a in spec.get("args", []) or []:
+        s = a
+        for k, v in subst.items():
+            s = s.replace(k, v)
+        argv.append(s)
+    return argv
+
+
+def validate_output(spec, output, rc, run_id):
+    issues = []
+    checks = []
+
+    expected_exit = spec.get("expected_exit", 0)
+    if rc != expected_exit:
+        issues.append("exit code %d != expected %d" % (rc, expected_exit))
+
+    pat = spec.get("expected_stdout")
+    if pat and not re.search(pat, output):
+        issues.append("stdout does not match expected pattern %r" % pat)
+
+    ids = re.findall(r"RUN_ID:\s*(\S+)", output)
+    if ids:
+        bad = [x for x in ids if x != run_id]
+        if bad:
+            issues.append(
+                "run_id mismatch: case reported %r, current run is %r "
+                "(stale log reuse)" % (bad, run_id))
+    elif spec.get("run_id_required"):
+        issues.append("missing RUN_ID marker (cannot prove freshness; "
+                      "would reuse stale logs)")
+
+    cmap = {}
+    for m in re.finditer(r"^\s*CHECK:\s*(\S+)\s+(PASS|FAIL|SKIP)\s*$",
+                         output, re.M):
+        cmap[m.group(1)] = m.group(2)
+        checks.append({"id": m.group(1), "status": m.group(2)})
+    for cid in spec.get("required_checks", []) or []:
+        if cid not in cmap:
+            issues.append("skipped required check: %s" % cid)
+        elif cmap[cid] != "PASS":
+            issues.append("required check %s = %s" % (cid, cmap[cid]))
+    for cid, st in cmap.items():
+        if st == "FAIL":
+            issues.append("check %s FAILed" % cid)
+
+    return issues, checks
+
+
+def run_case(name, spec, ctx):
+    res = {
+        "name": name, "status": None, "exit_code": None, "duration_s": 0.0,
+        "reason": "", "missing": [], "log": None, "checks": [],
+    }
+
+    # 1. external material / required external programs
+    missing = []
+    for e in spec.get("external", []) or []:
+        if e not in ctx["avail_ext"]:
+            missing.append(e)
+    for ep in spec.get("external_programs", []) or []:
+        if not shutil.which(ep):
+            missing.append(ep)
+    if spec.get("requires_root") and not ctx["root"]:
+        missing.append("guest-root")
+    if missing:
+        res["status"] = "BLOCKED"
+        res["missing"] = missing
+        res["reason"] = "missing external material: " + ", ".join(missing)
+        return res
+
+    # 2. resolve the required test program (missing -> FAIL)
+    has_program_decl = bool(
+        spec.get("program_globs") or spec.get("program") or spec.get("which"))
+    prog = resolve_program(spec, ctx["build"])
+    if prog is None and has_program_decl:
+        res["status"] = "FAIL"
+        res["reason"] = "missing required test program for case %r" % name
+        return res
+
+    argv = build_argv(spec, prog, ctx)
+    if argv is None:
+        res["status"] = "FAIL"
+        res["reason"] = "no runnable program resolved for case %r" % name
+        return res
+
+    timeout = int(spec.get("timeout", DEFAULT_TIMEOUT))
+    logpath = os.path.join(ctx["rundir"], name + ".log")
+    env = os.environ.copy()
+    env["CIDER_P2_RUN_ID"] = ctx["run_id"]
+    env["CIDER_P2_BUILD"] = ctx["build"]
+    if ctx["root"]:
+        env["CIDER_P2_ROOT"] = ctx["root"]
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+    cwd = ctx["build"] if os.path.isdir(ctx["build"]) else None
+    started = time.time()
+    timed_out = False
+    output = ""
+    try:
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=env, cwd=cwd, start_new_session=True)
+        try:
+            out_bytes, _ = proc.communicate(timeout=timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            out_bytes, _ = proc.communicate()
+            rc = proc.returncode if proc.returncode is not None else -9
+        output = (out_bytes or b"").decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001 - report any spawn failure as FAIL
+        res["status"] = "FAIL"
+        res["reason"] = "failed to launch case %r: %s" % (name, exc)
+        res["duration_s"] = round(time.time() - started, 3)
+        return res
+
+    res["duration_s"] = round(time.time() - started, 3)
+    res["exit_code"] = rc
+    with open(logpath, "w", encoding="utf-8") as fh:
+        fh.write(output)
+    res["log"] = logpath
+
+    if timed_out:
+        res["status"] = "FAIL"
+        res["reason"] = "timeout after %ds (process group killed)" % timeout
+        return res
+
+    if rc == EXIT_BLOCKED:
+        res["status"] = "BLOCKED"
+        tail = "\n".join([ln for ln in output.strip().splitlines()[-4:]])
+        res["reason"] = ("case self-reported BLOCKED (77): " +
+                         (tail or "no diagnostic"))
+        return res
+
+    if rc is not None and rc < 0:
+        res["status"] = "FAIL"
+        res["reason"] = "crashed (terminated by signal %d)" % (-rc)
+        return res
+
+    issues, checks = validate_output(spec, output, rc, ctx["run_id"])
+    res["checks"] = checks
+    if issues:
+        res["status"] = "FAIL"
+        res["reason"] = "; ".join(issues)
+    else:
+        res["status"] = "PASS"
+        res["reason"] = "ok"
+    return res
+
+
+# --------------------------------------------------------------------------- #
+# orchestration
+# --------------------------------------------------------------------------- #
+def expand_cases(requested, specs):
+    combined = "combined" in requested
+    names = []
+    for c in requested:
+        if c == "combined":
+            for sub in COMBINED_SUBCASES:
+                if sub in specs and sub not in names:
+                    names.append(sub)
+        else:
+            if c not in specs:
+                raise SystemExit(
+                    "unknown case %r (known: %s)"
+                    % (c, ", ".join(sorted(specs))))
+            if c not in names:
+                names.append(c)
+    return names, combined
+
+
+def aggregate(results, read_only_violation):
+    n_pass = sum(1 for r in results if r["status"] == "PASS")
+    n_fail = sum(1 for r in results if r["status"] == "FAIL")
+    n_blocked = sum(1 for r in results if r["status"] == "BLOCKED")
+    if n_fail > 0 or read_only_violation:
+        return "FAIL", EXIT_FAIL, (n_pass, n_fail, n_blocked)
+    if n_blocked > 0:
+        return "BLOCKED", EXIT_BLOCKED, (n_pass, n_fail, n_blocked)
+    return "PASS", EXIT_PASS, (n_pass, n_fail, n_blocked)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(
+        prog="check", add_help=True,
+        description="Phase 2 independent acceptance driver (task H).")
+    ap.add_argument("--build", required=True,
+                    help="Phase 2 build directory (compiled test programs)")
+    ap.add_argument("--root", default=None,
+                    help="read-only guest materials root (CIDER_P2_ROOT)")
+    ap.add_argument("--json-out", default=None,
+                    help="write the JSON report to this path")
+    ap.add_argument("--case-registry", default=None,
+                    help="JSON case table (overrides the built-in one; used by "
+                         "the audit self-test)")
+    ap.add_argument("--work-dir", default=None,
+                    help="root for per-run evidence logs "
+                         "(default: $CIDER_P2_WORK or <tmp>/cider-p2h-audit)")
+    ap.add_argument("--list", action="store_true",
+                    help="list supported case names and exit")
+    ap.add_argument("cases", nargs="*", help="one or more case names")
+    args = ap.parse_args(argv)
+
+    if args.list:
+        for n in CASE_NAMES:
+            log(n)
+        return EXIT_PASS
+
+    if not args.cases:
+        ap.error("at least one case name is required (see --list)")
+
+    build = os.path.abspath(args.build)
+    root = args.root
+    if not root:
+        env_root = os.environ.get("CIDER_P2_ROOT")
+        root = os.path.abspath(env_root) if env_root else None
+    elif root:
+        root = os.path.abspath(root)
+
+    run_id = new_run_id()
+    workroot = (args.work_dir or os.environ.get("CIDER_P2_WORK")
+                or os.path.join(tempfile.gettempdir(), "cider-p2h-audit"))
+    rundir = os.path.join(workroot, "runs", run_id)
+    os.makedirs(rundir, exist_ok=True)
+    try:
+        os.makedirs(build, exist_ok=True)
+    except OSError:
+        pass
+
+    if args.case_registry:
+        registry = load_registry(args.case_registry, build, root)
+    else:
+        registry = builtin_registry(build, root)
+    specs = registry["cases"]
+    if "available_external" in registry:
+        avail_ext = set(registry["available_external"])
+    else:
+        avail_ext = compute_available_external(build, root)
+
+    try:
+        selected, combined_requested = expand_cases(args.cases, specs)
+    except SystemExit as exc:
+        log("ERROR: %s" % exc)
+        return EXIT_USAGE
+
+    ctx = {
+        "build": build, "root": root, "run_id": run_id,
+        "rundir": rundir, "avail_ext": avail_ext,
+    }
+
+    log("Phase 2 acceptance driver")
+    log("  run_id : %s" % run_id)
+    log("  build  : %s" % build)
+    log("  root   : %s" % (root or "(none)"))
+    log("  cases  : %s" % ", ".join(selected))
+    log("-" * 64)
+
+    before = snapshot_tree(root) if root else {}
+    results = []
+    for name in selected:
+        res = run_case(name, specs[name], ctx)
+        results.append(res)
+        tag = res["status"] or "?"
+        extra = ""
+        if res["status"] == "BLOCKED" and res["missing"]:
+            extra = " [missing: %s]" % ", ".join(res["missing"])
+        elif res["status"] != "PASS":
+            extra = " [%s]" % res["reason"]
+        log("[%-7s] %-10s %.2fs%s" % (tag, name, res["duration_s"], extra))
+    after = snapshot_tree(root) if root else {}
+    diff = diff_snapshot(before, after)
+    read_only_violation = diff["total"] > 0
+
+    if combined_requested and selected:
+        sub_status, sub_code, _ = aggregate(results, False)
+        results.append({
+            "name": "combined", "status": sub_status,
+            "exit_code": sub_code, "duration_s": 0.0,
+            "reason": "aggregate of %d sub-cases" % len(selected),
+            "missing": [], "log": None, "checks": [],
+        })
+
+    if read_only_violation:
+        log("[FAIL   ] read-only source directory changed during run: "
+            "%d entr%s (added=%d removed=%d changed=%d)" % (
+                diff["total"], "y" if diff["total"] == 1 else "ies",
+                len(diff["added"]), len(diff["removed"]),
+                len(diff["changed"])))
+        for k in diff["added"][:20]:
+            log("          + %s" % k)
+        for k in diff["removed"][:20]:
+            log("          - %s" % k)
+        for k in diff["changed"][:20]:
+            log("          ~ %s" % k)
+
+    overall, code, counts = aggregate(results, read_only_violation)
+    n_pass, n_fail, n_blocked = counts
+
+    report = {
+        "tool": "cider-phase2-check",
+        "schema_version": 1,
+        "run_id": run_id,
+        "started_at": now_iso(),
+        "build_dir": build,
+        "root": root,
+        "cases": results,
+        "read_only_violation": diff,
+        "summary": {
+            "selected": selected,
+            "combined": combined_requested,
+            "pass": n_pass, "fail": n_fail, "blocked": n_blocked,
+        },
+        "result": overall,
+        "exit_code": code,
+    }
+    if root:
+        report["read_only_snapshot_entries"] = len(before)
+
+    out_path = args.json_out or os.path.join(rundir, "report.json")
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+    except OSError as exc:
+        log("WARNING: could not write JSON report to %s: %s" % (out_path, exc))
+
+    log("-" * 64)
+    log("SUMMARY: %d pass, %d fail, %d blocked" % (n_pass, n_fail, n_blocked))
+    log("REPORT : %s" % out_path)
+    log("RESULT : %s (exit %d, run_id=%s)" % (overall, code, run_id))
+    return code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.exit(EXIT_FAIL)
