@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <ifaddrs.h>
 #include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -154,6 +155,41 @@ void put_sin(uint8_t* dst, uint32_t ip) {
   memcpy(dst + 4, &ip, 4);
 }
 
+constexpr uint16_t kEn0Index = 4;
+
+struct In6Addr {
+  uint8_t addr[16], mask[16];
+};
+
+// The IPv6 addresses of the host interface behind en0.
+std::vector<In6Addr> en0_ipv6() {
+  std::vector<In6Addr> found;
+  const uint32_t host = net_guest_ifindex_to_host(kEn0Index);
+  char name[IF_NAMESIZE];
+  if (host <= 1 || !if_indextoname(host, name)) return found;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list)) return found;
+  for (auto* i = list; i; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || !i->ifa_netmask || strcmp(i->ifa_name, name))
+      continue;
+    In6Addr a;
+    memcpy(a.addr, &reinterpret_cast<sockaddr_in6*>(i->ifa_addr)->sin6_addr, 16);
+    memcpy(a.mask, &reinterpret_cast<sockaddr_in6*>(i->ifa_netmask)->sin6_addr, 16);
+    found.push_back(a);
+  }
+  freeifaddrs(list);
+  return found;
+}
+
+// Darwin sockaddr_in6 (28 bytes).
+void put_sin6(uint8_t* dst, const uint8_t* addr, uint32_t scope) {
+  memset(dst, 0, 28);
+  dst[0] = 28;
+  dst[1] = 30;  // Darwin AF_INET6
+  memcpy(dst + 8, addr, 16);
+  memcpy(dst + 24, &scope, 4);
+}
+
 // NET_RT_IFLIST (op == 3) and NET_RT_IFLIST2 (op == 6): Darwin arm64 interface
 // enumeration for getifaddrs(), if_nameindex(), mDNSResponder, and configd.
 void interface_stats(uint8_t* data, bool wide, bool loopback) {
@@ -183,6 +219,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+  const std::vector<In6Addr> en0_v6 = (af == 0 || af == 30) ? en0_ipv6() : std::vector<In6Addr>{};
 
   std::vector<uint8_t> out;
   out.reserve(512);
@@ -246,6 +283,27 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
       put_sin(a + 20, mask_be);
       put_sin(a + 36, ip_be);
       put_sin(a + 52, has_brd ? ip_be | ~mask_be : ip_be);
+    }
+    // en0's IPv6 addresses are the host interface's: guest sockets use them as their
+    // source, and callers look a socket's local address up here (CoreUtils'
+    // SocketGetInterfaceInfo, for AirPlay). Link-local ones carry en0's scope, as
+    // getsockname reports them.
+    if (index == kEn0Index && (af == 0 || af == 30)) {
+      for (const auto& v6 : en0_v6) {
+        constexpr size_t amsg_len = 20 + 2 * 28;
+        size_t abase = out.size();
+        out.resize(abase + amsg_len, 0);
+        uint8_t* a = out.data() + abase;
+        uint16_t alen16 = static_cast<uint16_t>(amsg_len);
+        memcpy(a + 0, &alen16, 2);
+        a[2] = 5;     // RTM_VERSION
+        a[3] = 0x0c;  // RTM_NEWADDR
+        int32_t aaddrs = 0x04 | 0x20;  // RTA_NETMASK | RTA_IFA
+        memcpy(a + 4, &aaddrs, 4);
+        memcpy(a + 12, &index, 2);
+        put_sin6(a + 20, v6.mask, 0);
+        put_sin6(a + 48, v6.addr, v6.addr[0] == 0xfe && (v6.addr[1] & 0xc0) == 0x80 ? kEn0Index : 0);
+      }
     }
   };
 
@@ -493,6 +551,9 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       uint32_t link = static_cast<uint32_t>(mtu);
       return answer(NdInfo{link, link, 30000, 30000, 1000, 1, 0, 64, 0, 0, 0});
     }
+    // SIOCGIFAFLAG_IN6 (in6_ifreq): the addresses listed for en0 are the host's usable
+    // ones, none tentative, duplicated or detached.
+    case 0xc1206949u: return answer(int32_t{0});
     // The host already owns protocol attachment and autoconfiguration.
     // Acknowledge configd's setup requests only for these two interfaces.
     case 0xc0206950u:  // SIOCPROTOATTACH

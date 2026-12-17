@@ -182,6 +182,14 @@ var codePatches = []codePatch{
 		words: []uint32{0x911E8108}},
 	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
 		words: []uint32{0x911E8108}},
+	// H264SW (24B156): a non-reference B picture can repeat the preceding reference's
+	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills
+	// the reference list with missing pictures and turns subsequent frames green (#2139).
+	// H.264 8.2.5.2 excludes both PrevRefFrameNum and its modular successor. For frames,
+	// branch to the field path's equality check before the common successor check
+	// (cbz w8, 0x2460E7C54). Genuine gaps still take the usual path.
+	{addr: 0x2460E7C48, cpuSubcache: ".44", always: true, sum: "9b8402508b5fcaa482a2300aacc7bbe77762bd698de8c86b7de0ea0d67b7511c",
+		words: []uint32{0x34000068}},
 	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
 	// takes its disabled path. Weather keeps the gradient instead of submitting
 	// a VFXLoadRequest. Removal requests still reach executeRequests: after
@@ -232,6 +240,38 @@ var codePatches = []codePatch{
 		words: []uint32{0xD00DE828, 0xF9468500}},
 	{addr: layeredIconPC, phone: true, sum: "cbd3a71db7e0779fa7444a14bd29b2471c807d579adf0220b5f9013ff69ca85d",
 		words: layeredIconCache()},
+	// CMCapture (24B156): cameracaptured unconditionally calls FigCapturePreloadShaders on
+	// startup, whose background block invokes PrewarmThreadSafeSBPs to dlopen Apple-ISP
+	// VideoProcessor bundles (VIS, NRF, SDOF, Disparity, SmartStyle, CMImaging) and compile
+	// thousands of unused compute pipelines through gpu-host during boot. Skip the call
+	// (nop) while keeping the rest of the block so sDeferredShaderCacheCopySemaphore and
+	// gShaderPreloadingCompleted still finish cleanly; shaders Camera2 actually uses compile
+	// lazily when Camera opens.
+	{addr: 0x1B0929CE8, phone: true, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
+		words: []uint32{0xD503201F}},
+	// AirPlaySupport (24B156): AirPlay's real-time audio connection always registers with
+	// rtPTPClockServer, which makes a CM8021ASClock on its first client. That needs the
+	// kernel's IOTimeSync gPTP services, which ikernel does not have, so audio to a HomePod
+	// never starts (-16060), even with forceAirPlay2NTP (airplay.go) timing the session
+	// over NTP. Run the server on host time instead. In
+	// rtPTPClockServer_registerClientInternal, server->clock (x20 + 0x10) becomes
+	// CFRetain(CMClockGetHostTimeClock()) with no error: bl the stubs at 0x2300DDD40 and
+	// 0x2300DD6D0, str x0, [x20, #0x10], mov w0, #0, then nop over the old call and its
+	// error branch.
+	{addr: 0x229366CC8, phone: true, sum: "317b8e10c436d1fbeeac46a1cafd61454a2065094bf7358c18f8dcdd6e0f1fcc",
+		words: []uint32{branch(0x229366CC8, 0x2300DDD40) | 0x80000000, branch(0x229366CCC, 0x2300DD6D0) | 0x80000000,
+			0xF9000A80, 0x52800000, 0xD503201F, 0xD503201F}},
+	// Its snapshot (sub_229366A88) maps host time h and h + 1 s through
+	// CM8021ASClockGetClockTimeForHostTime, which gives kCMTimeInvalid for any other clock.
+	// Make both CMTimeMaximum(h, h) (the stub at 0x2300DE040, x0 = x1 = sp + 0x40): PTP time
+	// is host time at rate 1. The grandmaster outputs stay zero and equal, so its retry loop
+	// ends.
+	{addr: 0x229366B18, phone: true, sum: "91022e14e8c56f352a3a5ba7648def667b8febcce5b0d53e3f737029dabafc4e",
+		words: []uint32{0x910103E0}}, // add x0, sp, #0x40
+	{addr: 0x229366B38, phone: true, sum: "7ea2dcc43a918c6b5740cb8103c81f68b8f4d4a588f63c84371eb715408678a9",
+		words: []uint32{branch(0x229366B38, 0x2300DE040) | 0x80000000, 0x910103E0}},
+	{addr: 0x229366B5C, phone: true, sum: "27b44ae046e4fe6856c456d0d2b573ccbbb3e71ba58c0e4327f5a2fbd26ac7d3",
+		words: []uint32{branch(0x229366B5C, 0x2300DE040) | 0x80000000}},
 }
 
 const posterPC = 0x222D56470
@@ -1275,7 +1315,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-8\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases
+	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
 )
 
 func refreshCachePatches(root string) error {

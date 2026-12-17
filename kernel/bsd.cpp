@@ -113,11 +113,11 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
 bool fd_guest_path(int fd, char* out) {
   char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  size_t rl = strlen(path::root());
+  size_t rl = path::root_len();
   if (strncmp(host, path::root(), rl) != 0) return false;
   strcpy(out, host[rl] ? host + rl : "/");
   return true;
@@ -136,17 +136,16 @@ bool disk_node(const char* host_path, bool* raw, uint32_t* rdev, char* image) {
 // Is host_path an open disk image? Gives the disk's device number.
 bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
   if (!host) return false;
-  char dir[path::kMax];
   // path::root() is absolute and has no trailing slash; its parent holds disks/.
-  snprintf(dir, sizeof dir, "%s", path::root());
-  char* slash = strrchr(dir, '/');
-  if (!slash) return false;
-  snprintf(slash, sizeof dir - (slash - dir), "/disks/");
-  size_t dlen = strlen(dir);
-  if (strncmp(host, dir, dlen) != 0) return false;
+  const char* root = path::root();
+  size_t rl = path::root_len();
+  while (rl > 0 && root[rl - 1] != '/') --rl;
+  if (!rl) return false;
+  const size_t plen = rl - 1;
+  if (strncmp(host, root, plen) != 0 || strncmp(host + plen, "/disks/", 7) != 0) return false;
   bool raw;
   uint32_t dev = 0;
-  iokit::disk_node(host + dlen, &raw, &dev);
+  iokit::disk_node(host + plen + 7, &raw, &dev);
   if (rdev) *rdev = dev;
   return true;
 }
@@ -154,7 +153,7 @@ bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
 // Is fd an open disk (its image)? Gives the image's stat and the disk's device number.
 bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev = nullptr) {
   char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
@@ -426,7 +425,7 @@ int reopen_last_slot(int path, int flags) {
     return -1;
   }
   char link[64];
-  snprintf(link, sizeof link, "/proc/%d/fd/%d", pid, path);
+  path::format_proc_pid_fd(link, sizeof link, pid, path);
   int result = open(link, flags);
   error = errno;
   kill(pid, SIGKILL);
@@ -446,8 +445,19 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   if (!cr.euid || !needs_write(flags) || (flags & O_PATH) ||
       !strcmp(name, "/dev/null") || !strcmp(name, "/dev/zero") ||
       !strcmp(name, "/dev/random") || !strcmp(name, "/dev/urandom") ||
-      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full"))
+      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full")) {
+    bool may_block_fifo = false;
+    if (__builtin_expect(threads::t_constrained_worker, 0) &&
+        !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) &&
+        strcmp(name, "/dev/null") && strcmp(name, "/dev/zero") &&
+        strcmp(name, "/dev/random") && strcmp(name, "/dev/urandom") &&
+        strcmp(name, "/dev/full")) {
+      struct stat st;
+      may_block_fifo = stat(name, &st) == 0 && S_ISFIFO(st.st_mode);
+    }
+    threads::BlockingGuard bg(may_block_fifo);
     return open(name, flags, mode);
+  }
   int pinned;
   int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
   {
@@ -476,7 +486,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
       }
       if (S_ISREG(st.st_mode)) {
         char link[64];
-        snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+        path::format_proc_self_fd(link, sizeof link, path);
         shm::Hold mode_guard(*g_open_mode_lock);
         int error = write_denied(link, -1, cr.euid, cr.egid);
         int fd = -1;
@@ -487,7 +497,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
           if (moved >= 0) {
             close(path);
             path = moved;
-            snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+            path::format_proc_self_fd(link, sizeof link, path);
             fd = open(link, reopen);
             if (fd < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
           }
@@ -509,8 +519,12 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
     }
   }
   char link[64];
-  snprintf(link, sizeof link, "/proc/self/fd/%d", pinned);
-  int fd = open(link, reopen);
+  path::format_proc_self_fd(link, sizeof link, pinned);
+  int fd;
+  {
+    threads::BlockingGuard bg(!(reopen & (O_NONBLOCK | O_PATH | O_DIRECTORY)));
+    fd = open(link, reopen);
+  }
   int error = errno;
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, pinned);
@@ -587,7 +601,7 @@ int acquire_open(void* arg) {
     if (fstat(fd, &st)) return errno;
     if (S_ISREG(st.st_mode)) {
       char path[64];
-      snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+      path::format_proc_self_fd(path, sizeof path, fd);
       int writable = open(path, O_WRONLY | O_NONBLOCK);
       if (writable < 0) return errno;
       close(writable);
@@ -636,7 +650,7 @@ int truncate_locked(int fd, int flags) {
   // Resolve the transferred inode, even if the original name has moved.
   // Keep the caller's description read-only.
   char path[64];
-  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(path, sizeof path, fd);
   return truncate(path, 0);
 }
 
@@ -669,7 +683,11 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
     }
     g_pending_opens.push_back(receiver);
   }
-  int error = wait_open(th, child, receiver);
+  int error;
+  {
+    threads::BlockingGuard bg(!(flags & O_NONBLOCK));
+    error = wait_open(th, child, receiver);
+  }
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, receiver);
   // Serialize descriptor installation and truncation with guest close,
@@ -756,6 +774,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     struct stat st;
     if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
       return Sys::fail(d::EACCES_);
+    threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
     return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
   }
   // Android creates a fresh report for one confirmed check. Never open a guest-provided
@@ -928,7 +947,7 @@ enum class MappingLock { None, Held, Unknown };
 
 MappingLock mapped_flock(int fd) {
   char path[64];
-  snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+  path::format_proc_self_fdinfo(path, sizeof path, fd);
   int info = open(path, O_RDONLY | O_CLOEXEC);
   if (info < 0) return MappingLock::Unknown;
   char buf[1024];
@@ -1000,7 +1019,7 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
   if (mode == O_WRONLY || (status & O_PATH)) return mmap(addr, len, prot, flags, fd, off);
   if (flags & MAP_PRIVATE) mode = O_RDONLY;
   MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
-  snprintf(request.path, sizeof request.path, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(request.path, sizeof request.path, fd);
   alignas(16) char stack[16384];
   int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
   if (pid < 0) return MAP_FAILED;
@@ -1120,7 +1139,11 @@ bool anonymous_pipe(int fd) {
 template <typename Write, typename ShortWrite>
 ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
   int flags = fcntl(fd, F_GETFL);
-  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) return op();
+  const bool may_block = flags >= 0 && !(flags & O_NONBLOCK);
+  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) {
+    threads::BlockingGuard bg(may_block);
+    return op();
+  }
   sigset_t set, old, pending;
   sigemptyset(&set);
   sigaddset(&set, SIGPIPE);
@@ -1130,7 +1153,11 @@ ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
     return -1;
   }
   bool had = sigpending(&pending) != 0 || sigismember(&pending, SIGPIPE);
-  ssize_t result = op();
+  ssize_t result;
+  {
+    threads::BlockingGuard bg(may_block);
+    result = op();
+  }
   int saved = errno;
   // Linux can signal after copying some bytes when the reader closes during
   // a blocking write. In that case the syscall returns progress, not EPIPE.
@@ -1424,16 +1451,24 @@ Sys do_getdirentries64(const uint64_t* a) {
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
     const uint8_t* block = gp<const uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
-    size_t at = 0;
-    bsd_fd::Listed e;
-    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
-      // "." and ".." are the folder itself and its parent, not entries of it: a path built
-      // from one names a folder other than the one the id is kept under.
-      if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
-      char g[path::kMax];
-      int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
-                       e.name);
-      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
+    char g[path::kMax];
+    const size_t dlen = (dir[0] == '/' && dir[1] == '\0') ? 0 : strlen(dir);
+    if (dlen + 2 < sizeof g) {
+      if (dlen) memcpy(g, dir, dlen);
+      g[dlen] = '/';
+      const size_t base_len = dlen + 1;
+      size_t at = 0;
+      bsd_fd::Listed e;
+      while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
+        // "." and ".." are the folder itself and its parent, not entries of it: a path built
+        // from one names a folder other than the one the id is kept under.
+        if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+        if (base_len + e.namlen < sizeof g) {
+          memcpy(g + base_len, e.name, e.namlen);
+          g[base_len + e.namlen] = '\0';
+          note_inode_path(fsid, e.ino, g);
+        }
+      }
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));
@@ -1476,6 +1511,7 @@ Sys psynch_cvwait(const uint64_t* a) {
   // A mutex passed in had waiters when libpthread released it: the kernel hands it on
   // (XNU's mutexdrop) before the waiter sleeps.
   if (a[3]) psynch_mutexdrop(a[3]);
+  threads::BlockingGuard bg;
   long r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, nullptr, 0);
   if (r != 0 && errno == ETIMEDOUT) return Sys::fail(d::ETIMEDOUT_);
   return Sys::fail(d::EINTR_);
@@ -1773,8 +1809,10 @@ Sys psynch_rw_lock(int kind, const uint64_t* a) {
 
   rw_enqueue(*q, kind, &self);
   rw_table_unlock();
-  while (!self.granted.load(std::memory_order_acquire))
+  while (!self.granted.load(std::memory_order_acquire)) {
+    threads::BlockingGuard bg;
     syscall(SYS_futex, &self.granted, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+  }
   return Sys::ok(self.bits);
 }
 
@@ -1870,11 +1908,14 @@ Sys checked_truncate(const char* name, int64_t length) {
   } request{name, length, cr.euid, cr.egid, false};
   auto run = [](void* arg) -> int {
     auto& r = *static_cast<Request*>(arg);
-    if (r.private_table) close(0);
+    if (r.private_table) {
+      close(0);
+      shm::clear_tid_cache();
+    }
     int path = open(r.path, O_PATH | O_CLOEXEC);
     if (path < 0) return errno;
     char link[64];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+    path::format_proc_self_fd(link, sizeof link, path);
     shm::Hold mode_guard(*g_open_mode_lock);
     int error = write_denied(link, -1, r.uid, r.gid);
     if (!error && truncate(link, r.length)) error = errno;
@@ -1888,6 +1929,7 @@ Sys checked_truncate(const char* name, int64_t length) {
     request.private_table = true;
     alignas(16) char stack[16384];
     int pid = clone(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+    shm::clear_tid_cache();
     if (pid < 0) return host(-1);
     int status, result;
     do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
@@ -1957,6 +1999,7 @@ Sys psynch_mutexwait(uint64_t m) {
       if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
       continue;
     }
+    threads::BlockingGuard bg;
     syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
   }
 }
@@ -2013,8 +2056,12 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   // a shared one across processes reports one, which costs at most a needless wake).
   bool unfair = type == 2 || type == 4;
   if (type == 2) ulock_waiter_enter(addr);
-  long r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
-                   static_cast<uint32_t>(value), tp, 0, 0);
+  long r;
+  {
+    threads::BlockingGuard bg;
+    r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
+                static_cast<uint32_t>(value), tp, 0, 0);
+  }
   int err = r < 0 ? errno : 0;
   uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(addr)) : 1;
   if (err == ETIMEDOUT) return ulock_result(op, d::ETIMEDOUT_);
@@ -2160,9 +2207,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
-      ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      const int fd = static_cast<int>(a[0]);
+      threads::BlockingGuard bg(threads::fd_may_block(fd));
+      ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+        r = read(fd, gp<void>(a[1]), a[2]);
       return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
@@ -2216,14 +2265,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_pwrite_np:
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_readv: case B_readv_nocancel: {
+      const int fd = static_cast<int>(a[0]);
+      threads::BlockingGuard bg(threads::fd_may_block(fd));
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
-      ssize_t r = readv(static_cast<int>(a[0]), iov, cnt);
+      ssize_t r = readv(fd, iov, cnt);
       if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
         bool hit = false;
         for (int i = 0; i < cnt; ++i)
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
-        if (hit) r = readv(static_cast<int>(a[0]), iov, cnt);
+        if (hit) r = readv(fd, iov, cnt);
       }
       return transfer(a[0], false, host(r));
     }
@@ -2371,7 +2422,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const char* hp = nullptr;
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
         char proc[64];
-        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+        path::format_proc_self_fd(proc, sizeof proc, fd);
         ssize_t n = readlink(proc, hp_buf, sizeof hp_buf - 1);
         if (n > 0) { hp_buf[n] = 0; hp = hp_buf; }
       }
@@ -3169,6 +3220,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (ns > 0) {
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
+        threads::BlockingGuard bg;
         if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) return Sys::fail(d::EINTR_);
       }
       return Sys::fail(d::ETIMEDOUT_);

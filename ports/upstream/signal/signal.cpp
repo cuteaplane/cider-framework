@@ -46,6 +46,7 @@
 #include "log.h"
 #include "mig.h"
 #include "signal_delivery.h"
+#include "threads.h"
 #include "vm.h"
 
 namespace idroid {
@@ -1051,6 +1052,10 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
       pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
       return d::EINTR_;
     }
+    // sigsuspend blocks this thread until a deliverable signal arrives: if we are a
+    // constrained workqueue worker, release our runnable slot for the wait so queued
+    // constrained work can run (upstream 10075dd BlockingGuard semantics).
+    idroid::threads::BlockingGuard blocking_guard;
     ::sigsuspend(&lmask);
   }
 }

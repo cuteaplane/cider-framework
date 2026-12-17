@@ -117,10 +117,14 @@ func syncPackageJobs(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
 	}
-	// Before every boot, and on most systems there is nothing to take out: a cache without
-	// the keys' first part has no package job. A binary property list stores a string as it
-	// is written, or as UTF-16 where a job's file name has other than ASCII characters.
-	if !enable && !bytes.Contains(raw, []byte(packageJobKey)) && !bytes.Contains(raw, utf16BE(packageJobKey)) {
+	// Before every boot, and on most systems there are no package jobs to add or remove:
+	// a cache without the keys' prefix has no package job. A binary property list stores
+	// a string as ASCII, or as UTF-16BE when a job's file name has non-ASCII characters.
+	var found map[string]map[string]any
+	if enable {
+		found = packageJobs(root)
+	}
+	if len(found) == 0 && !bytes.Contains(raw, []byte(packageJobKey)) && !bytes.Contains(raw, utf16BE(packageJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -148,8 +152,7 @@ func syncPackageJobs(root string, enable bool) error {
 	}
 
 	want := map[string]any{}
-	if enable {
-		found := packageJobs(root)
+	if len(found) > 0 {
 		keys := make([]string, 0, len(found))
 		for key := range found {
 			keys = append(keys, key)
@@ -195,8 +198,8 @@ func syncPackageJobs(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+	if err := writeLaunchdCache(cachePath, out); err != nil {
+		return err
 	}
 	return nil
 }

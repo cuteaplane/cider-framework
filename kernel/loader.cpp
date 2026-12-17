@@ -10,6 +10,9 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <alloca.h>
@@ -866,9 +869,32 @@ void reset_and_map_shared_cache(const char* guest_dir) {
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
+  // Both opcodes share the top 26 bits: (w & 0xFFFFFFC0) == 0xD53BD040.
   auto* w = reinterpret_cast<uint32_t*>(addr);
-  uint64_t n = len / 4, hits = 0;
-  for (uint64_t i = 0; i < n; ++i) {
+  uint64_t n = len / 4, hits = 0, i = 0;
+#if defined(__aarch64__)
+  const uint32x4_t mask = vdupq_n_u32(0xFFFFFFC0u);
+  const uint32x4_t target = vdupq_n_u32(0xD53BD040u);
+  for (; i + 16 <= n; i += 16) {
+    const uint32x4_t m0 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 0), mask), target);
+    const uint32x4_t m1 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 4), mask), target);
+    const uint32x4_t m2 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 8), mask), target);
+    const uint32x4_t m3 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 12), mask), target);
+    const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+    if (vmaxvq_u32(any) != 0) {
+      for (uint64_t j = i; j < i + 16; ++j) {
+        if ((w[j] & 0xFFFFFFE0u) == 0xD53BD060u) {
+          w[j] = 0xAA1203E0u | (w[j] & 31);
+          ++hits;
+        } else if ((w[j] & kMrsTpidrMask) == kMrsTpidrEl0) {
+          w[j] = kMovFromXzr | (w[j] & 31);
+          ++hits;
+        }
+      }
+    }
+  }
+#endif
+  for (; i < n; ++i) {
     if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
       w[i] = 0xAA1203E0u | (w[i] & 31);
       ++hits;

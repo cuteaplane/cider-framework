@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -165,8 +166,9 @@ func TestDNSJob(t *testing.T) {
 // services, v19 dmd, v20 homed, v21 biomed and spotlight.IndexAgent, and v22 searchd
 // and rapportd. v23 kept lskdd. v24 still pruned weatherd's background events.
 // v25 disabled accessoryd. v26 still pruned the RunAtLoad of remindd and mobiletimerd (#740).
+// v27 kept com.apple.fileindexerd, which crash-loops on ENODEV during boot.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -305,6 +307,15 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	const lskdd = "com.apple.lskdd"
 	original[jobKey(lskdd)] = map[string]any{
 		"Label": lskdd, "MachServices": map[string]any{"com.apple.lskdd.xpc": true}}
+	const fileindexerd = "com.apple.fileindexerd"
+	original[jobKey(fileindexerd)] = map[string]any{
+		"Label": fileindexerd, "MachServices": map[string]any{"com.apple.FileIndexer": true}}
+	const intelFlow = "com.apple.intelligenceflowd"
+	original[jobKey(intelFlow)] = map[string]any{
+		"Label": intelFlow, "MachServices": map[string]any{"com.apple.intelligenceflow.orchestrator": true}}
+	const symptomsDiag = "com.apple.symptomsd-diag"
+	original[jobKey(symptomsDiag)] = map[string]any{
+		"Label": symptomsDiag, "MachServices": map[string]any{"com.apple.aps.diagnosticpipeline.tasking": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -392,6 +403,15 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[jobKey(lskdd)] != nil {
 		t.Error("lskdd still holds its Mach services")
 	}
+	if jobs[jobKey(fileindexerd)] != nil {
+		t.Error("fileindexerd still holds its Mach services")
+	}
+	if jobs[jobKey(intelFlow)] != nil {
+		t.Error("intelligenceflowd still holds its Mach services")
+	}
+	if jobs[jobKey(symptomsDiag)] != nil {
+		t.Error("symptomsd-diag still holds its Mach services")
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -413,6 +433,15 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if disabled[lskdd] != true {
 		t.Error("lskdd not in disabled.plist")
+	}
+	if disabled[fileindexerd] != true {
+		t.Error("fileindexerd not in disabled.plist")
+	}
+	if disabled[intelFlow] != true {
+		t.Error("intelligenceflowd not in disabled.plist")
+	}
+	if disabled[symptomsDiag] != true {
+		t.Error("symptomsd-diag not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -570,6 +599,181 @@ func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
 	}
 	if !validBinaryPlist(cache) {
 		t.Fatal("rebuilt missing launchd.plist is not a valid binary plist")
+	}
+}
+
+func TestPruneLaunchdCacheRebuildsInteriorCorruption(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	orig := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label":        "com.apple.chronod",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.chronod": true},
+			},
+		},
+		"AppExtensions": map[string]any{},
+	}
+	if err := writePlist(cache, orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("initial prune: %v", err)
+	}
+	sumPath := filepath.Join(xpc, launchdCacheSumFile)
+	beforeSum, err := os.ReadFile(sumPath)
+	if err != nil {
+		t.Fatalf("expected checksum stamp after prune: %v", err)
+	}
+
+	// Corrupt a nested object inside the binary plist while preserving the bplist00
+	// header, 32-byte trailer, offset table, and root dictionary marker (0xD*).
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trailer := raw[len(raw)-32:]
+	offSize := int(trailer[6])
+	numObjects := int(binary.BigEndian.Uint64(trailer[8:16]))
+	topObject := int(binary.BigEndian.Uint64(trailer[16:24]))
+	offTableOff := int(binary.BigEndian.Uint64(trailer[24:32]))
+	readObjOff := func(idx int) int {
+		pos := offTableOff + idx*offSize
+		var off int
+		for i := 0; i < offSize; i++ {
+			off = (off << 8) | int(raw[pos+i])
+		}
+		return off
+	}
+	topOff := readObjOff(topObject)
+	if (raw[topOff] & 0xF0) != 0xD0 {
+		t.Fatalf("unexpected root marker 0x%x", raw[topOff])
+	}
+	corrupted := append([]byte(nil), raw...)
+	corruptedObj := false
+	for idx := 0; idx < numObjects; idx++ {
+		if idx == topObject {
+			continue
+		}
+		off := readObjOff(idx)
+		if off <= topOff || off >= offTableOff {
+			continue
+		}
+		// 0x7F is not a valid bplist00 object marker; header, trailer, offset table,
+		// and root marker remain untouched.
+		corrupted[off] = 0x7F
+		corruptedObj = true
+		break
+	}
+	if !corruptedObj {
+		t.Fatal("failed to locate an interior object to corrupt")
+	}
+	var checkDoc map[string]any
+	if _, err := plist.Unmarshal(corrupted, &checkDoc); err == nil {
+		t.Fatal("test setup error: corrupted interior object unexpectedly decoded")
+	}
+	if err := os.WriteFile(cache, corrupted, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if validBinaryPlist(cache) {
+		t.Fatal("validBinaryPlist accepted launchd.plist with corrupted interior object")
+	}
+
+	// With matching .launchd.pruned and stale .launchd.sha256, pruneLaunchdCache must
+	// detect the mismatch, fail full decode, and rebuild a valid cache from .orig.
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("rebuild after interior corruption: %v", err)
+	}
+	rebuilt, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rebuilt, &doc); err != nil {
+		t.Fatalf("rebuilt launchd.plist does not decode: %v", err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	if lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"] == nil || lds[installerJobKey] == nil {
+		t.Fatalf("rebuilt launchd.plist missing expected jobs: %#v", lds)
+	}
+	afterSum, err := os.ReadFile(sumPath)
+	if err != nil || string(afterSum) != launchdChecksum(rebuilt) || string(afterSum) != string(beforeSum) {
+		t.Fatalf("checksum stamp not refreshed after rebuild: got=%q want=%q err=%v", afterSum, beforeSum, err)
+	}
+
+	// Missing checksum stamp on an intact cache must backfill the stamp without rebuilding.
+	if err := os.Remove(sumPath); err != nil {
+		t.Fatal(err)
+	}
+	if !validBinaryPlist(cache) {
+		t.Fatal("validBinaryPlist rejected intact launchd.plist without checksum stamp")
+	}
+	if backfilled, err := os.ReadFile(sumPath); err != nil || string(backfilled) != string(afterSum) {
+		t.Fatalf("checksum stamp was not backfilled: got=%q err=%v", backfilled, err)
+	}
+
+	// Matching checksum stamp takes the fast path without reading/rebuilding from .orig.
+	if err := os.WriteFile(cache+".orig", []byte("not-a-plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("fast path unexpectedly touched .orig: %v", err)
+	}
+}
+
+func TestValidBinaryPlistStructuralChecks(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "valid.plist")
+	if err := writePlist(valid, map[string]any{"LaunchDaemons": map[string]any{"a": "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !validBinaryPlist(valid) {
+		t.Fatal("rejected valid binary plist dict")
+	}
+
+	raw, err := os.ReadFile(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"empty", nil},
+		{"short", []byte("bplist00")},
+		{"zeroed", make([]byte, 8192)},
+		{"xml", []byte(`<?xml version="1.0"?><plist version="1.0"><dict/></plist>`)},
+		{"truncated", raw[:len(raw)-16]},
+		{"trailing_garbage", append(append([]byte{}, raw...), 0x00)},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, tc.name+".plist")
+		if err := os.WriteFile(p, tc.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if validBinaryPlist(p) {
+			t.Errorf("accepted invalid binary plist case %q", tc.name)
+		}
+	}
+
+	arrPath := filepath.Join(dir, "array.plist")
+	arrBytes, err := plist.Marshal([]any{"not", "a", "dict"}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(arrPath, arrBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if validBinaryPlist(arrPath) {
+		t.Error("accepted binary plist whose top object is an array")
+	}
+	if validBinaryPlist(filepath.Join(dir, "missing.plist")) {
+		t.Error("accepted missing file")
 	}
 }
 

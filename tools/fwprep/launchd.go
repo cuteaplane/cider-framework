@@ -3,19 +3,22 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 
 	"github.com/blacktop/go-plist"
 )
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v27\n"
+const launchdPruneVersion = "p1-2-v29\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -57,6 +60,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.nanotimekitcompaniond",
 	"com.apple.watchpresenced",
 	"com.apple.visioncompaniond",
+	"com.apple.companionappd",
 
 	// Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): heard
 	// talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird, pruned below, which
@@ -94,6 +98,7 @@ var launchdDisabledLabels = []string{
 
 	// OTA / crash reporters / daemons that immediately brk on unsupported host features.
 	"com.apple.OTACrashCopier",
+	"com.apple.OTATaskingAgent",
 	"com.apple.mobile.softwareupdated",
 	"com.apple.DumpBasebandCrash",
 	"com.apple.terminusd",
@@ -129,6 +134,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.modelcatalogd",
 	"com.apple.modelmanagerd",
 	"com.apple.visualintelligenced",
+	"com.apple.intelligenceflowd",
+	"com.apple.intelligencecontextd",
+	"com.apple.intelligenceplatformd",
+	"com.apple.intelligencetasksd",
+	"com.apple.callintelligenced",
+	"com.apple.fitnessintelligenced",
+	"com.apple.servicesintelligenced",
 	"com.apple.spotlightknowledged",
 	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
@@ -153,7 +165,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.telephonyutilities.callservicesd",
 	"com.apple.callverificationd",
 	"com.apple.voicemail.vmd",
+	"com.apple.safetyalertsd",
+	"com.apple.sosd",
 	"com.apple.imagent",
+	"com.apple.communicationtrustd",
 	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
@@ -166,6 +181,11 @@ var launchdDisabledLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
+	"com.apple.sportsd",
+	"com.apple.itunescloudd",
+	"com.apple.icloudmailagent",
+	"com.apple.atc",
+	"com.apple.biomesyncd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
@@ -173,10 +193,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Routine / Maps Push / Health.
+	// Routine / Maps Push / Health / BLE Beaconing / Crowdsourcing.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
 	"com.apple.healthd",
+	"com.apple.findmy.findmybeaconingd",
+	"com.apple.pipelined",
 
 	// Screen Time / Family Controls / MDM / Device Configuration.
 	"com.apple.ScreenTimeSettingsAgent",
@@ -205,6 +227,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.centaurid",
 	"com.apple.networkserviceproxy",
 	"com.apple.symptomsd",
+	"com.apple.symptomsd-diag",
+	"com.apple.symptomsd-darwin",
+	"com.apple.symptomsd.distributed",
+	"com.apple.symptomsd.helper",
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
 
@@ -212,6 +238,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
+	// Aborts immediately with ENODEV (FileIndexerDaemon.swift:638) after probing unsupported
+	// APFS/HFS volume fsctls and EndpointSecurity, crash-looping 20+ times during boot once
+	// searchd / spotlight.IndexAgent are available on demand.
+	"com.apple.fileindexerd",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -444,14 +474,49 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
+const launchdCacheSumFile = ".launchd.sha256"
+
+func launchdChecksum(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]) + "\n"
+}
+
+func writeLaunchdCache(cachePath string, out []byte) error {
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return fmt.Errorf("write launchd.plist: %w", err)
+	}
+	_ = writeFileAtomic(filepath.Join(filepath.Dir(cachePath), launchdCacheSumFile), []byte(launchdChecksum(out)))
+	return nil
+}
+
+// validBinaryPlist verifies that path holds a decodable bplist00 dictionary.
+// For launchd.plist, a matching SHA-256 digest in .launchd.sha256 proves the
+// file is byte-for-byte identical to the last valid cache written or verified
+// by fwprep without decoding the full plist on every boot. Any missing or
+// mismatched digest falls back to full plist decoding so partial interior
+// corruption still triggers recovery from .orig.
 func validBinaryPlist(path string) bool {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
 		return false
 	}
+	useSum := filepath.Base(path) == "launchd.plist"
+	var sumPath, got string
+	if useSum {
+		sumPath = filepath.Join(filepath.Dir(path), launchdCacheSumFile)
+		got = launchdChecksum(raw)
+		if want, err := os.ReadFile(sumPath); err == nil && string(want) == got {
+			return true
+		}
+	}
 	var doc map[string]any
-	_, err = plist.Unmarshal(raw, &doc)
-	return err == nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	if useSum {
+		_ = writeFileAtomic(sumPath, []byte(got))
+	}
+	return true
 }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
@@ -519,8 +584,13 @@ func pruneLaunchdCache(root string) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+	if err := writeLaunchdCache(cachePath, out); err != nil {
+		return err
+	}
+	if !watch {
+		if st, err := os.Stat(cachePath); err == nil {
+			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
+		}
 	}
 	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
 }
@@ -657,6 +727,20 @@ func locationJob() map[string]any {
 	}
 }
 
+// Bump whenever installerJob, locationJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v1"
+
+func ownJobsStamp(root string, st os.FileInfo) string {
+	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	var ino uint64
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		ino = sys.Ino
+	}
+	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+}
+
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
@@ -664,11 +748,21 @@ func ensureOwnJobs(root string) error {
 	if isWatch(root) {
 		return nil // iDroid's daemons are built for the phone's system
 	}
-	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
-	raw, err := os.ReadFile(cachePath)
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	cachePath := filepath.Join(xpcDir, "launchd.plist")
+	st, err := os.Stat(cachePath)
 	if os.IsNotExist(err) {
 		return nil
 	}
+	if err != nil {
+		return fmt.Errorf("read launchd.plist: %w", err)
+	}
+	ownStampPath := filepath.Join(xpcDir, ".launchd.own")
+	wantStamp := ownJobsStamp(root, st)
+	if b, err := os.ReadFile(ownStampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
+		return nil
+	}
+	raw, err := os.ReadFile(cachePath)
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
 	}
@@ -680,16 +774,19 @@ func ensureOwnJobs(root string) error {
 	if !ok {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
-	if !ownJobs(root, lds) {
-		return nil
+	if ownJobs(root, lds) {
+		out, err := plist.Marshal(doc, plist.BinaryFormat)
+		if err != nil {
+			return fmt.Errorf("marshal launchd.plist: %w", err)
+		}
+		if err := writeLaunchdCache(cachePath, out); err != nil {
+			return err
+		}
+		if st, err = os.Stat(cachePath); err == nil {
+			wantStamp = ownJobsStamp(root, st)
+		}
 	}
-	out, err := plist.Marshal(doc, plist.BinaryFormat)
-	if err != nil {
-		return fmt.Errorf("marshal launchd.plist: %w", err)
-	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
-	}
+	_ = writeFileAtomic(ownStampPath, []byte(wantStamp))
 	return nil
 }
 
@@ -798,8 +895,22 @@ func jobCmd(args []string) error {
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
+	// The packages' IOKit services too, before what may fail: a boot without packages has
+	// none, nor any of the firmware's jobs such a service brought back.
+	restored, err := syncPackageServices(*root, *packages && !isWatch(*root))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the packages' IOKit services: %v\n", err)
+		if !*packages {
+			packagesErr = errors.Join(packagesErr, fmt.Errorf("the packages' IOKit services are still listed: %w", err))
+		}
+	}
+	if len(restored) == 0 {
+		if err := syncRestoredJobs(*root, nil); err != nil {
+			packagesErr = errors.Join(packagesErr, fmt.Errorf("jobs a package brought back are still registered: %w", err))
+		}
+	}
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root))
+	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
@@ -818,9 +929,19 @@ func jobCmd(args []string) error {
 		if err := syncWifiService(*root, true); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
 		}
+		if err := seedAirPlayClock(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
+		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
+	}
+	// Once the cache is whole and made of the firmware's again, where it had to be: the jobs
+	// packages' services bring back.
+	if len(restored) > 0 {
+		if err := syncRestoredJobs(*root, restored); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
+		}
 	}
 	// After the cache is whole: a package's job must not keep the system's from being made.
 	// (Taking them out was done first, and again here costs a look at the cache.)

@@ -5,8 +5,10 @@
 //   scripts/test-host.sh
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -20,6 +22,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,6 +33,7 @@
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/iokit.h"
+#include "../../kernel/iokit_package.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/log.h"
@@ -97,6 +101,8 @@ Transfers& transfers() {
   static Transfers t{};
   return t;
 }
+bool g_sileo_enabled = true;  // the packages' IOKit services are published
+int32_t self_pid() { return 4242; }
 }  // namespace proc
 
 namespace commpage {
@@ -673,6 +679,160 @@ static std::string capture_missing_log(Fn&& fn, bool& ok) {
   return out;
 }
 
+// A package's daemon, as iokit_package.h has it speak: it refuses clients of type 7, and of
+// its methods 1 answers with what it was given turned around, 2 with an error of its own,
+// 3 by going away and 4 with more than was asked for.
+static constexpr int32_t kPackageRefusal = static_cast<int32_t>(0xe00002c1);  // kIOReturnNotPrivileged
+static constexpr int32_t kPackageError = static_cast<int32_t>(0xe00002bc);    // kIOReturnError
+static std::atomic<int> g_package_clients{0}, g_package_ended{0};
+
+static void package_daemon_client(int fd) {
+  using namespace iokit_package;
+  bool opened = false;
+  for (;;) {
+    Header h;
+    if (!recv_all(fd, &h, sizeof h) || h.magic != kMagic || h.scalars > kMaxScalars || h.bytes > kMaxBytes) break;
+    std::vector<uint64_t> scalars(h.scalars);
+    std::string bytes(h.bytes, 0);
+    if (!recv_all(fd, scalars.data(), 8 * scalars.size()) || !recv_all(fd, bytes.data(), bytes.size())) break;
+    Answer a = {kMagic, 0, 0, 0};
+    std::vector<uint64_t> out_scalars;
+    std::string out_bytes;
+    if (h.kind == kOpen && !opened) {
+      opened = true;
+      if (bytes != "org_example_Driver" || h.pid != 4242) a.result = kPackageError;
+      else if (h.code == 7) a.result = kPackageRefusal;
+      else ++g_package_clients;
+    } else if (h.kind == kMethod && opened && h.code == 1) {
+      out_scalars.assign(scalars.rbegin(), scalars.rend());
+      out_scalars.resize(std::min<size_t>(out_scalars.size(), h.scalars_wanted));
+      out_bytes.assign(bytes.rbegin(), bytes.rend());
+      out_bytes.resize(std::min<size_t>(out_bytes.size(), h.bytes_wanted));
+    } else if (h.kind == kMethod && opened && h.code == 2) {
+      a.result = kPackageError;
+    } else if (h.kind == kMethod && opened && h.code == 4) {
+      out_bytes.assign(size_t{h.bytes_wanted} + 1, 'x');
+    } else {
+      break;  // method 3, and whatever is not the protocol
+    }
+    a.scalars = static_cast<uint32_t>(out_scalars.size());
+    a.bytes = static_cast<uint32_t>(out_bytes.size());
+    if (!send_all(fd, &a, sizeof a) || !send_all(fd, out_scalars.data(), 8 * out_scalars.size()) ||
+        !send_all(fd, out_bytes.data(), out_bytes.size()))
+      break;
+  }
+  close(fd);
+  ++g_package_ended;
+}
+
+static void test_package_service(const char* root) {
+  constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
+  std::string match, type0, type7;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>org_example_Driver</string></dict>");
+  put32(type0, 0);
+  put32(type7, 7);
+  const uint64_t svc = ask_port(2873, mig::Kobj::kIoObject, 0, match);  // io_service_get_matching_service
+  expect("a package's service is matched", svc != ~0ull, 1);
+  if (svc == ~0ull) return;
+  // A class the system has is not a package's to publish: the fixture's own node still answers.
+  std::string taken;
+  putCStr(taken, "<dict><key>IOProviderClass</key><string>TestService</string></dict>");
+  const uint64_t own = ask_port(2873, mig::Kobj::kIoObject, 0, taken);
+  const uint64_t own_conn = own == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, own, type0);
+  expect("the system's class stays the system's",
+         own_conn == ~0ull ? -1 : call_method(own_conn, 1, {}, nullptr, 0, 0).ret, kUnsupported);
+
+  // No daemon yet: the client is told, at once.
+  auto open_ret = [&](const std::string& type) {
+    return ask(2862, static_cast<uint32_t>(svc), type, nullptr, mig::Kobj::kIoObject);
+  };
+  expect("open without its daemon", open_ret(type0), iokit_package::kNotReady);
+
+  const std::string sock = std::string(root) + "/pkg.sock";
+  int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_un un = {};
+  un.sun_family = AF_UNIX;
+  snprintf(un.sun_path, sizeof un.sun_path, "%s", sock.c_str());
+  if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&un), sizeof un) != 0 || listen(listener, 8) != 0) {
+    // Android's shell user may not make a socket in /data/local/tmp. The app's user may
+    // (as it is run with IDROID_TARGET=app), and so may a Linux machine's.
+    if (errno == EACCES || errno == EPERM) {
+      printf("skip a package's daemon: no socket may be bound in %s\n", root);
+      if (listener >= 0) close(listener);
+      return;
+    }
+    expect("the test daemon's socket", -1, 0);
+    return;
+  }
+  std::thread daemon([listener] {
+    for (;;) {
+      int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) return;
+      std::thread(package_daemon_client, fd).detach();
+    }
+  });
+
+  expect("the daemon refuses a client", open_ret(type7), kPackageRefusal);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, svc, type0);
+  expect("open a package's service", conn == ~0ull ? -1 : 0, 0);
+  if (conn != ~0ull) {
+    // (scalars, a structure) in and out, in line.
+    mig::ReplySpec r = call_method(conn, 1, {3, 4, 5}, "abc", 3, 16, 2);
+    const std::string payload(r.payload.begin(), r.payload.end());
+    expect("method of a package's service", r.ret, 0);
+    expect("its structure", inbandFrom(payload) == "cba" ? 0 : -1, 0);
+    uint64_t first = 0, second = 0;
+    if (payload.size() >= 8 + 4 + 16) {
+      memcpy(&first, payload.data() + 12, 8);
+      memcpy(&second, payload.data() + 20, 8);
+    }
+    expect("its scalars", u32At(payload, 8) == 2 && first == 5 && second == 4 ? 0 : -1, 0);
+
+    // A structure too large to pass in line, both ways.
+    const size_t big = 6000;
+    char* in = static_cast<char*>(alloc_guest_ool(big));
+    char* out = static_cast<char*>(alloc_guest_ool(big));
+    if (in && out) {
+      for (size_t i = 0; i < big; ++i) in[i] = static_cast<char>('a' + i % 26);
+      r = call_method(conn, 1, {}, nullptr, 0, 0, 0, reinterpret_cast<uint64_t>(out), big, false,
+                      reinterpret_cast<uint64_t>(in), big);
+      bool turned = r.ret == 0;
+      for (size_t i = 0; i < big && turned; ++i) turned = out[i] == in[big - 1 - i];
+      expect("a large structure in and out", turned ? 0 : -1, 0);
+    } else {
+      expect("guest memory for a large structure", -1, 0);
+    }
+
+    expect("the daemon's own error", call_method(conn, 2, {}, nullptr, 0, 0).ret, kPackageError);
+    expect("an asynchronous method is not passed on",
+           call_method(conn, 1, {}, nullptr, 0, 0, 0, 0, 0, true).ret, kUnsupported);
+    expect("more than was asked for", call_method(conn, 4, {}, nullptr, 0, 8).ret, iokit_package::kIPCError);
+    expect("after a wrong answer the connection is lost", call_method(conn, 1, {}, nullptr, 0, 0).ret,
+           iokit_package::kNotAttached);
+  }
+
+  // A daemon that goes away in the middle of a call, and a client that closes.
+  const uint64_t second = ask_port(2862, mig::Kobj::kIoObject, svc, type0);
+  if (second != ~0ull) {
+    expect("the daemon goes away", call_method(second, 3, {}, nullptr, 0, 0).ret, iokit_package::kNotAttached);
+    expect("and stays away", call_method(second, 1, {}, nullptr, 0, 0).ret, iokit_package::kNotAttached);
+  }
+  const uint64_t third = ask_port(2862, mig::Kobj::kIoObject, svc, type0);
+  if (third != ~0ull) {
+    const int ended = g_package_ended.load();
+    expect("close a package's service", ask(2816, static_cast<uint32_t>(third), {}, nullptr, mig::Kobj::kIoConnect), 0);
+    for (int i = 0; i < 200 && g_package_ended.load() == ended; ++i) usleep(5000);
+    expect("the daemon sees the client's end", g_package_ended.load() > ended ? 0 : -1, 0);
+    expect("a closed connection", call_method(third, 1, {}, nullptr, 0, 0).ret, iokit_package::kNotAttached);
+  }
+  expect("clients the daemon accepted", g_package_clients.load(), 3);
+
+  shutdown(listener, SHUT_RDWR);
+  close(listener);
+  daemon.join();
+  unlink(sock.c_str());
+}
+
 static void test_aks_ref_key_dispatch() {
   constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
   constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
@@ -1177,6 +1337,27 @@ int main() {
   encode(rootVal, true, registry);
   if (FILE* f = fopen(file, "wb")) {
     fwrite(registry.data(), 1, registry.size(), f);
+    fclose(f);
+  } else {
+    fprintf(stderr, "cannot write %s\n", file);
+    return 2;
+  }
+
+  // The packages' services (tools/fwprep/iokitsvc.go): one of a package's own, and two a
+  // package may not publish, a class a node has and one every node stands for.
+  auto package_service = [](const char* cls) {
+    return Val::dictOf({{"class", Val(cls)}, {"socket", Val("/pkg.sock")},
+                        {"props", Val::dictOf({{"IOClass", Val(cls)}, {"IOProviderClass", Val("IOResources")},
+                                               {"IOMatchCategory", Val(cls)},
+                                               {"IOUserClientClass", Val("org_example_UserClient")}})}});
+  };
+  std::string services = std::string("\xd3\x00\x00\x00", 4);
+  encode(Val::dictOf({{"services", Val::arrOf({package_service("org_example_Driver"), package_service("TestService"),
+                                               package_service("IOService")})}}),
+         true, services);
+  snprintf(file, sizeof file, "%s/package-services.bin", dir);
+  if (FILE* f = fopen(file, "wb")) {
+    fwrite(services.data(), 1, services.size(), f);
     fclose(f);
   } else {
     fprintf(stderr, "cannot write %s\n", file);
@@ -1948,6 +2129,8 @@ int main() {
     expect("surface_props rejects negative/out-of-range extended pixel counts",
            all_bad_rejected && iosurface::g_surface_create_calls == calls_before ? 1 : 0, 1);
   }
+
+  test_package_service(root);
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

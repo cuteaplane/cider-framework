@@ -36,6 +36,7 @@
 #include "commpage.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "iokit_package.h"
 #include "iosurface.h"
 #include "ipc.h"
 #include "lock.h"
@@ -486,6 +487,7 @@ struct Node {
   Value props;
   int parent = -1;
   std::vector<int> children;
+  std::string socket;  // a package's service (iokit_package.h): where its daemon listens
 };
 
 std::vector<Node> g_nodes;
@@ -561,6 +563,62 @@ void add_credential_manager() {
   n.parent = parent;
   g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
   g_nodes.push_back(std::move(n));
+}
+
+bool conforms(const Node& n, const std::string& cls);
+bool accepting(const std::string& cls);
+
+// The services packages publish (iokit_package.h), where the boot allows packages theirs:
+// under IOResources, as the services no hardware stands behind are. A package's service is
+// one the system does not have: a class a node already has, or stands for, is left out.
+void add_package_services() {
+  if (!proc::g_sileo_enabled) return;
+  char hp[path::kMax];
+  if (path::resolve("/System/Library/Caches/idroid/package-services.bin", true, hp) != 0) return;
+  int fd = open(hp, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  std::vector<uint8_t> buf;
+  uint8_t tmp[16384];
+  ssize_t r;
+  while ((r = read(fd, tmp, sizeof tmp)) > 0 && buf.size() < (4u << 20)) buf.insert(buf.end(), tmp, tmp + r);
+  close(fd);
+  Value root;
+  if (!BinParser(buf.data(), buf.size()).parse(&root)) {
+    ILOG(kLoad, "IOKit: the packages' services cannot be read (%s)", hp);
+    return;
+  }
+  const Value* services = root.get("services");
+  if (!services) return;
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  for (const Value& v : services->arr) {
+    const Value* cls = v.get("class");
+    const Value* socket = v.get("socket");
+    const Value* props = v.get("props");
+    if (!cls || cls->s.empty() || !socket || socket->s.empty() || !props || props->t != Value::kDict) continue;
+    bool taken = accepting(cls->s);
+    for (size_t i = 0; i < g_nodes.size() && !taken; ++i) taken = conforms(g_nodes[i], cls->s);
+    if (taken) {
+      ILOG(kLoad, "IOKit: a package's service %s is left out: the system has that class", cls->s.c_str());
+      continue;
+    }
+    Node n;
+    n.name = n.cls = cls->s;
+    n.chain = {cls->s, "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    n.props = *props;
+    n.socket = socket->s;
+    n.parent = parent;
+    g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+    ILOG(kLoad, "IOKit: a package's service %s (%s)", cls->s.c_str(), socket->s.c_str());
+  }
 }
 
 void add_virtual_services() {
@@ -1096,6 +1154,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  add_package_services();  // last: a class of the system's own is never a package's
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -1372,8 +1431,18 @@ struct Connection {
   bool home_button = false;
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
+  int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
 };
 ObjectList<Connection> g_conns;
+
+// One request at a time on a connection to a package's daemon, whichever thread asks.
+std::mutex g_package_locks[16];
+std::mutex& package_lock(uint64_t connection) { return g_package_locks[connection % 16]; }
+
+void close_package(Connection& c) {
+  if (c.package_fd >= 0) close(c.package_fd);
+  c.package_fd = -1;
+}
 
 // The client of IOHIDLib's FastPath (locationd's device motion): reads the latest event
 // through a mapping of its own instead of the queue.
@@ -2050,6 +2119,10 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
+  // A child has none of its parent's connections (its ports are not the child's): what it
+  // would send to a package's daemon would mix with the parent's.
+  for (std::mutex& m : g_package_locks) new (&m) std::mutex();
+  for (uint64_t i = 0; Connection* c = g_conns.at(i); ++i) close_package(*c);
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
@@ -3586,6 +3659,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2816 && conn) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
         release_fast_path(*conn);
+        if (!g_nodes[conn->node].socket.empty()) {
+          std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
+          close_package(*conn);  // which its daemon sees as the client's end
+        }
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
@@ -3622,7 +3699,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
+      int package_fd = -1;
+      if (!g_nodes[node].socket.empty()) {
+        // The daemon may refuse the client, and is asked before there is a connection.
+        int32_t result = 0;
+        package_fd = iokit_package::open(g_nodes[node].socket.c_str(), g_nodes[node].cls,
+                                         static_cast<uint32_t>(proc::self_pid()), type, &result);
+        if (package_fd < 0) {
+          ILOG(kMissing, "IOServiceOpen %s: its package's daemon answers %#x", g_nodes[node].cls.c_str(), result);
+          out.ret = result;
+          return true;
+        }
+      }
       const uint64_t opened = g_conns.add(node, type);
+      g_conns.at(opened)->package_fd = package_fd;
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -3750,7 +3840,41 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (scalar_out > 16) scalar_out = 16;
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
-      if (cls == "IOHIDResource") {
+      if (!g_nodes[cn.node].socket.empty()) {
+        // A package's service: its daemon answers (iokit_package.h).
+        if (async) { out.ret = kIOReturnUnsupported; return true; }
+        const bool ool = ool_addr && ool_out;
+        std::vector<uint8_t> so;
+        {
+          std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
+          Connection* live = g_conns.at(rq.kobj_data);
+          if (!live || live->package_fd < 0) { out.ret = iokit_package::kNotAttached; return true; }
+          bool broken = false;
+          out.ret = iokit_package::exchange(live->package_fd, iokit_package::kMethod,
+                                            static_cast<uint32_t>(proc::self_pid()), selector, scalars, inband,
+                                            scalar_out, ool ? static_cast<uint32_t>(std::min<uint64_t>(ool_out, iokit_package::kMaxBytes)) : inband_out,
+                                            &oscal, &so, &broken);
+          if (broken) {
+            logf("ikernel: IOKit service %s of a package: its daemon did not answer selector %u (%#x)", cls.c_str(),
+                 selector, static_cast<uint32_t>(out.ret));
+            close_package(*live);
+          }
+        }
+        if (out.ret) return true;
+        oscal.resize(scalar_out);
+        if (ool) {
+          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          ool_written = so.size();
+          inband_out = 0;
+        } else {
+          obytes = so;
+          inband_out = static_cast<uint32_t>(so.size());
+        }
+      } else if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
