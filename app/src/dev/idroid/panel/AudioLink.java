@@ -7,6 +7,7 @@ import android.media.AudioFormat;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.Process;
 import android.util.Log;
 
 import java.io.DataInputStream;
@@ -47,6 +48,7 @@ final class AudioLink {
     private File path;
     private volatile HostSocket socket;
     private Thread thread;
+    private android.content.Context app;
     private volatile int latencyMs;
 
     /**
@@ -57,13 +59,21 @@ final class AudioLink {
         return latencyMs;
     }
 
+    /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
+    private boolean systemAudioEffects() {
+        return app != null && Device.current(app) == Device.PHONE
+                && app.getSharedPreferences("panel", 0)
+                .getBoolean(MainActivity.AUDIO_EFFECTS, false);
+    }
+
     /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
     static File socketPath(android.content.Context c) {
         return new File(Kernel.home(c), "audio.sock");
     }
 
-    synchronized void start(File path) {
+    synchronized void start(android.content.Context app, File path) {
         if (!running || started || path == null) return;
+        this.app = app == null ? null : app.getApplicationContext();
         this.path = path;
         started = true;
         thread = new Thread(this::run, "audio-link");
@@ -85,7 +95,19 @@ final class AudioLink {
         if (t != null) t.interrupt();
     }
 
+    private static void raiseAudioPriority() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (SecurityException | IllegalArgumentException e) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            } catch (SecurityException | IllegalArgumentException ignored) {
+            }
+        }
+    }
+
     private void run() {
+        raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {
@@ -107,7 +129,10 @@ final class AudioLink {
                 if (minBytes <= 0) throw new IOException("AudioTrack.getMinBufferSize: " + minBytes);
                 int bufBytes = Math.max(minBytes, rate * BUFFER_MS / 1000 * frame);
                 bufBytes += (frame - bufBytes % frame) % frame;
-                track = new AudioTrack.Builder()
+                // Opt-in: normal mixer keeps OEM/system effects (Dolby, spatial audio)
+                // applied to this track, as on v0.7.1. Default stays low latency so the
+                // haptic-sync timing introduced in #1568/#741 is unchanged.
+                AudioTrack.Builder builder = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
@@ -115,9 +140,11 @@ final class AudioLink {
                                 .setSampleRate(rate).setChannelMask(mask)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                         .setBufferSizeInBytes(bufBytes)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                        .build();
+                        .setTransferMode(AudioTrack.MODE_STREAM);
+                if (!systemAudioEffects()) {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+                }
+                track = builder.build();
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 // Start as soon as the cushion is queued. A short alert may never fill the

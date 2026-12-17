@@ -630,7 +630,7 @@ func TestPhoneAndPadDisplayPatches(t *testing.T) {
 		if found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1A88B49DC }); found != (uuid != unknown) {
 			t.Errorf("cache %s selected snapshot gamut patch: %t", uuid, found)
 		}
-		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168} {
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168, layeredIconPC} {
 			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
 			if found != (uuid == phoneCacheUUID) {
 				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
@@ -674,6 +674,7 @@ func TestCPUOverlay(t *testing.T) {
 		{cpuSubcache: ".36", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}},
 		{cpuSubcache: ".17", padCPU: true, addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
 		{cpuSubcache: ".28", cpuApp: true, addr: 0x40040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x33330000}},
+		{cpuSubcache: ".36", always: true, padCPU: true, addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x44440000}},
 	}
 	activePatches = codePatches
 	unchanged := slices.Clone(b)
@@ -706,6 +707,10 @@ func TestCPUOverlay(t *testing.T) {
 		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n40040 33330000\nend\n" {
 			t.Fatalf("bad CPU app file %q, %v", got, err)
 		}
+		got, err = os.ReadFile(filepath.Join(dir, alwaysFile))
+		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n10040 44440000\nend\n" {
+			t.Fatalf("bad always file %q, %v", got, err)
+		}
 	}
 	write(main+".17", b)
 	if saveCPUOverlay(dir) == nil {
@@ -734,6 +739,9 @@ func TestCPUOverlay(t *testing.T) {
 	}
 	if _, err := os.Stat(apps); !os.IsNotExist(err) {
 		t.Fatal("app overlay written for pad UUID")
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, alwaysFile)); err != nil || string(got) != "uuid "+padCacheUUID+"\n10040 44440000\nend\n" {
+		t.Fatalf("pad must get the always patches verified for it: %q, %v", got, err)
 	}
 	le.PutUint64(b[0x40:], 0x30000)
 	write(main+".17", b)

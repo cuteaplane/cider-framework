@@ -99,12 +99,14 @@ final class WifiLink {
     }
 
     static synchronized void start(Context c) {
+        HostPrivilege.onWifiLinkStarted(c);
         if (instance == null) instance = new WifiLink(c.getApplicationContext());
         instance.begin();
     }
 
     static synchronized void stop() {
         if (instance != null) instance.shutdown();
+        HostPrivilege.onWifiLinkStopped();
     }
 
     /** Nudges the link to re-send when Android's default IPv4 route changes (e.g. VPN or cellular). */
@@ -400,6 +402,10 @@ final class WifiLink {
 
     @SuppressWarnings("deprecation")
     private WifiInfo currentWifiInfo(NetworkCapabilities caps) {
+        if (HostPrivilege.isAvailable()) {
+            WifiInfo priv = HostPrivilege.getPrivilegedConnectionInfo();
+            if (priv != null) return priv;
+        }
         if (Build.VERSION.SDK_INT >= 29 && caps != null) {
             TransportInfo ti = caps.getTransportInfo();
             if (ti instanceof WifiInfo) return (WifiInfo) ti;
@@ -608,13 +614,16 @@ final class WifiLink {
 
     @SuppressWarnings("deprecation")
     private void publishScans() {
-        WifiManager wm = app.getSystemService(WifiManager.class);
-        List<ScanResult> raw = null;
-        if (wm != null) {
-            try {
-                raw = wm.getScanResults();
-            } catch (SecurityException ignored) {
-                raw = null;
+        List<ScanResult> raw = HostPrivilege.isAvailable()
+                ? HostPrivilege.getPrivilegedWifiScanResults() : null;
+        if (raw == null) {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm != null) {
+                try {
+                    raw = wm.getScanResults();
+                } catch (SecurityException ignored) {
+                    raw = null;
+                }
             }
         }
 
@@ -684,11 +693,14 @@ final class WifiLink {
         b.getInt(); // arg
 
         if (op == CMD_SCAN) {
-            WifiManager wm = app.getSystemService(WifiManager.class);
-            if (wm != null) {
-                try {
-                    wm.startScan();
-                } catch (SecurityException ignored) {
+            boolean startedScan = HostPrivilege.isAvailable() && HostPrivilege.startWifiScan();
+            if (!startedScan) {
+                WifiManager wm = app.getSystemService(WifiManager.class);
+                if (wm != null) {
+                    try {
+                        wm.startScan();
+                    } catch (SecurityException ignored) {
+                    }
                 }
             }
             publishScansIfStarted();

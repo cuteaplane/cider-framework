@@ -2,6 +2,7 @@
 <resources>
     <string name="gpu_required">iOS 需要能为它绘制的 GPU，这台设备的 GPU 不行。已安装的内容会保留。</string>
     <string name="gpu_unsupported">GPU 无法为 iOS 绘制：不支持这台设备。</string>
+    <string name="gpu_required_before">旧版本在这台设备上会自动改用处理器绘制 iOS。现在需要你自己选择，入口在本页底部。已安装的内容会保留。</string>
     <string name="gpu_required_android">硬件渲染需要 Android 11 或更新版本：不支持这台设备。</string>
     <string name="gpu_required_build">这个版本的 App 不带 GPU 支持。</string>
     <string name="gpu_required_report">反馈这台设备的 GPU 时，请复制下面的详情。</string>
