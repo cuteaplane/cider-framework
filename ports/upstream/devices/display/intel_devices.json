@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "description": "Minimal Intel guest device descriptions for Phase 2 display + HID. Consumed by task B (fwprep intel inventory / intel_profile_config.go IntelDeviceEntry: {name, node, class, properties}). Node paths are session-relative registry paths; other tasks (B) generate the serialized registry.bin from these and the job/plugin manifests.",
+  "devices": [
+    {
+      "name": "IOHIDSystem",
+      "node": "IOResources/IOHIDSystem",
+      "class": "IOHIDSystem",
+      "properties": {
+        "IOClass": "IOHIDSystem",
+        "IOProviderClass": "IOResources",
+        "IOUserClientClass": "IOHIDParamUserClient",
+        "HIDKeyRepeat": "83333333",
+        "HIDInitialKeyRepeat": "500000000",
+        "HIDClickTime": "500000000"
+      }
+    },
+    {
+      "name": "keyboard",
+      "node": "IOResources/keyboard",
+      "class": "IOHIDEventService",
+      "properties": {
+        "IOClass": "IOHIDEventService",
+        "PrimaryUsagePage": "0x01",
+        "PrimaryUsage": "0x06",
+        "Transport": "USB"
+      }
+    },
+    {
+      "name": "pointer",
+      "node": "IOResources/pointer",
+      "class": "IOHIDEventService",
+      "properties": {
+        "IOClass": "IOHIDEventService",
+        "PrimaryUsagePage": "0x01",
+        "PrimaryUsage": "0x02",
+        "Transport": "USB"
+      }
+    },
+    {
+      "name": "AppleGPUWrangler",
+      "node": "IOResources/AppleGPUWrangler",
+      "class": "AppleGPUWrangler",
+      "properties": {
+        "IOClass": "AppleGPUWrangler",
+        "IOProviderClass": "IOResources",
+        "IOUserClientClass": "AppleGPUWranglerClient"
+      }
+    },
+    {
+      "name": "IODisplayWrangler",
+      "node": "IOResources/IODisplayWrangler",
+      "class": "IODisplayWrangler",
+      "properties": {
+        "IOClass": "IODisplayWrangler",
+        "IOProviderClass": "IOResources"
+      }
+    },
+    {
+      "name": "display-pci",
+      "node": "PCI0/display",
+      "class": "IOPCIDevice",
+      "properties": {
+        "vendor-id": "0x1234",
+        "device-id": "0x1111",
+        "class-code": "0x030000",
+        "AAPL,boot-display": "yes"
+      }
+    },
+    {
+      "name": "framebuffer",
+      "node": "PCI0/display/IONDRVFramebuffer",
+      "class": "IONDRVFramebuffer",
+      "properties": {
+        "IOClass": "IONDRVFramebuffer",
+        "IOProviderClass": "IOPCIDevice",
+        "IOUserClientClass": "IOFramebufferUserClient",
+        "IOFBWidth": "1440",
+        "IOFBHeight": "900",
+        "IOFBMemorySize": "5184000",
+        "IOFBCurrentPixelClock": "106500000",
+        "IOFBUIScale": "1"
+      }
+    },
+    {
+      "name": "display-connect",
+      "node": "PCI0/display/IONDRVFramebuffer/display0",
+      "class": "IODisplayConnect",
+      "properties": {
+        "IOProviderClass": "IOFramebuffer"
+      }
+    },
+    {
+      "name": "display",
+      "node": "PCI0/display/IONDRVFramebuffer/display0/AppleDisplay",
+      "class": "AppleDisplay",
+      "properties": {
+        "IOClass": "AppleDisplay",
+        "IOProviderClass": "IODisplayConnect",
+        "DisplayVendorID": "0x756e6b6e",
+        "DisplayProductID": "0x717"
+      }
+    }
+  ]
+}

@@ -85,6 +85,7 @@ set(CIDER_VERIFIED_COMPONENT_DIRS
   runner
   session              # Phase 2 task A: session manager + cider_session_test
   host/linux/panel     # Phase 2 task E: panel protocol, verifier and Wayland client
+  host/linux/audio     # Phase 2 task F: IDAU audio, SPSC ring, PipeWire/ALSA/null
 )
 
 # Enable CTest before mounting components so each component's add_test() is
