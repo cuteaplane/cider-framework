@@ -6,8 +6,9 @@
 #   ports/upstream/audit/verify_g1.sh [gcc|clang|both] [--run-tests] [--g2]
 #
 # G1 (default): 34 objects + blob hashes + ld -r merge + symbol checks.
-#   A missing/unlinkable cider-upstream ELF is a WARN, not a failure.
-# --g2: also require cider-upstream to link and pass ELF/link-graph checks.
+#   A missing/unlinkable default runner ELF is a WARN, not a failure.
+# --g2: also require the default runner (`cider`, else `cider-upstream`) to link
+#   and pass ELF/link-graph checks.
 #
 # Builds into a throwaway directory outside the repository so K0-K7 worktrees
 # and build/ are never touched. Produces a JSON report per toolchain.
@@ -54,11 +55,17 @@ run_toolchain() {
 
   local targets
   targets="$(ninja -C "$bdir" -t targets all 2>/dev/null || true)"
-  local have_objs=0 have_exe=0
+  local have_objs=0 exe_target=""
   echo "$targets" | grep -q '^cider_upstream_kernel_objs:' && have_objs=1
-  echo "$targets" | grep -q '^cider-upstream:' && have_exe=1
+  # G6 makes `cider` (35 upstream kernel objects + adapters) the default runner;
+  # `cider-upstream` is the legacy name. Prefer `cider`, fall back to the old one.
+  if echo "$targets" | grep -q '^cider:'; then
+    exe_target="cider"
+  elif echo "$targets" | grep -q '^cider-upstream:'; then
+    exe_target="cider-upstream"
+  fi
 
-  local rc=0
+  local rc=0 exe=""
   if [ "$have_objs" -eq 1 ]; then
     if cmake --build "$bdir" --target cider_upstream_kernel_objs >"$bdir/build-objs.log" 2>&1; then
       echo "[PASS] build cider_upstream_kernel_objs ($name)"
@@ -72,26 +79,29 @@ run_toolchain() {
     rc=1
   fi
 
-  if [ "$have_exe" -eq 1 ]; then
-    if cmake --build "$bdir" --target cider-upstream >"$bdir/build-exe.log" 2>&1; then
-      echo "[PASS] build cider-upstream ($name)"
+  if [ -n "$exe_target" ]; then
+    if cmake --build "$bdir" --target "$exe_target" >"$bdir/build-exe.log" 2>&1; then
+      echo "[PASS] build $exe_target ($name)"
     else
       if [ "$G2" -eq 1 ]; then
-        echo "[FAIL] build cider-upstream ($name); tail:"
+        echo "[FAIL] build $exe_target ($name); tail:"
         tail -40 "$bdir/build-exe.log"
         rc=1
       else
-        echo "[WARN] cider-upstream not linkable yet ($name); ELF checks deferred to G2"
+        echo "[WARN] $exe_target not linkable yet ($name); ELF checks deferred to G2"
         tail -5 "$bdir/build-exe.log"
       fi
     fi
+    exe="$(find "$bdir" -type f \( -name cider -o -name cider-upstream \) -perm -u+x ! -path '*CMakeFiles*' | head -1)"
   else
-    echo "[WARN] target cider-upstream not defined yet ($name)"
+    echo "[WARN] neither cider nor cider-upstream target defined yet ($name)"
     [ "$G2" -eq 1 ] && rc=1
   fi
 
-  if ! python3 "$AUDIT" --repo "$REPO" --build-dir "$bdir" \
-      --stage "$STAGE" --require-artifacts --json "$bdir/audit-g1.json"; then
+  local audit_args=(--repo "$REPO" --build-dir "$bdir" --stage "$STAGE"
+                    --require-artifacts --json "$bdir/audit-g1.json")
+  [ -n "$exe" ] && audit_args+=(--exe "$exe")
+  if ! python3 "$AUDIT" "${audit_args[@]}"; then
     echo "[FAIL] audit_g1 checks failed ($name)"
     rc=1
   fi
