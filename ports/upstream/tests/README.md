@@ -52,6 +52,22 @@ when an attribute is returned and in range:
 - V8 short buffer no `REPORT_FULLSIZE` → `total=12`; V9 with `REPORT_FULLSIZE` → `total=36`;
 - V10 no host root path leaks into the reply (guest path only).
 
+## `lsd_fault_regression_test.cpp` coverage (CoW fault hook + SUD restorer)
+
+Regression for the two `launchservicesd`/`lsd` SIGSEGV causes:
+
+1. **fsgsbase probes preserve `sa_restorer`**: installs a raw SIGILL/SIGSEGV
+   action with handler `idroid_signal_entry` and restorer
+   `cider_sud_sigreturn_restorer`, then runs `tsd::write_gs_base()` (lazy
+   `features.cpp` probe) and `machine::machine_info()` (lazy `commpage.cpp`
+   probe). Asserts handler/flags/restorer/mask are unchanged after both.
+2. **`vm_copy` CoW write fault through `idroid_signal_dispatch`**: maps two
+   128 KiB guest ranges, calls real `idroid::memobj::vm_copy`, verifies the
+   destination is a write-protected CoW snapshot, dispatches a synthesized
+   `SIGSEGV` (`si_addr=dst+0xc`, `SEGV_ACCERR`, guest PC), asserts no guest
+   signal is queued, and verifies the destination store succeeds as a private
+   CoW page while the source stays unchanged.
+
 ## Running
 
 ```bash

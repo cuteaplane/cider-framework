@@ -456,6 +456,17 @@ void chain_signal(int sig, siginfo_t* si, void* ctx) {
 
 }  // namespace
 
+// K3 CoW/remote-fault hooks (kernel/memobj.cpp) and the shareable-memory write
+// hold (memory_vm.cpp). Weak so the standalone K2 test build (without the
+// mounted kernel objects) still links.
+namespace vm {
+bool write_held(uint64_t addr) __attribute__((weak));
+}  // namespace vm
+namespace memobj {
+bool on_remote_fault(uint64_t addr) __attribute__((weak));
+bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) __attribute__((weak));
+}  // namespace memobj
+
 // Defined below (guest POSIX signal state section); declared here so the host
 // signal entry can attempt immediate delivery for a signal that reached the
 // thread while it was running guest code.
@@ -473,6 +484,23 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   RestoreSelectorGuard restore_sel(prev_sel);
 
   auto* uc = static_cast<ucontext_t*>(ctx);
+  // Mirror kernel/signals.cpp: before reporting a guest SIGSEGV, let K3
+  // handle a write into memory make_shareable holds read-only, lazily realize
+  // a cross-task mapping, or turn a write-protected CoW snapshot writable.
+  if (sig == SIGSEGV) {
+    const int saved_errno = errno;
+    const uint64_t faddr =
+        si ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(si->si_addr)) : 0;
+    const uint64_t fault_pc =
+        uc ? static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]) : 0;
+    const bool handled =
+        (vm::write_held && vm::write_held(faddr)) ||
+        (memobj::on_remote_fault && memobj::on_remote_fault(faddr)) ||
+        (memobj::handle_write_fault &&
+         memobj::handle_write_fault(sig, si ? si->si_code : 0, fault_pc, faddr));
+    errno = saved_errno;
+    if (handled) return;
+  }
   if (uc && (sig == SIGSEGV || sig == SIGBUS)) {
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
     const uintptr_t lo = reinterpret_cast<uintptr_t>(idroid_guest_word_fault_lo);

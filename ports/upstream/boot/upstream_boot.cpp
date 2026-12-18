@@ -815,7 +815,6 @@ int boot_main(const cider::runner::CliOptions& options) {
   // 6. A4 address-space reservation, B3 Commpage, signal entry.
   idroid::vm::reserve_all();
   idroid::commpage::install();
-  idroid::install_signal_handlers();
   idroid::install_seccomp();
 
   // 7. Main thread guest TSD (%gs) + A2 SUD selector. enter_process() flips
@@ -841,6 +840,10 @@ int boot_main(const cider::runner::CliOptions& options) {
     return cider::runner::kExitExecutionError;
   }
   th->tsd = tsd_base;
+  // Install the raw handlers (with the SUD-safe restorer) after the lazy
+  // fsgsbase execution probe in write_gs_base has run and restored its
+  // temporary signal actions.
+  idroid::install_signal_handlers();
   cider::sud::SudError sud_error{};
   cider::sud::ThreadOptions sud_options{};
   sud_options.handler = &sud_syscall_handler;

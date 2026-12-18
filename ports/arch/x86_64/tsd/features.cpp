@@ -38,6 +38,8 @@
 #include <cpuid.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <cstdint>
 
@@ -128,6 +130,26 @@ void fsgsbase_probe_handler(int sig) {
   siglongjmp(g_fsgsbase_probe_jmp, 1);
 }
 
+// Kernel rt_sigaction record (x86_64): handler, flags, restorer, mask. The
+// probe saves/restores the full record through raw syscalls so a previously
+// installed custom sa_restorer (cider_sud_sigreturn_restorer) survives;
+// glibc's sigaction() wrapper always replaces it with __restore_rt.
+struct KernelSigaction {
+  void (*handler)(int);
+  unsigned long flags;
+  void (*restorer)();
+  uint64_t mask;
+};
+static_assert(sizeof(KernelSigaction) == 32, "kernel sigaction layout is 32 bytes");
+
+bool raw_get_sigaction(int sig, KernelSigaction& out) noexcept {
+  return ::syscall(SYS_rt_sigaction, sig, nullptr, &out, 8) == 0;
+}
+
+bool raw_set_sigaction(int sig, const KernelSigaction& in) noexcept {
+  return ::syscall(SYS_rt_sigaction, sig, &in, nullptr, 8) == 0;
+}
+
 bool probe_cpuid_fsgsbase_bit() noexcept {
   CpuidRegs leaf0{};
   CpuidRegs leaf7{};
@@ -146,20 +168,27 @@ bool run_fsgsbase_execution_probe(bool cpuid_fsgsbase) noexcept {
     return false;
   }
 
+  KernelSigaction old_ill {};
+  KernelSigaction old_segv {};
+  if (!raw_get_sigaction(SIGILL, old_ill)) {
+    return false;
+  }
+  if (!raw_get_sigaction(SIGSEGV, old_segv)) {
+    return false;
+  }
+
   struct sigaction sa_ill {};
   struct sigaction sa_segv {};
-  struct sigaction old_ill {};
-  struct sigaction old_segv {};
   sa_ill.sa_handler = fsgsbase_probe_handler;
   sigemptyset(&sa_ill.sa_mask);
   sa_ill.sa_flags = 0;
   sa_segv = sa_ill;
 
-  if (sigaction(SIGILL, &sa_ill, &old_ill) != 0) {
+  if (sigaction(SIGILL, &sa_ill, nullptr) != 0) {
     return false;
   }
-  if (sigaction(SIGSEGV, &sa_segv, &old_segv) != 0) {
-    sigaction(SIGILL, &old_ill, nullptr);
+  if (sigaction(SIGSEGV, &sa_segv, nullptr) != 0) {
+    raw_set_sigaction(SIGILL, old_ill);
     return false;
   }
 
@@ -173,8 +202,8 @@ bool run_fsgsbase_execution_probe(bool cpuid_fsgsbase) noexcept {
     usable = g_fsgsbase_probe_fault == 0;
   }
 
-  sigaction(SIGILL, &old_ill, nullptr);
-  sigaction(SIGSEGV, &old_segv, nullptr);
+  raw_set_sigaction(SIGILL, old_ill);
+  raw_set_sigaction(SIGSEGV, old_segv);
   return usable;
 }
 

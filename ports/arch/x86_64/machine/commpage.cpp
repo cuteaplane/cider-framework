@@ -16,6 +16,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
@@ -109,19 +110,45 @@ void fsgsbase_signal_handler(int sig) {
   siglongjmp(g_fsgsbase_jmp, 1);
 }
 
+// Preserve the full kernel sigaction (including a custom sa_restorer) across
+// the temporary probe handlers; glibc's sigaction() wrapper would otherwise
+// restore __restore_rt and clobber the SUD-safe restorer.
+struct KernelSigaction {
+  void (*handler)(int);
+  unsigned long flags;
+  void (*restorer)();
+  uint64_t mask;
+};
+static_assert(sizeof(KernelSigaction) == 32, "kernel sigaction layout is 32 bytes");
+
+bool raw_get_sigaction(int sig, KernelSigaction& out) noexcept {
+  return ::syscall(SYS_rt_sigaction, sig, nullptr, &out, 8) == 0;
+}
+
+bool raw_set_sigaction(int sig, const KernelSigaction& in) noexcept {
+  return ::syscall(SYS_rt_sigaction, sig, &in, nullptr, 8) == 0;
+}
+
 bool probe_fsgsbase_instruction() noexcept {
+  KernelSigaction old_ill {};
+  KernelSigaction old_segv {};
+  if (!raw_get_sigaction(SIGILL, old_ill)) {
+    return false;
+  }
+  if (!raw_get_sigaction(SIGSEGV, old_segv)) {
+    return false;
+  }
+
   struct sigaction action {};
-  struct sigaction old_ill {};
-  struct sigaction old_segv {};
   action.sa_handler = fsgsbase_signal_handler;
   sigemptyset(&action.sa_mask);
   action.sa_flags = 0;
 
-  if (sigaction(SIGILL, &action, &old_ill) != 0) {
+  if (sigaction(SIGILL, &action, nullptr) != 0) {
     return false;
   }
-  if (sigaction(SIGSEGV, &action, &old_segv) != 0) {
-    sigaction(SIGILL, &old_ill, nullptr);
+  if (sigaction(SIGSEGV, &action, nullptr) != 0) {
+    raw_set_sigaction(SIGILL, old_ill);
     return false;
   }
 
@@ -133,8 +160,8 @@ bool probe_fsgsbase_instruction() noexcept {
     usable = (g_fsgsbase_fault == 0);
   }
 
-  sigaction(SIGILL, &old_ill, nullptr);
-  sigaction(SIGSEGV, &old_segv, nullptr);
+  raw_set_sigaction(SIGILL, old_ill);
+  raw_set_sigaction(SIGSEGV, old_segv);
   return usable;
 }
 

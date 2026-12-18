@@ -32,7 +32,7 @@ run_one() {
       "${flags[@]}" >"$bdir/configure.log" 2>&1; then
     echo "[FAIL] configure ($name)"; tail -20 "$bdir/configure.log"; return 1
   fi
-  if ! cmake --build "$bdir" --target g3_services_test >"$bdir/build.log" 2>&1; then
+  if ! cmake --build "$bdir" --target g3_services_test cmnext_attr_test lsd_fault_regression_test k3_lock_order_test >"$bdir/build.log" 2>&1; then
     echo "[FAIL] build ($name)"; tail -30 "$bdir/build.log"; return 1
   fi
   if ! ctest --test-dir "$bdir" --output-on-failure >"$bdir/ctest.log" 2>&1; then

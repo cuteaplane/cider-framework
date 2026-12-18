@@ -73,3 +73,29 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_test(NAME cmnext_attr_test COMMAND cmnext_attr_test)
+
+# K8 regression for the lsd SIGSEGV causes: fsgsbase probes must preserve the
+# custom SUD-safe sa_restorer, and vm_copy CoW write faults must be consumed by
+# idroid_signal_dispatch via kernel/memobj.cpp's write-fault hook.
+add_executable(lsd_fault_regression_test lsd_fault_regression_test.cpp)
+target_sources(lsd_fault_regression_test PRIVATE
+  $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+target_link_libraries(lsd_fault_regression_test PRIVATE
+  cider_kernel_adapters
+  cider_runner_cli
+  Threads::Threads
+)
+target_include_directories(lsd_fault_regression_test PRIVATE
+  "${CIDER_REPO_ROOT}/kernel"
+  "${CIDER_PORTS_DIR}"
+  "${CIDER_PORTS_DIR}/upstream"
+)
+target_compile_features(lsd_fault_regression_test PRIVATE cxx_std_20)
+target_compile_options(lsd_fault_regression_test PRIVATE
+  -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(lsd_fault_regression_test PRIVATE
+    "-Wl,-Map,${CMAKE_BINARY_DIR}/lsd_fault_regression_test.map")
+endif()
+
+add_test(NAME lsd_fault_regression_test COMMAND lsd_fault_regression_test)
