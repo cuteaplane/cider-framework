@@ -90,6 +90,14 @@ def main():
     if ents.get("com.apple.private.SkyLight.loginwindow") is not True:
         fail("entitlement com.apple.private.SkyLight.loginwindow missing/false")
     print("PASS entitlement com.apple.private.SkyLight.loginwindow=true")
+    tcc = ents.get("com.apple.private.tcc.allow")
+    need = {"kTCCServiceListenEvent", "kTCCServicePostEvent", "kTCCServiceScreenCapture"}
+    if not isinstance(tcc, list) or not need.issubset(set(tcc)):
+        fail(f"com.apple.private.tcc.allow missing {sorted(need - set(tcc or []))}")
+    print("PASS entitlement com.apple.private.tcc.allow=%s" % ",".join(sorted(tcc)))
+    if ents.get("com.apple.private.screencapturekit.noprompt") is not True:
+        fail("entitlement com.apple.private.screencapturekit.noprompt missing/false")
+    print("PASS entitlement com.apple.private.screencapturekit.noprompt=true")
     print("PASS %s: x86_64 MH_EXECUTE, section + entitlement present" % sys.argv[1])
 
 

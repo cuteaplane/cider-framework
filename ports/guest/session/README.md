@@ -15,7 +15,7 @@ needs (clipboard and network bridging are not included).
 |---|---|
 | `session.c` | The session program. launchd runs it as the `com.apple.loginwindow` job with `console <user>`: audit session, launchd gui/UID switch, `SLSSetLoginwindowConnection`/`SLSSetLoginName`, `_RegisterApplication` check-in as `loginwindow`, persistence release, keychain login, `launchctl kickstart` of Dock/Finder/wallpaper, Finder to front, stays resident. Carries the `__CGPreLoginApp,__cgpreloginapp` section. |
 | `libSystem.tbd`, `SkyLight.tbd` | Hand-written link stubs (no Apple SDK). |
-| `entitlements.plist` | `com.apple.private.SkyLight.loginwindow` = true. |
+| `entitlements.plist` | `com.apple.private.SkyLight.loginwindow`, `com.apple.private.tcc.allow` (ListenEvent, PostEvent, ScreenCapture) and `com.apple.private.screencapturekit.noprompt` — WindowServer accepts the login program by the first, and without the TCC grants the program blocks in TCC.framework's XPC before `SLSSetLoginwindowConnection`. |
 | `sign_entitlements.py` | Rewrites the linker's ad hoc signature to embed the entitlements (XML + DER). |
 | `build-session.sh` | Builds with `clang --target=x86_64-apple-macos11.0 -ffreestanding -nostdinc -fblocks` and `ld64.lld -arch x86_64 -platform_version macos 11.0 11.0 -adhoc_codesign`, then signs entitlements. No SDK, no Apple tools. Output goes to `${TMPDIR:-/tmp}/cider-session-build` by default. |
 | `check_session.py` | Pure-Python validation: x86_64 MH_EXECUTE, the `__CGPreLoginApp,__cgpreloginapp` section, the entitlement in the signature. |

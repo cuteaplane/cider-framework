@@ -48,9 +48,16 @@ def der(tag, body):
 def der_entitlements(ents):
     items = b""
     for key in sorted(ents):
-        if ents[key] is not True:
-            sys.exit(f"sign_entitlements.py: {key}: only true is supported")
-        items += der(0x30, der(0x0C, key.encode()) + der(0x01, b"\xff"))
+        value = ents[key]
+        if value is True:
+            encoded = der(0x01, b"\xff")  # BOOLEAN true
+        elif isinstance(value, str):
+            encoded = der(0x0C, value.encode())  # UTF8String
+        elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+            encoded = der(0x30, b"".join(der(0x0C, v.encode()) for v in value))
+        else:
+            sys.exit(f"sign_entitlements.py: {key}: unsupported value {value!r}")
+        items += der(0x30, der(0x0C, key.encode()) + encoded)
     return der(0x70, der(0x02, b"\x01") + der(0xB0, items))
 
 

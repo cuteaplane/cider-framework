@@ -4,5 +4,13 @@
 <dict>
 	<key>com.apple.private.SkyLight.loginwindow</key>
 	<true/>
+	<key>com.apple.private.tcc.allow</key>
+	<array>
+		<string>kTCCServiceListenEvent</string>
+		<string>kTCCServicePostEvent</string>
+		<string>kTCCServiceScreenCapture</string>
+	</array>
+	<key>com.apple.private.screencapturekit.noprompt</key>
+	<true/>
 </dict>
 </plist>
