@@ -1,0 +1,15 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Hand-written link stub for the libSystem symbols cider-session calls
+# (no Apple SDK file is used).
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [ _getpwnam, _dlopen, _dlsym, _setaudit_addr, _seteuid, _setreuid, _pause,
+                   _dprintf, ___error, _strerror, _sleep, _fork, _execv, _waitpid, __exit,
+                   _snprintf, __NSConcreteGlobalBlock, _load_launchd_jobs_at_loginwindow_prompt,
+                   _create_and_switch_to_per_session_launchd, dyld_stub_binder ]
+...

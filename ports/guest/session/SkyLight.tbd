@@ -1,0 +1,15 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Hand-written link stub for the SkyLight symbols cider-session calls
+# (no Apple SDK file is used).
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [ _SLSMainConnectionID, _SLSSetLoginwindowConnection, _SLSSetLoginName,
+                   _SLPSGetFrontProcess, _SLPSSetFrontProcess, _SLSGetConnectionPSN,
+                   _SLSGetWindowList, _SLSGetWindowLevel, _SLSGetWindowOwner,
+                   _SLSPersistenceWillLaunchASNsWithCompletionHandler ]
+...
