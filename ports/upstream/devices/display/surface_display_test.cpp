@@ -1164,6 +1164,22 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
         check(wh[0] == 0xFF && wh[1] == 0xFF && wh[2] == 0xFF && wh[3] == 0xFF,
               "bottom-right VRAM block is white RGBA");
       }
+
+      // Watcher pacer: change a block with NO hostlink::changed() and expect the
+      // adapter's paced scanout watcher to push the new picture on this same
+      // connection. This is the path that drives the desktop first frame (the
+      // guest writes VRAM and never notifies the link).
+      block(0, 898, 0x11, 0x22, 0x33);  // new bottom-left colour; no changed() here
+      uint32_t w2 = 0, h2 = 0;
+      std::vector<uint8_t> f2;
+      const bool got2 = recv_frame(fd, &w2, &h2, &f2, 2000);
+      check(got2 && w2 == 1440 && h2 == 900,
+            "watcher pacer pushes a changed VRAM frame with no manual changed()");
+      if (got2 && w2 == 1440 && h2 == 900) {
+        const uint8_t* nb = &f2[(static_cast<size_t>(899) * w2 + 0) * 4];
+        check(nb[0] == 0x33 && nb[1] == 0x22 && nb[2] == 0x11 && nb[3] == 0xFF,
+              "watcher frame carries the new bottom-left pixel (BGRX->RGBA)");
+      }
       close(fd);
     }
   }

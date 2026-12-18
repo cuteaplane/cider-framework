@@ -14,12 +14,15 @@
 
 #include "display_kernel_adapter.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include <pthread.h>
 #include <sys/mman.h>
 
 #include "hostlink.h"
@@ -41,6 +44,45 @@ dd::FbState g_fb;
 dd::GpuWranglerState g_wr;
 bool g_inited = false;
 bool g_scanout_set = false;
+
+// Pacer that tells the panel link the frame buffer changed. The guest writes
+// pixels straight into the managed VRAM with no notification, so (as the Intel
+// reference bring-up does) a host thread asks hostlink to look at the frame
+// buffer once per kMaxFps period. hostlink::changed() itself de-duplicates an
+// unchanged picture, so a frame is sent only when the pixels really differ.
+// Independently reimplemented from ref-apfelkern kernel/iokit.cpp fb_ready()
+// (GPL-3.0) using only the public hostlink API; the thread is joined on
+// shutdown (no hang, no leak).
+std::atomic<bool> g_watch_run{false};
+pthread_t g_watch_thread{};
+bool g_watch_started = false;
+
+void* scanout_watch(void*) {
+  const timespec step = {0, 1000000000L / idroid::hostlink::kMaxFps};
+  while (g_watch_run.load(std::memory_order_relaxed)) {
+    nanosleep(&step, nullptr);
+    idroid::hostlink::changed();
+  }
+  return nullptr;
+}
+
+void start_scanout_watch() {
+  if (g_watch_started) return;
+  g_watch_run.store(true);
+  if (pthread_create(&g_watch_thread, nullptr, scanout_watch, nullptr) != 0) {
+    g_watch_run.store(false);
+    return;
+  }
+  pthread_setname_np(g_watch_thread, "scanout-watch");
+  g_watch_started = true;
+}
+
+void stop_scanout_watch() {
+  if (!g_watch_started) return;
+  g_watch_run.store(false);
+  pthread_join(g_watch_thread, nullptr);
+  g_watch_started = false;
+}
 
 // ---------------------------------------------------------------------------
 // Managed guest-VM allocator for FbMemory (the production half of the seam).
@@ -198,6 +240,11 @@ bool ensure_fb_locked(uint64_t fb_node) {
   if (!g_scanout_set) {
     idroid::hostlink::set_scanout(scanout_lock, scanout_unlock);
     g_scanout_set = true;
+    // The link must actually serve (listen on the panel socket/tcp) and be told
+    // when the managed VRAM changes; the guest never notifies it. Start the
+    // listener once and the paced watcher that calls hostlink::changed().
+    idroid::hostlink::start();
+    start_scanout_watch();
   }
   record_ids(fb_node);
   return true;
@@ -431,6 +478,7 @@ bool cider_display_mig_serve(Kobj kind, const Request& rq, ReplySpec& out) {
 void cider_display_mig_shutdown() {
   std::lock_guard<std::mutex> lk(g_mu);
   if (g_scanout_set) {
+    stop_scanout_watch();
     idroid::hostlink::set_scanout(nullptr, nullptr);
     g_scanout_set = false;
   }
