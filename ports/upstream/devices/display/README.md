@@ -77,6 +77,7 @@ buffers are `kIOReturnBadArgument`; unverified selectors (incl. 17/18) are
 | FB 0 (`create_shared_cursor`) | `StdFBShmem_t` header: bounds `{0,w,0,h}` at +48, version at +56, struct size at +60; `236 + w·h·4·33` rounded to 4 KiB; repeated-larger → `NoMemory`. |
 | FB 1 (pixel info) | `IOPixelInformation` ≥172 bytes: row bytes `w·4`@0, 32 bpp@8, RGB masks 0x00ff0000/0x0000ff00/0x000000ff, `--------RRRRRRRRGGGGGGGGBBBBBBBB`@88, w@156 h@160. |
 | FB 2/5/6/7/8 | mode 1/depth 0; `IODisplayModeInformation` 1440×900, `60<<16`@8, flags 7@16; one mode; mode id 1; aperture offset 0. |
+| FB 9 (`extSetBounds`) | 使用首个 `IOGBounds` 更新共享光标头的物理边界（+48），并按原点差值平移保存区域（+12）。第二个矩形作为虚拟边界，缺省时沿用物理边界。允许空矩形，拒绝不足 8 字节的输入、标量及输出请求。 |
 | 2863 map | type 100 → cursor, 110 or 0 → VRAM (4 KiB); cursor-before-create → `NoMemory`; other → `Unsupported`. |
 | AppleGPUWrangler `0xa0000001/2/4` | version echo; `0x23bc`-byte card table (count@0, record@60: flags `0x10`@+4, PCI registry id@+16, fb count@+24, fb registry id@+32 — registry IDs, not port names); wait succeeds when published, `Timeout` otherwise. |
 

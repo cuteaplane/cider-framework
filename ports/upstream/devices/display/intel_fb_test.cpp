@@ -80,6 +80,8 @@ void test_shared_cursor() {
   check(fb_method(g.fb, 0, {1, 257, 16}, {}, 0, 0, r) == kIOReturnBadArgument,
         "create cursor wider than 256 is a bad argument");
 
+  check(fb_method(g.fb, 9, {}, std::vector<uint8_t>(16), 0, 0, r) == kIOReturnSuccess &&
+            !g.fb.cursor_addr, "FB 9 before cursor creation leaves shared memory absent");
   check(fb_method(g.fb, 0, {7, 16, 16}, {}, 0, 0, r) == kIOReturnSuccess,
         "create 16x16 shared cursor succeeds");
   check(g.fb.cursor_bytes == 36864, "cursor allocation is 36864 bytes");
@@ -100,6 +102,25 @@ void test_shared_cursor() {
   for (std::size_t i = 64; i < g.fb.cursor_bytes; ++i)
     if (m[i] != 0) { rest_zero = false; break; }
   check(rest_zero, "cursor frame data is zero initially");
+
+  const int16_t rectangles[] = {-10, 22, 4, 36, 0, 64, 0, 64};
+  std::vector<uint8_t> input(sizeof rectangles);
+  std::memcpy(input.data(), rectangles, sizeof rectangles);
+  check(fb_method(g.fb, 9, {}, input, 0, 0, r) == kIOReturnSuccess &&
+            r.bytes.empty() && r.scalars.empty(), "FB 9 accepts two bounds without outputs");
+  check(std::memcmp(m + 48, rectangles, 8) == 0, "FB 9 updates physical bounds");
+  check(std::memcmp(&g.fb.virtual_bounds, rectangles + 4, 8) == 0, "FB 9 retains virtual bounds");
+  const int16_t moved[] = {-10, -10, 4, 4};
+  check(std::memcmp(m + 12, moved, 8) == 0, "FB 9 translates the saved cursor rectangle");
+  check(fb_method(g.fb, 9, {}, std::vector<uint8_t>(7), 0, 0, r) == kIOReturnBadArgument &&
+            fb_method(g.fb, 9, {1}, input, 0, 0, r) == kIOReturnBadArgument &&
+            fb_method(g.fb, 9, {}, input, 1, 0, r) == kIOReturnBadArgument &&
+            fb_method(g.fb, 9, {}, input, 0, 1, r) == kIOReturnBadArgument &&
+            std::memcmp(m + 48, rectangles, 8) == 0, "FB 9 refuses bad argument shapes without changes");
+  check(fb_method(g.fb, 9, {}, std::vector<uint8_t>(8), 0, 0, r) == kIOReturnSuccess &&
+            std::memcmp(&g.fb.virtual_bounds, m + 48, 8) == 0 &&
+            all_zero(std::vector<uint8_t>(m, m + 56), 12, 56),
+        "FB 9 accepts one empty rectangle and reverses translation");
 
   // A repeated smaller request keeps the mapping, updates only the declared size.
   const uint64_t addr_before = g.fb.cursor_addr, bytes_before = g.fb.cursor_bytes;

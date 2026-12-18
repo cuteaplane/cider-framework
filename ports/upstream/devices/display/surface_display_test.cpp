@@ -1080,6 +1080,12 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
       std::memcpy(&size, p.data() + 8, 8);
     }
     check(mig_ret(r) == 0 && addr != 0 && size > 0, "2863 maps the cursor after create");
+    const std::vector<uint8_t> empty_bounds(16);
+    auto bounds = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                        method_req(9, {}, empty_bounds, 0, 0)));
+    check(bounds.ret == 0 && addr && size >= 56 &&
+              std::memcmp(reinterpret_cast<const void*>(addr + 48), empty_bounds.data(), 8) == 0,
+          "FB 9 clears mapped bounds for the WindowServer startup request");
   }
 
   // --- VRAM (2863 type 110 / type 0 alias) -----------------------------------

@@ -117,7 +117,15 @@ struct FbMemory {
 int32_t fb_default_alloc(void* ctx, uint64_t bytes, uint64_t* addr);
 void fb_default_free(void* ctx, uint64_t addr, uint64_t bytes);
 
+// IOGraphicsTypes.h 中的 IOGBounds 和 IOFramebufferShared.h 的共享头布局。
+struct FbBounds {
+  int16_t min_x, max_x, min_y, max_y;
+};
+static_assert(sizeof(FbBounds) == 8);
+inline constexpr std::size_t kFbCursorSaveRectOffset = 12;
+
 struct FbState {
+  FbBounds virtual_bounds{};
   uint32_t width = 0;
   uint32_t height = 0;
   uint64_t vram_addr = 0;
@@ -154,7 +162,7 @@ uint64_t fb_cursor_bytes(uint32_t max_width, uint32_t max_height, bool* ok);
 // zero/oversized dimensions or arithmetic overflow.
 uint64_t fb_vram_bytes(uint32_t width, uint32_t height, bool* ok);
 
-// IOFramebuffer external method (selectors 0, 1, 2, 5, 6, 7, 8 are served).
+// IOFramebuffer 外部方法，已支持 0、1、2、5、6、7、8 和 9。
 // `inband_cap` / `scalar_cap` are the number of bytes / scalars the caller
 // provided.  Short output buffers are rejected with kIOReturnBadArgument, never
 // silently truncated.  Selectors outside the implemented set, including 17/18,

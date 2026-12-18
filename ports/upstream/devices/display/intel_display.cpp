@@ -89,6 +89,7 @@ void fb_release(FbState& fb) {
   fb.vram_addr = fb.vram_bytes = 0;
   fb.cursor_addr = fb.cursor_bytes = 0;
   fb.cursor_version = 0;
+  fb.virtual_bounds = {};
   fb.cursor_width = fb.cursor_height = 0;
   fb.width = fb.height = 0;
   fb.vram_maps = fb.cursor_maps = 0;
@@ -125,8 +126,8 @@ int32_t create_shared_cursor(FbState& fb, const std::vector<uint64_t>& scalars) 
   if (!m) return kIOReturnNoMemory;
   // The header's fields are what the WindowServer reads: the screen bounds as four
   // int16 (minx, maxx, miny, maxy), the version and the total struct size.
-  const int16_t bounds[4] = {0, static_cast<int16_t>(fb.width), 0, static_cast<int16_t>(fb.height)};
-  std::memcpy(m + kFbCursorScreenBoundsOffset, bounds, sizeof bounds);
+  fb.virtual_bounds = {0, static_cast<int16_t>(fb.width), 0, static_cast<int16_t>(fb.height)};
+  std::memcpy(m + kFbCursorScreenBoundsOffset, &fb.virtual_bounds, sizeof(FbBounds));
   const uint32_t version_out = version;
   const uint32_t size_out = static_cast<uint32_t>(bytes);
   std::memcpy(m + kFbCursorVersionOffset, &version_out, 4);
@@ -137,7 +138,7 @@ int32_t create_shared_cursor(FbState& fb, const std::vector<uint64_t>& scalars) 
 }  // namespace
 
 int32_t fb_method(FbState& fb, uint32_t selector, const std::vector<uint64_t>& scalars,
-                  const std::vector<uint8_t>&, uint32_t inband_cap, uint32_t scalar_cap,
+                  const std::vector<uint8_t>& inband, uint32_t inband_cap, uint32_t scalar_cap,
                   FbReply& reply) {
   reply = {};
   const int32_t ensured = fb_ensure(fb, fb.width, fb.height);
@@ -216,6 +217,31 @@ int32_t fb_method(FbState& fb, uint32_t selector, const std::vector<uint64_t>& s
     case 8: {  // an aperture's start in the card's memory
       if (!need_scalars(1)) return reply.ret;
       reply.scalars[0] = 0;
+      return kIOReturnSuccess;
+    }
+    case 9: {
+      // 按 IOGraphicsFamily 的 extSetBounds 语义，第二个矩形可选，空矩形有效。
+      if (!scalars.empty() || inband.size() < sizeof(FbBounds) || inband_cap || scalar_cap) {
+        reply.ret = kIOReturnBadArgument;
+        return reply.ret;
+      }
+      if (!fb.cursor_addr) return kIOReturnSuccess;
+      auto* header = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(fb.cursor_addr));
+      FbBounds previous, next, saved;
+      std::memcpy(&previous, header + kFbCursorScreenBoundsOffset, sizeof previous);
+      std::memcpy(&saved, header + kFbCursorSaveRectOffset, sizeof saved);
+      std::memcpy(&next, inband.data(), sizeof next);
+      const int dx = next.min_x - previous.min_x;
+      const int dy = next.min_y - previous.min_y;
+      saved.min_x = static_cast<int16_t>(saved.min_x + dx);
+      saved.max_x = static_cast<int16_t>(saved.max_x + dx);
+      saved.min_y = static_cast<int16_t>(saved.min_y + dy);
+      saved.max_y = static_cast<int16_t>(saved.max_y + dy);
+      std::memcpy(header + kFbCursorSaveRectOffset, &saved, sizeof saved);
+      std::memcpy(header + kFbCursorScreenBoundsOffset, &next, sizeof next);
+      fb.virtual_bounds = next;
+      if (inband.size() >= 2 * sizeof next)
+        std::memcpy(&fb.virtual_bounds, inband.data() + sizeof next, sizeof next);
       return kIOReturnSuccess;
     }
     case 17:  // validate detailed timing: not modelled
