@@ -53,16 +53,22 @@ constexpr uint32_t MACH_MSG_PORT_DESCRIPTOR = 0;
 
 #if defined(__x86_64__)
 constexpr uint32_t kCpuType = machine::kCpuType;
-constexpr uint32_t kCpuSubtype = machine::kCpuSubtype;
 constexpr uint32_t kGuestPage = machine::kGuestPageSize;
 constexpr uint32_t kKibPerGuestPage = machine::kKibPerGuestPage;
 constexpr uint32_t kMaxThreadStateWords = 256;
+// CPU subtype reported to the guest (HOST_BASIC_INFO / HOST_PREFERRED_USER_ARCH
+// / PROCESSOR_BASIC_INFO). It must agree with the shared-cache slice selection,
+// which uses machine::host_is_haswell(): x86_64h (8) on a full Haswell host,
+// otherwise the baseline (3). Uses the same runtime source as the commpage and
+// hw.cpusubtype, never a fixed constant.
+inline uint32_t cpu_subtype_reported() { return machine::guest_cpu_subtype(); }
 #else
 constexpr uint32_t kCpuType = 0x0100000Cu;
 constexpr uint32_t kCpuSubtype = 2u;
 constexpr uint32_t kGuestPage = 0x4000u;
 constexpr uint32_t kKibPerGuestPage = 16u;
 constexpr uint32_t kMaxThreadStateWords = 132;
+inline uint32_t cpu_subtype_reported() { return kCpuSubtype; }
 #endif
 
 const char* routine_name(uint32_t id) {
@@ -395,7 +401,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   switch (flavor) {
     case 1: {  // HOST_BASIC_INFO
       int32_t v[12] = {ncpu(), ncpu(), static_cast<int32_t>(memsize() > 0x80000000ull ? 0x80000000u : memsize()),
-                       static_cast<int32_t>(kCpuType), static_cast<int32_t>(kCpuSubtype), 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
+                       static_cast<int32_t>(kCpuType), static_cast<int32_t>(cpu_subtype_reported()), 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
       uint64_t mm = memsize();
       memcpy(&v[10], &mm, 8);
       uint32_t n = cap < 12 ? cap : 12;
@@ -419,7 +425,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 12: {  // HOST_PREFERRED_USER_ARCH
       out[0] = static_cast<int32_t>(kCpuType);
-      out[1] = static_cast<int32_t>(kCpuSubtype);
+      out[1] = static_cast<int32_t>(cpu_subtype_reported());
       return 2;
     }
     default: {
@@ -740,7 +746,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (flavor == 1) {  // PROCESSOR_BASIC_INFO
         words.clear();
         for (int i = 0; i < count; ++i)
-          words.insert(words.end(), {kCpuType, kCpuSubtype, 1, uint32_t(i), uint32_t(i == 0)});
+          words.insert(words.end(), {kCpuType, cpu_subtype_reported(), 1, uint32_t(i), uint32_t(i == 0)});
       } else {  // PROCESSOR_CPU_LOAD_INFO
         words.assign(count * 4, 0);
         processor_load(words.data(), count);

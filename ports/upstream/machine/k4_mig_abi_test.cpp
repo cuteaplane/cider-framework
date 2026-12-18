@@ -76,12 +76,43 @@ void test_host_basic_info() {
   check(got == 12, "MIG 200 HOST_BASIC_INFO count 12");
   check(static_cast<uint32_t>(info[3]) == 0x01000007u,
         "HOST_BASIC_INFO cpu_type == CPU_TYPE_X86_64");
-  check(static_cast<uint32_t>(info[4]) == 3u,
-        "HOST_BASIC_INFO cpu_subtype == CPU_SUBTYPE_X86_64_ALL");
   check(static_cast<uint32_t>(info[3]) == idroid::machine::kCpuType,
         "HOST_BASIC_INFO cpu_type agrees with machine ABI");
-  check(static_cast<uint32_t>(info[4]) == idroid::machine::kCpuSubtype,
-        "HOST_BASIC_INFO cpu_subtype agrees with machine ABI");
+  // cpu_subtype must follow the runtime capability source, not a fixed value:
+  // x86_64h (8) on a full Haswell host, otherwise baseline (3). This is the
+  // exact source kernel/mig.cpp uses for every host-facing subtype return point
+  // (HOST_BASIC_INFO / HOST_PREFERRED_USER_ARCH / PROCESSOR_BASIC_INFO).
+  check(static_cast<uint32_t>(info[4]) == idroid::machine::guest_cpu_subtype(),
+        "HOST_BASIC_INFO cpu_subtype == machine::guest_cpu_subtype()");
+  check(static_cast<uint32_t>(info[4]) == 3u || static_cast<uint32_t>(info[4]) == 8u,
+        "HOST_BASIC_INFO cpu_subtype is baseline(3) or Haswell(8)");
+  check(static_cast<uint32_t>(info[4]) ==
+            (idroid::machine::host_is_haswell()
+                 ? idroid::machine::kCpuSubtypeX86_64H
+                 : idroid::machine::kCpuSubtypeX86_64All),
+        "HOST_BASIC_INFO cpu_subtype tracks host capability branch");
+}
+
+void test_host_preferred_user_arch() {
+  struct {
+    int32_t flavor;
+    uint32_t count;
+  } req{12 /* HOST_PREFERRED_USER_ARCH */, 2};
+  uint8_t out[256] = {};
+  uint32_t out_size = 0;
+  const uint64_t rc = call_host(200 /* MIG_host_info */, &req, sizeof req,
+                                out, sizeof out, &out_size);
+  uint32_t got = 0;
+  int32_t info[2] = {};
+  if (out_size >= 40 + sizeof info) {
+    std::memcpy(&got, out + 36, 4);  // 24 header + 8 NDR + 4 ret
+    std::memcpy(info, out + 40, sizeof info);
+  }
+  check(rc == 0, "MIG 200 HOST_PREFERRED_USER_ARCH returns 0");
+  check(static_cast<uint32_t>(info[0]) == 0x01000007u,
+        "HOST_PREFERRED_USER_ARCH cpu_type == CPU_TYPE_X86_64");
+  check(static_cast<uint32_t>(info[1]) == idroid::machine::guest_cpu_subtype(),
+        "HOST_PREFERRED_USER_ARCH cpu_subtype == machine::guest_cpu_subtype()");
 }
 
 }  // namespace
@@ -89,6 +120,7 @@ void test_host_basic_info() {
 int main() {
   test_host_page_size();
   test_host_basic_info();
+  test_host_preferred_user_arch();
   if (g_failures != 0) {
     std::fprintf(stderr, "k4_mig_abi_test: %d failure(s)\n", g_failures);
     return 1;

@@ -46,6 +46,31 @@ void test_machine_abi() {
   check(kFrequency == 1000000000ull, "1 GHz frequency");
 }
 
+// CPU subtype reporting consistency. Every guest-facing source must agree with
+// the single runtime source machine::guest_cpu_subtype(), which follows the
+// host capability (x86_64h/8 on a full Haswell host, baseline/3 otherwise).
+// kernel/mig.cpp routes HOST_BASIC_INFO / HOST_PREFERRED_USER_ARCH /
+// PROCESSOR_BASIC_INFO through cpu_subtype_reported() which calls this same
+// source, so it must match hw.cpusubtype and the commpage MachineInfo.
+void test_cpu_subtype_reporting() {
+  using namespace idroid::machine;
+  const bool haswell = host_is_haswell();
+  const uint32_t want = haswell ? kCpuSubtypeX86_64H : kCpuSubtypeX86_64All;
+  std::printf("k4_cpu_subtype: host_is_haswell=%d guest_cpu_subtype=%u\n",
+              haswell ? 1 : 0, guest_cpu_subtype());
+  check(want == kCpuSubtypeX86_64All || want == kCpuSubtypeX86_64H,
+        "capability branch yields 3 (baseline) or 8 (Haswell)");
+  check(guest_cpu_subtype() == want,
+        "reported subtype matches host capability branch");
+  check(guest_cpu_subtype() ==
+            (haswell ? kCpuSubtypeX86_64H : kCpuSubtypeX86_64All),
+        "reported subtype tracks capability, never a fixed constant");
+  const SysctlResult r = sysctlbyname("hw.cpusubtype");
+  check(r.kind == SysctlKind::kI32 &&
+            static_cast<uint32_t>(r.number) == guest_cpu_subtype(),
+        "hw.cpusubtype agrees with capability branch");
+}
+
 void test_commpage_constants() {
   check(idroid::commpage::kTimebaseNumer == 1, "commpage numer 1");
   check(idroid::commpage::kTimebaseDenom == 1, "commpage denom 1");
@@ -190,6 +215,7 @@ void test_sysctl_bridge() {
 
 int main() {
   test_machine_abi();
+  test_cpu_subtype_reporting();
   test_commpage_constants();
   test_commpage_clock();
   test_commpage_install();
