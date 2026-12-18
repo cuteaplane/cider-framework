@@ -521,19 +521,43 @@ func prepareSessionCmd(args []string) error {
 	root := fl.String("root", "", "verified read-only Intel macOS source root (never written)")
 	sessionDir := fl.String("session-dir", "", "private session directory to prepare")
 	expectBuild := fl.String("expect-build", "", "require this ProductBuildVersion in the source root")
+	loginwindowBin := fl.String("loginwindow-bin", "", "optional open-source session program copied to Library/Application Support/Cider/loginwindow and wired into the loginwindow job (session root only)")
+	loginwindowUser := fl.String("loginwindow-user", intelLoginwindowDefaultUser, "console user argument passed to the open-source session program")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	if *root == "" || *sessionDir == "" {
 		return fmt.Errorf("prepare-session: -root and -session-dir are required")
 	}
-	return PrepareIntelSession(*root, *sessionDir, *expectBuild)
+	if *loginwindowBin == "" && *loginwindowUser != intelLoginwindowDefaultUser {
+		return fmt.Errorf("prepare-session: -loginwindow-user requires -loginwindow-bin")
+	}
+	opts := PrepareSessionOptions{LoginwindowBin: *loginwindowBin, LoginwindowUser: *loginwindowUser}
+	return PrepareIntelSessionWithOptions(*root, *sessionDir, *expectBuild, opts)
+}
+
+// PrepareSessionOptions tunes optional artifacts written into the private
+// session root during prepare-session. Zero value is the plain prepare path.
+type PrepareSessionOptions struct {
+	// LoginwindowBin, when set, is an open-source session program copied into
+	// the session root at Library/Application Support/Cider/loginwindow and
+	// recorded in both com.apple.loginwindow job representations (launchd cache
+	// and on-disk plist). The source root is never modified.
+	LoginwindowBin string
+	// LoginwindowUser is the console user passed to the session program. Empty
+	// selects intelLoginwindowDefaultUser.
+	LoginwindowUser string
 }
 
 // PrepareIntelSession validates the read-only source and the private session,
 // generates the Intel registry and the job difference plan outside the source,
 // re-reads them, and commits them into the session root copy atomically.
 func PrepareIntelSession(sourceRoot, sessionDir, expectBuild string) error {
+	return PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild, PrepareSessionOptions{})
+}
+
+// PrepareIntelSessionWithOptions is PrepareIntelSession plus optional artifacts.
+func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, opts PrepareSessionOptions) error {
 	if strings.TrimSpace(sourceRoot) == "" || strings.TrimSpace(sessionDir) == "" {
 		return fmt.Errorf("prepare-session: -root and -session-dir are required")
 	}
@@ -665,6 +689,15 @@ func PrepareIntelSession(sourceRoot, sessionDir, expectBuild string) error {
 	// faithful non-Apple-Silicon SEP semantic, not a stub.
 	if err := dropIntelSEPBootTaskProgram(targetRoot); err != nil {
 		return err
+	}
+
+	// Optional open-source session program: take loginwindow's place in the
+	// private session root, rewriting both com.apple.loginwindow job
+	// representations. The read-only source root is never touched.
+	if strings.TrimSpace(opts.LoginwindowBin) != "" {
+		if err := installIntelLoginwindowSession(targetRoot, opts.LoginwindowBin, opts.LoginwindowUser); err != nil {
+			return fmt.Errorf("prepare-session: %w", err)
+		}
 	}
 
 	marker, err := buildCiderPreparedMarker(srcResolved, targetRoot, idroidFinal, filepath.Join(invFinal, "jobs-diff.json"), build, version)
