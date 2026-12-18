@@ -147,6 +147,10 @@ var intelProfileSpecs = []IntelProfileSpec{
 			{Name: "libxpc", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/libxpc.dylib"}},
 			{Name: "liblaunch", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/liblaunch.dylib"}},
 			{Name: "libdispatch", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/libdispatch.dylib"}},
+			// com.apple.hidd serves com.apple.hidpreferenceshelper. WindowServer
+			// (through HIDPreferences.framework) and other HID clients block on it;
+			// the daemon binary is not in the dyld cache or a minimal /usr/libexec.
+			{Name: "hidd", Kind: IntelItemExecutable, Paths: []string{"/usr/libexec/hidd"}},
 			// securityd loads its CSSM/CSP module from the Security.framework
 			// Resources (cssm.mdsinfo / mdsDirectory.db); the framework dylib is in
 			// the shared cache but these on-disk Resources are not. Without them
@@ -183,6 +187,10 @@ var intelProfileSpecs = []IntelProfileSpec{
 			// Resources are on disk.
 			{Name: "security_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/Security.framework"}},
 			{Name: "cssm_mdsinfo", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/Security.framework/Versions/A/Resources/cssm.mdsinfo"}},
+			// WindowServer's HIDPreferences client blocks on com.apple.hidd
+			// (MachService com.apple.hidpreferenceshelper) before it opens the
+			// framebuffer; the daemon runs as _hidd (uid 261).
+			{Name: "hidd", Kind: IntelItemExecutable, Paths: []string{"/usr/libexec/hidd"}},
 		},
 		Optional: []IntelProfileItem{
 			{Name: "loginwindow", Kind: IntelItemExecutable, Paths: []string{"/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"}, Optional: true},

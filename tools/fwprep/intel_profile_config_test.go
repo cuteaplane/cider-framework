@@ -222,6 +222,7 @@ func TestPrepareIntelSessionSeedsDirectoryServiceIdentity(t *testing.T) {
 		"private/var/db/dslocal/nodes/Default/users",
 		"private/var/db/dslocal/nodes/Default/groups",
 		"System/Library/OpenDirectory/DynamicData",
+		"private/var/db/hidd",
 	} {
 		fi, err := os.Stat(filepath.Join(sessRoot, filepath.FromSlash(rel)))
 		if err != nil || !fi.IsDir() {
@@ -233,8 +234,8 @@ func TestPrepareIntelSessionSeedsDirectoryServiceIdentity(t *testing.T) {
 		rel  string
 		want []string
 	}{
-		{intelPasswdRel, []string{"root:*:0:0:", "_windowserver:*:88:88:"}},
-		{intelGroupRel, []string{"wheel:*:0:root", "_windowserver:*:88:"}},
+		{intelPasswdRel, []string{"root:*:0:0:", "_windowserver:*:88:88:", "_hidd:*:261:261:HID Service User:/var/db/hidd:/usr/bin/false"}},
+		{intelGroupRel, []string{"wheel:*:0:root", "_windowserver:*:88:", "_hidd:*:261:"}},
 	}
 	for _, c := range cases {
 		p := filepath.Join(sessRoot, filepath.FromSlash(c.rel))
@@ -257,7 +258,7 @@ func TestPrepareIntelSessionSeedsDirectoryServiceIdentity(t *testing.T) {
 	}
 
 	// None of it may appear in the read-only source root.
-	for _, rel := range []string{intelPasswdRel, intelGroupRel, "private/var/db/dslocal", "System/Library/OpenDirectory/DynamicData"} {
+	for _, rel := range []string{intelPasswdRel, intelGroupRel, "private/var/db/dslocal", "System/Library/OpenDirectory/DynamicData", "private/var/db/hidd"} {
 		if _, err := os.Lstat(filepath.Join(src, filepath.FromSlash(rel))); !os.IsNotExist(err) {
 			t.Errorf("read-only source root was modified: %s exists (err=%v)", rel, err)
 		}

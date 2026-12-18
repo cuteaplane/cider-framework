@@ -909,6 +909,9 @@ var intelSessionSkeletonDirs = []string{
 	"private/var/db/dslocal/nodes/Default/users",
 	"private/var/db/dslocal/nodes/Default/groups",
 	"System/Library/OpenDirectory/DynamicData",
+	// com.apple.hidd runs as _hidd (uid/gid 261) with home /var/db/hidd; the
+	// home directory is expected to exist before the daemon starts.
+	"private/var/db/hidd",
 }
 
 // intelSystemAccountsRel are the public account tables a macOS guest needs so the
@@ -927,6 +930,7 @@ var intelSystemPasswdLines = []string{
 	"nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false",
 	"root:*:0:0:System Administrator:/var/root:/bin/sh",
 	"_windowserver:*:88:88:WindowServer:/var/empty:/usr/bin/false",
+	"_hidd:*:261:261:HID Service User:/var/db/hidd:/usr/bin/false",
 }
 
 var intelSystemGroupLines = []string{
@@ -936,6 +940,7 @@ var intelSystemGroupLines = []string{
 	"nobody:*:-2:",
 	"wheel:*:0:root",
 	"_windowserver:*:88:",
+	"_hidd:*:261:",
 }
 
 // ensureIntelSystemAccounts seeds the public account tables in the writable

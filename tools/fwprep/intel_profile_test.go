@@ -573,3 +573,39 @@ func TestIntelProfileRequiresSecurityFrameworkCSSM(t *testing.T) {
 		})
 	}
 }
+
+// WindowServer's HIDPreferences client blocks on com.apple.hidpreferenceshelper,
+// served by /usr/libexec/hidd (run as _hidd). The services and display profiles
+// must require the daemon binary and report its exact path when it is missing.
+func TestIntelProfileRequiresHiddDaemon(t *testing.T) {
+	const hiddRel = "usr/libexec/hidd"
+	for _, profile := range []IntelProfile{IntelProfileServices, IntelProfileDisplay} {
+		t.Run(string(profile), func(t *testing.T) {
+			item := profileItemByName(t, profile, "hidd")
+			if item.Kind != IntelItemExecutable || len(item.Paths) == 0 || item.Paths[0] != "/"+hiddRel {
+				t.Fatalf("hidd item = %+v", item)
+			}
+			root := makeProfileTestRoot(t, profile)
+			rep, err := InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rep.Ready || len(rep.Missing) != 0 {
+				t.Fatalf("%s root with hidd not ready: missing=%v errors=%v", profile, rep.Missing, rep.Errors)
+			}
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(hiddRel))); err != nil {
+				t.Fatal(err)
+			}
+			rep, err = InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Ready {
+				t.Fatalf("%s root still ready without hidd", profile)
+			}
+			if !slices.Contains(rep.Missing, hiddRel) {
+				t.Fatalf("%s missing = %v, want %q", profile, rep.Missing, hiddRel)
+			}
+		})
+	}
+}
