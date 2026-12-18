@@ -147,6 +147,12 @@ var intelProfileSpecs = []IntelProfileSpec{
 			{Name: "libxpc", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/libxpc.dylib"}},
 			{Name: "liblaunch", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/liblaunch.dylib"}},
 			{Name: "libdispatch", Kind: IntelItemCacheImage, Paths: []string{"/usr/lib/system/libdispatch.dylib"}},
+			// securityd loads its CSSM/CSP module from the Security.framework
+			// Resources (cssm.mdsinfo / mdsDirectory.db); the framework dylib is in
+			// the shared cache but these on-disk Resources are not. Without them
+			// CSSM_ModuleLoad fails and securityd aborts (host SIGILL).
+			{Name: "security_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/Security.framework"}},
+			{Name: "cssm_mdsinfo", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/Security.framework/Versions/A/Resources/cssm.mdsinfo"}},
 		},
 		Optional: []IntelProfileItem{
 			{Name: "launchctl", Kind: IntelItemExecutable, Paths: []string{"/bin/launchctl", "/usr/bin/launchctl"}, Optional: true, Diagnostic: true},
@@ -171,6 +177,12 @@ var intelProfileSpecs = []IntelProfileSpec{
 			// this public configuration and module tree; without it the first
 			// lookup crashes the daemon before any frame is produced.
 			{Name: "opendirectory_dir", Kind: IntelItemDirectory, Paths: []string{"/System/Library/OpenDirectory"}},
+			// Desktop sessions also run securityd; it needs Security.framework's
+			// CSSM Resources (cssm.mdsinfo / mdsDirectory.db) or it aborts with
+			// host SIGILL. The framework dylib resolves from the cache, the
+			// Resources are on disk.
+			{Name: "security_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/Security.framework"}},
+			{Name: "cssm_mdsinfo", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/Security.framework/Versions/A/Resources/cssm.mdsinfo"}},
 		},
 		Optional: []IntelProfileItem{
 			{Name: "loginwindow", Kind: IntelItemExecutable, Paths: []string{"/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"}, Optional: true},

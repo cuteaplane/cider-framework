@@ -510,3 +510,66 @@ func TestPopulateIntelSessionManifest(t *testing.T) {
 		t.Fatalf("jobs=%d devices=%d warnings=%v", len(m.Jobs), len(m.Devices), warnings)
 	}
 }
+
+// securityd's CSSM_ModuleLoad needs Security.framework's on-disk Resources
+// (cssm.mdsinfo); the framework dylib comes from the cache. Both the services
+// and display profiles must require the framework directory and cssm.mdsinfo,
+// and report the specific missing path when either is absent.
+func TestIntelProfileRequiresSecurityFrameworkCSSM(t *testing.T) {
+	const (
+		fwPath       = "System/Library/Frameworks/Security.framework"
+		mdsInfoPath  = fwPath + "/Versions/A/Resources/cssm.mdsinfo"
+	)
+	for _, profile := range []IntelProfile{IntelProfileServices, IntelProfileDisplay} {
+		t.Run(string(profile), func(t *testing.T) {
+			// The spec lists both items as required, by name.
+			if item := profileItemByName(t, profile, "security_framework"); item.Kind != IntelItemDirectory || item.Paths[0] != "/"+fwPath {
+				t.Fatalf("security_framework item = %+v", item)
+			}
+			if item := profileItemByName(t, profile, "cssm_mdsinfo"); item.Kind != IntelItemData || item.Paths[0] != "/"+mdsInfoPath {
+				t.Fatalf("cssm_mdsinfo item = %+v", item)
+			}
+
+			root := makeProfileTestRoot(t, profile)
+			rep, err := InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rep.Ready || len(rep.Missing) != 0 {
+				t.Fatalf("%s root with Security.framework not ready: missing=%v errors=%v", profile, rep.Missing, rep.Errors)
+			}
+
+			// Remove cssm.mdsinfo only: the framework dir stays, the CSSM resource is missing.
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(mdsInfoPath))); err != nil {
+				t.Fatal(err)
+			}
+			rep, err = InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Ready {
+				t.Fatalf("%s root still ready without cssm.mdsinfo", profile)
+			}
+			if !slices.Contains(rep.Missing, mdsInfoPath) {
+				t.Fatalf("%s missing = %v, want %q", profile, rep.Missing, mdsInfoPath)
+			}
+
+			// Remove the whole Security.framework dir: both items are missing.
+			if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(fwPath))); err != nil {
+				t.Fatal(err)
+			}
+			rep, err = InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Ready {
+				t.Fatalf("%s root still ready without Security.framework", profile)
+			}
+			for _, want := range []string{fwPath, mdsInfoPath} {
+				if !slices.Contains(rep.Missing, want) {
+					t.Fatalf("%s missing = %v, want %q", profile, rep.Missing, want)
+				}
+			}
+		})
+	}
+}
