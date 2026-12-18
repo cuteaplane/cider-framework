@@ -76,6 +76,10 @@ struct SyscallFrame {
   uint64_t rip = 0;
   uint64_t rsp = 0;
   uint64_t rflags = 0;
+
+  // 指向当前 SIGSYS 信号处理器的真实 Linux ucontext_t*，供需要读写完整寄存器
+  // (RBX/RBP/R12-R15)、fpregs (FXSAVE/XMM) 及 uc_sigmask 的回调使用。
+  void* host_ucontext = nullptr;
 };
 
 using SyscallHandler = void (*)(SyscallFrame& frame, void* user_data);

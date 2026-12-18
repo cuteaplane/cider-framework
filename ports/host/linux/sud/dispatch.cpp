@@ -292,6 +292,7 @@ extern "C" void cider_sud_sigsys_handler(int signo, siginfo_t* info,
   frame.rip = static_cast<uint64_t>(gregs[REG_RIP]);
   frame.rsp = static_cast<uint64_t>(gregs[REG_RSP]);
   frame.rflags = static_cast<uint64_t>(gregs[REG_EFL]);
+  frame.host_ucontext = uctx_raw;
 
   ++st.in_handler;
   st.handler(frame, st.user_data);

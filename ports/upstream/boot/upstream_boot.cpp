@@ -637,29 +637,36 @@ std::string guest_program_path(const cider::runner::CliOptions& options) {
 // result back into the frame. The A3 encode path updates RAX/RDX/CF and
 // preserves handler rewrites of RIP/RSP/GPRs (K6 workq restarts).
 void sud_syscall_handler(cider::sud::SyscallFrame& frame, void* /*user_data*/) noexcept {
-  ucontext_t uc{};
-  greg_t* const g = uc.uc_mcontext.gregs;
-  g[REG_RAX] = static_cast<greg_t>(frame.rax);
-  g[REG_RDI] = static_cast<greg_t>(frame.rdi);
-  g[REG_RSI] = static_cast<greg_t>(frame.rsi);
-  g[REG_RDX] = static_cast<greg_t>(frame.rdx);
-  g[REG_R10] = static_cast<greg_t>(frame.r10);
-  g[REG_R8] = static_cast<greg_t>(frame.r8);
-  g[REG_R9] = static_cast<greg_t>(frame.r9);
-  g[REG_RCX] = static_cast<greg_t>(frame.rcx);
-  g[REG_R11] = static_cast<greg_t>(frame.r11);
-  g[REG_RIP] = static_cast<greg_t>(frame.rip);
-  g[REG_RSP] = static_cast<greg_t>(frame.rsp);
-  g[REG_EFL] = static_cast<greg_t>(frame.rflags);
+  // 优先复用 SIGSYS 的真实 ucontext_t，确保延迟信号投递与 sigreturn 能完整读写
+  // callee-saved 寄存器 (RBX/RBP/R12-R15)、fpregs (FXSAVE/XMM) 以及 uc_sigmask。
+  ucontext_t fallback_uc{};
+  ucontext_t* const uc = frame.host_ucontext != nullptr
+                             ? static_cast<ucontext_t*>(frame.host_ucontext)
+                             : &fallback_uc;
+  greg_t* const g = uc->uc_mcontext.gregs;
+  if (frame.host_ucontext == nullptr) {
+    g[REG_RAX] = static_cast<greg_t>(frame.rax);
+    g[REG_RDI] = static_cast<greg_t>(frame.rdi);
+    g[REG_RSI] = static_cast<greg_t>(frame.rsi);
+    g[REG_RDX] = static_cast<greg_t>(frame.rdx);
+    g[REG_R10] = static_cast<greg_t>(frame.r10);
+    g[REG_R8] = static_cast<greg_t>(frame.r8);
+    g[REG_R9] = static_cast<greg_t>(frame.r9);
+    g[REG_RCX] = static_cast<greg_t>(frame.rcx);
+    g[REG_R11] = static_cast<greg_t>(frame.r11);
+    g[REG_RIP] = static_cast<greg_t>(frame.rip);
+    g[REG_RSP] = static_cast<greg_t>(frame.rsp);
+    g[REG_EFL] = static_cast<greg_t>(frame.rflags);
+  }
 
-  idroid::trap::dispatch(&uc);
+  idroid::trap::dispatch(uc);
 
   // Syscall-return delivery point: consume any Darwin signals queued while this
   // thread was inside the host syscall and, for a caught/unblocked one, install a
   // signal frame into the ucontext that is about to resume the guest. This is the
   // deferred path paired with the host-signal-handler delivery.
   if (idroid::ThreadHost* const th = idroid::current_thread()) {
-    (void)idroid_deliver_pending_signals(th, &uc);
+    (void)idroid_deliver_pending_signals(th, uc);
   }
 
   frame.rax = static_cast<uint64_t>(g[REG_RAX]);

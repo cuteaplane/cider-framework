@@ -60,6 +60,7 @@ extern "C" {
 uint32_t g_pending_guest_sigs = 0;
 uint8_t g_need_reap_children = 0;
 std::atomic<bool> g_sigchld_autoreap{false};
+void cider_sud_sigreturn_restorer();
 }
 static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
 
@@ -245,6 +246,62 @@ void apply_darwin_mask_to_sigset(uint32_t dmask, sigset_t* set) {
   }
 }
 
+#ifndef SA_RESTORER
+#define SA_RESTORER 0x04000000
+#endif
+
+// 使用原生 rt_sigaction 并显式指定位于 .cider_sud_allowed 页内的 restorer，
+// 防止信号在客体态 (selector == BLOCK) 到达时返回到 glibc __restore_rt 触发递归 SIGSYS。
+int install_raw_sigaction(int lsig, void (*handler)(int, siginfo_t*, void*),
+                          unsigned long flags, uint32_t darwin_mask) {
+  struct KernelSigaction {
+    void (*handler)(int, siginfo_t*, void*);
+    unsigned long flags;
+    void (*restorer)();
+    uint64_t mask;
+  };
+  static_assert(sizeof(KernelSigaction) == 32);
+
+  KernelSigaction ksa{};
+  ksa.handler = handler;
+  ksa.flags = flags | static_cast<unsigned long>(SA_RESTORER);
+  ksa.restorer = &cider_sud_sigreturn_restorer;
+  ksa.mask = 0;
+  for (int dsig : kDeliverableDarwinSigs) {
+    if (!(darwin_mask & (1u << (dsig - 1)))) continue;
+    int mapped = darwin_signal_to_linux(dsig);
+    if (mapped >= 1 && mapped <= 64) {
+      ksa.mask |= 1ull << (mapped - 1);
+    }
+  }
+  return static_cast<int>(syscall(SYS_rt_sigaction, lsig, &ksa, nullptr, 8));
+}
+
+bool in_sud_allowed_region(uint64_t rip) {
+  const auto region = cider::sud::allowed_region();
+  const uint64_t base = reinterpret_cast<uint64_t>(region.base);
+  return base != 0 && rip >= base && rip < base + region.size;
+}
+
+bool in_host_sud_altstack(uint64_t rsp) {
+  const auto info = cider::sud::thread_info();
+  if (!info.alt_stack_base || info.alt_stack_size == 0) return false;
+  const uint64_t base = reinterpret_cast<uint64_t>(info.alt_stack_base);
+  return rsp >= base && rsp < base + info.alt_stack_size;
+}
+
+struct RestoreSelectorGuard {
+  cider::sud::Selector prev;
+  explicit RestoreSelectorGuard(cider::sud::Selector p) noexcept : prev(p) {}
+  ~RestoreSelectorGuard() noexcept {
+    if (prev != cider::sud::Selector::allow) {
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      cider::sud::set_selector(prev);
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+  }
+};
+
 void dump_signal_mask(int how) {
   sigset_t set;
   sigemptyset(&set);
@@ -407,6 +464,14 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
 extern "C" ThreadHost* idroid_thread_host_for_enter() { return current_thread(); }
 
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
+  // 入口先将 SUD selector 切至 ALLOW，确保 handler 内宿主 syscall 不触发递归 SIGSYS，
+  // 并在退出前通过 RAII guard 恢复原 selector，再由 cider_sud_sigreturn_restorer 执行 rt_sigreturn。
+  const auto prev_sel = cider::sud::current_selector();
+  if (prev_sel != cider::sud::Selector::allow) {
+    cider::sud::set_selector(cider::sud::Selector::allow);
+  }
+  RestoreSelectorGuard restore_sel(prev_sel);
+
   auto* uc = static_cast<ucontext_t*>(ctx);
   if (uc && (sig == SIGSEGV || sig == SIGBUS)) {
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
@@ -435,13 +500,17 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
     else __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
     g_stat_queued.fetch_add(1, std::memory_order_relaxed);
-    // A signal that reached this thread while it was running guest code can be
-    // delivered immediately: build the Darwin x86_64 frame into the interrupted
-    // guest context so the thread resumes in the guest trampoline. A signal that
-    // arrived while the thread was inside a host syscall (pc off the guest range)
-    // stays pending for the syscall-return delivery point instead.
-    if (th && uc && vm::in_guest(static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP])))
-      (void)deliver_pending_guest_signal(th, uc, true);
+    // 仅当信号真正在客体态到达时才立即构建 Darwin 信号帧：
+    // x86_64 上宿主 PIE 与 glibc 同样位于 [4 GiB, 2^47) 区间，因此不能仅凭 vm::in_guest(RIP)
+    // 判断客体态，必须以进入 handler 前的 SUD selector == BLOCK 为主判据，并排除
+    // .cider_sud_allowed 页与 SUD altstack 上的极小过渡窗口。
+    if (th && uc && prev_sel == cider::sud::Selector::block) {
+      const uint64_t rip = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
+      const uint64_t rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+      if (vm::in_guest(rip) && !in_sud_allowed_region(rip) && !in_host_sud_altstack(rsp)) {
+        (void)deliver_pending_guest_signal(th, uc, true);
+      }
+    }
     return;
   }
   chain_signal(sig, si, ctx);
@@ -564,17 +633,15 @@ void install_signal_handlers() {
   int expected = 0;
   if (!g_install_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) return;
 
-  struct sigaction sa{};
-  sa.sa_sigaction = idroid_signal_entry;
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-  sigemptyset(&sa.sa_mask);
+  const unsigned long flags =
+      static_cast<unsigned long>(SA_SIGINFO | SA_ONSTACK | SA_NODEFER);
   const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, kDumpSignal, kSuspendSignal};
   for (int s : sigs) {
     struct sigaction prev{};
     if (sigaction(s, nullptr, &prev) != 0) fatal("sigaction query %d", s);
     g_prev_actions[s] = prev;
     g_prev_valid[s].store(true, std::memory_order_release);
-    if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
+    if (install_raw_sigaction(s, idroid_signal_entry, flags, 0) != 0) fatal("sigaction %d", s);
   }
   dump_signal_mask(SIG_BLOCK);
 }
@@ -975,22 +1042,18 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
               if (new_act.flags & 0x0008) sa.sa_flags |= SA_NOCLDSTOP;
               sigaction(lsig, &sa, nullptr);
             } else {
-              sa.sa_sigaction = idroid_signal_entry;
-              sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-              if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
-              if (new_act.flags & 0x0008) sa.sa_flags |= SA_NOCLDSTOP;
-              apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
-              sigaction(lsig, &sa, nullptr);
+              unsigned long flags = static_cast<unsigned long>(SA_SIGINFO | SA_ONSTACK);
+              if (new_act.flags & kDarwinSaNodefer) flags |= SA_NODEFER;
+              if (new_act.flags & 0x0008) flags |= SA_NOCLDSTOP;
+              install_raw_sigaction(lsig, idroid_signal_entry, flags, new_act.mask);
             }
           } else if (new_act.handler == 0 || new_act.handler == 1) {
             sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
             sigaction(lsig, &sa, nullptr);
           } else if (new_act.tramp && vm::in_guest(new_act.tramp)) {
-            sa.sa_sigaction = idroid_signal_entry;
-            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-            if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
-            apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
-            sigaction(lsig, &sa, nullptr);
+            unsigned long flags = static_cast<unsigned long>(SA_SIGINFO | SA_ONSTACK);
+            if (new_act.flags & kDarwinSaNodefer) flags |= SA_NODEFER;
+            install_raw_sigaction(lsig, idroid_signal_entry, flags, new_act.mask);
           }
         }
       }
@@ -1128,6 +1191,7 @@ bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int inf
     th->guest_sigmask = restored_mask;
   }
   sync_host_sigmask(restored_mask);
+  apply_darwin_mask_to_sigset(restored_mask, &uc->uc_sigmask);
   g_stat_restored.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
@@ -1190,13 +1254,25 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
     if (!(avail & bit)) continue;
 
     bool claimed = false;
+    bool claimed_from_thread = false;
     if (th_pend & bit) {
-      if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
+      if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) {
+        claimed = true;
+        claimed_from_thread = true;
+      }
     }
     if (!claimed && (gl_pend & bit)) {
       if (__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
     }
     if (!claimed) continue;
+
+    auto requeue_claimed = [&]() {
+      if (claimed_from_thread) {
+        __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
+      } else {
+        __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
+      }
+    };
 
     GuestSigAction act{};
     siginfo_t ls{};
@@ -1206,17 +1282,37 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
       act = g_guest_actions[dsig];
       ls = g_pending_siginfo[dsig];
       sender_pid = g_pending_sender_pid[dsig];
-      if (act.handler > 1 && (act.flags & kDarwinSaResethand)) {
-        g_guest_actions[dsig] = {};
-        if (dsig == 20) {
-          g_sigchld_autoreap.store(false, std::memory_order_release);
-          g_sigchld_caught.store(false, std::memory_order_release);
-        }
-        int lsig = darwin_signal_to_linux(dsig);
-        if (lsig > 0) signal(lsig, SIG_DFL);
-      }
     }
     if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) continue;
+
+    const uint64_t frame_bytes = sizeof(arch_threads::DarwinSigFrame);
+    bool use_alt = (act.flags & kDarwinSaOnstack) != 0 &&
+                   (th->altstack_flags & kDarwinSsDisable) == 0 && !th->on_altstack &&
+                   th->altstack_sp != 0 && th->altstack_size >= frame_bytes + 128;
+    uint64_t frame_addr = 0;
+    if (use_alt) {
+      const uint64_t top = th->altstack_sp + th->altstack_size;
+      frame_addr = (top - frame_bytes) & ~15ull;
+      if (frame_addr < th->altstack_sp || !vm::range_in_guest(frame_addr - 8, frame_bytes + 8))
+        use_alt = false;
+    }
+    if (!use_alt) {
+      const uint64_t host_rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+      if (host_rsp < kFrameRedZoneBytes + frame_bytes) {
+        requeue_claimed();
+        continue;
+      }
+      const uint64_t top = host_rsp - kFrameRedZoneBytes;
+      frame_addr = (top - frame_bytes) & ~15ull;
+      if (!vm::range_in_guest(frame_addr - 8, frame_bytes + 8)) {
+        requeue_claimed();
+        continue;
+      }
+    }
+    if (uc->uc_mcontext.fpregs == nullptr) {
+      requeue_claimed();
+      continue;
+    }
 
     // A syscall that returned EINTR with SA_RESTART set is rewound to the
     // interrupted `syscall` before the (rewound) context is captured in the
@@ -1237,25 +1333,6 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
     si.addr = 0;
     si.value = 0;
     si.band = 0;
-
-    const uint64_t frame_bytes = sizeof(arch_threads::DarwinSigFrame);
-    bool use_alt = (act.flags & kDarwinSaOnstack) != 0 &&
-                   (th->altstack_flags & kDarwinSsDisable) == 0 && !th->on_altstack &&
-                   th->altstack_sp != 0 && th->altstack_size >= frame_bytes + 128;
-    uint64_t frame_addr = 0;
-    if (use_alt) {
-      const uint64_t top = th->altstack_sp + th->altstack_size;
-      frame_addr = (top - frame_bytes) & ~15ull;
-      if (frame_addr < th->altstack_sp || !vm::range_in_guest(frame_addr - 8, frame_bytes + 8))
-        use_alt = false;
-    }
-    if (!use_alt) {
-      const uint64_t host_rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
-      if (host_rsp < kFrameRedZoneBytes + frame_bytes) continue;
-      const uint64_t top = host_rsp - kFrameRedZoneBytes;
-      frame_addr = (top - frame_bytes) & ~15ull;
-      if (!vm::range_in_guest(frame_addr - 8, frame_bytes + 8)) continue;
-    }
 
     arch_threads::SignalFrameBuildOptions opts{};
     opts.handler_rip = act.handler;
@@ -1279,7 +1356,18 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
             reinterpret_cast<arch_threads::DarwinSigFrame*>(
                 static_cast<uintptr_t>(frame_addr)),
             res, &ferr)) {
+      requeue_claimed();
       continue;
+    }
+    if (act.flags & kDarwinSaResethand) {
+      SigActHold h;
+      g_guest_actions[dsig] = {};
+      if (dsig == 20) {
+        g_sigchld_autoreap.store(false, std::memory_order_release);
+        g_sigchld_caught.store(false, std::memory_order_release);
+      }
+      int lsig = darwin_signal_to_linux(dsig);
+      if (lsig > 0) signal(lsig, SIG_DFL);
     }
     // x86_64 enters the handler as a called function: a dummy return address
     // sits just below the frame (the trampoline never returns through it).
@@ -1294,9 +1382,8 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
     new_dmask &= ~kUncatchableDarwinMask;
     th->guest_sigmask = new_dmask;
     if (use_alt) th->on_altstack = 1;
-    if (from_host_signal) {
-      apply_darwin_mask_to_sigset(new_dmask, &uc->uc_sigmask);
-    } else {
+    apply_darwin_mask_to_sigset(new_dmask, &uc->uc_sigmask);
+    if (!from_host_signal) {
       sync_host_sigmask(new_dmask);
     }
     th->has_sigsuspend_restore = 0;
@@ -1468,11 +1555,17 @@ void log_crash_messages() {}
 // seam (ports/upstream/boot/sud_syscall_handler after trap::dispatch) calls this
 // with the ucontext that is about to resume the guest. Signals queued while the
 // thread was inside a host syscall are turned into Darwin frames here.
-extern "C" int idroid_deliver_pending_signals(idroid::ThreadHost* th, void* uc) {
-  return idroid::deliver_pending_guest_signal(
-             th, static_cast<ucontext_t*>(uc), /*from_host_signal=*/false)
-             ? 1
-             : 0;
+extern "C" int idroid_deliver_pending_signals(idroid::ThreadHost* th, void* uc_raw) {
+  auto* uc = static_cast<ucontext_t*>(uc_raw);
+  const bool delivered = idroid::deliver_pending_guest_signal(
+      th, uc, /*from_host_signal=*/false);
+  // sud_syscall_handler 运行在 SIGSYS 信号处理器内，rt_sigreturn 会用 uc->uc_sigmask
+  // 覆盖线程掩码；此处将 th->guest_sigmask 同步至 uc->uc_sigmask，确保 sigprocmask /
+  // sigreturn / 延迟投递后的屏蔽位在回到客体态后持久生效。
+  if (th && uc) {
+    idroid::apply_darwin_mask_to_sigset(th->guest_sigmask, &uc->uc_sigmask);
+  }
+  return delivered ? 1 : 0;
 }
 
 extern "C" [[noreturn]] void idroid_enter_guest_regs(const uint64_t* regs) {

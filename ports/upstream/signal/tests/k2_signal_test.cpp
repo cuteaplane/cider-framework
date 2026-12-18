@@ -23,10 +23,14 @@
 #include <unistd.h>
 
 #include "arch/x86_64/threads/darwin_state.h"
+#include "host/linux/sud/selector.h"
 #include "upstream/signal/signal_delivery.h"
 
-// Host signal entry (defined in signal.cpp, extern "C"; not in signals.h).
-extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx);
+// Host signal entry and SUD restorer (defined in signal.cpp / restorer.S).
+extern "C" {
+void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx);
+void cider_sud_sigreturn_restorer();
+}
 
 namespace {
 
@@ -136,7 +140,10 @@ void test_signal_delivery_loop() {
   si.si_signo = SIGUSR1;
   si.si_code = SI_USER;
   si.si_pid = getpid();
+  cider::sud::set_selector(cider::sud::Selector::block);
   idroid_signal_dispatch(SIGUSR1, &si, &uc);
+  CHECK(cider::sud::current_selector() == cider::sud::Selector::block);
+  cider::sud::set_selector(cider::sud::Selector::allow);
 
   SignalDeliveryStats st = signal_delivery_stats();
   CHECK(st.queued == 1);
@@ -230,6 +237,127 @@ void test_signal_delivery_loop() {
   // Restore the default disposition for the flavor-7 section below.
   th->guest_sigmask = 0;
   th->on_altstack = 0;
+}
+
+void test_async_signal_host_vs_guest_and_sigreturn() {
+  using namespace idroid;
+  ThreadHost* th = current_thread();
+  CHECK(th != nullptr);
+  if (!th || g_guest_base == 0) return;
+
+  const uint64_t handler = g_guest_base + 0xA400;
+  const uint64_t tramp = g_guest_base + 0xB400;
+  constexpr uint32_t kIntBit = 1u << (2 - 1);
+
+  th->guest_sigmask = 0;
+  th->on_altstack = 0;
+  __atomic_store_n(&th->pending_sigs, 0u, __ATOMIC_RELEASE);
+  install_guest_action(2 /*SIGINT*/, handler, tramp, 0x0000);
+
+  // 1. 内核层必须使用 SA_RESTORER + cider_sud_sigreturn_restorer，避免客体态返回触发递归 SIGSYS。
+  struct KernelSigaction {
+    void (*handler)(int, siginfo_t*, void*);
+    unsigned long flags;
+    void (*restorer)();
+    uint64_t mask;
+  };
+  KernelSigaction ksa{};
+  CHECK(syscall(SYS_rt_sigaction, SIGINT, nullptr, &ksa, 8) == 0);
+  CHECK((ksa.flags & 0x04000000UL /*SA_RESTORER*/) != 0);
+  CHECK(ksa.restorer == &cider_sud_sigreturn_restorer);
+
+  // 2. 宿主阻塞 syscall 期间（selector == allow）收到真实异步 SIGINT：
+  //    绝不可误判为客体态并篡改宿主 ucontext；必须排队到 pending_sigs，等待延迟投递。
+  signal_delivery_reset_stats();
+  cider::sud::set_selector(cider::sud::Selector::allow);
+  CHECK(syscall(SYS_tgkill, getpid(), th->host_tid, SIGINT) == 0);
+  CHECK(signal_delivery_stats().queued == 1);
+  CHECK(signal_delivery_stats().frame_built == 0);
+  CHECK((__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & kIntBit) != 0);
+
+  // 3. 构建 frame 失败（例如 fpregs == nullptr）时必须回补 pending_sigs，不可静默吞掉信号。
+  ucontext_t broken_uc{};
+  make_guest_ucontext(broken_uc, nullptr, g_guest_base + 0x30000);
+  CHECK(idroid_deliver_pending_signals(th, &broken_uc) == 0);
+  CHECK((__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & kIntBit) != 0);
+
+  // 4. 在 syscall 返回点用完整 ucontext_t（含 RBX/RBP/R12-R15 与 XMM/FXSAVE）延迟投递，
+  //    并经 guest_sigreturn 完整恢复全部 callee-saved 寄存器、XMM 与 uc_sigmask。
+  alignas(16) uint8_t fp[512] = {};
+  for (size_t i = 0; i < sizeof(fp); ++i) {
+    fp[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+  }
+  ucontext_t guest_uc{};
+  make_guest_ucontext(guest_uc, fp, g_guest_base + 0x30000);
+  sigemptyset(&guest_uc.uc_sigmask);
+  guest_uc.uc_mcontext.gregs[REG_RBX] = static_cast<greg_t>(0x1122334455667788ull);
+  guest_uc.uc_mcontext.gregs[REG_RBP] = static_cast<greg_t>(0x2233445566778899ull);
+  guest_uc.uc_mcontext.gregs[REG_R12] = static_cast<greg_t>(0x33445566778899aaull);
+  guest_uc.uc_mcontext.gregs[REG_R13] = static_cast<greg_t>(0x445566778899aabbull);
+  guest_uc.uc_mcontext.gregs[REG_R14] = static_cast<greg_t>(0x5566778899aabbccull);
+  guest_uc.uc_mcontext.gregs[REG_R15] = static_cast<greg_t>(0x66778899aabbccdduLL);
+  const uint64_t orig_rip = static_cast<uint64_t>(guest_uc.uc_mcontext.gregs[REG_RIP]);
+  const uint64_t orig_rsp = static_cast<uint64_t>(guest_uc.uc_mcontext.gregs[REG_RSP]);
+
+  CHECK(idroid_deliver_pending_signals(th, &guest_uc) == 1);
+  CHECK(static_cast<uint64_t>(guest_uc.uc_mcontext.gregs[REG_RIP]) == tramp);
+  CHECK(sigismember(&guest_uc.uc_sigmask, SIGINT) == 1);
+  CHECK((__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & kIntBit) == 0);
+
+  const uint64_t frame_addr = static_cast<uint64_t>(guest_uc.uc_mcontext.gregs[REG_RSP]) + 8;
+  auto* fr = reinterpret_cast<arch::DarwinSigFrame*>(static_cast<uintptr_t>(frame_addr));
+  CHECK(fr->si.signo == 2);
+  CHECK(fr->mc.ss.rbx == 0x1122334455667788ull);
+  CHECK(fr->mc.ss.rbp == 0x2233445566778899ull);
+  CHECK(fr->mc.ss.r12 == 0x33445566778899aaull);
+  CHECK(fr->mc.ss.r13 == 0x445566778899aabbull);
+  CHECK(fr->mc.ss.r14 == 0x5566778899aabbccull);
+  CHECK(fr->mc.ss.r15 == 0x66778899aabbccdduLL);
+
+  // 模拟 handler 弄脏了 GPR 与 XMM，随后调用 guest_sigreturn 恢复。
+  alignas(16) uint8_t restored_fp[512] = {};
+  std::memset(restored_fp, 0xAA, sizeof(restored_fp));
+  ucontext_t restored_uc{};
+  std::memset(&restored_uc, 0, sizeof(restored_uc));
+  sigemptyset(&restored_uc.uc_sigmask);
+  sigaddset(&restored_uc.uc_sigmask, SIGINT);
+  restored_uc.uc_mcontext.fpregs = reinterpret_cast<fpregset_t>(restored_fp);
+  int err = 0;
+  CHECK(guest_sigreturn(th, &restored_uc, reinterpret_cast<uint64_t>(&fr->uc), 30, &err));
+  CHECK(err == 0);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_RIP]) == orig_rip);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_RSP]) == orig_rsp);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_RBX]) == 0x1122334455667788ull);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_RBP]) == 0x2233445566778899ull);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_R12]) == 0x33445566778899aaull);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_R13]) == 0x445566778899aabbull);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_R14]) == 0x5566778899aabbccull);
+  CHECK(static_cast<uint64_t>(restored_uc.uc_mcontext.gregs[REG_R15]) == 0x66778899aabbccdduLL);
+  CHECK(std::memcmp(restored_fp, fp, sizeof(fp)) == 0);
+  CHECK(sigismember(&restored_uc.uc_sigmask, SIGINT) == 0);
+
+  // 5. selector == block 但 RIP 落在 .cider_sud_allowed 窗口时，不可立即投递。
+  const auto allowed = cider::sud::allowed_region();
+  ucontext_t restorer_uc{};
+  make_guest_ucontext(restorer_uc, fp, g_guest_base + 0x30000);
+  restorer_uc.uc_mcontext.gregs[REG_RIP] =
+      static_cast<greg_t>(reinterpret_cast<uintptr_t>(allowed.base));
+  siginfo_t si{};
+  si.si_signo = SIGINT;
+  si.si_code = SI_USER;
+  si.si_pid = getpid();
+  signal_delivery_reset_stats();
+  cider::sud::set_selector(cider::sud::Selector::block);
+  idroid_signal_dispatch(SIGINT, &si, &restorer_uc);
+  CHECK(cider::sud::current_selector() == cider::sud::Selector::block);
+  cider::sud::set_selector(cider::sud::Selector::allow);
+  CHECK(signal_delivery_stats().frame_built == 0);
+  CHECK((__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & kIntBit) != 0);
+
+  // 清理 SIGINT 处理器回 SIG_DFL。
+  __atomic_store_n(&th->pending_sigs, 0u, __ATOMIC_RELEASE);
+  th->guest_sigmask = 0;
+  guest_signals_reset_default(kIntBit);
 }
 
 void test_thread_state_flavor7() {
@@ -431,6 +559,7 @@ int main() {
 
   // --- guest signal delivery loop + unified thread state (flavor 7) -------
   test_signal_delivery_loop();
+  test_async_signal_host_vs_guest_and_sigreturn();
   test_thread_state_flavor7();
 
   // --- retire -------------------------------------------------------------
