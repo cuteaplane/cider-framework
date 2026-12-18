@@ -56,6 +56,13 @@ verified Phase 1A/1B components:
   selects the x86_64/x86_64h slice with B2 (wrong/arm64-only slices return
   Darwin `ENOEXEC`), maps segments with zero-fill and final protections,
   records file identity and updates `g_platform` from `LC_BUILD_VERSION`.
+  Segments parsed with `SG_PROTECTED_VERSION_1` (`kSegmentFlagProtected`) are
+  mapped with write access first and decrypted in place by `ports/dsmos`:
+  every 4 KiB page after the first three slice pages is an independent
+  Blowfish-CBC page with a zero IV (XNU `crypt_info.crypt_ops` `0x2e69cf40`).
+  The transform uses the universal AppleSMC OSK0/OSK1 pair with its SHA-256
+  check; `CIDER_DSMOS_OSK` (64 ASCII bytes or 128 hex characters) overrides
+  the key for fixtures or another SMC key store.
 - `map_dylinker()` loads the disk `MH_DYLINKER` (`/usr/lib/dyld`), slides it
   with D1 (`0x700000000000` when linked at 0), maps its segments, locates the
   slid `__DATA/__DATA_DIRTY,__all_image_info` section, and caches the result

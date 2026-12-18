@@ -29,10 +29,12 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "arch/x86_64/image/dyld_load.h"
 #include "codesign_parse.h"
+#include "dsmos/dsmos.h"
 #include "loader.h"
 #include "loader_internal.h"
 #include "log.h"
@@ -95,6 +97,8 @@ constexpr uint64_t kDynamicOffset = 0x10006000ull;
 constexpr uint64_t kDynamicSize = 0x2000ull;
 constexpr uint64_t kExeBase = 0x100000000ull;
 constexpr uint64_t kFatExeBase = 0x110000000ull;
+constexpr uint64_t kProtExeBase = 0x120000000ull;
+constexpr uint64_t kProtExeSize = 0x9000;
 constexpr uint64_t kDyldBase = 0x700000000000ull;
 constexpr uint64_t kStackTop = 0x170000000ull;
 constexpr uint64_t kStackSize = 8ull << 20;
@@ -397,7 +401,7 @@ CacheFixture build_cache_fixture(bool mismatch_sub_uuid, bool extras = false) {
 
 std::vector<uint8_t> seg_cmd(const char* name, uint64_t vmaddr, uint64_t vmsize,
                              uint64_t fileoff, uint64_t filesize, uint32_t maxprot,
-                             uint32_t initprot) {
+                             uint32_t initprot, uint32_t flags = 0) {
   std::vector<uint8_t> c(72, 0);
   put_u32(c, 0, 0x19);
   put_u32(c, 4, 72);
@@ -409,7 +413,7 @@ std::vector<uint8_t> seg_cmd(const char* name, uint64_t vmaddr, uint64_t vmsize,
   put_u32(c, 56, maxprot);
   put_u32(c, 60, initprot);
   put_u32(c, 64, 0);
-  put_u32(c, 68, 0);
+  put_u32(c, 68, flags);
   return c;
 }
 
@@ -505,6 +509,50 @@ std::vector<uint8_t> build_executable(uint64_t base, uint32_t platform) {
   out[0x400] = 0xC3;
   for (size_t i = 0; i < 0x1000; ++i) out[0x2000 + i] = static_cast<uint8_t>(0x80 + (i & 0x3f));
   return out;
+}
+
+// 64-byte test key for CIDER_DSMOS_OSK (64 ASCII characters).
+constexpr char kTestOsk[65] =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+// Thin x86_64 executable whose __TEXT carries SG_PROTECTED_VERSION_1 (0x8).
+// The first 0x3000 bytes are plaintext; each 4 KiB page from 0x3000 to 0x9000
+// is independently Blowfish-CBC encrypted with a zero IV under kTestOsk.
+std::vector<uint8_t> build_protected_executable(std::vector<uint8_t>* plain_out) {
+  std::vector<uint8_t> cmds_bytes;
+  auto add = [&](const std::vector<uint8_t>& c) {
+    cmds_bytes.insert(cmds_bytes.end(), c.begin(), c.end());
+  };
+  add(seg_cmd("__TEXT", kProtExeBase, kProtExeSize, 0, kProtExeSize, 5, 5, 0x8));
+  add(lc_string(0xe, "/usr/lib/dyld"));
+  add(lc_build_version(1));
+  add(lc_main(0x4000));
+  std::vector<uint8_t> plain(kProtExeSize, 0);
+  put_u32(plain, 0, 0xFEEDFACFu);
+  put_u32(plain, 4, 0x01000007u);
+  put_u32(plain, 8, 3);
+  put_u32(plain, 12, 2);
+  put_u32(plain, 16, 4);
+  put_u32(plain, 20, static_cast<uint32_t>(cmds_bytes.size()));
+  put_u32(plain, 24, 0x200085u);
+  std::memcpy(plain.data() + 32, cmds_bytes.data(), cmds_bytes.size());
+  for (size_t i = 0x3000; i < kProtExeSize; ++i) {
+    plain[i] = static_cast<uint8_t>(i * 37u + 11u);
+  }
+  plain[0x4000] = 0xC3;
+  plain[0x4001] = 0x90;
+  plain[0x5000] = 0xC3;
+
+  std::vector<uint8_t> enc = plain;
+  uint8_t key[64];
+  std::memcpy(key, kTestOsk, sizeof key);
+  const uint8_t zero8[8] = {};
+  for (size_t off = 0x3000; off < kProtExeSize; off += 0x1000) {
+    CHECK(cider::dsmos::blowfish_cbc_encrypt(key, sizeof key, zero8, plain.data() + off,
+                                             enc.data() + off, 0x1000));
+  }
+  if (plain_out) *plain_out = std::move(plain);
+  return enc;
 }
 
 std::vector<uint8_t> build_dyld() {
@@ -738,6 +786,7 @@ int main() {
   const std::string bad_cache_sub = bad_cache_main + ".01";
   const std::string exe_path = dir.path + "/usr/bin/app";
   const std::string fat_exe_path = dir.path + "/usr/bin/fatapp";
+  const std::string prot_exe_path = dir.path + "/usr/bin/protected";
   const std::string bad_exe_path = dir.path + "/usr/bin/armonly";
   const std::string dyld_path = dir.path + "/usr/lib/dyld";
   const std::string bad_dyld_path = dir.path + "/BadDyld";
@@ -753,12 +802,15 @@ int main() {
   const uint64_t main_file_hash = hash_file(cache_main);
   auto exe_bytes = build_executable(kExeBase, 1);
   auto fat_exe_bytes = build_executable(kFatExeBase, 1);
+  std::vector<uint8_t> prot_plain;
+  auto prot_exe_bytes = build_protected_executable(&prot_plain);
   auto dyld_bytes = build_dyld();
   auto fat = build_fat({{0x0100000Cu, build_arm64_macho(2)},
                         {0x01000007u, fat_exe_bytes}});
   auto arm_only = build_fat({{0x0100000Cu, build_arm64_macho(2)}});
   auto bad_dyld = build_arm64_macho(7);
   if (!write_file(exe_path, exe_bytes) || !write_file(fat_exe_path, fat) ||
+      !write_file(prot_exe_path, prot_exe_bytes) ||
       !write_file(bad_exe_path, arm_only) || !write_file(dyld_path, dyld_bytes) ||
       !write_file(bad_dyld_path, bad_dyld)) {
     std::fprintf(stderr, "cannot write image fixtures\n");
@@ -861,6 +913,18 @@ int main() {
   CHECK_EQ(fat_img.mh, kFatExeBase);
   CHECK_EQ(fat_img.entry, kFatExeBase + 0x400);
   CHECK_STR(idroid::loader::known_path(fat_img.dev, fat_img.ino), "/usr/bin/fatapp");
+
+  // --- SG_PROTECTED_VERSION_1 executable: DSMOS decrypts pages after 0x3000 ---
+  setenv("CIDER_DSMOS_OSK", kTestOsk, 1);
+  idroid::loader::Image prot_img{};
+  CHECK_EQ(idroid::loader::map_executable("/usr/bin/protected", &prot_img), 0);
+  CHECK_EQ(prot_img.mh, kProtExeBase);
+  CHECK_EQ(prot_img.entry, kProtExeBase + 0x4000);
+  CHECK(std::memcmp(reinterpret_cast<const void*>(kProtExeBase), prot_plain.data(),
+                    kProtExeSize) == 0);
+  CHECK(perms_of(kProtExeBase).rfind("r-x", 0) == 0);
+  // Page 1 (file offset 0x4000) was encrypted in the file and decrypts to code.
+  CHECK(reinterpret_cast<const uint8_t*>(kProtExeBase + 0x4000)[0] == 0xC3);
 
   // --- KernelArgs stack ---
   const char* argv[3] = {"app", "-x", "arg2"};

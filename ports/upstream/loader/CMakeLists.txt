@@ -46,6 +46,10 @@ if(NOT TARGET cider_image)
   add_subdirectory("${CIDER_PORTS_DIR}/arch/x86_64/image"
     "${CMAKE_CURRENT_BINARY_DIR}/image")
 endif()
+if(NOT TARGET cider_dsmos)
+  add_subdirectory("${CIDER_PORTS_DIR}/dsmos"
+    "${CMAKE_CURRENT_BINARY_DIR}/dsmos")
+endif()
 
 add_library(cider_upstream_loader STATIC
   loader_cache.cpp
@@ -53,6 +57,7 @@ add_library(cider_upstream_loader STATIC
 )
 target_link_libraries(cider_upstream_loader PUBLIC
   cider_image
+  cider_dsmos
   cider_arch_x86_64_cache
   cider_ports_api
   Threads::Threads

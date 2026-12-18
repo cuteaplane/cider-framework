@@ -333,6 +333,7 @@ ImageStatus parse_dynamic_macho(const uint8_t* bytes, std::size_t size,
         const uint64_t filesize = read_u64_le(cmd_ptr + 48);
         const uint32_t maxprot = read_u32_le(cmd_ptr + 56);
         const uint32_t initprot = read_u32_le(cmd_ptr + 60);
+        const uint32_t segment_flags = read_u32_le(cmd_ptr + 68);
         if ((maxprot & ~kVmProtMask) != 0 || (initprot & ~kVmProtMask) != 0 ||
             (initprot & ~maxprot) != 0) {
           return fail(error, ImageStatus::invalid_argument, cmd, out.segment_count);
@@ -368,6 +369,9 @@ ImageStatus parse_dynamic_macho(const uint8_t* bytes, std::size_t size,
         if (cider::api::has_protection(seg.initial_protection,
                                        MemoryProtection::execute)) {
           seg_flags |= cider::api::kSegmentFlagExecutable;
+        }
+        if ((segment_flags & 0x8u) != 0) {  // SG_PROTECTED_VERSION_1
+          seg_flags |= cider::api::kSegmentFlagProtected;
         }
         seg.flags = seg_flags;
 
@@ -812,6 +816,7 @@ ImageStatus parse_dyld_linker(const uint8_t* bytes, std::size_t size,
         const uint64_t filesize = read_u64_le(cmd_ptr + 48);
         const uint32_t maxprot = read_u32_le(cmd_ptr + 56);
         const uint32_t initprot = read_u32_le(cmd_ptr + 60);
+        const uint32_t segment_flags = read_u32_le(cmd_ptr + 68);
         if ((maxprot & ~kVmProtMask) != 0 || (initprot & ~kVmProtMask) != 0 ||
             (initprot & ~maxprot) != 0) {
           return fail(error, ImageStatus::invalid_argument, cmd,
@@ -851,6 +856,9 @@ ImageStatus parse_dyld_linker(const uint8_t* bytes, std::size_t size,
         if (cider::api::has_protection(seg.initial_protection,
                                        MemoryProtection::execute)) {
           seg_flags |= cider::api::kSegmentFlagExecutable;
+        }
+        if ((segment_flags & 0x8u) != 0) {  // SG_PROTECTED_VERSION_1
+          seg_flags |= cider::api::kSegmentFlagProtected;
         }
         seg.flags = seg_flags;
         if (fileoff == 0 && filesize > 0) {

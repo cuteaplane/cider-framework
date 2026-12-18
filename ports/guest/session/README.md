@@ -1,8 +1,10 @@
 # `ports/guest/session` — `cider-session`
 
 Opens a graphical user session in an Intel macOS guest root in place of Apple's
-`loginwindow`, whose x86_64 slice is stored encrypted (`SG_PROTECTED_VERSION_1`)
-and which Cider does not decrypt.
+`loginwindow`, whose x86_64 slice is stored encrypted (`SG_PROTECTED_VERSION_1`).
+Cider itself now decrypts protected segments through `ports/dsmos`; this
+session program remains an open-source replacement for the session job when
+the prepared root is wired to use it.
 
 Reference: the sequence and private-interface usage follow the logic of
 `m1ga/apfelkern` (`guest/session/session.c`, `tools/fwprep/intel_session.go`,

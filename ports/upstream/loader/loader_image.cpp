@@ -23,14 +23,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 #include "arch/x86_64/image/dyld_bootstrap.h"
 #include "arch/x86_64/image/dyld_load.h"
 #include "darwin.h"
+#include "dsmos/dsmos.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -59,6 +62,78 @@ constexpr uint64_t kMaxImageBytes = 1ull << 31;
 inline uint64_t page_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline bool guest_range_ok(uint64_t addr, uint64_t len) {
   return addr >= kGuestLo && addr <= kGuestLimit && len <= kGuestLimit - addr;
+}
+
+bool parse_hex_osk(const char* hex, uint8_t out[cider::dsmos::kOskTotalBytes]) {
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < cider::dsmos::kOskTotalBytes; ++i) {
+    const int hi = nibble(hex[2 * i]);
+    const int lo = nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+// Returns the initialized DSMOS transform, or nullptr if the AppleSMC OSK
+// digest (or an explicit CIDER_DSMOS_OSK override) is unusable.
+cider::dsmos::Transform* dsmos_transform() {
+  static cider::dsmos::Transform transform;
+  static bool attempted = false;
+  static bool ready = false;
+  if (!attempted) {
+    attempted = true;
+    const char* env = std::getenv("CIDER_DSMOS_OSK");
+    if (env && env[0]) {
+      const size_t n = std::strlen(env);
+      uint8_t key[cider::dsmos::kOskTotalBytes];
+      bool parsed = false;
+      if (n == cider::dsmos::kOskTotalBytes) {
+        std::memcpy(key, env, sizeof key);
+        parsed = true;
+      } else if (n == cider::dsmos::kOskTotalBytes * 2) {
+        parsed = parse_hex_osk(env, key);
+      }
+      if (parsed) {
+        ready = transform.init(key, /*verify_digest=*/false) == cider::dsmos::Status::ok;
+      }
+      if (!ready) {
+        ILOG(kLoad, "dsmos: invalid CIDER_DSMOS_OSK (want 64 ASCII or 128 hex chars)");
+      }
+    } else {
+      ready = transform.init_apple_smc() == cider::dsmos::Status::ok;
+      if (!ready) ILOG(kLoad, "dsmos: AppleSMC OSK digest mismatch");
+    }
+  }
+  return ready ? &transform : nullptr;
+}
+
+// Decrypts the SG_PROTECTED_VERSION_1 pages of a mapped segment in place.
+// XNU's APPLE_UNPROTECTED_HEADER_SIZE is the first 3 pages of the slice
+// (slice-relative, so segment file_offset 0 keeps its first 0x3000 bytes
+// plaintext). Every 4 KiB page beyond that is an independent Blowfish-CBC
+// stream with a zero IV (XNU crypt_ops 0x2e69cf40).
+int decrypt_protected_segment(const cider::api::ImageSegment& seg, uint64_t vmaddr,
+                              uint64_t file_mapped) {
+  cider::dsmos::Transform* dsmos = dsmos_transform();
+  if (dsmos == nullptr) return 8;
+  uint64_t off = std::max<uint64_t>(seg.file_offset, cider::dsmos::kUnprotectedHeaderBytes);
+  off = page_up(off);
+  const uint64_t end = seg.file_offset + file_mapped;
+  uint32_t pages = 0;
+  for (; off < end; off += kPage) {
+    uint8_t* page = reinterpret_cast<uint8_t*>(vmaddr + (off - seg.file_offset));
+    if (!dsmos->transform_page(page, off, cider::dsmos::kOpsBlowfish)) return 8;
+    ++pages;
+  }
+  ILOG(kLoad, "dsmos: decrypted %u page(s) of protected segment at %#llx", pages,
+       static_cast<unsigned long long>(vmaddr));
+  return 0;
 }
 
 int to_host_prot(uint32_t prot) {
@@ -174,6 +249,13 @@ int map_segments(int fd, uint64_t slice_offset, const cider::api::ImageSegment* 
         return e;
       }
       mapped.push_back(MappedRange{vmaddr, file_mapped});
+      if ((seg.flags & cider::api::kSegmentFlagProtected) != 0) {
+        const int pe = decrypt_protected_segment(seg, vmaddr, file_mapped);
+        if (pe != 0) {
+          unmap_ranges(mapped);
+          return pe;
+        }
+      }
       if (file_mapped > seg.file_size) {
         std::memset(reinterpret_cast<void*>(vmaddr + seg.file_size), 0,
                     static_cast<size_t>(file_mapped - seg.file_size));

@@ -75,6 +75,7 @@ option(CIDER_BUILD_TESTS "Build Cider ports contract and component tests" ON)
 set(CIDER_VERIFIED_COMPONENT_DIRS
   host/linux/vm
   arch/x86_64/image
+  dsmos
   arch/x86_64/cache
   arch/x86_64/machine
   arch/x86_64/tsd

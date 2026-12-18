@@ -184,6 +184,7 @@ struct SegSpec {
   uint32_t maxprot = 0;
   uint32_t initprot = 0;
   uint32_t nsects = 0;
+  uint32_t flags = 0;  // LC_SEGMENT_64 segment flags (e.g. 0x8 SG_PROTECTED_VERSION_1)
 };
 
 struct DynSpec {
@@ -242,7 +243,7 @@ std::vector<uint8_t> make_segment64_cmd(const SegSpec& seg) {
   put_u32_le(cmd, 56, seg.maxprot);
   put_u32_le(cmd, 60, seg.initprot);
   put_u32_le(cmd, 64, seg.nsects);
-  put_u32_le(cmd, 68, 0);
+  put_u32_le(cmd, 68, seg.flags);
   return cmd;
 }
 
@@ -978,6 +979,24 @@ void test_dynamic_parse_basic() {
     CHECK(std::strcmp(weak_plan.dylibs[0].path, "/usr/lib/libweak.dylib") == 0);
     CHECK(weak_plan.dylibs[0].timestamp == 7);
   }
+}
+
+void test_dynamic_protected_segment_flag() {
+  DynSpec spec;
+  spec.segments[1].flags = 0x8;  // __TEXT: SG_PROTECTED_VERSION_1
+  BuiltMachO macho = build_dyn_macho(spec);
+  auto profile = profile_for(ArchSlice::x86_64);
+  DynamicLoadPlan plan{};
+  DynamicLoadError err{};
+  CHECK_STATUS(parse_dynamic_macho(macho.bytes.data(), macho.bytes.size(), profile,
+                                   "/bin/protected", plan, &err),
+               ImageStatus::ok);
+  CHECK(plan.segment_count == 3);
+  CHECK((plan.segments[1].flags & cider::api::kSegmentFlagProtected) != 0);
+  CHECK((plan.segments[2].flags & cider::api::kSegmentFlagProtected) == 0);
+  CHECK(plan.segments[1].flags ==
+        (cider::api::kSegmentFlagZeroFill | cider::api::kSegmentFlagReadOnly |
+         cider::api::kSegmentFlagExecutable | cider::api::kSegmentFlagProtected));
 }
 
 void test_dynamic_fat_selection_integration() {
@@ -1736,6 +1755,7 @@ int main() {
   test_fat_fallback_and_rejections();
   test_fat_bounds_and_malformed();
   test_dynamic_parse_basic();
+  test_dynamic_protected_segment_flag();
   test_dynamic_fat_selection_integration();
   test_dynamic_rejections();
   test_dynamic_stack_and_a5_equivalence();

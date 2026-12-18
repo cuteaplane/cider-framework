@@ -44,6 +44,10 @@ inline constexpr uint32_t kSegmentFlagZeroFill = 1u << 0;
 inline constexpr uint32_t kSegmentFlagSharedCache = 1u << 1;
 inline constexpr uint32_t kSegmentFlagReadOnly = 1u << 2;
 inline constexpr uint32_t kSegmentFlagExecutable = 1u << 3;
+// LC_SEGMENT_64's SG_PROTECTED_VERSION_1 (0x8): segment file pages after
+// APPLE_UNPROTECTED_HEADER_SIZE (3 pages) are transformed by DSMOS
+// (Blowfish-CBC on current XNU; see ports/dsmos).
+inline constexpr uint32_t kSegmentFlagProtected = 1u << 4;
 
 // One Mach-O segment mapped as [vm_addr, vm_addr + vmsize).
 // Bytes [file_offset, file_offset + file_size) come from the image file;
