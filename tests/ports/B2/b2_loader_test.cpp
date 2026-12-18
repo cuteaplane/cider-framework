@@ -1324,13 +1324,13 @@ void test_dynamic_rejections() {
                  ImageStatus::invalid_argument);
   }
   {
-    // Too many dylibs (> 64).
+    // Too many dylibs: one past the plan's table bound (kDynamicMaxDylibs).
     DynSpec spec;
     spec.dylibs.clear();
-    for (int i = 0; i < 65; ++i) {
+    for (uint32_t i = 0; i <= cider::image::kDynamicMaxDylibs; ++i) {
       spec.dylibs.push_back("/usr/lib/lib" + std::to_string(i) + ".dylib");
     }
-    spec.file_size = 0x6000;
+    spec.file_size = 0x10000;
     BuiltMachO m = build_dyn_macho(spec);
     CHECK_STATUS(parse_dynamic_macho(m.bytes.data(), m.bytes.size(), profile, "/bin/x",
                                      plan, &err),
@@ -1706,6 +1706,31 @@ void test_executable_path_and_stack_errors() {
 
 }  // namespace
 
+// A real Intel executable links far more than 64 dylibs: loginwindow.app's
+// x86_64 slice carries 69 LC_LOAD_DYLIB plus 1 LC_LOAD_WEAK_DYLIB (70 total).
+// The parser must accept that and record every entry instead of failing with a
+// bounds violation on the dylib table.
+void test_many_dylibs() {
+  DynSpec spec;
+  spec.dylibs.clear();
+  for (int i = 0; i < 70; ++i) {
+    char path[64];
+    std::snprintf(path, sizeof path, "/usr/lib/libExample%02d.dylib", i);
+    spec.dylibs.push_back(path);
+  }
+  spec.file_size = 0x8000;  // room for the 70 dylib commands
+  BuiltMachO macho = build_dyn_macho(spec);
+  auto profile = profile_for(ArchSlice::x86_64);
+  DynamicLoadPlan plan{};
+  DynamicLoadError err{};
+  CHECK_STATUS(parse_dynamic_macho(macho.bytes.data(), macho.bytes.size(), profile, "/bin/sh",
+                                   plan, &err),
+               ImageStatus::ok);
+  CHECK(plan.dylib_count == 70);
+  CHECK(std::strcmp(plan.dylibs[0].path, "/usr/lib/libExample00.dylib") == 0);
+  CHECK(std::strcmp(plan.dylibs[69].path, "/usr/lib/libExample69.dylib") == 0);
+}
+
 int main() {
   test_fat_selection_all_formats();
   test_fat_fallback_and_rejections();
@@ -1715,6 +1740,7 @@ int main() {
   test_dynamic_rejections();
   test_dynamic_stack_and_a5_equivalence();
   test_executable_path_and_stack_errors();
+  test_many_dylibs();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "b2_loader_test: %d/%d checks FAILED\n", g_failures,

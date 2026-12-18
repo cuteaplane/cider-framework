@@ -27,7 +27,13 @@
 namespace cider::image {
 
 inline constexpr uint32_t kDynamicLoadPlanVersion = 1;
-inline constexpr uint32_t kDynamicMaxDylibs = 64;
+// The plan keeps one DylibRef per LC_LOAD_DYLIB (and weak/reexport/lazy/upward)
+// entry for diagnostics; dyld itself resolves libraries from the shared cache at
+// run time, so nothing consumes this table. Real Intel executables link far more
+// than the old 64-entry bound: loginwindow.app's x86_64 slice has 69
+// LC_LOAD_DYLIB plus 1 LC_LOAD_WEAK_DYLIB, which the 64-entry table rejected as a
+// bounds violation (ENOEXEC). 256 covers the desktop/daemon set with headroom.
+inline constexpr uint32_t kDynamicMaxDylibs = 256;
 inline constexpr uint32_t kDynamicPathMax = 512;
 inline constexpr uint32_t kDynamicAppleEntryMax = 640;  // "executable_path=" + path + NUL
 inline constexpr uint32_t kDynamicApplePrefixLen = 16;  // strlen("executable_path=")
