@@ -56,6 +56,9 @@ uint64_t absolute_time() __attribute__((weak));
 }
 
 namespace idroid::vm {
+#if defined(CIDER_K3_LOCK_TEST_HOOKS)
+extern "C" void idroid_k3_lock_test_hook(int event, const void* addr);
+#endif
 namespace {
 
 namespace lvm = cider::host::linuxvm;
@@ -96,20 +99,26 @@ GuestMemory g_mem;
 std::atomic_flag g_api_lock = ATOMIC_FLAG_INIT;
 thread_local uint32_t t_api_depth = 0;
 
-struct ApiGuard {
-  ApiGuard() {
-    if (t_api_depth++ == 0) {
-      while (g_api_lock.test_and_set(std::memory_order_acquire)) {
-        sched_yield();
-      }
+}  // namespace
+
+ApiGuard::ApiGuard() {
+  if (t_api_depth++ == 0) {
+    while (g_api_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(CIDER_K3_LOCK_TEST_HOOKS)
+      idroid_k3_lock_test_hook(3, &g_api_lock);
+#endif
+      sched_yield();
     }
   }
-  ~ApiGuard() {
-    if (--t_api_depth == 0) {
-      g_api_lock.clear(std::memory_order_release);
-    }
+}
+
+ApiGuard::~ApiGuard() {
+  if (--t_api_depth == 0) {
+    g_api_lock.clear(std::memory_order_release);
   }
-};
+}
+
+namespace {
 
 std::mutex g_ro_mutex;
 Range g_ro_ranges[kMaxRoRanges];

@@ -55,6 +55,42 @@ endif()
 set_property(GLOBAL APPEND PROPERTY CIDER_KERNEL_ADAPTER_TARGETS
   cider_upstream_memory)
 
+# Deterministic two-thread lock-order regression (K3 ApiGuard vs memobj
+# LocalGuard). Compiles the production sources in place with test hooks
+# enabled only for this executable; the normal kernel/adapter objects remain
+# hook-free.
+add_executable(k3_lock_order_test
+  k3_lock_order_test.cpp
+  "${CIDER_REPO_ROOT}/kernel/memobj.cpp"
+  "${CIDER_REPO_ROOT}/kernel/shm.cpp"
+  memory_vm.cpp
+)
+target_compile_definitions(k3_lock_order_test PRIVATE CIDER_K3_LOCK_TEST_HOOKS)
+target_include_directories(k3_lock_order_test PRIVATE
+  "${CIDER_PORTS_DIR}"
+  "${CIDER_REPO_ROOT}/kernel"
+)
+target_link_libraries(k3_lock_order_test PRIVATE
+  cider_host_linux_vm
+  cider_ports_api
+  Threads::Threads
+)
+target_compile_features(k3_lock_order_test PRIVATE cxx_std_20)
+set_target_properties(k3_lock_order_test PROPERTIES
+  CXX_EXTENSIONS ON
+  # The G1/G2 audit inspects compile_commands entries under kernel/ and
+  # expects exactly one compilation per upstream unit. This test compiles
+  # kernel/memobj.cpp and kernel/shm.cpp with test hooks, so keep its entries
+  # out of the audit database without changing what is built.
+  EXPORT_COMPILE_COMMANDS OFF
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(k3_lock_order_test PRIVATE
+    -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME k3_lock_order_test COMMAND k3_lock_order_test)
+set_tests_properties(k3_lock_order_test PROPERTIES TIMEOUT 10)
+
 # Standalone verification targets only: when mounted into the main Cider build
 # (CIDER_UPSTREAM_MOUNTED=ON), K0 owns the single kernel object target and the
 # adapter library above is all that this directory defines.

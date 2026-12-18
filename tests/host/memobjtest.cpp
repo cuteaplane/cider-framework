@@ -107,6 +107,8 @@ int port_deallocate(uint32_t name) {
 }  // namespace ipc
 
 namespace vm {
+ApiGuard::ApiGuard() {}
+ApiGuard::~ApiGuard() {}
 bool is_free(uint64_t, uint64_t) { return true; }
 bool make_shareable(uint64_t, uint64_t, int) { return false; }
 int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {

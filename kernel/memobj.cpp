@@ -37,6 +37,9 @@
 #include "vm.h"
 
 namespace idroid::memobj {
+#if defined(CIDER_K3_LOCK_TEST_HOOKS)
+extern "C" void idroid_k3_lock_test_hook(int event, const void* addr);
+#endif
 namespace {
 
 #if defined(__x86_64__)
@@ -150,6 +153,10 @@ std::atomic<uint32_t> g_local_count{0};
 std::atomic<uint32_t> g_cow_count{0};
 
 struct LocalGuard {
+#if defined(__x86_64__)
+  // VM 通知会进入 LocalGuard，反向调用 VM 时必须已持有同一把可重入锁。
+  vm::ApiGuard api;
+#endif
   Hold h{g_local_lock};
 };
 
@@ -1348,8 +1355,14 @@ void on_unmap(uint64_t addr, uint64_t len) {
   }
   invalidate_completed_mapping(u0, u1);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
+#if defined(CIDER_K3_LOCK_TEST_HOOKS)
+  idroid_k3_lock_test_hook(2, &g_local_lock);
+#endif
   LocalGuard lg;
   remove_overlap_locked(u0, u1);
+#if defined(CIDER_K3_LOCK_TEST_HOOKS)
+  idroid_k3_lock_test_hook(4, &g_local_lock);
+#endif
 }
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
@@ -1911,6 +1924,10 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
       (void)ftruncate(fd, static_cast<off_t>(file_off + len));
   }
   uint64_t addr = *addr_io;
+#if defined(__x86_64__)
+  // 预留地址到安装文件映射期间，禁止其他 VM 操作释放或替换该范围。
+  vm::ApiGuard transaction;
+#endif
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) { close(fd); return kr; }
@@ -1939,6 +1956,9 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   int err = 0;
   {
     LocalGuard lg;
+#if defined(CIDER_K3_LOCK_TEST_HOOKS)
+    idroid_k3_lock_test_hook(1, &g_local_lock);
+#endif
     remove_overlap_locked(addr, addr + len);
     bool tracked = false;
     if (track_cow) {
