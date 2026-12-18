@@ -852,6 +852,10 @@ int boot_main(const cider::runner::CliOptions& options) {
     return cider::runner::kExitExecutionError;
   }
 
+  // The shared cache mapped without a host-layout conflict; drop the internal
+  // re-exec retry variable so it can never be observed by the guest.
+  unsetenv("CIDER_INTERNAL_REEXEC_TRIES");
+
   // 8. Enter the upstream exec_image path (disk dyld + shared cache + stack).
   std::vector<const char*> argv;
   argv.push_back(program.c_str());

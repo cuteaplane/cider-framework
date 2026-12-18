@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -48,6 +49,14 @@ int32_t volume_dev(const char* host_path);
 namespace idroid::loader {
 
 namespace {
+
+// Non-zero sentinel returned by map_shared_cache_checked() when a target cache
+// segment / dynamic page collides with an existing host mapping under
+// MAP_FIXED_NOREPLACE (EEXIST) — in practice the ASLR-placed startup stack
+// landing inside the guest fixed region. The caller re-execs to obtain a fresh
+// layout instead of silently clobbering the host mapping.
+constexpr int kCacheLayoutConflict = 4000;
+bool g_layout_conflict = false;
 
 constexpr uint64_t kPage = 4096;
 constexpr uint64_t kGuestLo = 0x100000000ull;
@@ -317,8 +326,15 @@ int make_dynamic_region(const char* guest_dir) {
     if (addr < r.hi && r.lo < addr + len) return 22;
   }
   void* p = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  if (p == MAP_FAILED) return darwin::err(errno);
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (p == MAP_FAILED) {
+    const int de = errno;
+    if (de == EEXIST) {
+      g_layout_conflict = true;
+      return kCacheLayoutConflict;
+    }
+    return darwin::err(de);
+  }
   uint8_t* bytes = static_cast<uint8_t*>(p);
   static const char kMagic[16] = {'d', 'y', 'l', 'd', '_', 'd', 'a', 't',
                                   'a', ' ', ' ', ' ', ' ', 'v', '3', '\0'};
@@ -443,6 +459,7 @@ const char* shared_cache_dir() {
 int map_shared_cache_checked(const char* guest_dir) {
   reset_known_files();
   reset_cache_state();
+  g_layout_conflict = false;
   if (!guest_dir || !guest_dir[0]) return 22;
   if (std::strlen(guest_dir) >= sizeof g_cache_dir) return 63;
   std::snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
@@ -534,12 +551,44 @@ int map_shared_cache_checked(const char* guest_dir) {
   std::vector<std::pair<uint64_t, uint64_t>> mapped;
   mapped.reserve(reqs.size() + 1);
 
+  // Phase 1: atomically reserve every actual cache segment with
+  // MAP_FIXED_NOREPLACE. If a host mapping already occupies one of these exact
+  // segment windows (in practice the ASLR startup stack inside the guest fixed
+  // region) we must NOT clobber it: roll back this round's reservations, flag a
+  // layout conflict and let the caller re-exec into a fresh address-space
+  // layout. Only our own reservations are later replaced (Phase 2), never
+  // another mapping.
+  std::vector<std::pair<uint64_t, uint64_t>> reserved;
+  reserved.reserve(reqs.size());
+  auto unreserve_all = [&]() {
+    for (const auto& rr : reserved) {
+      munmap(reinterpret_cast<void*>(rr.first), rr.second);
+    }
+    reserved.clear();
+  };
+  for (const MapReq& req : reqs) {
+    void* rp = mmap(reinterpret_cast<void*>(req.start), req.size, PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (rp == MAP_FAILED) {
+      const int re = errno;
+      unreserve_all();
+      reset_cache_state();
+      if (re == EEXIST) {
+        g_layout_conflict = true;
+        return kCacheLayoutConflict;
+      }
+      return darwin::err(re);
+    }
+    reserved.emplace_back(req.start, req.size);
+  }
+
   for (const MapReq& req : reqs) {
     const uint64_t start = req.start;
     const uint64_t size = req.size;
     int fd = open(req.path->c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
       const int oe = darwin::err(errno);
+      unreserve_all();
       rollback_mapped(mapped);
       reset_cache_state();
       return oe;
@@ -550,6 +599,7 @@ int map_shared_cache_checked(const char* guest_dir) {
     const int saved = errno;
     close(fd);
     if (r == MAP_FAILED) {
+      unreserve_all();
       rollback_mapped(mapped);
       reset_cache_state();
       return darwin::err(saved);
@@ -644,8 +694,53 @@ int map_shared_cache_checked(const char* guest_dir) {
   return 0;
 }
 
+// A2: the guest shared cache is mapped at fixed guest addresses inside
+// [0x7ff800000000,0x7fff00000000). Under ASLR the host startup stack can land
+// inside one of those exact segment windows; MAP_FIXED would clobber it and
+// crash. When Phase 1 detects that (MAP_FIXED_NOREPLACE EEXIST), re-exec our own
+// image a bounded number of times to obtain a fresh, non-conflicting layout. The
+// retry count rides in an internal env var that is never passed to the guest
+// (the guest envp is explicit). execv keeps the environment; the session lock fd
+// is O_CLOEXEC so it is released on exec and re-acquired by the new image. Banner
+// re-printing is suppressed by the same env var in prepare_cli().
+void reexec_for_cache_layout(const char* guest_dir) {
+  const char* t = std::getenv("CIDER_INTERNAL_REEXEC_TRIES");
+  const int tries = t ? std::atoi(t) : 0;
+  if (tries >= 16) {
+    fatal("guest shared-cache fixed region conflicts with a host mapping in %s after %d re-exec attempts",
+          guest_dir ? guest_dir : "(null)", tries);
+  }
+  char cnt[16];
+  std::snprintf(cnt, sizeof cnt, "%d", tries + 1);
+  setenv("CIDER_INTERNAL_REEXEC_TRIES", cnt, 1);
+  static char cmdbuf[8192];
+  static std::vector<char*> argv;
+  int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  const ssize_t n = fd >= 0 ? read(fd, cmdbuf, sizeof cmdbuf - 1) : -1;
+  if (fd >= 0) close(fd);
+  argv.clear();
+  if (n > 0) {
+    cmdbuf[n] = '\0';
+    for (ssize_t i = 0; i < n;) {
+      argv.push_back(&cmdbuf[i]);
+      while (i < n && cmdbuf[i] != '\0') ++i;
+      ++i;
+    }
+  } else {
+    static char exe[] = "/proc/self/exe";
+    argv.push_back(exe);
+  }
+  argv.push_back(nullptr);
+  execv("/proc/self/exe", argv.data());
+  fatal("re-exec for shared-cache layout failed: %s", std::strerror(errno));
+}
+
 void map_shared_cache(const char* guest_dir) {
   const int e = map_shared_cache_checked(guest_dir);
+  if (e == kCacheLayoutConflict) {
+    reexec_for_cache_layout(guest_dir);  // returns only if retries exhausted / execv failed
+    return;
+  }
   if (e != 0) fatal("cannot map shared cache %s: errno %d", guest_dir ? guest_dir : "(null)", e);
 }
 

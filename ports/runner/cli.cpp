@@ -126,8 +126,12 @@ bool canonicalize_session_dir(const std::string& raw, std::string& canonical,
 bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   exit_code = kExitOk;
 
-  // Startup banner always goes to stderr so guest stdout stays pristine.
-  if (!print_banner(stderr)) {
+  // Startup banner always goes to stderr so guest stdout stays pristine. When
+  // this process is an internal self re-exec for a non-conflicting shared-cache
+  // layout (A2), the banner was already printed by the first attempt: suppress
+  // it so the guest boot never emits it twice.
+  if (std::getenv("CIDER_INTERNAL_REEXEC_TRIES") == nullptr &&
+      !print_banner(stderr)) {
     std::fprintf(stderr, "cider: failed to write startup banner\n");
     exit_code = kExitImageError;
     return false;
