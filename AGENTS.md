@@ -68,13 +68,16 @@ possible:
   GPL-3.0-or-later; third-party dependencies and reused code must be GPL-3.0-compatible
   (e.g. Apache-2.0, MIT, BSD, LGPL, GPL-3) and keep their copyright and license notices.
   Don't copy APSL-only code verbatim unless its license allows it; reimplement or isolate it.
-- **Apple material and interoperability.** Don't commit whole Apple OS images, firmware, or
-  large proprietary binaries to git; reference them as external user-supplied inputs.
-  Reverse engineering for interoperability, recording interface constants/keys/algorithms,
-  and writing decryption or protection-related compatibility logic (e.g. `ports/dsmos`) are
-  allowed and need no blanket clean-room restriction. Interface names, syscall/MIG numbers,
-  struct layouts and `kernel/gen/` tables (`tools/gen_*_names.py`) are normal compatibility
-  data; document provenance in the module README/source note where it helps.
+- **No Apple closed-source components.** Don't commit Apple OS images, firmware, kexts,
+  `dyld`/framework binaries, shared caches, device trees, private SDKs or other Apple
+  closed-source components; keep them as external user-supplied inputs. Reverse engineering
+  for interoperability, recording public interface constants/keys/algorithms, and writing
+  OS-image compatibility logic (e.g. `ports/dsmos`) are allowed and need no blanket
+  clean-room restriction. Interface names, syscall/MIG numbers, struct layouts and
+  `kernel/gen/` tables (`tools/gen_*_names.py`) are normal compatibility data.
+- **DRM boundary.** Do not implement or assist DRM circumvention (FairPlay, App Store app
+  encryption, activation). Decrypting `SG_PROTECTED_VERSION_1` OS images to run macOS user
+  space is interoperability, not DRM circumvention.
 - **License header on every new source file.** Put `SPDX-License-Identifier:` on line 1 (or
   line 2 after `#!`):
   - `GPL-3.0-or-later` everywhere by default.

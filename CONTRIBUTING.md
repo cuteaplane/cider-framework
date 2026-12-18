@@ -80,20 +80,22 @@ By making a contribution to this project, I certify that:
     this project or the open source license(s) involved.
 ```
 
-## Interoperability and third-party material
+## Interoperability, DRM and third-party material
 
 Cider is GPL-3.0-or-later and interoperates with user-supplied macOS system materials.
 Do not commit:
 
-- whole Apple OS images, firmware binaries, shared caches, or large proprietary bundles;
-  keep them as external user-supplied inputs;
+- Apple OS images, firmware binaries, kexts, `dyld`/framework binaries, shared caches,
+  device trees, private SDKs or other Apple closed-source components; keep them as external
+  user-supplied inputs;
 - code under a license the GPL, version 3, does not allow to be combined with it.
 
-Reverse engineering for interoperability, documenting observed constants, keys or
-algorithms, and writing decryption or protection-related compatibility logic (for example
-the DSMOS page transform and the public AppleSMC OSK values in `ports/dsmos`) are allowed;
-no blanket clean-room rule applies. Interface names, syscall/MIG numbers, structure layouts
-and generated tables such as `kernel/gen/` are compatibility data, not copied code.
+Reverse engineering for interoperability, documenting observed interface constants, public
+keys or algorithms, and writing OS-image compatibility logic (for example the DSMOS page
+transform and the public AppleSMC OSK values in `ports/dsmos`) are allowed; no blanket
+clean-room rule applies. Do not implement or assist DRM circumvention (FairPlay, App Store
+app encryption, activation). Interface names, syscall/MIG numbers, structure layouts and
+generated tables such as `kernel/gen/` are compatibility data, not copied code.
 
 Code from another project under a compatible license (MIT, BSD, Apache-2.0, LGPL, GPL)
 keeps its copyright notice and license, and the commit says where it came from.
