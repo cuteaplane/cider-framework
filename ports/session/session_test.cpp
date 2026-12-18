@@ -339,6 +339,17 @@ bool case_boot_mode_pid(std::string& detail) {
     return false;
   }
 
+  if (guest_term_env(BootMode::kCli, "xterm-256color") != "TERM=xterm-256color" ||
+      !guest_term_env(BootMode::kLaunchd, "xterm").empty() ||
+      !guest_term_env(BootMode::kCli, nullptr).empty() ||
+      !guest_term_env(BootMode::kCli, "").empty() ||
+      !guest_term_env(BootMode::kCli, "../xterm").empty() ||
+      !guest_term_env(BootMode::kCli, "xterm\n").empty() ||
+      !guest_term_env(BootMode::kCli, std::string(256, 'x').c_str()).empty()) {
+    detail = "客体 TERM 传递或隔离失败";
+    return false;
+  }
+
   const std::string root = g_tmp + "/case1-rootfs";
   if (!mkdirs(root, 0755)) {
     detail = "cannot create fake rootfs";

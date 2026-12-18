@@ -102,6 +102,17 @@ int32_t first_guest_pid(BootMode mode) noexcept {
   return 100;
 }
 
+std::string guest_term_env(BootMode mode, const char* term) {
+  if (mode != BootMode::kCli || !term || !*term) return {};
+  // terminfo 用终端名拼接文件路径，限制为单个文件名。
+  const std::string_view name(term);
+  if (name.size() > 255 || name == "." || name == "..") return {};
+  for (unsigned char c : name) {
+    if (c <= ' ' || c >= 127 || c == '/') return {};
+  }
+  return std::string("TERM=") + term;
+}
+
 bool canonicalize_root(const std::string& raw, std::string& canonical,
                        std::string& error) {
   return canonicalize_dir("--root", raw, canonical, error);

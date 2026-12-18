@@ -38,6 +38,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -852,10 +853,12 @@ int boot_main(const cider::runner::CliOptions& options) {
   }
   argv.push_back(nullptr);
 
+  const auto term = cider::runner::guest_term_env(options.boot_mode, std::getenv("TERM"));
   const char* envp[] = {
       "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
       "HOME=/var/root",
       "TMPDIR=/tmp/",
+      term.empty() ? nullptr : term.c_str(),
       nullptr,
   };
 

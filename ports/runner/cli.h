@@ -38,6 +38,9 @@ bool parse_boot_mode(std::string_view name, BootMode& out) noexcept;
 // proc::init_first: 100 for a single-program cli run, 1 for a launchd boot.
 int32_t first_guest_pid(BootMode mode) noexcept;
 
+// 仅 CLI 继承宿主终端类型。空字符串表示省略该环境变量。
+std::string guest_term_env(BootMode mode, const char* term);
+
 struct CliOptions {
   bool load_only = false;
   bool has_root = false;
