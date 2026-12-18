@@ -80,22 +80,20 @@ By making a contribution to this project, I certify that:
     this project or the open source license(s) involved.
 ```
 
-## Nothing of Apple's
+## Interoperability and third-party material
 
-iDroid contains no Apple software, and it stays that way. Do not commit:
+Cider is GPL-3.0-or-later and interoperates with user-supplied macOS system materials.
+Do not commit:
 
-- any part of a firmware: binaries, libraries, the shared cache, frameworks' resources,
-  plists, images, the device tree, or anything extracted, decrypted or disassembled from
-  them, whole or in part;
-- code copied from Apple's open sources (XNU, dyld, libdispatch, CF, …). They are under
-  the APSL, which does not mix with the GPL. Read them to learn how the system behaves,
-  then write the behaviour in your own code. Names, numbers and record layouts that a
-  program needs to speak to the system (system call numbers, MIG routine numbers, a
-  structure's fields) are interfaces, not code; `kernel/gen/` holds such tables, made by
-  `tools/gen_*_names.py`, and a file that declares such things says where they come from;
-- Apple's or anyone's keys, certificates, or anything that gets around a protection
-  (an App Store app's encryption, activation);
+- whole Apple OS images, firmware binaries, shared caches, or large proprietary bundles;
+  keep them as external user-supplied inputs;
 - code under a license the GPL, version 3, does not allow to be combined with it.
 
-Code from another project under a license that allows it (MIT, BSD, Apache-2.0, LGPL,
-GPL) keeps its copyright notice and license, and the commit says where it came from.
+Reverse engineering for interoperability, documenting observed constants, keys or
+algorithms, and writing decryption or protection-related compatibility logic (for example
+the DSMOS page transform and the public AppleSMC OSK values in `ports/dsmos`) are allowed;
+no blanket clean-room rule applies. Interface names, syscall/MIG numbers, structure layouts
+and generated tables such as `kernel/gen/` are compatibility data, not copied code.
+
+Code from another project under a compatible license (MIT, BSD, Apache-2.0, LGPL, GPL)
+keeps its copyright notice and license, and the commit says where it came from.

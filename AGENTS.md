@@ -55,23 +55,26 @@ possible:
 
 - **Reference `m1ga/apfelkern` (GPL-3.0).** It carries real Intel `x86_64` macOS desktop
   experience (Intel Registry, display and service bring-up, dyld handling) worth consulting
-  before writing new code. Prefer an independent reimplementation of the observed behaviour
-  over copying its code, and record the reference in a short source note. Do not import its
-  kernel architecture wholesale or rearrange Cider's design to match it.
+  before writing new code. You may adapt GPL-3.0-compatible code with a source note; keep
+  Cider's own design rather than importing its kernel architecture wholesale.
 - **Do not rewrite working code for formal independence.** Code that already works stays.
   Keep changes to the task at hand; skip unrelated refactors.
 - **Pragmatic judgment.** Judge a change by what the firmware actually does and by what the
   audits measure, not by purity about "independence".
 
-## Non-negotiable rules
+## Repository rules
 
-- **Nothing of Apple's, GPL-compatible only ([CONTRIBUTING.md](CONTRIBUTING.md)).** Never
-  commit firmware binaries, libraries, shared caches, plists, images, device trees, anything
-  extracted, decrypted, or disassembled from firmware, keys/certificates, protection bypasses,
-  code under a GPL-3.0-incompatible license, or code copied from Apple's APSL sources (XNU,
-  dyld, libdispatch, CF, …). Read Apple's open sources only to learn behaviour, then write
-  clean-room code. Interface names, syscall/MIG numbers, and struct layouts are allowed when
-  their origin is documented (`kernel/gen/` comes from `tools/gen_*_names.py`).
+- **License compatibility ([CONTRIBUTING.md](CONTRIBUTING.md)).** Default code is
+  GPL-3.0-or-later; third-party dependencies and reused code must be GPL-3.0-compatible
+  (e.g. Apache-2.0, MIT, BSD, LGPL, GPL-3) and keep their copyright and license notices.
+  Don't copy APSL-only code verbatim unless its license allows it; reimplement or isolate it.
+- **Apple material and interoperability.** Don't commit whole Apple OS images, firmware, or
+  large proprietary binaries to git; reference them as external user-supplied inputs.
+  Reverse engineering for interoperability, recording interface constants/keys/algorithms,
+  and writing decryption or protection-related compatibility logic (e.g. `ports/dsmos`) are
+  allowed and need no blanket clean-room restriction. Interface names, syscall/MIG numbers,
+  struct layouts and `kernel/gen/` tables (`tools/gen_*_names.py`) are normal compatibility
+  data; document provenance in the module README/source note where it helps.
 - **License header on every new source file.** Put `SPDX-License-Identifier:` on line 1 (or
   line 2 after `#!`):
   - `GPL-3.0-or-later` everywhere by default.
@@ -161,7 +164,7 @@ cd tools/fwprep && ./with-apfs.sh vet ./... && ./with-apfs.sh test ./...
 | GPU acceleration (Phase 3), `reims-vgpu` / `metal2vulkan` patches | [gpu/README.md](gpu/README.md) |
 | Upstream `ikernel` internals and the `fwprep` pipeline Cider reuses | [docs/architecture.md](docs/architecture.md) |
 | User-facing issues, toolchain floors, status | [KNOWN-ISSUES.md](KNOWN-ISSUES.md) |
-| License exceptions, DCO, clean-room policy, trademark rules | [CONTRIBUTING.md](CONTRIBUTING.md), [TRADEMARKS.md](TRADEMARKS.md) |
+| License exceptions, DCO, interoperability/third-party policy, trademark rules | [CONTRIBUTING.md](CONTRIBUTING.md), [TRADEMARKS.md](TRADEMARKS.md) |
 
 > [!NOTE]
 > `docs/architecture.md`, `docs/building.md`, and `docs/development.md` describe the upstream
