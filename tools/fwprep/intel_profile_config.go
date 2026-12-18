@@ -864,6 +864,11 @@ var intelSessionSkeletonDirs = []string{
 	"private/var/log/com.apple.xpc.launchd",
 	"private/var/run",
 	"private/tmp",
+	// /var/folders is the standard per-user temporary root. Its parent must exist
+	// before launchd's com.apple.bsd.dirhelper can create the per-uid subtree that
+	// confstr(_CS_DARWIN_USER_TEMP_DIR) resolves; without it dirhelper answers
+	// nothing and a daemon like WindowServer exits before opening a device.
+	"private/var/folders",
 	// opendirectoryd's local node (Local.plist) reads its records from
 	// /var/db/dslocal/nodes and writes its dynamic store under
 	// /System/Library/OpenDirectory/DynamicData. A minimal root copy carries
