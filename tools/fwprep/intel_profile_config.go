@@ -650,6 +650,13 @@ func PrepareIntelSession(sourceRoot, sessionDir, expectBuild string) error {
 		return err
 	}
 
+	// Seed the stock public account tables so the guest libc can resolve the
+	// identities that launchd jobs name (e.g. _windowserver) once opendirectoryd
+	// answers. Existing tables are left untouched.
+	if err := ensureIntelSystemAccounts(targetRoot); err != nil {
+		return err
+	}
+
 	// The Intel guest has no SEP, so launchd's SEP-only data-protection boot task is
 	// not applicable. launchd's data-protection task carries no RequireRun, so when
 	// its program is absent it logs "optional boot task not present" and skips it
@@ -857,6 +864,82 @@ var intelSessionSkeletonDirs = []string{
 	"private/var/log/com.apple.xpc.launchd",
 	"private/var/run",
 	"private/tmp",
+	// opendirectoryd's local node (Local.plist) reads its records from
+	// /var/db/dslocal/nodes and writes its dynamic store under
+	// /System/Library/OpenDirectory/DynamicData. A minimal root copy carries
+	// neither, so the daemon faults on the first getpwuid instead of answering.
+	"private/var/db/dslocal/nodes/Default/users",
+	"private/var/db/dslocal/nodes/Default/groups",
+	"System/Library/OpenDirectory/DynamicData",
+}
+
+// intelSystemAccountsRel are the public account tables a macOS guest needs so the
+// guest libc can resolve the identities named by launchd jobs (for example
+// _windowserver, uid 88) once opendirectoryd answers. They hold stock public
+// system accounts only, never a host's private user database.
+const (
+	intelPasswdRel = "private/etc/passwd"
+	intelGroupRel  = "private/etc/group"
+)
+
+var intelSystemPasswdLines = []string{
+	"##",
+	"# User Database",
+	"##",
+	"nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false",
+	"root:*:0:0:System Administrator:/var/root:/bin/sh",
+	"_windowserver:*:88:88:WindowServer:/var/empty:/usr/bin/false",
+}
+
+var intelSystemGroupLines = []string{
+	"##",
+	"# Group Database",
+	"##",
+	"nobody:*:-2:",
+	"wheel:*:0:root",
+	"_windowserver:*:88:",
+}
+
+// ensureIntelSystemAccounts seeds the public account tables in the writable
+// session root copy when they are absent. An existing file is never modified, so
+// a prepared session that already carries a richer table keeps it. Every parent
+// directory is created through mkdirUnderNoSymlink and each file is created with
+// O_EXCL, so a symlink can never redirect the write out of the session root.
+func ensureIntelSystemAccounts(targetRoot string) error {
+	dir, err := mkdirUnderNoSymlink(targetRoot, "private/etc")
+	if err != nil {
+		return fmt.Errorf("prepare-session: create private/etc: %w", err)
+	}
+	for _, f := range []struct {
+		rel   string
+		lines []string
+	}{
+		{intelPasswdRel, intelSystemPasswdLines},
+		{intelGroupRel, intelSystemGroupLines},
+	} {
+		p := filepath.Join(dir, filepath.Base(filepath.FromSlash(f.rel)))
+		if st, serr := os.Lstat(p); serr == nil {
+			if st.Mode()&fs.ModeSymlink != 0 || !st.Mode().IsRegular() {
+				return fmt.Errorf("prepare-session: %s exists and is not a regular file", f.rel)
+			}
+			continue
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			return fmt.Errorf("prepare-session: stat %s: %w", f.rel, serr)
+		}
+		data := []byte(strings.Join(f.lines, "\n") + "\n")
+		fh, oerr := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if oerr != nil {
+			return fmt.Errorf("prepare-session: create %s: %w", f.rel, oerr)
+		}
+		if _, werr := fh.Write(data); werr != nil {
+			_ = fh.Close()
+			return fmt.Errorf("prepare-session: write %s: %w", f.rel, werr)
+		}
+		if cerr := fh.Close(); cerr != nil {
+			return fmt.Errorf("prepare-session: close %s: %w", f.rel, cerr)
+		}
+	}
+	return nil
 }
 
 // ensureIntelSessionSkeleton creates the standard mount points and log directories

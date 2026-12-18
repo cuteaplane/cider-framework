@@ -166,6 +166,11 @@ var intelProfileSpecs = []IntelProfileSpec{
 			{Name: "skylight", Kind: IntelItemCacheImage, Paths: []string{"/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight"}},
 			{Name: "iosurface", Kind: IntelItemCacheImage, Paths: []string{"/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface"}},
 			{Name: "coregraphics", Kind: IntelItemCacheImage, Paths: []string{"/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"}},
+			// WindowServer resolves its own identity through libinfo/opendirectoryd
+			// (getpwuid) during startup. opendirectoryd loads the local node from
+			// this public configuration and module tree; without it the first
+			// lookup crashes the daemon before any frame is produced.
+			{Name: "opendirectory_dir", Kind: IntelItemDirectory, Paths: []string{"/System/Library/OpenDirectory"}},
 		},
 		Optional: []IntelProfileItem{
 			{Name: "loginwindow", Kind: IntelItemExecutable, Paths: []string{"/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"}, Optional: true},

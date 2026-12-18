@@ -205,6 +205,116 @@ func TestPrepareIntelSessionDropsSEPBootTask(t *testing.T) {
 	})
 }
 
+// PrepareIntelSession must seed the public directory-service skeleton and the
+// stock account tables so opendirectoryd can answer getpwuid for the identities
+// launchd jobs name, while never writing into the read-only source root.
+func TestPrepareIntelSessionSeedsDirectoryServiceIdentity(t *testing.T) {
+	src := makePrepareSource(t)
+	sess := makePrepareSession(t)
+	before := snapshotIntelTree(t, src)
+
+	if err := prepareSessionCmd([]string{"-root", src, "-session-dir", sess, "-expect-build", testProductBuild}); err != nil {
+		t.Fatalf("prepare-session failed: %v", err)
+	}
+	sessRoot := filepath.Join(sess, "root")
+
+	for _, rel := range []string{
+		"private/var/db/dslocal/nodes/Default/users",
+		"private/var/db/dslocal/nodes/Default/groups",
+		"System/Library/OpenDirectory/DynamicData",
+	} {
+		fi, err := os.Stat(filepath.Join(sessRoot, filepath.FromSlash(rel)))
+		if err != nil || !fi.IsDir() {
+			t.Fatalf("session root missing directory-service dir %s: %v", rel, err)
+		}
+	}
+
+	cases := []struct {
+		rel  string
+		want []string
+	}{
+		{intelPasswdRel, []string{"root:*:0:0:", "_windowserver:*:88:88:"}},
+		{intelGroupRel, []string{"wheel:*:0:root", "_windowserver:*:88:"}},
+	}
+	for _, c := range cases {
+		p := filepath.Join(sessRoot, filepath.FromSlash(c.rel))
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("missing account table %s: %v", c.rel, err)
+		}
+		if fi.Mode().Perm() != 0o644 {
+			t.Errorf("%s mode = %04o, want 0644", c.rel, fi.Mode().Perm())
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("%s missing %q:\n%s", c.rel, want, b)
+			}
+		}
+	}
+
+	// None of it may appear in the read-only source root.
+	for _, rel := range []string{intelPasswdRel, intelGroupRel, "private/var/db/dslocal", "System/Library/OpenDirectory/DynamicData"} {
+		if _, err := os.Lstat(filepath.Join(src, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Errorf("read-only source root was modified: %s exists (err=%v)", rel, err)
+		}
+	}
+	snapshotSame(t, before, snapshotIntelTree(t, src))
+}
+
+// An existing account table must be preserved verbatim: a prepared session that
+// already carries a richer table is not overwritten.
+func TestPrepareIntelSessionKeepsExistingAccounts(t *testing.T) {
+	src := makePrepareSource(t)
+	sess := makePrepareSession(t)
+	etc := filepath.Join(sess, "root", "private", "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const custom = "custom_user:*:1234:1234:Custom:/var/custom:/bin/sh\n"
+	if err := os.WriteFile(filepath.Join(etc, "passwd"), []byte(custom), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := prepareSessionCmd([]string{"-root", src, "-session-dir", sess}); err != nil {
+		t.Fatalf("prepare-session failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(etc, "passwd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != custom {
+		t.Fatalf("existing passwd was rewritten:\n%s", got)
+	}
+}
+
+// A symlinked account table must be refused, so a prepared write can never be
+// redirected out of the session root.
+func TestPrepareIntelSessionRejectsSymlinkedAccounts(t *testing.T) {
+	src := makePrepareSource(t)
+	sess := makePrepareSession(t)
+	etc := filepath.Join(sess, "root", "private", "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside-passwd")
+	if err := os.WriteFile(outside, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(etc, "passwd")); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareSessionCmd([]string{"-root", src, "-session-dir", sess}); err == nil {
+		t.Fatal("prepare-session accepted a symlinked account table")
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "x\n" {
+		t.Fatalf("outside file changed through symlink: %q %v", b, err)
+	}
+}
+
 func assertNoPrepareTemp(t *testing.T, sess string) {
 	t.Helper()
 	entries, err := os.ReadDir(sess)
