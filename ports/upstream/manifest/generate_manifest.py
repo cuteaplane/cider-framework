@@ -5,8 +5,9 @@
 The manifest locks the read-only upstream iDroid commit/tree and records the
 classification, owner, patch rationale and upstream git blob SHA-1 for every
 kernel compilation unit in the 46-file upstream list. 34 files are compiled in
-place (24 direct + 10 patched); 12 are excluded/replaced by Cider platform
-components.
+place (23 direct + 11 patched after the bsd_fs.cpp correctness patch; 25/34
+byte-identical to upstream, >= the 24 minimum); 12 are excluded/replaced by
+Cider platform components.
 
 Usage:
   python3 ports/upstream/manifest/generate_manifest.py            # write
@@ -112,10 +113,10 @@ SOURCES = [
     },
     {
         "name": "bsd_fs.cpp",
-        "classification": "direct",
-        "owner": "none",
-        "patch_reason": None,
-        "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV。",
+        "classification": "patched",
+        "owner": "K8",
+        "patch_reason": "do_getattrlist: honour FSOPT_ATTR_CMN_EXTENDED by reading the forkattr field as CMNEXT and packing ATTR_CMNEXT_NOFIRMLINKPATH/RELPATH as attrreference paths (fseventsd crash). Correctness patch; direct 24->23, unchanged 26->25 (>=24 policy holds).",
+        "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV；NOFIRMLINKPATH 路径属性、混合属性顺序、相对偏移、短缓冲与无宿主路径泄漏。",
     },
     {
         "name": "bsd_net.cpp",
@@ -389,9 +390,10 @@ def build_manifest(repo: Path, upstream: Path) -> dict:
         raise RuntimeError(f"expected 34 compiled sources, got {len(SOURCES)}")
     direct = [s for s in SOURCES if s["classification"] == "direct"]
     patched = [s for s in SOURCES if s["classification"] == "patched"]
-    if len(direct) != 24 or len(patched) != 10:
+    if len(direct) != 23 or len(patched) != 11:
         raise RuntimeError(
-            f"expected 24 direct + 10 patched, got {len(direct)} + {len(patched)}"
+            f"expected 23 direct + 11 patched (bsd_fs.cpp correctness patch), "
+            f"got {len(direct)} + {len(patched)}"
         )
     if len(EXCLUDED) != 12:
         raise RuntimeError(f"expected 12 excluded sources, got {len(EXCLUDED)}")

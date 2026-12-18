@@ -441,6 +441,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
+  const bool cmn_ext = (options & 0x20) != 0;  // FSOPT_ATTR_CMN_EXTENDED
+  uint32_t cmnext = cmn_ext ? al[5] : 0;        // extended common attrs in the forkattr field
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
@@ -452,6 +454,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool need_mode = (common & 0x20000u) != 0;
   d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
   bool returned = common & 0x80000000u;
+  cmnext &= 0x24u;  // minimal: only ATTR_CMNEXT_NOFIRMLINKPATH|RELPATH (path attrs)
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
                        0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 |
@@ -468,6 +471,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t fixed = 4 + (returned ? 20 : 0);
   for (int b = 0; b < 31; ++b)
     if (rc & (1u << b)) fixed += (cmn_size(b) + 3) & ~3u;
+  // CMNEXT (extended common) attributes from the forkattr field: fixed sizes, bit order.
+  static const uint8_t kCmnextSize[11] = {0, 0, 8, 8, 8, 8, 4, 8, 8, 8, 4};
+  for (int b = 0; b < 11; ++b)
+    if (cmnext & (1u << b)) fixed += (kCmnextSize[b] + 3) & ~3u;
   // (FSTYPE .. MAXOBJCOUNT, MOUNTPOINT, NAME, MOUNTFLAGS, MOUNTEDDEVICE, ENCODINGSUSED,
   // CAPABILITIES, UUID, MOUNTEXTFLAGS, FSTYPENAME, FSSUBTYPE, OWNER, SPACEUSED, 24..27
   // unused, QUOTA_SIZE, RESERVED_SIZE, ATTRIBUTES)
@@ -489,7 +496,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // its four bytes stay counted in the fixed part (XNU's attr_pack_common).
   const bool error_packed = (rc & 0x20000000u) && (!returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
   if (returned) {
-    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, 0};
+    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, cmnext};
     o.put(set, 20);
   }
   if (error_packed) o.put32(0);
@@ -570,6 +577,33 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       // the checks of those that keep their files readable while locked (PosterBoard
       // takes its data store as broken and shows no wallpaper).
       case 0x40000000: o.put32(4); break;
+    }
+  }
+  if (cmnext) {
+    for (int b = 0; b < 11; ++b) {
+      if (!(cmnext & (1u << b))) continue;
+      switch (1u << b) {
+        case 0x4: {  // RELPATH: path relative to its mount
+          const char* on = mnt.on;
+          size_t onl = strlen(on);
+          const char* rel = guest_path;
+          if (onl > 1 && !strncmp(guest_path, on, onl))
+            rel = guest_path[onl] ? guest_path + onl + 1 : guest_path + onl;
+          else if (onl <= 1 && guest_path[0] == '/')
+            rel = guest_path + 1;  // root mount: strip leading '/'
+          if (!*rel) rel = ".";
+          o.ref(rel, static_cast<uint32_t>(strlen(rel) + 1));
+          break;
+        }
+        case 0x8: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;  // PRIVATESIZE
+        case 0x10: o.put64(st.st_ino); break;                                  // LINKID
+        case 0x20: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;  // NOFIRMLINKPATH
+        case 0x40: o.put32(static_cast<uint32_t>(mnt.fsid)); break;            // REALDEVID
+        case 0x80: { int32_t f2[2] = {mnt.fsid, 0x1a}; o.put(f2, 8); break; }  // REALFSID
+        case 0x100: o.put64(st.st_ino); break;                                 // CLONEID
+        case 0x200: o.put64(0); break;                                         // EXT_FLAGS
+        case 0x400: o.put32(0); break;                                         // RECURSIVE_GENCOUNT
+      }
     }
   }
   if (rv) {

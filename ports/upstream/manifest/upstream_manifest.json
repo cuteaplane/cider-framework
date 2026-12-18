@@ -21,8 +21,8 @@
   },
   "counts": {
     "compiled_total": 34,
-    "direct": 24,
-    "patched": 10,
+    "direct": 23,
+    "patched": 11,
     "excluded": 12,
     "upstream_units_total": 46
   },
@@ -129,10 +129,10 @@
     {
       "name": "bsd_fs.cpp",
       "path": "kernel/bsd_fs.cpp",
-      "classification": "direct",
-      "owner": "none",
-      "patch_reason": null,
-      "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV。",
+      "classification": "patched",
+      "owner": "K8",
+      "patch_reason": "do_getattrlist: honour FSOPT_ATTR_CMN_EXTENDED by reading the forkattr field as CMNEXT and packing ATTR_CMNEXT_NOFIRMLINKPATH/RELPATH as attrreference paths (fseventsd crash). Correctness patch; direct 24->23, unchanged 26->25 (>=24 policy holds).",
+      "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV；NOFIRMLINKPATH 路径属性、混合属性顺序、相对偏移、短缓冲与无宿主路径泄漏。",
       "upstream_blob_sha1": "12bf221793e7f09e6bba45d3dd89ae499d643c1f"
     },
     {

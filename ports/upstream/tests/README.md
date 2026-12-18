@@ -32,6 +32,26 @@ Runs in an ordinary host context after initializing upstream
    writing one byte, `kevent` returns one event for the pipe read fd with data
    available.
 
+## `cmnext_attr_test.cpp` coverage (getattrlist extended common attributes)
+
+Regression for `kernel/bsd_fs.cpp::do_getattrlist` honouring
+`FSOPT_ATTR_CMN_EXTENDED` (`options=0x20`), where the `forkattr` field carries
+CMNEXT bits (`ATTR_CMNEXT_NOFIRMLINKPATH=0x20`, `RELPATH=0x4`). This is the
+fseventsd startup crash cause. Drives the real kernel `B_getattrlist`, deref only
+when an attribute is returned and in range:
+
+- V1 fseventsd request (`common=RETURNED`, group5=`NOFIRMLINKPATH`, `opts=0x20`,
+  `/`) → 36 bytes, returned fork word `0x20`, attrref@24 `{off=8,len=2}` `"/"`;
+- V2 option cleared (group5 `0x20` now an invalid `ATTR_FORK`) → 24 bytes, none;
+- V3 group5 cleared → 24 bytes, none;
+- V4 `NAME` control → 36 bytes, attrref@24 `"/"`;
+- V5 `NOFIRMLINKPATH` on `/sub` → 40 bytes, attrref `"/sub"`;
+- V6 `NOFIRMLINKPATH` on symlink `/lnk` with `FSOPT_NOFOLLOW` → `"/lnk"`;
+- V7 mixed `NAME` + `NOFIRMLINKPATH|RELPATH` on `/sub` → 64 bytes, order
+  common(NAME) then CMNEXT(RELPATH, NOFIRMLINKPATH), returned bits `0x80000001`/`0x24`;
+- V8 short buffer no `REPORT_FULLSIZE` → `total=12`; V9 with `REPORT_FULLSIZE` → `total=36`;
+- V10 no host root path leaks into the reply (guest path only).
+
 ## Running
 
 ```bash

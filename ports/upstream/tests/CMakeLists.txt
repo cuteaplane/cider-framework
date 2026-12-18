@@ -48,3 +48,28 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_test(NAME g3_services_test COMMAND g3_services_test)
+
+# K8 regression for kernel/bsd_fs.cpp do_getattrlist extended-common attributes
+# (ATTR_CMNEXT_NOFIRMLINKPATH / RELPATH), the fseventsd startup crash cause.
+add_executable(cmnext_attr_test cmnext_attr_test.cpp)
+target_sources(cmnext_attr_test PRIVATE
+  $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+target_link_libraries(cmnext_attr_test PRIVATE
+  cider_kernel_adapters
+  cider_runner_cli
+  Threads::Threads
+)
+target_include_directories(cmnext_attr_test PRIVATE
+  "${CIDER_REPO_ROOT}/kernel"
+  "${CIDER_PORTS_DIR}"
+  "${CIDER_PORTS_DIR}/upstream"
+)
+target_compile_features(cmnext_attr_test PRIVATE cxx_std_20)
+target_compile_options(cmnext_attr_test PRIVATE
+  -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(cmnext_attr_test PRIVATE
+    "-Wl,-Map,${CMAKE_BINARY_DIR}/cmnext_attr_test.map")
+endif()
+
+add_test(NAME cmnext_attr_test COMMAND cmnext_attr_test)

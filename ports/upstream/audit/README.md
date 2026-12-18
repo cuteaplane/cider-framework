@@ -16,8 +16,9 @@ Owned by K8 (independent acceptance & audit). Does not modify K0–K7 code.
      `80d3073e06673199a72c81adf46e987ec5813162`) and per-file git blob SHA-1
      against the read-only upstream checkout, or against the same upstream
      commit in the repo git object store when the read-only checkout is the
-     older baseline; asserts ≥ 24 byte-identical `.cpp` and that all 24
-     "direct" files match.
+     older baseline; asserts ≥ 24 byte-identical `.cpp` and that all 23
+     "direct" files match (`bsd_fs.cpp` is a documented correctness patch:
+     `ATTR_CMNEXT_NOFIRMLINKPATH`; direct 24→23, unchanged 26→25).
   3. **Objects / merged object / ELF symbols** (`objects.*`, `symbols.*`,
      `elf.*`, `link.*`): requires strong (`T`) definitions of
      `idroid::trap::bsd`, `idroid::trap::mach`, `idroid::ipc::mach_msg`,

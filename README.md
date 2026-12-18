@@ -69,7 +69,7 @@ Cider 直接编译仓库根目录 `kernel/` 下的上游 `ikernel` 源码，并�
 | 项目 | 当前实现与限制条件 |
 |---|---|
 | **直接编译** | 默认目标 `cider` 直接编译仓库根目录 `kernel/` 下的 **34 个**上游 `ikernel` 核心 `.cpp` 文件，禁止向 `ports/` 复制实现文件 |
-| **字节级一致性** | **26/34** 个 `.cpp` 与上游 `tiann/iDroid` 逐字节一致（其中清单规定的 24 个直用文件未修改，其余仅含必要的最小平台适配补丁） |
+| **字节级一致性** | **25/34** 个 `.cpp` 与上游 `tiann/iDroid` 逐字节一致（23 个直用文件未修改；`bsd_fs.cpp` 因 `getattrlist` 扩展属性正确性补丁计入 patched，其余仅含必要的最小平台适配补丁；仍满足 ≥24 的清单下限） |
 | **排除与替换** | 12 个 ARM64 / Android 专属单元（`entry.S`、`pacga.cpp`、`isa_compat.cpp`、`avc.cpp`、`commpage.cpp`、`counter.cpp`、`vm.cpp`、`loader.cpp`、`signals.cpp`、`threads.cpp`、`trap.cpp`、`main.cpp`）由 `ports/` 的 `x86_64`/Linux 模块实现 |
 | **旧桥隔离** | 默认构建不链接早期对照用的自写桥（`ports/bridge/{minimal,darwin}`）；仅在显式传入 `-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时构建 `cider-legacy` 对照目标 |
 | **溯源校验** | `ports/upstream/manifest/upstream_manifest.json` 记录上游 SHA 与逐文件 blob 哈希，可通过脚本在 CI 与本地核验 |

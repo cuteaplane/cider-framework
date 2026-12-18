@@ -8,7 +8,8 @@ Checks, in order:
      (never a copy under ports/), and the set matches the 34-file plan list.
   2. Upstream byte identity: compares git blob SHA-1 of each compiled .cpp
      against the read-only upstream checkout and asserts >= 24 unchanged files
-     (the 24 "direct" files must all be unchanged).
+     (the 23 "direct" files must all be unchanged; bsd_fs.cpp is a documented
+      correctness patch).
   3. Merged object / ELF strong symbols: requires real strong definitions of
      idroid::trap::bsd, idroid::trap::mach, idroid::ipc::mach_msg,
      idroid::mig::serve and idroid::iokit::serve, rejects duplicate strong
@@ -43,7 +44,6 @@ DIRECT_SOURCES = [
     "bsd_aio.cpp",
     "bsd_lock.cpp",
     "bsd_fd.cpp",
-    "bsd_fs.cpp",
     "bsd_net.cpp",
     "bsd_if.cpp",
     "bsd_misc.cpp",
@@ -63,6 +63,7 @@ DIRECT_SOURCES = [
 
 PATCHED_SOURCES = [
     "bsd.cpp",
+    "bsd_fs.cpp",
     "bsd_sysctl.cpp",
     "bsd_proc.cpp",
     "mig.cpp",
@@ -75,8 +76,8 @@ PATCHED_SOURCES = [
 ]
 
 EXPECTED_SOURCES = DIRECT_SOURCES + PATCHED_SOURCES
-assert len(DIRECT_SOURCES) == 24
-assert len(PATCHED_SOURCES) == 10
+assert len(DIRECT_SOURCES) == 23
+assert len(PATCHED_SOURCES) == 11
 assert len(set(EXPECTED_SOURCES)) == 34
 
 UPSTREAM_KERNEL_TREE = "66f1da8bc4044a54d1fd5ac6b555ded124b8b045"
