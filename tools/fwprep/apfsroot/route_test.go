@@ -122,3 +122,10 @@ func TestPlistString(t *testing.T) {
 		t.Errorf("Missing key = %q, want empty", got)
 	}
 }
+
+func TestNewCompositeInitializesDirCache(t *testing.T) {
+	c := newComposite(nil, nil, nil, nil, testFirmlinks)
+	if c.dirs == nil {
+		t.Fatal("dir cache must be initialized")
+	}
+}

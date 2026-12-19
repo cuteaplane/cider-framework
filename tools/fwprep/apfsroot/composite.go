@@ -25,6 +25,7 @@ import (
 	"github.com/blacktop/go-apfs/types"
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 type volIdx int
@@ -71,6 +72,7 @@ type composite struct {
 	dirChild  map[string]map[string]volIdx // parent logical -> child name -> vol
 	lnkChild  map[string]map[string]string // parent logical -> child name -> target
 	hide      map[string]bool              // absolute logical paths to present as absent
+	dirs      *dirCache
 }
 
 func splitLogical(p string) (parent, name string) {
@@ -115,6 +117,7 @@ func newComposite(ssv, data, cos, capp *fsvol, firmlinksText string) *composite 
 		vols:     []*fsvol{ssv, data, cos, capp},
 		symlinks: map[string]string{"/System/Library/dyld": "../../System/Cryptexes/OS/System/Library/dyld"},
 		hide:     map[string]bool{},
+		dirs:     newDirCache(),
 	}
 	c.mounts = []mountEntry{
 		{logical: "/System/Cryptexes/OS", vol: volCryptOS, sub: ""},
@@ -151,6 +154,65 @@ func (c *composite) symIno(logical string) uint64 {
 	h := fnv.New64a()
 	h.Write([]byte(logical))
 	return 0xFF00000000000000 | (h.Sum64() & 0x00FFFFFFFFFFFFFF)
+}
+
+type dirKey struct {
+	vol volIdx
+	id  uint64
+}
+
+type dirList struct {
+	entries []apfs.Entry
+	byName  map[string]apfs.Entry
+}
+
+// dirCacheMax bounds how many directory listings are cached. A full-root boot
+// enumerates most of the tree, so an unbounded cache grows to millions of
+// entries; the hot set (bundle search dirs) is small and revisited, so a
+// bounded LRU keeps the benefit while capping memory.
+const dirCacheMax = 8192
+
+type dirCache struct {
+	mu sync.Mutex
+	m  *lru.Cache[dirKey, *dirList]
+}
+
+func newDirCache() *dirCache {
+	c, _ := lru.New[dirKey, *dirList](dirCacheMax)
+	return &dirCache{m: c}
+}
+
+// getDir returns directory inode id on volume vol, listing it once and caching
+// the result in a bounded LRU. CFBundle-style enumeration revisits the same
+// directories many times; without this cache every metadata op re-walks the
+// full path from the volume root and re-scans large directories.
+func (c *composite) getDir(vol volIdx, id uint64) (*dirList, error) {
+	k := dirKey{vol: vol, id: id}
+	c.dirs.mu.Lock()
+	if dl, ok := c.dirs.m.Get(k); ok {
+		c.dirs.mu.Unlock()
+		return dl, nil
+	}
+	c.dirs.mu.Unlock()
+	v := c.vols[vol]
+	v.mu.Lock()
+	ents, err := v.r.ReadDirID(id)
+	v.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	built := &dirList{entries: ents, byName: make(map[string]apfs.Entry, len(ents))}
+	for _, e := range ents {
+		built.byName[e.Name] = e
+	}
+	c.dirs.mu.Lock()
+	if existing, ok := c.dirs.m.Get(k); ok {
+		built = existing
+	} else {
+		c.dirs.m.Add(k, built)
+	}
+	c.dirs.mu.Unlock()
+	return built, nil
 }
 
 // route resolves an absolute logical path to (volume, subpath-within-volume).
@@ -221,30 +283,47 @@ func (n *cnode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*f
 	if n.c.hide[childLogical] {
 		return nil, syscall.ENOENT
 	}
-	vol, sub, isSym, tgt := n.c.route(childLogical)
+	cvol, csub, isSym, tgt := n.c.route(childLogical)
 	if isSym {
 		child := &cnode{c: n.c, logical: childLogical, link: tgt, typ: uint16(types.DT_LNK)}
 		out.Mode = syscall.S_IFLNK | 0o777
 		out.Size = uint64(len(tgt))
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFLNK, Ino: n.c.symIno(childLogical)}), 0
 	}
-	v := n.c.vols[vol]
-	v.mu.Lock()
-	ent, err := v.r.Lookup(sub)
-	v.mu.Unlock()
-	if err != nil {
-		return nil, syscall.ENOENT
+	// Fast path: the child stays on the parent's volume, so a single cached
+	// scan of the parent directory resolves it. Only firmlink/mount boundaries
+	// cross into another volume and pay a one-time path lookup.
+	var ent apfs.Entry
+	if cvol == n.vol {
+		dl, err := n.c.getDir(n.vol, n.id)
+		if err != nil {
+			return nil, errnoOf(err)
+		}
+		e, ok := dl.byName[name]
+		if !ok {
+			return nil, syscall.ENOENT
+		}
+		ent = e
+	} else {
+		v := n.c.vols[cvol]
+		v.mu.Lock()
+		e, err := v.r.Lookup(csub)
+		v.mu.Unlock()
+		if err != nil {
+			return nil, syscall.ENOENT
+		}
+		ent = e
 	}
-	child := &cnode{c: n.c, logical: childLogical, vol: vol, id: ent.ID, typ: ent.Type}
+	child := &cnode{c: n.c, logical: childLogical, vol: cvol, id: ent.ID, typ: ent.Type}
 	modeType := dtToSysMode(ent.Type)
-	if size, mode, uid, gid, e := v.stat(ent.ID); e == nil {
+	if size, mode, uid, gid, e := n.c.vols[cvol].stat(ent.ID); e == nil {
 		out.Mode = toSysMode(mode)
 		out.Size = uint64(size)
 		out.Uid, out.Gid = uid, gid
 	} else {
 		out.Mode = modeType
 	}
-	return n.NewInode(ctx, child, fs.StableAttr{Mode: modeType, Ino: n.c.ino(vol, ent.ID)}), 0
+	return n.NewInode(ctx, child, fs.StableAttr{Mode: modeType, Ino: n.c.ino(cvol, ent.ID)}), 0
 }
 
 // childInfo resolves a child's (ino, mode) exactly as Lookup would, so that
@@ -266,27 +345,19 @@ func (n *cnode) childInfo(logical string) (uint64, uint32, bool) {
 }
 
 func (n *cnode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	vol, sub, isSym, _ := n.c.route(n.logical)
-	if isSym {
+	if n.link != "" {
 		return nil, syscall.ENOTDIR
 	}
-	v := n.c.vols[vol]
-	v.mu.Lock()
-	dirEnt, err := v.r.Lookup(sub)
-	var ents []apfs.Entry
-	if err == nil {
-		ents, err = v.r.ReadDirID(dirEnt.ID)
-	}
-	v.mu.Unlock()
+	dl, err := n.c.getDir(n.vol, n.id)
 	if err != nil {
 		return nil, errnoOf(err)
 	}
-	byName := make(map[string]fuse.DirEntry, len(ents)+4)
-	for _, e := range ents {
+	byName := make(map[string]fuse.DirEntry, len(dl.entries)+4)
+	for _, e := range dl.entries {
 		if n.c.hide[joinLogical(n.logical, e.Name)] {
 			continue
 		}
-		byName[e.Name] = fuse.DirEntry{Name: e.Name, Mode: dtToSysMode(e.Type), Ino: n.c.ino(vol, e.ID)}
+		byName[e.Name] = fuse.DirEntry{Name: e.Name, Mode: dtToSysMode(e.Type), Ino: n.c.ino(n.vol, e.ID)}
 	}
 	// Ensure overridden/synthesized children are present even if the base
 	// directory does not list them (e.g. /System/Library/dyld).
@@ -311,7 +382,7 @@ func (n *cnode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 			byName[name] = de
 			continue
 		}
-		if cv != vol {
+		if cv != n.vol {
 			if ino, mode, ok := n.childInfo(cl); ok {
 				de.Ino = ino
 				de.Mode = mode

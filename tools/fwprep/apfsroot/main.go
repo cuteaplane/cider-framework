@@ -379,7 +379,10 @@ func parseOID(s string) (uint64, error) {
 func isEOF(err error) bool { return err == io.EOF }
 
 func serve(root fs.InodeEmbedder, label, mnt string, debug, defaultPerms bool) error {
-	sec := time.Second
+	// The tree is immutable for the life of the mount, so cache attrs and
+	// dentries aggressively: CFBundle/LaunchServices re-stat and re-readdir the
+	// same paths many times and must hit the kernel cache instead of FUSE.
+	sec := 60 * time.Second
 	mopts := fuse.MountOptions{
 		FsName:  "apfsroot",
 		Name:    "apfsroot",
