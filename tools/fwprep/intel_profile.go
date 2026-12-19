@@ -157,6 +157,13 @@ var intelProfileSpecs = []IntelProfileSpec{
 			// CSSM_ModuleLoad fails and securityd aborts (host SIGILL).
 			{Name: "security_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/Security.framework"}},
 			{Name: "cssm_mdsinfo", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/Security.framework/Versions/A/Resources/cssm.mdsinfo"}},
+			// CFBundle's Apple-localizations path (a bundle Info.plist with
+			// _CFBundleUseAppleLocalizations, as in systemstatusd and opendirectoryd)
+			// calls CFBundleCreate on CoreFoundation.framework and does not tolerate a
+			// NULL result: without the on-disk Resources/Info.plist the daemon crashes
+			// in __CFGetNonObjCTypeID. The dylib itself comes from the shared cache.
+			{Name: "corefoundation_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework"}},
+			{Name: "corefoundation_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/Resources/Info.plist"}},
 		},
 		Optional: []IntelProfileItem{
 			{Name: "launchctl", Kind: IntelItemExecutable, Paths: []string{"/bin/launchctl", "/usr/bin/launchctl"}, Optional: true, Diagnostic: true},
@@ -187,6 +194,13 @@ var intelProfileSpecs = []IntelProfileSpec{
 			// Resources are on disk.
 			{Name: "security_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/Security.framework"}},
 			{Name: "cssm_mdsinfo", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/Security.framework/Versions/A/Resources/cssm.mdsinfo"}},
+			// CFBundle's Apple-localizations path (a bundle Info.plist with
+			// _CFBundleUseAppleLocalizations, as in systemstatusd and opendirectoryd)
+			// calls CFBundleCreate on CoreFoundation.framework and does not tolerate a
+			// NULL result: without the on-disk Resources/Info.plist the daemon crashes
+			// in __CFGetNonObjCTypeID. The dylib itself comes from the shared cache.
+			{Name: "corefoundation_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework"}},
+			{Name: "corefoundation_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/Resources/Info.plist"}},
 			// WindowServer's HIDPreferences client blocks on com.apple.hidd
 			// (MachService com.apple.hidpreferenceshelper) before it opens the
 			// framebuffer; the daemon runs as _hidd (uid 261).

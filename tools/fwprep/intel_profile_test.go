@@ -574,6 +574,71 @@ func TestIntelProfileRequiresSecurityFrameworkCSSM(t *testing.T) {
 	}
 }
 
+// CFBundle's Apple-localizations path (triggered by a bundle Info.plist with
+// _CFBundleUseAppleLocalizations, e.g. systemstatusd and opendirectoryd) calls
+// CFBundleCreate on /System/Library/Frameworks/CoreFoundation.framework and
+// passes the result on without a NULL check; without the on-disk Info.plist
+// daemons crash in __CFGetNonObjCTypeID. Both the services and display
+// profiles must require the framework directory and its Info.plist, and report
+// the specific missing path when either is absent.
+func TestIntelProfileRequiresCoreFoundationFramework(t *testing.T) {
+	const (
+		fwPath    = "System/Library/Frameworks/CoreFoundation.framework"
+		plistPath = fwPath + "/Versions/A/Resources/Info.plist"
+	)
+	for _, profile := range []IntelProfile{IntelProfileServices, IntelProfileDisplay} {
+		t.Run(string(profile), func(t *testing.T) {
+			if item := profileItemByName(t, profile, "corefoundation_framework"); item.Kind != IntelItemDirectory || item.Paths[0] != "/"+fwPath {
+				t.Fatalf("corefoundation_framework item = %+v", item)
+			}
+			if item := profileItemByName(t, profile, "corefoundation_info_plist"); item.Kind != IntelItemData || item.Paths[0] != "/"+plistPath {
+				t.Fatalf("corefoundation_info_plist item = %+v", item)
+			}
+
+			root := makeProfileTestRoot(t, profile)
+			rep, err := InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rep.Ready || len(rep.Missing) != 0 {
+				t.Fatalf("%s root with CoreFoundation.framework not ready: missing=%v errors=%v", profile, rep.Missing, rep.Errors)
+			}
+
+			// Remove only the Info.plist: the directory stays, the CFBundle resource is missing.
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(plistPath))); err != nil {
+				t.Fatal(err)
+			}
+			rep, err = InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Ready {
+				t.Fatalf("%s root still ready without CoreFoundation Info.plist", profile)
+			}
+			if !slices.Contains(rep.Missing, plistPath) {
+				t.Fatalf("%s missing = %v, want %q", profile, rep.Missing, plistPath)
+			}
+
+			// Remove the whole framework directory: both items are missing.
+			if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(fwPath))); err != nil {
+				t.Fatal(err)
+			}
+			rep, err = InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Ready {
+				t.Fatalf("%s root still ready without CoreFoundation.framework", profile)
+			}
+			for _, want := range []string{fwPath, plistPath} {
+				if !slices.Contains(rep.Missing, want) {
+					t.Fatalf("%s missing = %v, want %q", profile, rep.Missing, want)
+				}
+			}
+		})
+	}
+}
+
 // WindowServer's HIDPreferences client blocks on com.apple.hidpreferenceshelper,
 // served by /usr/libexec/hidd (run as _hidd). The services and display profiles
 // must require the daemon binary and report its exact path when it is missing.
