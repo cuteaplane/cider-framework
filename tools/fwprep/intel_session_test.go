@@ -29,7 +29,7 @@ func makeLoginwindowSession(t *testing.T) (src, sess, cachePath, diskJobPath str
 	}
 	cachePath = writeJobPlist(t, root, intelLaunchdCacheRel, map[string]any{
 		"LaunchDaemons": map[string]any{
-			intelLoginwindowJobPath: job(),
+			intelLoginwindowJobPath:                               job(),
 			"/System/Library/LaunchDaemons/com.apple.other.plist": map[string]any{"Label": "com.apple.other"},
 		},
 	}, true)
@@ -322,4 +322,52 @@ func TestPrepareSessionLoginwindowBinRejectsSymlinks(t *testing.T) {
 			t.Fatalf("outside program overwritten: %q", got)
 		}
 	})
+}
+
+// prepare-session -prune-missing-programs drops a registered job whose program
+// is absent from both the session and source roots while keeping jobs whose
+// program exists in the session copy (the loginwindow binary).
+func TestPrepareSessionPruneMissingProgramsFlag(t *testing.T) {
+	src, sess, cachePath, _ := makeLoginwindowSession(t)
+	root := filepath.Join(sess, "root")
+	writeTestFileAt(t, root, "System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow", []byte("x"))
+
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	missing := map[string]any{"Label": "com.apple.missing", "Program": "/usr/libexec/missing"}
+	lds["/System/Library/LaunchDaemons/com.apple.missing.plist"] = missing
+	writeJobPlist(t, root, intelLaunchdCacheRel, doc, true)
+	writeJobPlist(t, root, "System/Library/LaunchDaemons/com.apple.missing.plist", missing, false)
+
+	if err := prepareSessionCmd([]string{
+		"-root", src, "-session-dir", sess, "-expect-build", testProductBuild,
+		"-prune-missing-programs",
+	}); err != nil {
+		t.Fatalf("prepare-session -prune-missing-programs: %v", err)
+	}
+	raw, err = os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds = doc["LaunchDaemons"].(map[string]any)
+	if lds["/System/Library/LaunchDaemons/com.apple.missing.plist"] != nil {
+		t.Errorf("missing-program job survived prune: %v", lds)
+	}
+	if lds[intelLoginwindowJobPath] == nil {
+		t.Errorf("loginwindow job with a present program was pruned: %v", lds)
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.missing.plist")); !os.IsNotExist(err) {
+		t.Errorf("on-disk missing job plist survived: %v", err)
+	}
 }

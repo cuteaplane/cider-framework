@@ -523,6 +523,7 @@ func prepareSessionCmd(args []string) error {
 	expectBuild := fl.String("expect-build", "", "require this ProductBuildVersion in the source root")
 	loginwindowBin := fl.String("loginwindow-bin", "", "optional open-source session program copied to Library/Application Support/Cider/loginwindow and wired into the loginwindow job (session root only)")
 	loginwindowUser := fl.String("loginwindow-user", intelLoginwindowDefaultUser, "console user argument passed to the open-source session program")
+	pruneMissing := fl.Bool("prune-missing-programs", false, "delete launchd jobs whose program is absent from the session and source roots (launchd otherwise waits forever on their Mach lookups)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -532,7 +533,7 @@ func prepareSessionCmd(args []string) error {
 	if *loginwindowBin == "" && *loginwindowUser != intelLoginwindowDefaultUser {
 		return fmt.Errorf("prepare-session: -loginwindow-user requires -loginwindow-bin")
 	}
-	opts := PrepareSessionOptions{LoginwindowBin: *loginwindowBin, LoginwindowUser: *loginwindowUser}
+	opts := PrepareSessionOptions{LoginwindowBin: *loginwindowBin, LoginwindowUser: *loginwindowUser, PruneMissingPrograms: *pruneMissing}
 	return PrepareIntelSessionWithOptions(*root, *sessionDir, *expectBuild, opts)
 }
 
@@ -547,6 +548,12 @@ type PrepareSessionOptions struct {
 	// LoginwindowUser is the console user passed to the session program. Empty
 	// selects intelLoginwindowDefaultUser.
 	LoginwindowUser string
+	// PruneMissingPrograms deletes launchd jobs whose program is absent from both
+	// the session copy and the read-only source root. launchd does not answer a
+	// Mach lookup for such a job (it waits for a setup event that never fires),
+	// so a synchronous client would block forever. The source root is never
+	// modified.
+	PruneMissingPrograms bool
 }
 
 // PrepareIntelSession validates the read-only source and the private session,
@@ -592,6 +599,17 @@ func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, 
 	// an interrupted re-prepare cannot leave a session that claims to be prepared.
 	if err := os.Remove(filepath.Join(targetRoot, ciderPreparedMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("prepare-session: clear stale marker: %w", err)
+	}
+
+	// launchd never answers a Mach lookup for a job whose program is missing; it
+	// waits for a setup event, so the caller blocks forever. Drop such jobs from
+	// the private session copy before the job manifest is planned, resolving
+	// programs against the source root too because its directories are
+	// bind-mounted over the session at boot.
+	if opts.PruneMissingPrograms {
+		if _, err := pruneIntelSessionMissingProgramJobs(targetRoot, srcResolved); err != nil {
+			return fmt.Errorf("prepare-session: prune missing-program jobs: %w", err)
+		}
 	}
 
 	// Generate everything under a temp dir on the session's filesystem.
