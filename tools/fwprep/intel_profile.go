@@ -164,6 +164,14 @@ var intelProfileSpecs = []IntelProfileSpec{
 			// in __CFGetNonObjCTypeID. The dylib itself comes from the shared cache.
 			{Name: "corefoundation_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework"}},
 			{Name: "corefoundation_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/Resources/Info.plist"}},
+			// WindowServer and CoreServicesInternal block in DiskArbitration's
+			// mach_msg lookup waiting for com.apple.diskarbitrationd; launchd
+			// cannot spawn the daemon without the binary, so WindowServer never
+			// reaches its windowserver check-in. The framework dylib resolves
+			// from the shared cache, the Resources/Info.plist is on disk.
+			{Name: "diskarbitrationd", Kind: IntelItemExecutable, Paths: []string{"/usr/libexec/diskarbitrationd"}},
+			{Name: "diskarbitration_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework"}},
+			{Name: "diskarbitration_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework/Versions/A/Resources/Info.plist"}},
 		},
 		Optional: []IntelProfileItem{
 			{Name: "launchctl", Kind: IntelItemExecutable, Paths: []string{"/bin/launchctl", "/usr/bin/launchctl"}, Optional: true, Diagnostic: true},
@@ -201,6 +209,14 @@ var intelProfileSpecs = []IntelProfileSpec{
 			// in __CFGetNonObjCTypeID. The dylib itself comes from the shared cache.
 			{Name: "corefoundation_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework"}},
 			{Name: "corefoundation_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/Resources/Info.plist"}},
+			// WindowServer and CoreServicesInternal block in DiskArbitration's
+			// mach_msg lookup waiting for com.apple.diskarbitrationd; launchd
+			// cannot spawn the daemon without the binary, so WindowServer never
+			// reaches its windowserver check-in. The framework dylib resolves
+			// from the shared cache, the Resources/Info.plist is on disk.
+			{Name: "diskarbitrationd", Kind: IntelItemExecutable, Paths: []string{"/usr/libexec/diskarbitrationd"}},
+			{Name: "diskarbitration_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework"}},
+			{Name: "diskarbitration_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework/Versions/A/Resources/Info.plist"}},
 			// WindowServer's HIDPreferences client blocks on com.apple.hidd
 			// (MachService com.apple.hidpreferenceshelper) before it opens the
 			// framebuffer; the daemon runs as _hidd (uid 261).
