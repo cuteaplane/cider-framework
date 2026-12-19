@@ -234,8 +234,9 @@ func TestPrepareIntelSessionSeedsDirectoryServiceIdentity(t *testing.T) {
 		rel  string
 		want []string
 	}{
-		{intelPasswdRel, []string{"root:*:0:0:", "_windowserver:*:88:88:", "_hidd:*:261:261:HID Service User:/var/db/hidd:/usr/bin/false"}},
-		{intelGroupRel, []string{"wheel:*:0:root", "_windowserver:*:88:", "_hidd:*:261:"}},
+		{intelPasswdRel, []string{"root:*:0:0:", "_screensaver:*:203:203:Screensaver:/var/empty:/usr/bin/false", "_windowserver:*:88:88:", "_hidd:*:261:261:HID Service User:/var/db/hidd:/usr/bin/false"}},
+		{intelGroupRel, []string{"wheel:*:0:root", "_screensaver:*:203:", "_windowserver:*:88:", "_hidd:*:261:"}},
+		{intelMasterPasswdRel, []string{"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh", "_screensaver:*:203:203::0:0:Screensaver:/var/empty:/usr/bin/false", "_windowserver:*:88:88::0:0:WindowServer:/var/empty:/usr/bin/false"}},
 	}
 	for _, c := range cases {
 		p := filepath.Join(sessRoot, filepath.FromSlash(c.rel))
@@ -257,8 +258,17 @@ func TestPrepareIntelSessionSeedsDirectoryServiceIdentity(t *testing.T) {
 		}
 	}
 
+	// secinitd looks up uid 203 through opendirectoryd's dslocal node, so the
+	// session must carry the matching user record, not only the flat passwd line.
+	recPath := filepath.Join(sessRoot, "private/var/db/dslocal/nodes/Default/users/_screensaver.plist")
+	if fi, err := os.Stat(recPath); err != nil {
+		t.Fatalf("missing _screensaver dslocal record: %v", err)
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Errorf("_screensaver record mode = %04o, want 0600", fi.Mode().Perm())
+	}
+
 	// None of it may appear in the read-only source root.
-	for _, rel := range []string{intelPasswdRel, intelGroupRel, "private/var/db/dslocal", "System/Library/OpenDirectory/DynamicData", "private/var/db/hidd"} {
+	for _, rel := range []string{intelPasswdRel, intelGroupRel, intelMasterPasswdRel, "private/var/db/dslocal", "System/Library/OpenDirectory/DynamicData", "private/var/db/hidd"} {
 		if _, err := os.Lstat(filepath.Join(src, filepath.FromSlash(rel))); !os.IsNotExist(err) {
 			t.Errorf("read-only source root was modified: %s exists (err=%v)", rel, err)
 		}

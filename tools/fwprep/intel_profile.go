@@ -172,6 +172,19 @@ var intelProfileSpecs = []IntelProfileSpec{
 			{Name: "diskarbitrationd", Kind: IntelItemExecutable, Paths: []string{"/usr/libexec/diskarbitrationd"}},
 			{Name: "diskarbitration_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework"}},
 			{Name: "diskarbitration_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework/Versions/A/Resources/Info.plist"}},
+			// ICU data. opendirectoryd and other CF users build date/number
+			// formatters; without icudt76l.dat CoreFoundation faults in
+			// _CFDateFormatterSetFormat/__CreateCFDateFormatter (and
+			// __CFGetNonObjCTypeID(NULL)), crashing opendirectoryd and stalling
+			// WindowServer's synchronous directory-service queries.
+			{Name: "icu_data_dir", Kind: IntelItemDirectory, Paths: []string{"/usr/share/icu"}},
+			{Name: "icu_dat", Kind: IntelItemData, Paths: []string{"/usr/share/icu/icudt76l.dat"}},
+			{Name: "icu_tzformat", Kind: IntelItemData, Paths: []string{"/usr/share/icu/icutzformat.txt"}},
+			// opendirectoryd's local node answers getpwuid/getgrgid from the dslocal
+			// Default records; system daemons (secinitd _screensaver 203, _coreaudiod,
+			// _locationd, ...) need the stock set, not just a handful of entries.
+			{Name: "dslocal_users_dir", Kind: IntelItemDirectory, Paths: []string{"/private/var/db/dslocal/nodes/Default/users"}},
+			{Name: "dslocal_groups_dir", Kind: IntelItemDirectory, Paths: []string{"/private/var/db/dslocal/nodes/Default/groups"}},
 		},
 		Optional: []IntelProfileItem{
 			{Name: "launchctl", Kind: IntelItemExecutable, Paths: []string{"/bin/launchctl", "/usr/bin/launchctl"}, Optional: true, Diagnostic: true},
@@ -217,6 +230,19 @@ var intelProfileSpecs = []IntelProfileSpec{
 			{Name: "diskarbitrationd", Kind: IntelItemExecutable, Paths: []string{"/usr/libexec/diskarbitrationd"}},
 			{Name: "diskarbitration_framework", Kind: IntelItemDirectory, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework"}},
 			{Name: "diskarbitration_info_plist", Kind: IntelItemData, Paths: []string{"/System/Library/Frameworks/DiskArbitration.framework/Versions/A/Resources/Info.plist"}},
+			// ICU data. opendirectoryd and other CF users build date/number
+			// formatters; without icudt76l.dat CoreFoundation faults in
+			// _CFDateFormatterSetFormat/__CreateCFDateFormatter (and
+			// __CFGetNonObjCTypeID(NULL)), crashing opendirectoryd and stalling
+			// WindowServer's synchronous directory-service queries.
+			{Name: "icu_data_dir", Kind: IntelItemDirectory, Paths: []string{"/usr/share/icu"}},
+			{Name: "icu_dat", Kind: IntelItemData, Paths: []string{"/usr/share/icu/icudt76l.dat"}},
+			{Name: "icu_tzformat", Kind: IntelItemData, Paths: []string{"/usr/share/icu/icutzformat.txt"}},
+			// opendirectoryd's local node answers getpwuid/getgrgid from the dslocal
+			// Default records; system daemons (secinitd _screensaver 203, _coreaudiod,
+			// _locationd, ...) need the stock set, not just a handful of entries.
+			{Name: "dslocal_users_dir", Kind: IntelItemDirectory, Paths: []string{"/private/var/db/dslocal/nodes/Default/users"}},
+			{Name: "dslocal_groups_dir", Kind: IntelItemDirectory, Paths: []string{"/private/var/db/dslocal/nodes/Default/groups"}},
 			// WindowServer's HIDPreferences client blocks on com.apple.hidd
 			// (MachService com.apple.hidpreferenceshelper) before it opens the
 			// framebuffer; the daemon runs as _hidd (uid 261).

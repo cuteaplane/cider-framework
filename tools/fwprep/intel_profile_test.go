@@ -722,6 +722,71 @@ func TestIntelProfileRequiresDiskArbitration(t *testing.T) {
 	}
 }
 
+// opendirectoryd builds CF date/number formatters from ICU data; without
+// /usr/share/icu/icudt76l.dat CoreFoundation crashes in
+// _CFDateFormatterSetFormat/__CreateCFDateFormatter, opendirectoryd dies, and
+// WindowServer's synchronous directory-service queries never answer. Both the
+// services and display profiles must require the ICU directory and data files.
+func TestIntelProfileRequiresICUTables(t *testing.T) {
+	const (
+		icuDir = "usr/share/icu"
+		icuDat = icuDir + "/icudt76l.dat"
+		icuTz  = icuDir + "/icutzformat.txt"
+	)
+	for _, profile := range []IntelProfile{IntelProfileServices, IntelProfileDisplay} {
+		t.Run(string(profile), func(t *testing.T) {
+			if item := profileItemByName(t, profile, "icu_data_dir"); item.Kind != IntelItemDirectory || item.Paths[0] != "/"+icuDir {
+				t.Fatalf("icu_data_dir item = %+v", item)
+			}
+			if item := profileItemByName(t, profile, "icu_dat"); item.Kind != IntelItemData || item.Paths[0] != "/"+icuDat {
+				t.Fatalf("icu_dat item = %+v", item)
+			}
+			if item := profileItemByName(t, profile, "icu_tzformat"); item.Kind != IntelItemData || item.Paths[0] != "/"+icuTz {
+				t.Fatalf("icu_tzformat item = %+v", item)
+			}
+
+			root := makeProfileTestRoot(t, profile)
+			rep, err := InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rep.Ready || len(rep.Missing) != 0 {
+				t.Fatalf("%s root with ICU not ready: missing=%v errors=%v", profile, rep.Missing, rep.Errors)
+			}
+
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(icuDat))); err != nil {
+				t.Fatal(err)
+			}
+			rep, err = InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Ready {
+				t.Fatalf("%s root still ready without icudt76l.dat", profile)
+			}
+			if !slices.Contains(rep.Missing, icuDat) {
+				t.Fatalf("%s missing = %v, want %q", profile, rep.Missing, icuDat)
+			}
+
+			if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(icuDir))); err != nil {
+				t.Fatal(err)
+			}
+			rep, err = InspectIntelProfile(root, profile, IntelProfileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Ready {
+				t.Fatalf("%s root still ready without /usr/share/icu", profile)
+			}
+			for _, want := range []string{icuDir, icuDat, icuTz} {
+				if !slices.Contains(rep.Missing, want) {
+					t.Fatalf("%s missing = %v, want %q", profile, rep.Missing, want)
+				}
+			}
+		})
+	}
+}
+
 // WindowServer's HIDPreferences client blocks on com.apple.hidpreferenceshelper,
 // served by /usr/libexec/hidd (run as _hidd). The services and display profiles
 // must require the daemon binary and report its exact path when it is missing.

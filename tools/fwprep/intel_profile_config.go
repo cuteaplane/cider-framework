@@ -692,6 +692,14 @@ func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, 
 		return err
 	}
 
+	// Import the source root's full dslocal system users/groups when present, so
+	// opendirectoryd answers getpwuid/getgrgid for the stock accounts system
+	// daemons name (secinitd looks up _screensaver uid 203). Records the session
+	// already carries (e.g. the self-created darwin user) are never overwritten.
+	if err := ensureIntelDSLocalSystemAccounts(targetRoot, srcResolved); err != nil {
+		return err
+	}
+
 	// Seed the stock public account tables so the guest libc can resolve the
 	// identities that launchd jobs name (e.g. _windowserver) once opendirectoryd
 	// answers. Existing tables are left untouched.
@@ -939,6 +947,10 @@ var intelSessionSkeletonDirs = []string{
 const (
 	intelPasswdRel = "private/etc/passwd"
 	intelGroupRel  = "private/etc/group"
+	// intelMasterPasswdRel is the BSD master password database libc consults
+	// before the directory service answers. The sealed System volume has no
+	// /private/etc, so the session seeds it like passwd/group.
+	intelMasterPasswdRel = "private/etc/master.passwd"
 )
 
 var intelSystemPasswdLines = []string{
@@ -947,6 +959,7 @@ var intelSystemPasswdLines = []string{
 	"##",
 	"nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false",
 	"root:*:0:0:System Administrator:/var/root:/bin/sh",
+	"_screensaver:*:203:203:Screensaver:/var/empty:/usr/bin/false",
 	"_windowserver:*:88:88:WindowServer:/var/empty:/usr/bin/false",
 	"_hidd:*:261:261:HID Service User:/var/db/hidd:/usr/bin/false",
 }
@@ -957,8 +970,19 @@ var intelSystemGroupLines = []string{
 	"##",
 	"nobody:*:-2:",
 	"wheel:*:0:root",
+	"_screensaver:*:203:",
 	"_windowserver:*:88:",
 	"_hidd:*:261:",
+}
+
+// intelSystemMasterPasswdLines mirrors intelSystemPasswdLines in the 10-field
+// master.passwd form (name:password:uid:gid:class:change:expire:gecos:home:shell).
+var intelSystemMasterPasswdLines = []string{
+	"nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false",
+	"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh",
+	"_screensaver:*:203:203::0:0:Screensaver:/var/empty:/usr/bin/false",
+	"_windowserver:*:88:88::0:0:WindowServer:/var/empty:/usr/bin/false",
+	"_hidd:*:261:261::0:0:HID Service User:/var/db/hidd:/usr/bin/false",
 }
 
 // ensureIntelSystemAccounts seeds the public account tables in the writable
@@ -966,6 +990,10 @@ var intelSystemGroupLines = []string{
 // a prepared session that already carries a richer table keeps it. Every parent
 // directory is created through mkdirUnderNoSymlink and each file is created with
 // O_EXCL, so a symlink can never redirect the write out of the session root.
+// ensureIntelSystemAccounts seeds the public account tables and the matching
+// dslocal user record for _screensaver (uid 203). opendirectoryd's local node
+// answers getpwuid from /var/db/dslocal/nodes/Default, so the flat passwd entry
+// alone is not enough for secinitd's lookup.
 func ensureIntelSystemAccounts(targetRoot string) error {
 	dir, err := mkdirUnderNoSymlink(targetRoot, "private/etc")
 	if err != nil {
@@ -977,6 +1005,7 @@ func ensureIntelSystemAccounts(targetRoot string) error {
 	}{
 		{intelPasswdRel, intelSystemPasswdLines},
 		{intelGroupRel, intelSystemGroupLines},
+		{intelMasterPasswdRel, intelSystemMasterPasswdLines},
 	} {
 		p := filepath.Join(dir, filepath.Base(filepath.FromSlash(f.rel)))
 		if st, serr := os.Lstat(p); serr == nil {
@@ -999,6 +1028,50 @@ func ensureIntelSystemAccounts(targetRoot string) error {
 		if cerr := fh.Close(); cerr != nil {
 			return fmt.Errorf("prepare-session: close %s: %w", f.rel, cerr)
 		}
+	}
+	if err := ensureIntelDSLocalUserRecord(targetRoot, "_screensaver", "203", "203", "Screensaver", "/var/empty", "/usr/bin/false", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000CB"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureIntelDSLocalUserRecord writes a minimal stock dslocal user plist when it
+// is absent. Values are arrays as macOS dslocal records store multi-valued
+// attributes. Existing records are never overwritten.
+func ensureIntelDSLocalUserRecord(targetRoot, name, uid, gid, realname, home, shell, generatedUID string) error {
+	dir := filepath.Join(targetRoot, "private/var/db/dslocal/nodes/Default/users")
+	if st, err := os.Lstat(dir); err == nil {
+		if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
+			return fmt.Errorf("prepare-session: %s exists and is not a directory", dir)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("prepare-session: stat %s: %w", dir, err)
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("prepare-session: create %s: %w", dir, err)
+	}
+	p := filepath.Join(dir, name+".plist")
+	if _, err := os.Lstat(p); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("prepare-session: stat %s: %w", p, err)
+	}
+	record := map[string]any{
+		"name":                  []any{name},
+		"realname":              []any{realname},
+		"uid":                   []any{uid},
+		"gid":                   []any{gid},
+		"home":                  []any{home},
+		"shell":                 []any{shell},
+		"passwd":                []any{"*"},
+		"generateduid":          []any{generatedUID},
+		"record_daemon_version": []any{"10070000"},
+	}
+	b, err := plist.Marshal(record, plist.BinaryFormat)
+	if err != nil {
+		return fmt.Errorf("prepare-session: marshal %s: %w", p, err)
+	}
+	if err := writeFileAtomicMode(p, b, 0o600); err != nil {
+		return fmt.Errorf("prepare-session: write %s: %w", p, err)
 	}
 	return nil
 }
@@ -1067,6 +1140,56 @@ func dropIntelSEPBootTaskProgram(targetRoot string) error {
 	}
 	if err := os.Remove(target); err != nil {
 		return fmt.Errorf("prepare-session: remove %s: %w", target, err)
+	}
+	return nil
+}
+
+// ensureIntelDSLocalSystemAccounts copies the source root's stock dslocal user
+// and group records into the session copy, skipping names the session already
+// has. opendirectoryd's local node is what getpwuid/getgrgid consult, so a
+// sparse session needs the full system account set, not one record at a time.
+func ensureIntelDSLocalSystemAccounts(targetRoot, sourceRoot string) error {
+	for _, rel := range []string{
+		"private/var/db/dslocal/nodes/Default/users",
+		"private/var/db/dslocal/nodes/Default/groups",
+	} {
+		src := filepath.Join(sourceRoot, filepath.FromSlash(rel))
+		st, err := os.Stat(src)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("prepare-session: stat %s: %w", src, err)
+		}
+		if !st.IsDir() {
+			continue
+		}
+		dst := filepath.Join(targetRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return fmt.Errorf("prepare-session: create %s: %w", dst, err)
+		}
+		entries, err := os.ReadDir(src)
+		if err != nil {
+			return fmt.Errorf("prepare-session: read %s: %w", src, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
+				continue
+			}
+			dstFile := filepath.Join(dst, e.Name())
+			if _, err := os.Lstat(dstFile); err == nil {
+				continue
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("prepare-session: stat %s: %w", dstFile, err)
+			}
+			b, err := os.ReadFile(filepath.Join(src, e.Name()))
+			if err != nil {
+				return fmt.Errorf("prepare-session: read %s: %w", e.Name(), err)
+			}
+			if err := writeFileAtomicMode(dstFile, b, 0o600); err != nil {
+				return fmt.Errorf("prepare-session: write %s: %w", dstFile, err)
+			}
+		}
 	}
 	return nil
 }
