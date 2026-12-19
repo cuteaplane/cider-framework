@@ -23,7 +23,7 @@ fi
 # Go records replacements in the executable even with -trimpath. Use a relative
 # path so the binary contains neither a local directory nor a random suffix.
 mkdir "$tmp/fwprep"
-cp -R go.mod go.sum *.go aea "$tmp/fwprep/"
+cp -R go.mod go.sum *.go aea apfsroot "$tmp/fwprep/"
 cd "$tmp/fwprep"
 go mod edit -replace="$module=../apfs"
 go "$command" "$@"
