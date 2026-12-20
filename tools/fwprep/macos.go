@@ -197,9 +197,15 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		if sealed {
 			sealedStr = "Yes"
 		}
+		// 为每个 APFS 卷分配互不冲突的 BSD Minor（disk0s1sN -> 3+N, disk0s2sN -> 10+N），
+		// 并补齐 diskarbitrationd 要求的全部标准 IOMedia 属性（含 BSD Unit）。
+		minorBase := 3
+		if strings.HasPrefix(bsd, "disk0s2s") {
+			minorBase = 10
+		}
 		props := vDict{
 			{"BSD Name", vStr(bsd)}, {"RoleValue", vNum(roleValues[role])},
-			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(uint64(minor + 3))},
+			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(uint64(minor + minorBase))}, {"BSD Unit", vNum(0)},
 			{"Role", strs(role)}, {"FullName", vStr(name)}, {"UUID", vStr(macVolumeUUID(bsd))},
 			{"Content", vStr(apfsContent)}, {"Writable", vBool(writable)}, {"Sealed", vStr(sealedStr)},
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
@@ -212,8 +218,10 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				name: snapshot, class: "AppleAPFSSnapshot",
 				chain: cat(media, "AppleAPFSSnapshot"), planes: 1, id: id.take(),
 				props: vDict{
-					{"BSD Name", vStr(bsd + "s1")}, {"Role", strs(role)},
-					{"Content", vStr(apfsContent)}, {"Writable", vBool(false)},
+					{"BSD Name", vStr(bsd + "s1")}, {"BSD Major", vNum(1)}, {"BSD Minor", vNum(uint64(minor + minorBase + 20))},
+					{"BSD Unit", vNum(0)}, {"Preferred Block Size", vNum(4096)}, {"Size", vNum(64 << 30)},
+					{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
+					{"Role", strs(role)}, {"Content", vStr(apfsContent)}, {"Writable", vBool(false)},
 				},
 			})
 		}
@@ -259,7 +267,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 	physical := &regNode{
 		name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
 		props: vDict{
-			{"BSD Name", vStr("disk0")}, {"BSD Unit", vNum(0)}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
+			{"BSD Name", vStr("disk0")}, {"BSD Unit", vNum(0)}, {"Whole", vBool(true)}, {"Leaf", vBool(false)},
+			{"Removable", vBool(false)}, {"Ejectable", vBool(false)}, {"Writable", vBool(true)}, {"Size", vNum(128 << 30)},
 			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
 			{"Content", vStr("GUID_partition_scheme")},
 			{"Protocol Characteristics", vDict{
@@ -278,8 +287,9 @@ func buildMacRegistry(dt *dtNode) *regNode {
 					{"BSD Name", vStr("disk0s1")},
 					{"Content", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
 					{"Content Hint", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
-					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
-					{"Whole", vBool(false)}, {"Size", vNum(128 << 30)},
+					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"BSD Unit", vNum(0)}, {"Preferred Block Size", vNum(4096)},
+					{"Whole", vBool(false)}, {"Leaf", vBool(false)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
+					{"Writable", vBool(true)}, {"Size", vNum(128 << 30)},
 				},
 				children: []*regNode{container},
 			},
@@ -289,8 +299,9 @@ func buildMacRegistry(dt *dtNode) *regNode {
 					{"BSD Name", vStr("disk0s2")},
 					{"Content", vStr(iscGUID)},
 					{"Content Hint", vStr(iscGUID)},
-					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"Preferred Block Size", vNum(4096)},
-					{"Whole", vBool(false)}, {"Size", vNum(512 << 20)},
+					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"BSD Unit", vNum(0)}, {"Preferred Block Size", vNum(4096)},
+					{"Whole", vBool(false)}, {"Leaf", vBool(false)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
+					{"Writable", vBool(true)}, {"Size", vNum(512 << 20)},
 				},
 				children: []*regNode{iscContainer},
 			},

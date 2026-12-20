@@ -368,3 +368,37 @@ func TestIntelRegistryRootIOConsoleUsersIsArray(t *testing.T) {
 		t.Fatalf("Root IOConsoleUsers has type %T, want vArray", val)
 	}
 }
+
+// TestIntelRegistryIOMediaRequiredProps 验证所有 IOMedia 节点均具备 diskarbitrationd
+// 创建 DADisk 所需的完整标准属性（含 BSD Unit 与互不冲突的 BSD Minor）。
+func TestIntelRegistryIOMediaRequiredProps(t *testing.T) {
+	reg := buildIntelRegistry("Darwin Kernel Version 24.6.0")
+	required := []string{"BSD Name", "BSD Major", "BSD Minor", "BSD Unit", "Preferred Block Size", "Ejectable"}
+	seenMinor := map[uint64]string{}
+	intelWalk(reg, func(parent, n *regNode) {
+		isMedia := false
+		for _, c := range n.chain {
+			if c == "IOMedia" {
+				isMedia = true
+				break
+			}
+		}
+		if !isMedia {
+			return
+		}
+		bsd, _ := n.props.get("BSD Name")
+		for _, key := range required {
+			if _, idx := n.props.get(key); idx < 0 {
+				t.Errorf("IOMedia %v (%s) missing required property %q", bsd, n.name, key)
+			}
+		}
+		if mv, idx := n.props.get("BSD Minor"); idx >= 0 {
+			if num, ok := mv.(vNum); ok {
+				if prev, dup := seenMinor[uint64(num)]; dup {
+					t.Errorf("duplicate BSD Minor %d on %v and %s", num, bsd, prev)
+				}
+				seenMinor[uint64(num)] = fmt.Sprintf("%v", bsd)
+			}
+		}
+	})
+}
