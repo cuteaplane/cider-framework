@@ -34,6 +34,7 @@
 
 #include "arch/x86_64/cache/dsc_parser.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -84,8 +85,10 @@ struct WrMap {
   uint64_t addr = 0;
   uint64_t size = 0;
   uint64_t file_off = 0;
+  uint64_t baseline_off = 0;
   uint32_t init_prot = 0;
   uint32_t file_idx = 0;
+  bool has_baseline = false;
 };
 
 // One validated B1 plan segment ready to be placed 1:1 into guest memory
@@ -134,8 +137,21 @@ std::vector<WrMap> g_wr_maps;
 std::vector<std::string> g_wr_files;
 std::vector<vm::Range> g_ro_ranges;
 std::vector<SlideMap> g_slide_maps;
+int g_wr_baseline_fd = -1;
+
+void close_wr_baseline() {
+  if (g_wr_baseline_fd >= 0) {
+    close(g_wr_baseline_fd);
+    g_wr_baseline_fd = -1;
+  }
+  for (auto& w : g_wr_maps) {
+    w.baseline_off = 0;
+    w.has_baseline = false;
+  }
+}
 
 void reset_cache_state() {
+  close_wr_baseline();
   g_cache = SharedCache{};
   g_cache_ready = false;
   g_cache_has_overlap = false;
@@ -305,11 +321,105 @@ void collect_slide_maps(const cider::cache::DscSharedCache& cache) {
   }
 }
 
+int pwrite_full(int fd, const void* src, size_t len, uint64_t offset) {
+  const uint8_t* p = static_cast<const uint8_t*>(src);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pwrite(fd, p + done, len - done, static_cast<off_t>(offset + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) return -1;
+    done += static_cast<size_t>(n);
+  }
+  return 0;
+}
+
 bool wr_map_has_addr(uint64_t addr, uint64_t size) {
   for (const auto& w : g_wr_maps) {
     if (w.addr == addr && w.size == size) return true;
   }
   return false;
+}
+
+bool wr_map_has_baseline(uint64_t addr, uint64_t size) {
+  if (g_wr_baseline_fd < 0) return false;
+  for (const auto& w : g_wr_maps) {
+    if (w.addr == addr && w.size == size) return w.has_baseline;
+  }
+  return false;
+}
+
+// 在首次完整 slide 成功且 guest 尚未执行时，为所有可读可写/DATA_CONST 段建立
+// 只读封存的 memfd 基线，并把当前进程也切回从基线 MAP_PRIVATE 映射。
+// 后续 exec 直接从基线 MAP_PRIVATE 映射并跳过二次 rebase，大幅降低私有 COW 内存。
+void seal_wr_baseline() {
+  close_wr_baseline();
+  if (g_wr_maps.empty()) return;
+
+  uint64_t total = 0;
+  for (const auto& w : g_wr_maps) {
+    if ((to_host_prot(w.init_prot) & PROT_READ) == 0) continue;
+    const uint64_t sz = page_up(w.size);
+    if (sz == 0 || sz > UINT64_MAX - total) return;
+    total += sz;
+  }
+  if (total == 0) return;
+
+  int raw_fd = memfd_create("cider-dsc-wr-baseline", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (raw_fd < 0) return;
+  // Move to Cider's private high-fd range so guest close()/posix_spawn never
+  // closes our internal baseline descriptor.
+  int fd = fcntl(raw_fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(raw_fd);
+  if (fd < 0) return;
+  if (ftruncate(fd, static_cast<off_t>(total)) != 0) {
+    close(fd);
+    return;
+  }
+
+  uint64_t off = 0;
+  std::vector<std::pair<size_t, uint64_t>> written;
+  written.reserve(g_wr_maps.size());
+  for (size_t i = 0; i < g_wr_maps.size(); ++i) {
+    const auto& w = g_wr_maps[i];
+    if ((to_host_prot(w.init_prot) & PROT_READ) == 0) continue;
+    if (pwrite_full(fd, reinterpret_cast<const void*>(w.addr), static_cast<size_t>(w.size), off) != 0) {
+      close(fd);
+      return;
+    }
+    written.emplace_back(i, off);
+    off += page_up(w.size);
+  }
+
+  if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+    close(fd);
+    return;
+  }
+
+  // 先将当前首进程（如 launchd）的对应段切为基线 MAP_PRIVATE 共享，释放首进程私有页。
+  for (const auto& item : written) {
+    const auto& w = g_wr_maps[item.first];
+    int prot = to_host_prot(w.init_prot);
+    void* r = mmap(reinterpret_cast<void*>(w.addr), w.size, prot,
+                   MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(item.second));
+    if (r == MAP_FAILED) {
+      // 极罕见失败：保持已有部分映射不受损，仅不启用未完成基线。
+      close(fd);
+      return;
+    }
+    vm::mark(w.addr, w.size, true);
+  }
+  memobj::bump_maps_gen();
+
+  g_wr_baseline_fd = fd;
+  for (const auto& item : written) {
+    g_wr_maps[item.first].baseline_off = item.second;
+    g_wr_maps[item.first].has_baseline = true;
+  }
+  ILOG(kLoad, "shared cache wr baseline sealed (%zu/%zu maps, %llu bytes)",
+       written.size(), g_wr_maps.size(), static_cast<unsigned long long>(total));
 }
 
 int make_dynamic_region(const char* guest_dir) {
@@ -624,7 +734,7 @@ int map_shared_cache_checked(const char* guest_dir) {
         file_idx = static_cast<uint32_t>(g_wr_files.size());
         g_wr_files.push_back(*req.path);
       }
-      g_wr_maps.push_back(WrMap{start, size, req.file_off, init_prot, file_idx});
+      g_wr_maps.push_back(WrMap{start, size, req.file_off, 0, init_prot, file_idx, false});
     } else {
       g_ro_ranges.push_back(vm::Range{start, start + size});
     }
@@ -682,6 +792,7 @@ int map_shared_cache_checked(const char* guest_dir) {
   }
   vm::set_ro_cache_ranges(g_ro_ranges.empty() ? nullptr : g_ro_ranges.data(),
                           static_cast<int>(g_ro_ranges.size()));
+  seal_wr_baseline();
   g_cache_ready = true;
   register_file(g_cache.dev, g_cache.ino, g_cache_guest_file);
   ILOG(kLoad, "shared cache %s base %#llx span %#llx dyld %#llx/%#llx ro %zu wr %zu/%zu dyn %#llx+%#llx rebased %u",
@@ -753,38 +864,63 @@ void reset_and_map_shared_cache(const char* guest_dir) {
                             static_cast<int>(g_ro_ranges.size()));
     reset_known_files();
     register_file(g_cache.dev, g_cache.ino, g_cache_guest_file);
-    for (uint32_t f = 0; f < g_wr_files.size(); ++f) {
-      int fd = open(g_wr_files[f].c_str(), O_RDONLY | O_CLOEXEC);
-      if (fd < 0) fatal("open %s: %s", g_wr_files[f].c_str(), std::strerror(errno));
-      for (const auto& wm : g_wr_maps) {
-        if (wm.file_idx != f) continue;
+    size_t baseline_hits = 0;
+    bool need_raw_files = false;
+    for (const auto& wm : g_wr_maps) {
+      if (wm.has_baseline && g_wr_baseline_fd >= 0) {
         int prot = to_host_prot(wm.init_prot);
         void* r = mmap(reinterpret_cast<void*>(wm.addr), wm.size, prot,
-                       MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(wm.file_off));
+                       MAP_PRIVATE | MAP_FIXED, g_wr_baseline_fd,
+                       static_cast<off_t>(wm.baseline_off));
         if (r == MAP_FAILED) {
-          const int saved = errno;
-          close(fd);
-          fatal("remap %s @ %#llx: %s", g_wr_files[f].c_str(),
-                static_cast<unsigned long long>(wm.addr), std::strerror(saved));
+          ILOG(kLoad, "remap baseline @ %#llx failed (%s); falling back to raw cache files",
+               static_cast<unsigned long long>(wm.addr), std::strerror(errno));
+          close_wr_baseline();
+          need_raw_files = true;
+          break;
         }
         vm::mark(wm.addr, wm.size, true);
+        ++baseline_hits;
+      } else {
+        need_raw_files = true;
       }
-      close(fd);
+    }
+    if (need_raw_files) {
+      for (uint32_t f = 0; f < g_wr_files.size(); ++f) {
+        int fd = open(g_wr_files[f].c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) fatal("open %s: %s", g_wr_files[f].c_str(), std::strerror(errno));
+        for (const auto& wm : g_wr_maps) {
+          if (wm.file_idx != f) continue;
+          if (wm.has_baseline && g_wr_baseline_fd >= 0) continue;
+          int prot = to_host_prot(wm.init_prot);
+          void* r = mmap(reinterpret_cast<void*>(wm.addr), wm.size, prot,
+                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(wm.file_off));
+          if (r == MAP_FAILED) {
+            const int saved = errno;
+            close(fd);
+            fatal("remap %s @ %#llx: %s", g_wr_files[f].c_str(),
+                  static_cast<unsigned long long>(wm.addr), std::strerror(saved));
+          }
+          vm::mark(wm.addr, wm.size, true);
+        }
+        close(fd);
+      }
     }
     memobj::bump_maps_gen();
-    // Fresh writable pages come from the file with encoded slide_info v2
-    // pointers; decode them again exactly as on the first mapping.
+    // Fresh writable pages not backed by the sealed relocated baseline still
+    // carry on-disk encoded slide_info v2 pointers; decode only those.
     for (const auto& sm : g_slide_maps) {
       if (sm.slide_size == 0 || !sm.writable) continue;
       if (!wr_map_has_addr(sm.vm_addr, sm.vm_size)) continue;
+      if (wr_map_has_baseline(sm.vm_addr, sm.vm_size)) continue;
       uint32_t rebased = 0;
       const int se = apply_slide_mapping(sm, g_cache_slide, &rebased);
       if (se != 0)
         fatal("slide rebase %#llx: errno %d", static_cast<unsigned long long>(sm.vm_addr), se);
       g_rebased_pointers += rebased;
     }
-    ILOG(kLoad, "shared cache reused (%zu ro ranges kept, %zu wr maps from %zu files)",
-         g_ro_ranges.size(), g_wr_maps.size(), g_wr_files.size());
+    ILOG(kLoad, "shared cache reused (%zu ro ranges kept, %zu/%zu wr maps from baseline)",
+         g_ro_ranges.size(), baseline_hits, g_wr_maps.size());
     return;
   }
   vm::reset();
