@@ -394,10 +394,14 @@ func TestIntelRegistryIOMediaRequiredProps(t *testing.T) {
 		}
 		if mv, idx := n.props.get("BSD Minor"); idx >= 0 {
 			if num, ok := mv.(vNum); ok {
-				if prev, dup := seenMinor[uint64(num)]; dup {
-					t.Errorf("duplicate BSD Minor %d on %v and %s", num, bsd, prev)
+				name := n.name
+				if s, ok := bsd.(vStr); ok {
+					name = string(s)
 				}
-				seenMinor[uint64(num)] = fmt.Sprintf("%v", bsd)
+				if prev, dup := seenMinor[uint64(num)]; dup {
+					t.Errorf("duplicate BSD Minor %d on %s and %s", num, name, prev)
+				}
+				seenMinor[uint64(num)] = name
 			}
 		}
 	})
