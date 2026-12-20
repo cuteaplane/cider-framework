@@ -37,18 +37,36 @@ const (
 	volCryptApp
 )
 
-type fsvol struct {
-	name string
-	r    *apfs.Reader
-	mu   sync.Mutex
+type statEntry struct {
+	size int64
+	mode iofs.FileMode
+	uid  uint32
+	gid  uint32
 }
 
+type fsvol struct {
+	name      string
+	r         *apfs.Reader
+	mu        sync.Mutex
+	statCache *lru.Cache[uint64, statEntry]
+}
+
+const statCacheCap = 16384
+
 func (v *fsvol) stat(id uint64) (size int64, mode iofs.FileMode, uid, gid uint32, err error) {
+	if v.statCache != nil {
+		if s, ok := v.statCache.Get(id); ok {
+			return s.size, s.mode, s.uid, s.gid, nil
+		}
+	}
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	f, err := v.r.OpenFileID(id)
+	v.mu.Unlock()
 	if err != nil {
 		return 0, 0, 0, 0, err
+	}
+	if v.statCache != nil {
+		v.statCache.Add(id, statEntry{size: f.Size, mode: f.Mode, uid: f.UID, gid: f.GID})
 	}
 	return f.Size, f.Mode, f.UID, f.GID, nil
 }
@@ -113,8 +131,14 @@ func parseFirmlinks(text string) []firmlink {
 }
 
 func newComposite(ssv, data, cos, capp *fsvol, firmlinksText string) *composite {
+	vols := []*fsvol{ssv, data, cos, capp}
+	for _, v := range vols {
+		if v != nil && v.statCache == nil {
+			v.statCache, _ = lru.New[uint64, statEntry](statCacheCap)
+		}
+	}
 	c := &composite{
-		vols:     []*fsvol{ssv, data, cos, capp},
+		vols:     vols,
 		symlinks: map[string]string{"/System/Library/dyld": "../../System/Cryptexes/OS/System/Library/dyld"},
 		hide:     map[string]bool{},
 		dirs:     newDirCache(),
@@ -420,27 +444,39 @@ func (n *cnode) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 
 func (n *cnode) Access(ctx context.Context, mask uint32) syscall.Errno { return 0 }
 
+// lazyFileHandle 延迟到内核页缓存未命中真正触发 Read 时才加锁打开 APFS 文件，
+// 配合 FOPEN_KEEP_CACHE 使热文件的重复 open/read/close 达到零锁、零 APFS B-Tree 磁盘扫描。
+type lazyFileHandle struct {
+	v  *fsvol
+	id uint64
+	mu sync.Mutex
+	f  *apfs.File
+}
+
 func (n *cnode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if flags&uint32(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_APPEND|syscall.O_CREAT|syscall.O_TRUNC) != 0 {
 		return nil, 0, syscall.EROFS
 	}
-	n.v().mu.Lock()
-	f, err := n.v().r.OpenFileID(n.id)
-	n.v().mu.Unlock()
-	if err != nil {
-		return nil, 0, errnoOf(err)
-	}
-	return &fileHandle{f: f}, fuse.FOPEN_KEEP_CACHE, 0
+	return &lazyFileHandle{v: n.v(), id: n.id}, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (n *cnode) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	h, ok := fh.(*fileHandle)
-	if !ok || h == nil || h.f == nil {
+	h, ok := fh.(*lazyFileHandle)
+	if !ok || h == nil {
 		return nil, syscall.EIO
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.f == nil {
+		h.v.mu.Lock()
+		f, err := h.v.r.OpenFileID(h.id)
+		h.v.mu.Unlock()
+		if err != nil {
+			return nil, errnoOf(err)
+		}
+		h.f = f
+	}
 	nr, err := h.f.ReadAt(dest, off)
-	h.mu.Unlock()
 	if err != nil && !isEOF(err) {
 		return nil, syscall.EIO
 	}

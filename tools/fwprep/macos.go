@@ -203,8 +203,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 			{"Role", strs(role)}, {"FullName", vStr(name)}, {"UUID", vStr(macVolumeUUID(bsd))},
 			{"Content", vStr(apfsContent)}, {"Writable", vBool(writable)}, {"Sealed", vStr(sealedStr)},
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
-			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(64 << 30)},
-			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
+			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"CaseSensitive", vBool(false)},
+			{"Size", vNum(64 << 30)}, {"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
 		}
 		var kids []*regNode
 		if snapshot != "" {
@@ -259,9 +259,17 @@ func buildMacRegistry(dt *dtNode) *regNode {
 	physical := &regNode{
 		name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
 		props: vDict{
-			{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
+			{"BSD Name", vStr("disk0")}, {"BSD Unit", vNum(0)}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
 			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
 			{"Content", vStr("GUID_partition_scheme")},
+			{"Protocol Characteristics", vDict{
+				{"Physical Interconnect", vStr("PCI-Express")},
+				{"Physical Interconnect Location", vStr("Internal")},
+			}},
+			{"Device Characteristics", vDict{
+				{"Product Name", vStr("APPLE SSD")},
+				{"Medium Type", vStr("Solid State")},
+			}},
 		},
 		children: []*regNode{
 			{
