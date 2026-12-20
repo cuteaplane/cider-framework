@@ -66,8 +66,9 @@ mkdir -p \
   "$O/iso-dslocal/nodes/Default/users" \
   "$O/iso-dslocal/nodes/Default/groups" \
   "$O/iso-fseventsd"
-chmod 0755 "$O/iso-Keychains" "$O/iso-trustd" "$O/iso-fseventsd"
-chmod 1777 "$O/iso-mds"
+chmod 0755 "$O/iso-Keychains" "$O/iso-trustd" "$O/iso-fseventsd" "$O/iso-Users"
+chmod 1777 "$O/iso-mds" "$O/iso-Users/Shared"
+chmod -R 0777 "$O/iso-Users/darwin"
 
 # 仅复制原盘系统账户（uid < 500）与全部系统组，排除真实用户
 python3 - "$FR/private/var/db/dslocal/nodes/Default" "$O/iso-dslocal/nodes/Default" <<'PY'
@@ -233,6 +234,48 @@ p = os.path.join(root, 'private/var/db/dslocal/nodes/Default/users/darwin.plist'
 os.makedirs(os.path.dirname(p), exist_ok=True)
 plistlib.dump(user, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
 os.chmod(p, 0o600)
+
+# 动态读取当前系统的 SystemVersion.plist（不硬编码特定版本号），
+# 为新建测试账户预置标准 OOBE 已完成偏好，避免首次登录被 MiniLauncher/SetupAssistant 向导阻塞。
+sv_path = os.path.join(root, 'System/Library/CoreServices/SystemVersion.plist')
+prod_ver, build_ver = '15.0', '24A000'
+if os.path.exists(sv_path):
+    try:
+        sv = plistlib.load(open(sv_path, 'rb'))
+        prod_ver = sv.get('ProductVersion', prod_ver)
+        build_ver = sv.get('ProductBuildVersion', build_ver)
+    except Exception:
+        pass
+setup_done = os.path.join(root, 'private/var/db/.AppleSetupDone')
+if not os.path.exists(setup_done):
+    open(setup_done, 'wb').close()
+sa_plist = {
+    'DidSeeCloudSetup': True,
+    'DidSeeSiriSetup': True,
+    'DidSeePrivacy': True,
+    'DidSeeTouchIDSetup': True,
+    'DidSeeScreenTime': True,
+    'DidSeeAppearanceSetup': True,
+    'DidSeeTrueTonePrivacy': True,
+    'DidSeeiCloudLoginForStorageServices': True,
+    'DidSeeActivationLock': True,
+    'DidSeeAccessibility': True,
+    'DidSeeApplePaySetup': True,
+    'DidSeeSyncSetup': True,
+    'DidSeeSyncSetup2': True,
+    'DidSeeAvatarSetup': True,
+    'MiniBuddyLaunchedPostLogin': True,
+    'MiniBuddyShouldLaunchToResumeSetup': False,
+    'LastSeenCloudProductVersion': prod_ver,
+    'LastSeenBuddyBuildVersion': build_ver,
+    'LastPreLoginTasksPerformedVersion': prod_ver,
+    'LastPreLoginTasksPerformedBuild': build_ver,
+}
+prefs_dir = os.path.join(root, 'Users/darwin/Library/Preferences')
+os.makedirs(prefs_dir, exist_ok=True)
+sa_path = os.path.join(prefs_dir, 'com.apple.SetupAssistant.plist')
+plistlib.dump(sa_plist, open(sa_path, 'wb'), fmt=plistlib.FMT_BINARY)
+os.chmod(sa_path, 0o666)
 PY
 
 panel_pid=""
