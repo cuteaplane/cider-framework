@@ -29,6 +29,8 @@
 #include <string>
 #ifdef __aarch64__
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 #include <ctime>
 #include <vector>
@@ -257,6 +259,17 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
 #ifdef __aarch64__
   const uint8x16_t kSwiz = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
+#elif defined(__SSE2__)
+  const __m128i kMaskB = _mm_set1_epi32(0x000000ff);
+  const __m128i kMaskG = _mm_set1_epi32(0x0000ff00);
+  const __m128i kMaskR = _mm_set1_epi32(0x00ff0000);
+  const __m128i kMaskA = _mm_set1_epi32(static_cast<int>(0xff000000u));
+  auto bgrx_to_rgba = [&](__m128i v) -> __m128i {
+    const __m128i r = _mm_srli_epi32(_mm_and_si128(v, kMaskR), 16);
+    const __m128i g = _mm_and_si128(v, kMaskG);
+    const __m128i b = _mm_slli_epi32(_mm_and_si128(v, kMaskB), 16);
+    return _mm_or_si128(_mm_or_si128(r, g), _mm_or_si128(b, kMaskA));
+  };
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
@@ -292,6 +305,26 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
       h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
       h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
+    }
+#elif defined(__SSE2__)
+    for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
+      const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+      const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16));
+      const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 32));
+      const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 48));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d), bgrx_to_rgba(v0));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16), bgrx_to_rgba(v1));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32), bgrx_to_rgba(v2));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 48), bgrx_to_rgba(v3));
+      const __m128i q0 = _mm_xor_si128(v0, v2);
+      const __m128i q1 = _mm_xor_si128(v1, v3);
+      uint64_t lane[4];
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&lane[0]), q0);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&lane[2]), q1);
+      h0 = (h0 ^ lane[0]) * kPrime;
+      h1 = (h1 ^ lane[1]) * kPrime;
+      h2 = (h2 ^ lane[2]) * kPrime;
+      h3 = (h3 ^ lane[3]) * kPrime;
     }
 #endif
     for (; x < p.width; ++x, s += 4, d += 4) {

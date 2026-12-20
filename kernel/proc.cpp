@@ -537,8 +537,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
-  // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
-  for (int depth = 0; g_sileo_enabled && depth < 4; ++depth) {
+  // Support #! shebang scripts (e.g. macOS /usr/libexec/security-checksystem, shell scripts).
+  for (int depth = 0; depth < 4; ++depth) {
     char host_path[path::kMax];
     if (path::resolve(path_buf, true, host_path) != 0) break;
     int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
@@ -567,7 +567,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     }
     const char* resolved_interp = interp;
     char check_host[path::kMax];
-    if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0) {
+    if (g_sileo_enabled &&
+        (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0)) {
       if (strcmp(interp, "/bin/sh") == 0 &&
           path::resolve("/var/jb/bin/sh", true, check_host) == 0 && access(check_host, R_OK) == 0) {
         resolved_interp = "/var/jb/bin/sh";

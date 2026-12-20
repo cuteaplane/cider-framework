@@ -16,9 +16,9 @@
 
 ---
 
-> [!WARNING]
-> **当前处于 `alpha 0.1` 原型阶段。**
-> 目前仅在宿主 Linux CLI 模式下通过了原版 Intel macOS 15.8.3 动态二进制与 Shell 管道测试（`dyld`、`uname`、`cat`、`sh`）。桌面显示、音频、GPU 加速和独立可引导 Linux Base 处于规划阶段，尚未实现（详见[当前实测状态与路线图](#当前实测状态与路线图)）。
+> [!NOTE]
+> **当前处于 `alpha 0.1` 桌面联调阶段。**
+> 已在 `x86_64` Linux 宿主上通过原版 Intel macOS 15.8.3 (`24H241`) 完整根文件系统实测拉起原版 `/sbin/launchd`、`WindowServer`、`loginwindow`、`SecurityAgent` 等图形登录服务，并通过 Wayland 面板窗口实时点亮 `1440×900` 真实图形登录界面（支持键鼠输入与密码登录认证，全程 0 jetsam）。登录后桌面会话（`Dock`/`Finder`）、GPU 硬件加速与独立可引导 Linux Base 正在推进中（详见[当前实测状态与路线图](#当前实测状态与路线图)）。
 
 ## 项目概述
 
@@ -26,7 +26,7 @@
 
 - **Linux 管理硬件驱动**：由标准 Linux 内核及用户态组件（DRM/KMS、Vulkan、PipeWire、NetworkManager）管理显卡、网卡、声卡与外设。
 - **用户态 `ikernel` 处理 Darwin 接口**：基于 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `ikernel` 在用户态处理 Darwin BSD 系统调用、Mach IPC、MIG 与 IOKit 服务请求，客体指令直接在宿主 `x86_64` CPU 上执行。
-- **运行方式**：当前可在现有 Linux 桌面或开发容器中以 CLI 方式运行；窗口模式与类 Brunch 独立可引导 Linux Base 仍在规划中。
+- **运行方式**：支持在现有 Linux 桌面下通过 CLI 模式运行单个程序，以及通过 `launchd` 引导模式与内置 Wayland 面板（`cider-panel-wayland`）呈现图形会话；类 Brunch 独立可引导 Linux Base 仍在规划中。
 
 ## 启动欢迎语示例
 
@@ -95,12 +95,19 @@ Cider 直接编译仓库根目录 `kernel/` 下的上游 `ikernel` 源码，并�
     - `/bin/sh -c 'exit 7'` → exit `7`，`stdout` 为空
     - `/bin/sh -c '/usr/bin/uname -m | /bin/cat'`（跨进程管道与 `fork`/`execve`）→ exit `0`，`stdout` 为 `x86_64\n`
 
+- **原版 Intel macOS 15.8.3 图形登录界面与核心桌面组件（Phase 2 / M2–M3）**：
+  - **纯 Go 只读 APFS/SSV/Cryptex 挂载（`tools/fwprep/apfsroot`）**：无需 Linux 内核 APFS 驱动，支持分卷与合并根视图（含 sealed SSV 与 Preboot Cryptex `dyld_shared_cache`），带 8192 项有界 LRU 目录缓存。
+  - **DSMOS 受保护页兼容（`ports/dsmos`）**：支持解密原版 `loginwindow` 等受保护 Mach-O 页，原版登录流程可完整运行。
+  - **`DATA_CONST` 重定位基线跨进程共享（`ports/upstream/loader/loader_cache.cpp`）**：首次完整 slide 后将可写段封存为只读 `memfd` 基线（移至 `fileport::kPrivate` 高 fd 区），后续 `exec` 直接 `MAP_PRIVATE` 复用并跳过二次重定位，消除多进程 ~252 MiB/进程 COW 峰值，全量服务运行实现 **0 jetsam**。
+  - **Intel 显示与 Wayland 面板（`ports/upstream/devices/display/`、`ports/host/linux/panel/`）**：实现 `IONDRVFramebuffer`（204 字节完整 `IOFBDisplayModeDescription`、延迟 VRAM 映射后启动监听、独立 `g_scanout_mu` 读写锁隔离）、`AppleGPUWrangler`、x86_64 SSE2 向量化 `hostlink` scanout 以及 Wayland 输入背压队列（`InputWriteQueue`）。
+  - **实测成果**：原版 `launchd` 成功引导并稳定运行 `WindowServer`、`loginwindow`、`SecurityAgent`、`ViewBridgeAuxiliary`、`opendirectoryd`、`authd`、`lsd`、`tccd` 等完整登录栈，Wayland 面板实时渲染 `1440×900` 原版 macOS 登录界面（`1,295,899 / 1,296,000` 非黑像素，连续动画帧刷新），支持键鼠输入并通过 `user/501` 登录认证。
+
 ### 后续路线图
 
 | 阶段 | 计划内容 | 状态 |
 |---|---|---|
-| **Phase 1B 扩展** | 支持更多 Intel CLI 工具（如 `ls`、受控本地网络/`curl`）、ABI 差分回归与目标系统 profile 适配 | 进行中 |
-| **Phase 2 桌面与服务** | `launchd` 服务引导链、WindowServer / 输入与显示协议、Wayland 窗口显示、PipeWire 音频输出 | 规划中 |
+| **Phase 1B 扩展** | 支持更多 Intel CLI 工具（如 `ls`、受控本地网络/`curl`）、ABI 差分回归与目标系统 profile 适配 | 已完成基础闭环 |
+| **Phase 2 桌面与服务** | `launchd` 服务引导链、`WindowServer` / `loginwindow` / `SecurityAgent` Wayland 图形登录界面、登录进入 `Dock`/`Finder` 桌面与 PipeWire 音频输出 | 登录界面已点亮，正在打通 `Dock`/`Finder` 与启动加速 |
 | **Phase 3 图形加速** | `x86_64` Metal guest bundle 适配、`reims-vgpu` / `metal2vulkan` 驱动的 Vulkan 硬件加速与延迟优化 | 规划中 |
 | **Phase 4 可引导系统** | 类 Brunch 可引导 Linux Base（UEFI + DRM/KMS 合成器 + 只读/可写分层本地装配工具 `cider-image`） | 规划中 |
 
