@@ -406,3 +406,46 @@ func TestIntelRegistryIOMediaRequiredProps(t *testing.T) {
 		}
 	})
 }
+
+// TestIntelRegistryIOMediaHasBlockStorageDeviceAncestor 验证每个 IOMedia 节点均可通过
+// IOService 祖先链追溯到 IOBlockStorageDevice（diskarbitrationd DADiskCreateFromIOMedia 强依赖）。
+func TestIntelRegistryIOMediaHasBlockStorageDeviceAncestor(t *testing.T) {
+	reg := buildIntelRegistry("Darwin Kernel Version 24.6.0")
+	parents := map[*regNode]*regNode{}
+	intelWalk(reg, func(parent, n *regNode) {
+		parents[n] = parent
+	})
+	mediaCount := 0
+	intelWalk(reg, func(parent, n *regNode) {
+		isMedia := false
+		for _, c := range n.chain {
+			if c == "IOMedia" {
+				isMedia = true
+				break
+			}
+		}
+		if !isMedia {
+			return
+		}
+		mediaCount++
+		found := false
+		for cur := parents[n]; cur != nil; cur = parents[cur] {
+			for _, c := range cur.chain {
+				if c == "IOBlockStorageDevice" {
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			bsd, _ := n.props.get("BSD Name")
+			t.Errorf("IOMedia %v (%s) has no IOBlockStorageDevice ancestor", bsd, n.name)
+		}
+	})
+	if mediaCount == 0 {
+		t.Fatal("expected at least one IOMedia node in Intel registry")
+	}
+}

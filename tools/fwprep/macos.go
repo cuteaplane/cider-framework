@@ -307,7 +307,38 @@ func buildMacRegistry(dt *dtNode) *regNode {
 			},
 		},
 	}
-	services = append(services, physical)
+	// 按 Darwin IOStorageFamily 标准驱动栈层级包裹物理盘：
+	// IOBlockStorageDevice -> IOBlockStorageDriver -> IOMedia (disk0)。
+	// diskarbitrationd 的 DADiskCreateFromIOMedia 会沿 IOService 平面向上查找
+	// IOBlockStorageDevice 祖先节点并读取其 Protocol/Device Characteristics，
+	// 缺少该祖先会导致全部 IOMedia 被拒绝（DADiskCopyDescription 返回 NULL）。
+	blockDriver := &regNode{
+		name: "IOBlockStorageDriver", class: "IOBlockStorageDriver",
+		chain:    []string{"IOBlockStorageDriver", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+		planes:   1,
+		id:       id.take(),
+		props:    vDict{{"IOClass", vStr("IOBlockStorageDriver")}},
+		children: []*regNode{physical},
+	}
+	blockDevice := &regNode{
+		name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
+		chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1,
+		id:     id.take(),
+		props: vDict{
+			{"IOClass", vStr("IOBlockStorageDevice")},
+			{"Protocol Characteristics", vDict{
+				{"Physical Interconnect", vStr("PCI-Express")},
+				{"Physical Interconnect Location", vStr("Internal")},
+			}},
+			{"Device Characteristics", vDict{
+				{"Product Name", vStr("APPLE SSD")},
+				{"Medium Type", vStr("Solid State")},
+			}},
+		},
+		children: []*regNode{blockDriver},
+	}
+	services = append(services, blockDevice)
 
 	// HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01).
 	services = append(services,

@@ -636,14 +636,15 @@ void add_virtual_services() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
-  auto publish = [&](Node n) {
+  auto publish_under = [&](int parent, Node n) {
     n.id = ++top;
     n.planes = 1;
     n.props.t = Value::kDict;
-    n.parent = platform;
-    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    n.parent = parent;
+    g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
     g_nodes.push_back(std::move(n));
   };
+  auto publish = [&](Node n) { publish_under(platform, std::move(n)); };
 
   Node hid;
   hid.name = hid.cls = "IOHIDResource";
@@ -658,7 +659,20 @@ void add_virtual_services() {
   }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  // 在 Intel macOS 上，SkyLight/WindowServer 通过查找与 IOFramebuffer 共享同一父节点
+  // (display IOPCIDevice) 的 IOGraphicsAccelerator2 节点来为显示设备绑定硬件 GPU 合成器；
+  // 若找不到显示 PCI 设备，则回退挂载到平台专家节点（兼容 ARM/iOS）。
   if (!gpu::present()) return;
+  int gpu_parent = platform;
+  const char* gpu_provider = "IOResources";
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (conforms(g_nodes[i], "IOFramebuffer") && g_nodes[i].parent >= 0 &&
+        conforms(g_nodes[g_nodes[i].parent], "IOPCIDevice")) {
+      gpu_parent = g_nodes[i].parent;
+      gpu_provider = "IOPCIDevice";
+      break;
+    }
+  }
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
@@ -676,14 +690,14 @@ void add_virtual_services() {
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
              "IOAccelerator", "IOService", "IORegistryEntry", "OSObject"};
   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
-                  {"IOProviderClass", str("IOResources")},
+                  {"IOProviderClass", str(gpu_provider)},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")},
                   {"IOGLESBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESDefaultUseMetal", flag(true)}};
-  publish(std::move(n));
+  publish_under(gpu_parent, std::move(n));
 }
 
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
@@ -3496,13 +3510,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
         if (start >= 0) {
-          std::vector<int> stack = children_in(start, bit);
-          while (!stack.empty()) {
-            int c = stack.front();
-            stack.erase(stack.begin());
-            items.push_back(c);
-            if (options & 1)
-              for (int k : children_in(c, bit)) stack.push_back(k);
+          if (options & 2) {
+            // kIORegistryIterateParents (0x2)：沿 parent 链向上遍历祖先节点；
+            // 若同时置位 kIORegistryIterateRecursively (0x1)，递归向上直到根节点。
+            int cur = g_nodes[start].parent;
+            while (cur >= 0) {
+              if (g_nodes[cur].planes & bit) items.push_back(cur);
+              if (!(options & 1)) break;
+              cur = g_nodes[cur].parent;
+            }
+          } else {
+            std::vector<int> stack = children_in(start, bit);
+            while (!stack.empty()) {
+              int c = stack.front();
+              stack.erase(stack.begin());
+              items.push_back(c);
+              if (options & 1)
+                for (int k : children_in(c, bit)) stack.push_back(k);
+            }
           }
         }
       }
