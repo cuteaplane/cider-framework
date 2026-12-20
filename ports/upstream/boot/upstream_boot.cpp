@@ -524,13 +524,6 @@ bool apply_device_links(const cider::runner::CliOptions& options, std::string& e
   idroid::hostlink::g_port = 0;
   idroid::hostlink::g_panel_socket = nullptr;
   idroid::hostlink::g_audio_socket = nullptr;
-  if (options.has_gpu_socket && !options.gpu_socket.empty()) {
-    g_gpu_socket_storage = options.gpu_socket;
-    if (!idroid::gpu::use_host(g_gpu_socket_storage.c_str())) {
-      error = "failed to connect to --gpu host socket: " + g_gpu_socket_storage;
-      return false;
-    }
-  }
   if (!options.has_panel_socket && !options.has_audio_socket) return true;
   if (!options.has_session_dir || options.session_dir.empty()) {
     error = "--panel-socket/--audio-socket require --session-dir";
@@ -801,6 +794,16 @@ int boot_main(const cider::runner::CliOptions& options) {
   // 4. CPU topology, shared arena, shared locks/caches and soft devices.
   idroid::cpu_topo::init();
   idroid::shm::init();
+  // 必须在 shm::init() 之后、iokit::init() 之前连接 gpu-host：
+  // gpu::use_host() 依赖共享内存分配 GonePorts，且 iokit::init() 根据 gpu::present() 发布 RgfxAccelerator。
+  if (options.has_gpu_socket && !options.gpu_socket.empty()) {
+    g_gpu_socket_storage = options.gpu_socket;
+    if (!idroid::gpu::use_host(g_gpu_socket_storage.c_str())) {
+      std::fprintf(stderr, "cider: failed to connect to --gpu host socket: %s\n",
+                   g_gpu_socket_storage.c_str());
+      return cider::runner::kExitExecutionError;
+    }
+  }
   idroid::trap::init_status_lock();
   idroid::trap::init_ino_cache();
   idroid::iokit::init_panel_power();

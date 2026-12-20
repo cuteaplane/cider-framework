@@ -621,11 +621,18 @@ void add_package_services() {
   }
 }
 
+bool conforms(const Node& n, const std::string& cls);
+
+static bool is_platform_expert(const Node& n) {
+  return n.cls == "AppleARMPE" || n.cls == "AppleACPIPlatformExpert" ||
+         conforms(n, "IOPlatformExpert");
+}
+
 void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (platform < 0 && is_platform_expert(g_nodes[i])) platform = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
@@ -679,7 +686,6 @@ void add_virtual_services() {
   publish(std::move(n));
 }
 
-bool conforms(const Node& n, const std::string& cls);
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
 // for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
 // stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for
@@ -696,7 +702,7 @@ void add_network_stack() {
     if (g_nodes[i].cls == "IONetworkStack") have_stack = true;
     if (g_nodes[i].cls == "IONetworkInterface") have_iface = true;
     if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
-    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (platform < 0 && is_platform_expert(g_nodes[i])) platform = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   auto str = [](const char* s) {

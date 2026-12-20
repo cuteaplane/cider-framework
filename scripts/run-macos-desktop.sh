@@ -29,6 +29,10 @@ TITLE="${CIDER_TITLE:-Cider macOS Desktop}"
 TIMEOUT="${CIDER_TIMEOUT:-}"
 HEADLESS="${CIDER_HEADLESS:-0}"
 KEEP_SESSION="${CIDER_KEEP_SESSION:-0}"
+ENABLE_GPU="${CIDER_GPU:-0}"
+GPU_HOST="${CIDER_GPU_HOST:-/tmp/cider-m3-ws/gpu-linux/bin/gpu-host}"
+GPU_BUNDLE="${CIDER_GPU_BUNDLE:-/tmp/cider-m3-ws/gpu-linux/reims-graphics.bundle}"
+GPU_SURFACE_RAM="${CIDER_GPU_SURFACE_RAM:-512}"
 STATE_DIR="${CIDER_STATE_DIR:-$STAGE_DIR/state}"
 FRESH=0
 
@@ -45,10 +49,12 @@ while (($#)); do
       shift
       ;;
     --fresh) FRESH=1; shift ;;
+    --gpu) ENABLE_GPU=1; shift ;;
     -h|--help)
-      echo "用法: $0 [--state-dir 目录] [--fresh]"
+      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu]"
       echo "状态目录默认由 CIDER_STATE_DIR 指定，否则为 CIDER_STAGE_DIR/state。"
       echo "--fresh 清除该目录内由本脚本管理的持久状态。"
+      echo "--gpu   启用桌面 Linux Vulkan 1.4 硬件 GPU 加速（等价于 CIDER_GPU=1）。"
       exit 0
       ;;
     *) echo "ERROR: 未知参数: $1" >&2; exit 2 ;;
@@ -63,6 +69,13 @@ done
 if [[ "$HEADLESS" != "1" && ! -x "$PANEL" ]]; then
   echo "ERROR: 找不到可执行 Wayland 面板: $PANEL" >&2
   exit 2
+fi
+if [[ "$ENABLE_GPU" == "1" ]]; then
+  [[ -x "$GPU_HOST" ]] || { echo "ERROR: 找不到可执行 gpu-host: $GPU_HOST" >&2; exit 2; }
+  [[ -f "$GPU_BUNDLE/Contents/MacOS/reims-graphics" ]] || {
+    echo "ERROR: 找不到 x86_64 reims-graphics.bundle: $GPU_BUNDLE" >&2
+    exit 2
+  }
 fi
 
 mkdir -p "$STAGE_DIR/base"
@@ -111,10 +124,15 @@ echo "session=$S"
 echo "state=$STATE_DIR"
 
 panel_pid=""
+gpu_pid=""
 cleanup() {
   if [[ -n "$panel_pid" ]]; then
     kill "$panel_pid" 2>/dev/null || true
     wait "$panel_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$gpu_pid" ]]; then
+    kill "$gpu_pid" 2>/dev/null || true
+    wait "$gpu_pid" 2>/dev/null || true
   fi
   if [[ "$KEEP_SESSION" != "1" && -d "$S" ]]; then
     rm -rf -- "$S"
@@ -269,6 +287,15 @@ wrap+=(
   --overlay-src "$FR/System/Library/xpc" --overlay "$O/sys-xpc.upper" "$O/sys-xpc.work" "$R/System/Library/xpc"
 )
 
+if [[ "$ENABLE_GPU" == "1" ]]; then
+  mkdir -p "$S/gpu-ext.upper/reims-graphics.bundle" "$S/gpu-ext.work"
+  cp -a "$GPU_BUNDLE/." "$S/gpu-ext.upper/reims-graphics.bundle/"
+  wrap+=(
+    --overlay-src "$FR/System/Library/Extensions" \
+    --overlay "$S/gpu-ext.upper" "$S/gpu-ext.work" "$R/System/Library/Extensions"
+  )
+fi
+
 # 隐私与运行时隔离层（叠加在统一 overlay 之上）
 wrap+=(
   --bind "$O/iso-Users" "$R/Users"
@@ -409,7 +436,24 @@ if [[ "$HEADLESS" != "1" ]]; then
   panel_pid=$!
 fi
 
-cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --dyld -- /sbin/launchd)
+gpu_args=()
+if [[ "$ENABLE_GPU" == "1" ]]; then
+  "$GPU_HOST" -v --guest-arch x86_64 --surface-ram "$GPU_SURFACE_RAM" \
+    "$S/sockets/gpu.sock" >"$L/gpu-host.log" 2>&1 &
+  gpu_pid=$!
+  for _ in $(seq 1 50); do
+    [[ -S "$S/sockets/gpu.sock" ]] && break
+    sleep 0.1
+  done
+  [[ -S "$S/sockets/gpu.sock" ]] || {
+    echo "ERROR: gpu-host 未在 5s 内监听 $S/sockets/gpu.sock" >&2
+    tail -n 30 "$L/gpu-host.log" >&2 || true
+    exit 1
+  }
+  gpu_args=(--gpu "$S/sockets/gpu.sock")
+fi
+
+cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" "${gpu_args[@]}" --dyld -- /sbin/launchd)
 rc=0
 if [[ -n "$TIMEOUT" ]]; then
   timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?
