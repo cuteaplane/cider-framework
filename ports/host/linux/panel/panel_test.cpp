@@ -7,6 +7,7 @@
 // focus-loss release state machine.
 
 #include "hostlink_protocol.h"
+#include "input_write_queue.h"
 
 #include <cmath>
 #include <cstdio>
@@ -16,6 +17,8 @@
 #include <vector>
 
 #include <linux/input-event-codes.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 
@@ -589,6 +592,52 @@ void test_wheel_directions() {
   }
 }
 
+void test_input_write_queue_backpressure() {
+  using cider::panel::InputWriteQueue;
+  constexpr size_t kRecordSize = cider::panel::kInputRecordBytes;
+  int fds[2];
+  const int rc = socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds);
+  CHECK_EQ(rc, 0);
+  if (rc != 0) return;
+  const int small = 1024;
+  CHECK_EQ(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+
+  InputWriteQueue queue;
+  std::array<uint8_t, kRecordSize> record{};
+  std::vector<uint8_t> expected;
+  for (size_t i = 0; i < InputWriteQueue::kCapacity / kRecordSize; ++i) {
+    record[0] = static_cast<uint8_t>(i);
+    record[1] = static_cast<uint8_t>(i >> 8);
+    CHECK(queue.push(record.data(), record.size()));
+    expected.insert(expected.end(), record.begin(), record.end());
+  }
+  CHECK(!queue.push(record.data(), record.size()));
+  CHECK_EQ(queue.flush(fds[0]), InputWriteQueue::Result::kBlocked);
+
+  std::vector<uint8_t> received;
+  // Only some bytes went through: a new record must fit, while all queued
+  // bytes stay in order even when the pending buffer is compacted.
+  CHECK(queue.push(record.data(), record.size()));
+  expected.insert(expected.end(), record.begin(), record.end());
+  for (int cycle = 0; cycle < 64; ++cycle) {
+    uint8_t bytes[4096];
+    while (const ssize_t n = recv(fds[1], bytes, sizeof(bytes), 0)) {
+      if (n < 0) break;
+      received.insert(received.end(), bytes, bytes + n);
+    }
+    if (queue.empty()) break;
+    CHECK(queue.flush(fds[0]) != InputWriteQueue::Result::kError);
+  }
+  CHECK(queue.empty());
+  CHECK_EQ(received, expected);
+  close(fds[1]);
+  CHECK(queue.push(record.data(), record.size()));
+  CHECK_EQ(queue.flush(fds[0]), InputWriteQueue::Result::kError);
+  queue.clear();
+  CHECK(queue.empty());
+  close(fds[0]);
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -613,6 +662,7 @@ int main() {
       {"xkb_modifiers_and_focus_release", test_xkb_modifiers_and_focus_release},
       {"pointer_mapping_and_buttons", test_pointer_mapping_and_buttons},
       {"wheel_directions", test_wheel_directions},
+      {"input_write_queue_backpressure", test_input_write_queue_backpressure},
   };
 
   int failed_tests = 0;

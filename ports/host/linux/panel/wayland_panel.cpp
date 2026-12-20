@@ -16,6 +16,7 @@
 #endif
 
 #include "hostlink_protocol.h"
+#include "input_write_queue.h"
 #include "xdg-shell-client-protocol.h"
 
 #include <fcntl.h>
@@ -48,6 +49,7 @@ using cider::panel::FrameDecoder;
 using cider::panel::FrameDescriptor;
 using cider::panel::FrameLimits;
 using cider::panel::InputEncoder;
+using cider::panel::InputWriteQueue;
 using cider::panel::WaylandAxis;
 
 uint64_t now_ms() {
@@ -225,6 +227,7 @@ class PanelWindow {
       if (panel_fd_ >= 0) {
         fds[1].fd = panel_fd_;
         fds[1].events = POLLIN;
+        if (!input_queue_.empty()) fds[1].events |= POLLOUT;
         count = 2;
       }
 
@@ -256,6 +259,9 @@ class PanelWindow {
       }
       if (ready > 0 && count > 1 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
         on_panel_readable();
+      }
+      if (ready > 0 && count > 1 && panel_fd_ >= 0 && (fds[1].revents & POLLOUT)) {
+        flush_input();
       }
       if (wl_display_dispatch_pending(display_) < 0) {
         std::fprintf(stderr, "wayland: dispatch failed\n");
@@ -796,6 +802,7 @@ class PanelWindow {
       panel_fd_ = -1;
     }
     decoder_.reset();
+    input_queue_.clear();
     next_connect_ms_ = now_ms() + static_cast<uint64_t>(std::max(0, options_.retry_delay_ms));
   }
 
@@ -827,24 +834,22 @@ class PanelWindow {
     }
   }
 
+  void flush_input() {
+    if (input_queue_.flush(panel_fd_) == InputWriteQueue::Result::kError) {
+      disconnect_panel();
+    }
+  }
+
   void send_input(const uint8_t* record, size_t size) {
     if (panel_fd_ < 0) return;
-    size_t offset = 0;
-    while (offset < size) {
-      const ssize_t written = send(panel_fd_, record + offset, size - offset, MSG_NOSIGNAL);
-      if (written > 0) {
-        offset += static_cast<size_t>(written);
-        continue;
-      }
-      if (written < 0 && errno == EINTR) continue;
-      if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        pollfd pfd{panel_fd_, POLLOUT, 0};
-        poll(&pfd, 1, 100);
-        continue;
-      }
+    if (!input_queue_.push(record, size)) {
+      // Do not drop individual key releases or carry half a record into
+      // a different connection when the peer stops reading.
+      std::fprintf(stderr, "panel: input queue full or invalid record size\n");
       disconnect_panel();
       return;
     }
+    flush_input();
   }
 
   void cleanup() {
@@ -952,6 +957,7 @@ class PanelWindow {
   int pending_width_ = 0;
   int pending_height_ = 0;
   int panel_fd_ = -1;
+  InputWriteQueue input_queue_;
   int connect_attempts_ = 0;
   uint64_t next_connect_ms_ = 0;
   std::vector<uint8_t> latest_;

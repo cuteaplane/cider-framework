@@ -531,11 +531,18 @@ Worker* new_worker() {
 // Called with g_wq_lock held: hands the request to an idle worker (queued into
 // `batch` to wake after unlock) or starts a new worker thread.
 void start_worker(const Request& rq, WakeBatch* batch) {
+  const auto discard_request = [&] {
+    // A worker normally clears this latch on collection. If this request
+    // will never reach a worker, release it here so a new wake can retry.
+    const uint32_t flags = rq.upcall_flags;
+    if ((flags & (kFlagKevent | kFlagWorkloop)) == kFlagKevent)
+      g_kevent_requested[(flags & kFlagManager) != 0].store(false);
+  };
   if (g_wq_draining.load(std::memory_order_acquire)) {
     // kill_others() is retiring the old image: a request of the new image must
     // not wake an idle worker whose guest stack the exec is about to unmap.
     logf("ikernel: workqueue: request refused during exec drain");
-    return;
+    return discard_request();
   }
   const bool constrained = is_constrained(rq);
   const int max_act = max_active_constrained();
@@ -552,11 +559,12 @@ void start_worker(const Request& rq, WakeBatch* batch) {
       }
     } else {
       logf("ikernel: workqueue: constrained request dropped (queue full)");
-      return;
+      return discard_request();
     }
   }
   if (!g_idle && g_nworkers - (g_idle ? 1 : 0) >= kMaxThreads) {
     if (g_npending < kMaxPending) g_pending[g_npending++] = rq;
+    else discard_request();
     return;
   }
   if (constrained) {
@@ -579,7 +587,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     }
     g_worker_start_failures.fetch_add(1, std::memory_order_relaxed);
     logf("ikernel: workqueue: no worker available");
-    return;
+    return discard_request();
   }
   const uint32_t init_port = w->port;
   auto* s = new Start{};
@@ -615,6 +623,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     delete w;
     g_worker_start_failures.fetch_add(1, std::memory_order_relaxed);
     logf("ikernel: workqueue: thread failed");
+    discard_request();
   } else {
     g_workers_started.fetch_add(1, std::memory_order_relaxed);
   }

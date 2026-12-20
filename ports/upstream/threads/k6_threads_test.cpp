@@ -1094,6 +1094,37 @@ void test_create_failure_rollback() {
   idroid::threads::reset_after_fork();
 }
 
+// Dropping a kevent request must allow the next notification to start a
+// worker for the same queue. Exercise the normal queue and manager separately.
+void test_kevent_retries_after_create_failure() {
+  using namespace idroid::threads;
+  auto& st = cider::k6_test::stubs();
+  const bool queues[] = {false, true};
+  for (bool manager : queues) {
+    reset_obs();
+    reset_after_fork();
+    setup_registration();
+    st.wq_collect_events.store(1);
+    st.wq_collect_pending.store(false);
+    const auto before = cider::upstream::threads::workq_stats();
+
+    g_fail_worker_create_count = 1;
+    kevent_request(manager);
+    const auto failed = cider::upstream::threads::workq_stats();
+    CHECK(failed.worker_start_failures == before.worker_start_failures + 1);
+    CHECK(failed.pending == 0);
+    CHECK(!failed.kevent_requested_normal && !failed.kevent_requested_manager);
+
+    kevent_request(manager);
+    CHECK(wait_for(g_wq.done));
+    CHECK(g_wq.calls.load() == 1);
+    CHECK(g_wq.nevents.load() == 1);
+    CHECK(((g_wq.flags.load() & kFlagManager) != 0) == manager);
+    drain_workers();
+    reset_after_fork();
+  }
+}
+
 // WakeBatch idle reuse: a request that finds an idle worker records it in a
 // WakeBatch and flushes the futex wake after dropping g_wq_lock, so the parked
 // worker resumes and runs the new upcall (no lost/double wake), reusing the
@@ -1176,6 +1207,7 @@ int main() {
   test_blocking_guard_fill_worker();
   test_ncpu_runnable_cap();
   test_create_failure_rollback();
+  test_kevent_retries_after_create_failure();
   test_wakebatch_idle_reuse();
   test_qos();
 
