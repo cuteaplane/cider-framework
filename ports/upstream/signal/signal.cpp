@@ -482,6 +482,11 @@ void chain_signal(int sig, siginfo_t* si, void* ctx) {
       if (next_fp <= fp) break;
       fp = next_fp;
     }
+    // 若在无帧指针的 leaf 函数（如 memcpy）中崩溃，回退采集栈顶返回槽以便定位调用者。
+    if (nbt == 0 && rsp >= 0x10000 && (rsp & 7) == 0) {
+      const auto* sp = reinterpret_cast<const uint64_t*>(rsp);
+      for (int i = 0; i < 8; ++i) bt[i] = sp[i];
+    }
     logf("ikernel: fatal signal %d in %s (hostpid=%d) rip=%#llx addr=%#llx rax=%#llx rdi=%#llx rsi=%#llx rdx=%#llx rcx=%#llx rbp=%#llx rsp=%#llx bt=[%#llx,%#llx,%#llx,%#llx,%#llx,%#llx,%#llx,%#llx]",
          sig, comm[0] ? comm : "?", (int)getpid(),
          (unsigned long long)rip, (unsigned long long)faddr,

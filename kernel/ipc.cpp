@@ -1299,7 +1299,23 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.copy = p[9];
         d.size = sz;
         if (sz) {
+          // XNU 在拷贝 OOL 描述符时对非法地址/超大长度返回 MACH_SEND_INVALID_MEMORY，
+          // 而非直接解引用触发内核 SIGSEGV。
+          constexpr uint32_t kMaxOolSize = 256u << 20;
+          if (addr < 0x10000ull || sz > kMaxOolSize || addr + sz < addr) {
+            logf("ipc: copyin_msg invalid OOL (pid=%d id=%#x desc=%u/%u addr=%#llx sz=%#x)",
+                 g->tasks[g_task].pid, id, i, count,
+                 static_cast<unsigned long long>(addr), sz);
+            m->ndesc = i;
+            destroy_msg(m);
+            return 0x1000000cu;  // MACH_SEND_INVALID_MEMORY
+          }
           d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
+          if (!d.data) {
+            m->ndesc = i;
+            destroy_msg(m);
+            return 0x1000000du;  // MACH_SEND_NO_BUFFER
+          }
           memcpy(d.data, reinterpret_cast<void*>(addr), sz);
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
