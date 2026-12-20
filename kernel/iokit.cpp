@@ -4331,7 +4331,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
-            case 0x19: case 0x29:
+            case 0x19:
+              // Real ACMGetEnvironmentVariable(var_id) passes a 4-byte variable ID
+              // after the 8-byte DRCS header. Returning 4 zero bytes causes macOS
+              // SecurityAgent to think smartcard env vars are populated and stall
+              // 120s in _waitForTokenData. Return kIOReturnNotFound when unset.
+              if (inband.size() >= 12) {
+                out.ret = kIOReturnNotFound;
+                return true;
+              }
+              [[fallthrough]];
+            case 0x29:
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);

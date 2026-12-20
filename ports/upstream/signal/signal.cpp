@@ -447,6 +447,53 @@ void chain_signal(int sig, siginfo_t* si, void* ctx) {
       }
     }
   }
+  if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL) && ctx) {
+    const auto* uc = static_cast<const ucontext_t*>(ctx);
+    const uint64_t rip = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
+    const uint64_t rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+    const uint64_t rbp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RBP]);
+    const uint64_t rax = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RAX]);
+    const uint64_t rdi = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RDI]);
+    const uint64_t rsi = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSI]);
+    const uint64_t rdx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RDX]);
+    const uint64_t rcx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RCX]);
+    const uint64_t faddr = si ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(si->si_addr)) : 0;
+    char comm[32] = {};
+    const int cfd = ::open("/proc/self/comm", O_RDONLY);
+    if (cfd >= 0) {
+      const ssize_t n = ::read(cfd, comm, sizeof(comm) - 1);
+      ::close(cfd);
+      if (n > 0) {
+        ssize_t k = n;
+        while (k > 0 && (comm[k - 1] == '\n' || comm[k - 1] == '\r')) --k;
+        comm[k] = '\0';
+      }
+    }
+    uint64_t bt[10] = {};
+    int nbt = 0;
+    uint64_t fp = rbp;
+    const uint64_t stack_lo = rsp > 0x1000 ? rsp - 0x1000 : 0;
+    const uint64_t stack_hi = rsp + 0x200000;
+    while (nbt < 10 && fp >= stack_lo && fp + 16 <= stack_hi && (fp & 7) == 0) {
+      const uint64_t next_fp = *reinterpret_cast<const uint64_t*>(fp);
+      const uint64_t ret_pc = *reinterpret_cast<const uint64_t*>(fp + 8);
+      if (!ret_pc) break;
+      bt[nbt++] = ret_pc;
+      if (next_fp <= fp) break;
+      fp = next_fp;
+    }
+    logf("ikernel: fatal signal %d in %s (hostpid=%d) rip=%#llx addr=%#llx rax=%#llx rdi=%#llx rsi=%#llx rdx=%#llx rcx=%#llx rbp=%#llx rsp=%#llx bt=[%#llx,%#llx,%#llx,%#llx,%#llx,%#llx,%#llx,%#llx]",
+         sig, comm[0] ? comm : "?", (int)getpid(),
+         (unsigned long long)rip, (unsigned long long)faddr,
+         (unsigned long long)rax, (unsigned long long)rdi,
+         (unsigned long long)rsi, (unsigned long long)rdx,
+         (unsigned long long)rcx, (unsigned long long)rbp,
+         (unsigned long long)rsp,
+         (unsigned long long)bt[0], (unsigned long long)bt[1],
+         (unsigned long long)bt[2], (unsigned long long)bt[3],
+         (unsigned long long)bt[4], (unsigned long long)bt[5],
+         (unsigned long long)bt[6], (unsigned long long)bt[7]);
+  }
   struct sigaction dfl{};
   dfl.sa_handler = SIG_DFL;
   sigemptyset(&dfl.sa_mask);
