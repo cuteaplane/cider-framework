@@ -174,6 +174,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		service("IOPMrootDomain", "IOPMrootDomain", base, vDict{
 			{"SleepSupported", vBool(false)},
 			{"System Capabilities", vNum(0x1f)},
+			{"AppleClamshellState", vBool(false)},
 		}, id),
 		service("IOSurfaceRoot", "IOSurfaceRoot", base, nil, id),
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
@@ -436,6 +437,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		id:     0x100000100 - 1,
 		props: vDict{
 			{"IOKitBuildVersion", vStr("Darwin Kernel Version 27.2.0")},
+			{"IOConsoleUsers", vBool(true)},
 			{"OSKernelCPUType", vU32(0x0100000C)},
 			{"OSKernelCPUSubtype", vU32(2)},
 			{"IORegistryPlanes", vDict{

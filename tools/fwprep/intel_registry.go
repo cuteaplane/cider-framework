@@ -366,6 +366,7 @@ func buildIntelRegistry(kernVersion string) *regNode {
 					{"IOClass", vStr("IODisplayWrangler")},
 					{"IOProviderClass", vStr("IOResources")},
 					{"IOGraphicsPrefsParameters", vDict{}},
+					{"IOPowerManagement", vDict{{"CurrentPowerState", vNum(4)}, {"MaxPowerState", vNum(4)}, {"DevicePowerState", vNum(4)}}},
 				},
 			},
 			&regNode{
