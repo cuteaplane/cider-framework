@@ -57,6 +57,8 @@ struct CliOptions {
   std::string panel_socket;
   bool has_audio_socket = false;
   std::string audio_socket;
+  bool has_log = false;
+  std::string log;  // --log categories (trap,missing,...,frames)
 };
 
 const char* usage_text() noexcept;

@@ -147,6 +147,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   bool has_session_dir = false;
   std::string session_dir_arg;
   bool has_panel_socket = false;
+  bool has_log = false;
+  std::string log_arg;
   std::string panel_socket_arg;
   bool has_audio_socket = false;
   std::string audio_socket_arg;
@@ -162,6 +164,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       {"--session-dir", &session_dir_arg, &has_session_dir},
       {"--panel-socket", &panel_socket_arg, &has_panel_socket},
       {"--audio-socket", &audio_socket_arg, &has_audio_socket},
+      {"--log", &log_arg, &has_log},
   };
 
   for (int i = 1; i < argc; ++i) {
@@ -413,6 +416,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.panel_socket = std::move(panel_socket_arg);
   out.has_audio_socket = has_audio_socket;
   out.audio_socket = std::move(audio_socket_arg);
+  out.has_log = has_log;
+  out.log = std::move(log_arg);
   exit_code = kExitOk;
   return true;
 }

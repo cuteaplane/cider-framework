@@ -726,6 +726,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   rlimit files{};
   const bool have_limits = idroid::fileport::raise_open_files(was, files);
   idroid::log_init();
+  if (!options.log.empty()) idroid::g_log_mask |= idroid::parse_log(options.log.c_str());
   if (!have_limits) {
     idroid::logf("cider: cannot read open-file limit");
   }

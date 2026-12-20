@@ -21,6 +21,8 @@ enum class Log : uint32_t {
 };
 
 extern uint32_t g_log_mask;
+// --log trap,missing,...,frames : turn comma-separated log category names into a mask.
+uint32_t parse_log(const char* categories);
 // --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
 extern char g_log_only[256];
 uint32_t g_log_full_mask();
