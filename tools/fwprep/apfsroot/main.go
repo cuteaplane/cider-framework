@@ -251,16 +251,31 @@ func errnoOf(err error) syscall.Errno {
 	return syscall.EIO
 }
 
+var (
+	// hostUIDMap 开启时将 FUSE 导出的所有 inode 属主映射为当前挂载用户，
+	// 以便非特权 bwrap --unshare-user --overlay 对任意深度的只读目录执行内核 overlayfs copy-up。
+	hostUIDMap bool
+	hostUID    uint32
+	hostGID    uint32
+)
+
+func mapOwner(uid, gid uint32) (uint32, uint32) {
+	if hostUIDMap {
+		return hostUID, hostGID
+	}
+	return uid, gid
+}
+
 func (n *node) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	size, mode, uid, gid, err := n.vol.stat(n.id)
 	if err != nil {
 		out.Mode = dtToSysMode(n.typ)
+		out.Uid, out.Gid = mapOwner(0, 0)
 		return 0
 	}
 	out.Mode = toSysMode(mode)
 	out.Size = uint64(size)
-	out.Uid = uid
-	out.Gid = gid
+	out.Uid, out.Gid = mapOwner(uid, gid)
 	if mode.IsDir() {
 		out.Nlink = 2
 	} else {
@@ -291,10 +306,10 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if size, mode, uid, gid, e := n.vol.stat(found.ID); e == nil {
 		out.Mode = toSysMode(mode)
 		out.Size = uint64(size)
-		out.Uid = uid
-		out.Gid = gid
+		out.Uid, out.Gid = mapOwner(uid, gid)
 	} else {
 		out.Mode = modeType
+		out.Uid, out.Gid = mapOwner(0, 0)
 	}
 	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: modeType, Ino: found.ID})
 	return inode, 0
@@ -474,7 +489,12 @@ func main() {
 	mnt := flag.String("mnt", "", "mountpoint (must exist)")
 	debug := flag.Bool("debug", false, "verbose FUSE logging")
 	defaultPerms := flag.Bool("default-permissions", false, "enforce owner/mode on access (default off: guest runs in a user namespace where uid 0 maps to the host user, so kernel permission checks would deny root-owned 0600 system files)")
+	hostUIDFlag := flag.Bool("host-uid", os.Geteuid() != 0, "map exported FUSE uid/gid to the mounting host user so unprivileged userns overlayfs can copy-up lower directories")
 	flag.Parse()
+
+	hostUIDMap = *hostUIDFlag
+	hostUID = uint32(os.Getuid())
+	hostGID = uint32(os.Getgid())
 
 	if *mnt == "" {
 		log.Fatal("-mnt is required")

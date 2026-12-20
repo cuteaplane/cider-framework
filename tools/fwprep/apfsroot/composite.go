@@ -259,17 +259,18 @@ func (n *cnode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut
 		out.Mode = syscall.S_IFLNK | 0o777
 		out.Size = uint64(len(n.link))
 		out.Nlink = 1
-		out.Uid, out.Gid = 0, 0
+		out.Uid, out.Gid = mapOwner(0, 0)
 		return 0
 	}
 	size, mode, uid, gid, err := n.v().stat(n.id)
 	if err != nil {
 		out.Mode = dtToSysMode(n.typ)
+		out.Uid, out.Gid = mapOwner(0, 0)
 		return 0
 	}
 	out.Mode = toSysMode(mode)
 	out.Size = uint64(size)
-	out.Uid, out.Gid = uid, gid
+	out.Uid, out.Gid = mapOwner(uid, gid)
 	if mode.IsDir() {
 		out.Nlink = 2
 	} else {
@@ -288,6 +289,7 @@ func (n *cnode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*f
 		child := &cnode{c: n.c, logical: childLogical, link: tgt, typ: uint16(types.DT_LNK)}
 		out.Mode = syscall.S_IFLNK | 0o777
 		out.Size = uint64(len(tgt))
+		out.Uid, out.Gid = mapOwner(0, 0)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFLNK, Ino: n.c.symIno(childLogical)}), 0
 	}
 	// Fast path: the child stays on the parent's volume, so a single cached
@@ -319,9 +321,10 @@ func (n *cnode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*f
 	if size, mode, uid, gid, e := n.c.vols[cvol].stat(ent.ID); e == nil {
 		out.Mode = toSysMode(mode)
 		out.Size = uint64(size)
-		out.Uid, out.Gid = uid, gid
+		out.Uid, out.Gid = mapOwner(uid, gid)
 	} else {
 		out.Mode = modeType
+		out.Uid, out.Gid = mapOwner(0, 0)
 	}
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: modeType, Ino: n.c.ino(cvol, ent.ID)}), 0
 }
