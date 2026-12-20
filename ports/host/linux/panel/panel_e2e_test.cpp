@@ -25,6 +25,7 @@
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1067,6 +1068,153 @@ struct ChildGuard {
 
 }  // namespace
 
+// 跨进程 Unix socket 零拷贝三缓冲 memfd（'IDHS' -> 'IDSM' + SCM_RIGHTS -> 'IDSF'）端到端测试。
+void run_shm_zero_copy_e2e_test() {
+  int sv[2] = {-1, -1};
+  CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv), 0);
+  if (sv[0] < 0 || sv[1] < 0) return;
+
+  constexpr uint32_t kW = 64;
+  constexpr uint32_t kH = 48;
+  constexpr uint32_t kStride = kW * 4;
+  constexpr uint32_t kSlots = 3;
+  const size_t slot_bytes = static_cast<size_t>(kStride) * kH;
+  const size_t total_bytes = slot_bytes * kSlots;
+
+  const pid_t child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    close(sv[0]);
+    uint32_t opt_in = 0;
+    const ssize_t r = recv(sv[1], &opt_in, sizeof(opt_in), MSG_WAITALL);
+    if (r != static_cast<ssize_t>(sizeof(opt_in)) || opt_in != cider::panel::kMagicShmOptIn) {
+      close(sv[1]);
+      _exit(2);
+    }
+    const int mfd = memfd_create("cider-panel-e2e", MFD_CLOEXEC);
+    if (mfd < 0 || ftruncate(mfd, static_cast<off_t>(total_bytes)) != 0) {
+      if (mfd >= 0) close(mfd);
+      close(sv[1]);
+      _exit(3);
+    }
+    auto* base = static_cast<uint32_t*>(mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0));
+    if (base == MAP_FAILED) {
+      close(mfd);
+      close(sv[1]);
+      _exit(4);
+    }
+    const uint32_t colors[kSlots] = {0x00112233u, 0x00445566u, 0x00778899u};
+    for (uint32_t s = 0; s < kSlots; ++s) {
+      uint32_t* dst = base + static_cast<size_t>(s) * kW * kH;
+      std::fill_n(dst, kW * kH, colors[s]);
+      dst[0] = 0x00AA0000u | s;
+    }
+    munmap(base, total_bytes);
+
+    uint32_t init_pkt[5] = {cider::panel::kMagicShmInit, kW, kH, kStride, kSlots};
+    iovec iov{init_pkt, sizeof(init_pkt)};
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(cm), &mfd, sizeof(int));
+    const ssize_t sent = sendmsg(sv[1], &msg, MSG_NOSIGNAL);
+    close(mfd);
+    if (sent != static_cast<ssize_t>(sizeof(init_pkt))) {
+      close(sv[1]);
+      _exit(5);
+    }
+    for (uint32_t s = 0; s < kSlots; ++s) {
+      uint32_t frame_pkt[7] = {cider::panel::kMagicShmFrame, s, s + 10u, s * 4u, s * 2u, 16u, 12u};
+      if (!send_all(sv[1], frame_pkt, sizeof(frame_pkt))) {
+        close(sv[1]);
+        _exit(6);
+      }
+    }
+    close(sv[1]);
+    _exit(0);
+  }
+
+  close(sv[1]);
+  const uint32_t opt_in = cider::panel::kMagicShmOptIn;
+  CHECK(send_all(sv[0], &opt_in, sizeof(opt_in)));
+
+  struct ShmSink final : cider::panel::FrameDecoder::Sink {
+    bool got_init = false;
+    cider::panel::ShmInitMessage init{};
+    std::vector<cider::panel::ShmFrameMessage> frames;
+    void on_frame(const FrameDescriptor&, const uint8_t*) override {}
+    void on_shm_init(const cider::panel::ShmInitMessage& m) override {
+      got_init = true;
+      init = m;
+    }
+    void on_shm_frame(const cider::panel::ShmFrameMessage& f) override { frames.push_back(f); }
+  };
+
+  ShmSink sink;
+  FrameDecoder decoder;
+  int received_fd = -1;
+  uint8_t rbuf[512];
+  for (int iter = 0; iter < 16 && sink.frames.size() < kSlots; ++iter) {
+    iovec iov{rbuf, sizeof(rbuf)};
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    const ssize_t n = recvmsg(sv[0], &msg, MSG_CMSG_CLOEXEC);
+    if (n <= 0) break;
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+          cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        std::memcpy(&received_fd, CMSG_DATA(cm), sizeof(int));
+      }
+    }
+    CHECK_EQ(decoder.feed(rbuf, static_cast<size_t>(n), sink), DecodeError::kNone);
+  }
+  close(sv[0]);
+
+  int status = 0;
+  CHECK(wait_child(child, 5000, &status));
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(sink.got_init);
+  CHECK(received_fd >= 0);
+  CHECK_EQ(sink.init.width, kW);
+  CHECK_EQ(sink.init.height, kH);
+  CHECK_EQ(sink.init.stride, kStride);
+  CHECK_EQ(sink.init.slots, kSlots);
+  CHECK_EQ(sink.frames.size(), static_cast<size_t>(kSlots));
+
+  if (received_fd >= 0) {
+    const auto* mapped =
+        static_cast<const uint32_t*>(mmap(nullptr, total_bytes, PROT_READ, MAP_SHARED, received_fd, 0));
+    CHECK(mapped != MAP_FAILED);
+    if (mapped != MAP_FAILED) {
+      const uint32_t expected_colors[kSlots] = {0x00112233u, 0x00445566u, 0x00778899u};
+      for (uint32_t s = 0; s < kSlots && s < sink.frames.size(); ++s) {
+        CHECK_EQ(sink.frames[s].slot, s);
+        CHECK_EQ(sink.frames[s].sequence, s + 10u);
+        CHECK_EQ(sink.frames[s].dirty_x, s * 4u);
+        CHECK_EQ(sink.frames[s].dirty_y, s * 2u);
+        CHECK_EQ(sink.frames[s].dirty_w, 16u);
+        CHECK_EQ(sink.frames[s].dirty_h, 12u);
+        const uint32_t* slot_ptr = mapped + static_cast<size_t>(s) * kW * kH;
+        CHECK_EQ(slot_ptr[0], 0x00AA0000u | s);
+        CHECK_EQ(slot_ptr[kW * kH - 1], expected_colors[s]);
+      }
+      munmap(const_cast<uint32_t*>(mapped), total_bytes);
+    }
+    close(received_fd);
+  }
+}
+
 int main() {
   signal(SIGPIPE, SIG_IGN);
 
@@ -1428,6 +1576,8 @@ int main() {
 
   if (ready_pipe[0] >= 0) close(ready_pipe[0]);
   if (report_pipe[0] >= 0) close(report_pipe[0]);
+
+  run_shm_zero_copy_e2e_test();
 
   std::fprintf(stdout, "\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
