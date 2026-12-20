@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -336,8 +337,31 @@ std::atomic_flag g_shared_init_lock = ATOMIC_FLAG_INIT;
 int32_t g_fork_pid = 0;
 
 void shared_lock(SharedTable* table) {
-  while (__atomic_exchange_n(&table->lock, 1u, __ATOMIC_ACQUIRE) != 0) {
-    sched_yield();
+  const uint32_t me = static_cast<uint32_t>(getpid());
+  const uint32_t my_tag = me ? me : 1u;
+  uint32_t spins = 0;
+  for (;;) {
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&table->lock, &expected, my_tag, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return;
+    }
+    if (++spins >= 1024) {
+      spins = 0;
+      const uint32_t owner = __atomic_load_n(&table->lock, __ATOMIC_RELAXED);
+      if (owner != 0 && owner != my_tag &&
+          ::kill(static_cast<pid_t>(owner), 0) != 0 && errno == ESRCH) {
+        uint32_t stale = owner;
+        if (__atomic_compare_exchange_n(&table->lock, &stale, my_tag, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+          return;
+        }
+      }
+      struct timespec ts = {0, 100000};  // 100us backoff to avoid 100% CPU burn
+      ::nanosleep(&ts, nullptr);
+    } else {
+      sched_yield();
+    }
   }
 }
 
