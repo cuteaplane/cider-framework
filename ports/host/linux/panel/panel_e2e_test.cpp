@@ -1111,7 +1111,7 @@ void run_shm_zero_copy_e2e_test() {
     }
     munmap(base, total_bytes);
 
-    uint32_t init_pkt[5] = {cider::panel::kMagicShmInit, kW, kH, kStride, kSlots};
+    uint32_t init_pkt[4] = {cider::panel::kMagicShmInit, kW, kH, (kSlots << 24) | (kStride & 0x00FFFFFFu)};
     iovec iov{init_pkt, sizeof(init_pkt)};
     alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
     msghdr msg{};
@@ -1131,7 +1131,12 @@ void run_shm_zero_copy_e2e_test() {
       _exit(5);
     }
     for (uint32_t s = 0; s < kSlots; ++s) {
-      uint32_t frame_pkt[7] = {cider::panel::kMagicShmFrame, s, s + 10u, s * 4u, s * 2u, 16u, 12u};
+      uint32_t frame_pkt[4] = {
+          cider::panel::kMagicShmFrame,
+          ((s + 10u) << 8) | (s & 0xFFu),
+          ((s * 4u) << 16) | ((s * 2u) & 0xFFFFu),
+          (16u << 16) | 12u,
+      };
       if (!send_all(sv[1], frame_pkt, sizeof(frame_pkt))) {
         close(sv[1]);
         _exit(6);
@@ -1149,7 +1154,7 @@ void run_shm_zero_copy_e2e_test() {
     bool got_init = false;
     cider::panel::ShmInitMessage init{};
     std::vector<cider::panel::ShmFrameMessage> frames;
-    void on_frame(const FrameDescriptor&, const uint8_t*) override {}
+    void on_frame(const FrameDescriptor&) override {}
     void on_shm_init(const cider::panel::ShmInitMessage& m) override {
       got_init = true;
       init = m;
