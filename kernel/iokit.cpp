@@ -2331,13 +2331,22 @@ struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
 };
 static_assert(sizeof(HidKeyboardEventData) == 32);
 
-struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
+struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes (iOS/macOS 26 double ABI)
   uint32_t size, type, options;
   uint8_t depth, reserved[3];
   double x, y, z;
   uint32_t button_mask, pad;
 };
 static_assert(sizeof(HidPointerEventData) == 48);
+
+// macOS 15 x86_64 IOKit IOHIDPointerEventData: 32 bytes, signed 16.16 fixed-point axes.
+struct HidPointerEventDataFixed {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;
+  uint32_t button_mask;
+};
+static_assert(sizeof(HidPointerEventDataFixed) == 32);
 
 // IOHIDEventCreateButtonEvent serialized by IOHIDEventCreateData on macOS 26B131.
 struct HidButtonEventData {
@@ -2794,6 +2803,55 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
                        uint32_t tap = 0) {
   uint32_t button_mask = tap | (g_trackpad.dragging ? 1u : 0u);
   for (const auto& p : g_pointer_buttons) button_mask |= p.mask;
+  const uint32_t changed = d.pointer_buttons ^ button_mask;
+  d.pointer_buttons = button_mask;
+#if defined(__x86_64__)
+  // macOS 15 x86_64 IOHIDEventCreateWithBytesHelper 读取单个 28 字节 HidEventHeader，
+  // 随后紧跟 32 字节 16.16 定点 HidPointerEventDataFixed 与连续的 32 字节 HidButtonEventData 子事件
+  // （子事件前不重复 HidEventHeader）。
+  struct {
+    HidEventHeader h;
+    HidPointerEventDataFixed e;
+    HidButtonEventData children[kPointerButtonCount];
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = absolute ? kHidOptAbsolute : 0;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 17;  // kIOHIDEventTypePointer
+  q.e.options = absolute ? kHidOptAbsolute : 0;
+  const double vx = absolute ? (dx < 0.0 ? 0.0 : dx > 1.0 ? 1.0 : dx) : dx;
+  const double vy = absolute ? (dy < 0.0 ? 0.0 : dy > 1.0 ? 1.0 : dy) : dy;
+  auto to_fixed = [](double v) -> int32_t {
+    const double scaled = v * 65536.0;
+    if (scaled >= 2147483647.0) return INT32_MAX;
+    if (scaled <= -2147483648.0) return INT32_MIN;
+    return static_cast<int32_t>(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+  };
+  q.e.x = to_fixed(vx);
+  q.e.y = to_fixed(vy);
+  q.e.z = 0;
+  q.e.button_mask = button_mask;
+  uint32_t n = 0;
+  for (uint32_t bit = 0; bit < kPointerButtonCount && (changed >> bit); ++bit) {
+    const uint32_t mask = 1u << bit;
+    if (!(changed & mask)) continue;
+    HidButtonEventData button{};
+    button.size = sizeof button;
+    button.type = 2;
+    button.options = kHidOptAbsolute;
+    button.depth = 1;
+    button.mask = button_mask;
+    button.number = bit + 1;
+    button.clicks = 1;
+    button.state = (button_mask & mask) != 0;
+    button.pressure = button.state << 16;
+    q.children[n++] = button;
+  }
+  q.h.event_count += n;
+  hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(HidButtonEventData));
+#else
   struct Child {
     HidEventHeader h;
     HidButtonEventData e;
@@ -2814,8 +2872,6 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   q.e.y = absolute ? (dy < 0.0 ? 0.0 : dy > 1.0 ? 1.0 : dy) : dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
-  const uint32_t changed = d.pointer_buttons ^ button_mask;
-  d.pointer_buttons = button_mask;
   // IOHIDEvent::relativePointerEvent reports one button child per transition.
   uint32_t n = 0;
   for (uint32_t bit = 0; bit < kPointerButtonCount && (changed >> bit); ++bit) {
@@ -2839,6 +2895,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
     q.children[i].h.options = kHidOptAbsolute;
   }
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
+#endif
 }
 
 // User devices and the event system live in different guest processes. Deliver reports

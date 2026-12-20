@@ -971,10 +971,16 @@ class PanelWindow {
       close(panel_fd_);
       panel_fd_ = -1;
     }
+    if (frame_cb_ != nullptr) {
+      wl_callback_destroy(frame_cb_);
+      frame_cb_ = nullptr;
+    }
+    frame_ready_ = true;
     decoder_.reset();
     shm_ring_.destroy();
     shm_have_frame_ = false;
     shm_dirty_valid_ = false;
+    shm_force_full_ = true;
     clear_pending_shm_fds();
     input_queue_.clear();
     next_connect_ms_ = now_ms() + static_cast<uint64_t>(std::max(0, options_.retry_delay_ms));
