@@ -276,27 +276,6 @@ os.makedirs(prefs_dir, exist_ok=True)
 sa_path = os.path.join(prefs_dir, 'com.apple.SetupAssistant.plist')
 plistlib.dump(sa_plist, open(sa_path, 'wb'), fmt=plistlib.FMT_BINARY)
 os.chmod(sa_path, 0o666)
-
-# 动态计算当前系统版本对应的标准 loginwindow.plist 版本戳（domain = "loginwindow"），
-# 使新创建的测试账户在首次登录时被识别为已完成本版本迁移，跳过 UserAccountUpdater 阻塞。
-import re
-ver_parts = [int(x) for x in (prod_ver.split('.') + ['0', '0', '0'])[:3]]
-sys_ver_num = (ver_parts[0] << 24) | (ver_parts[1] << 16) | (ver_parts[2] << 8)
-m_bld = re.match(r'^(\d+)([A-Z])(\d+)', build_ver)
-if m_bld:
-    b_major, b_letter, b_minor = int(m_bld.group(1)), ord(m_bld.group(2)) - ord('A'), int(m_bld.group(3))
-    bld_ver_num = (b_major << 24) | (b_letter << 16) | (b_minor << 4)
-else:
-    bld_ver_num = 0
-lw_plist = {
-    'SystemVersionStampAsNumber': sys_ver_num,
-    'BuildVersionStampAsNumber': bld_ver_num,
-    'SystemVersionStampAsString': prod_ver,
-    'BuildVersionStampAsString': build_ver,
-}
-lw_path = os.path.join(prefs_dir, 'loginwindow.plist')
-plistlib.dump(lw_plist, open(lw_path, 'wb'), fmt=plistlib.FMT_BINARY)
-os.chmod(lw_path, 0o666)
 PY
 
 panel_pid=""
