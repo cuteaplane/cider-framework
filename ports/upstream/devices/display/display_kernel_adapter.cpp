@@ -19,6 +19,7 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,11 @@ using idroid::mig::Request;
 namespace {
 
 std::mutex g_mu;
+// Protects VRAM lifetime between hostlink's scanout_lock/unlock (shared_lock)
+// and cider_display_mig_shutdown (unique_lock before dd::fb_release). Never
+// acquired by cider_display_mig_serve(), so 60 FPS scanout readers can never
+// starve IOKit MIG calls.
+std::shared_mutex g_scanout_mu;
 dd::FbState g_fb;
 dd::GpuWranglerState g_wr;
 bool g_inited = false;
@@ -237,15 +243,6 @@ bool ensure_fb_locked(uint64_t fb_node) {
   if (g_fb.vram_addr == 0 &&
       dd::fb_ensure(g_fb, dd::kIntelDisplayWidth, dd::kIntelDisplayHeight) != dd::kIOReturnSuccess)
     return false;
-  if (!g_scanout_set) {
-    idroid::hostlink::set_scanout(scanout_lock, scanout_unlock);
-    g_scanout_set = true;
-    // The link must actually serve (listen on the panel socket/tcp) and be told
-    // when the managed VRAM changes; the guest never notifies it. Start the
-    // listener once and the paced watcher that calls hostlink::changed().
-    idroid::hostlink::start();
-    start_scanout_watch();
-  }
   record_ids(fb_node);
   return true;
 }
@@ -404,6 +401,17 @@ bool serve_2863_locked(uint64_t node, const Request& rq, ReplySpec& out) {
   }
   uint64_t a = 0, size = 0;
   const int32_t r = dd::fb_map_memory(g_fb, mtype, &a, &size);
+  // Only the process that actually maps VRAM owns scanout/hostlink (so a process
+  // that merely queries IOFramebuffer methods cannot race for panel.sock).
+  if (r == dd::kIOReturnSuccess && (mtype == dd::kFbVramMemory || mtype == 0) && !g_scanout_set) {
+    idroid::hostlink::set_scanout(scanout_lock, scanout_unlock);
+    g_scanout_set = true;
+    // The link must actually serve (listen on the panel socket/tcp) and be told
+    // when the managed VRAM changes; the guest never notifies it. Start the
+    // listener once and the paced watcher that calls hostlink::changed().
+    idroid::hostlink::start();
+    start_scanout_watch();
+  }
   out.ret = r;
   if (r == dd::kIOReturnSuccess) {
     out.u64(a);
@@ -443,7 +451,10 @@ bool serve_impl(Kobj kind, const Request& rq, ReplySpec& out) {
 // it here (BGRX -> RGBA with alpha 255 happens inside kernel/hostlink.cpp).
 // ---------------------------------------------------------------------------
 bool scanout_lock(idroid::hostlink::Picture* p) {
-  std::lock_guard<std::mutex> lk(g_mu);
+  // The panel reads the returned pixels after this callback returns. Hold a
+  // shared lock on g_scanout_mu through that read so shutdown (unique_lock)
+  // cannot release the VRAM underneath it, without ever blocking IOKit calls.
+  std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
   dd::FbPicture pic;
   if (!dd::fb_lock(g_fb, &pic)) return false;
   p->pixels = pic.pixels;
@@ -451,10 +462,11 @@ bool scanout_lock(idroid::hostlink::Picture* p) {
   p->height = pic.height;
   p->bytes_per_row = pic.bytes_per_row;
   p->rgba16f = pic.rgba16f;
+  (void)lk.release();  // hostlink calls scanout_unlock on this same thread.
   return true;
 }
 
-void scanout_unlock() {}
+void scanout_unlock() { g_scanout_mu.unlock_shared(); }
 
 }  // namespace
 
@@ -470,6 +482,9 @@ bool cider_display_mig_enabled() {
 
 bool cider_display_mig_serve(Kobj kind, const Request& rq, ReplySpec& out) {
   if (!cider_display_mig_enabled()) return false;
+  // Fast-path reject non-display IOKit calls BEFORE touching g_mu.
+  if (kind != Kobj::kIoConnect) return false;
+  if (rq.id != 2863 && rq.id != 2865 && rq.id != 2866) return false;
   std::lock_guard<std::mutex> lk(g_mu);
   ensure_init_locked();
   return serve_impl(kind, rq, out);
@@ -482,6 +497,8 @@ void cider_display_mig_shutdown() {
     idroid::hostlink::set_scanout(nullptr, nullptr);
     g_scanout_set = false;
   }
+  // Wait for any in-flight hostlink scanout reader to finish before freeing VRAM.
+  std::unique_lock<std::shared_mutex> slk(g_scanout_mu);
   dd::fb_release(g_fb);
   g_wr.fb_registry_id = 0;
   g_wr.card_registry_id = 0;

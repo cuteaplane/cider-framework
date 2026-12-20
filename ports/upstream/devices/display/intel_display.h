@@ -74,8 +74,11 @@ inline constexpr std::size_t kFbCursorStructSizeOffset = 60;
 // IOPixelInformation is at least 172 bytes.
 inline constexpr uint32_t kFbPixelInformationMinBytes = 172;
 
-// IODisplayModeInformation is 24 bytes.
-inline constexpr uint32_t kFbDisplayModeInformationBytes = 24;
+// IOFBDisplayModeDescription is 204 bytes (0xcc): 36-byte
+// IODisplayModeInformation followed by 168-byte IOTimingInformation.
+// CoreDisplay IOFBCreateDisplayModeInformation rejects shorter replies with
+// kIOReturnUnderrun (0xe00002e7) and drops the display mode.
+inline constexpr uint32_t kFbDisplayModeInformationBytes = 204;
 
 // AppleGPUWrangler external methods.
 inline constexpr uint32_t kGpuWranglerSetVersion = 0xa0000001;

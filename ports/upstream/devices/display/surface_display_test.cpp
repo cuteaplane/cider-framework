@@ -992,9 +992,9 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
   }
   {
     MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
-                                           method_req(5, {1}, {}, 24, 0)));
-    check(mr.ret == 0 && mr.inband.size() == 24, "FB 5 returns a 24-byte IODisplayModeInformation");
-    if (mr.inband.size() == 24) {
+                                           method_req(5, {1}, {}, 204, 0)));
+    check(mr.ret == 0 && mr.inband.size() == 204, "FB 5 returns a 204-byte IOFBDisplayModeDescription");
+    if (mr.inband.size() == 204) {
       uint32_t w = 0, h = 0;
       std::memcpy(&w, mr.inband.data(), 4);
       std::memcpy(&h, mr.inband.data() + 4, 4);

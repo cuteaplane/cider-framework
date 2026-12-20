@@ -497,7 +497,10 @@ void* listen_main(void*) {
   const int ls_unix = g_panel_socket ? listen_unix(g_panel_socket, "panel", 4) : -1;
   if (ls_unix >= 0) logf("ikernel: panel link on %s", g_panel_socket);
   const int ls_tcp = g_port > 0 ? listen_tcp(g_port, 4, "panel") : -1;
-  if (ls_unix < 0 && ls_tcp < 0) return nullptr;
+  if (ls_unix < 0 && ls_tcp < 0) {
+    g_started = false;
+    return nullptr;
+  }
   while (true) {
     // Watcher startup is independent of g_started: a failed create must retry even
     // after the listener is up, or IDPW never carries a live brightness.

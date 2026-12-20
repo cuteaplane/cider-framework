@@ -185,10 +185,10 @@ void test_mode_methods() {
   check(fb_method(g.fb, 2, {}, {}, 0, 1, r) == kIOReturnBadArgument,
         "FB 2 with one scalar output slot is refused");
 
-  check(fb_method(g.fb, 5, {2}, {}, 24, 0, r) == kIOReturnBadArgument,
+  check(fb_method(g.fb, 5, {2}, {}, 204, 0, r) == kIOReturnBadArgument,
         "FB 5 with the wrong mode is refused");
-  check(fb_method(g.fb, 5, {1}, {}, 24, 0, r) == kIOReturnSuccess, "FB 5 for mode 1 succeeds");
-  std::vector<uint8_t> mode5(24, 0);
+  check(fb_method(g.fb, 5, {1}, {}, 204, 0, r) == kIOReturnSuccess, "FB 5 for mode 1 succeeds");
+  std::vector<uint8_t> mode5(204, 0);
   {
     auto put = [&](std::size_t at, uint32_t v) { std::memcpy(mode5.data() + at, &v, 4); };
     put(0, 1440);
@@ -196,10 +196,10 @@ void test_mode_methods() {
     put(8, 60u << 16);
     put(16, 7);
   }
-  check(r.bytes.size() == 24 && std::memcmp(r.bytes.data(), mode5.data(), mode5.size()) == 0,
-        "FB 5 IODisplayModeInformation bytes match the table");
-  check(fb_method(g.fb, 5, {1}, {}, 23, 0, r) == kIOReturnBadArgument,
-        "FB 5 with a 23-byte output is refused");
+  check(r.bytes.size() == 204 && std::memcmp(r.bytes.data(), mode5.data(), mode5.size()) == 0,
+        "FB 5 IOFBDisplayModeDescription 204 bytes match the table");
+  check(fb_method(g.fb, 5, {1}, {}, 203, 0, r) == kIOReturnBadArgument,
+        "FB 5 with a 203-byte output is refused");
 
   check(fb_method(g.fb, 6, {}, {}, 0, 1, r) == kIOReturnSuccess && r.scalars.size() == 1 &&
             r.scalars[0] == 1,
