@@ -1,8 +1,8 @@
 --- !tapi-tbd
 tbd-version:     4
-targets:         [ arm64e-ios ]
+targets:         [ arm64e-ios, x86_64-macos, arm64-macos, arm64e-macos ]
 install-name:    '/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU'
 exports:
-  - targets:         [ arm64e-ios ]
+  - targets:         [ arm64e-ios, x86_64-macos, arm64-macos, arm64e-macos ]
     objc-classes:    [ IOGPUMetalDevice ]
 ...

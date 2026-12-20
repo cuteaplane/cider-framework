@@ -12,6 +12,7 @@
 // run as the app's user carries the packets: `relay` is its command line, to which the number
 // of the inherited socket is appended.
 #pragma once
+#ifdef __ANDROID__
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
@@ -488,3 +489,40 @@ class DisplayOut {
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
 };
+
+#else  // !__ANDROID__: 桌面 Linux 占位实现（支持 headless / 离屏 Metal->Vulkan 服务模式）
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+
+#include "display_link.h"
+
+class DisplayOut {
+ public:
+  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+
+  bool start(uint32_t width, uint32_t height, const std::string& relay) {
+    (void)relay;
+    width_ = width;
+    height_ = height;
+    if (say_) say_("the display: --display relay is Android-only; use headless mode on Linux");
+    return false;
+  }
+
+  void* window() const { return nullptr; }
+  uint32_t width() const { return width_; }
+  uint32_t height() const { return height_; }
+  int64_t display_period_ns() const { return 0; }
+  bool showing() const { return false; }
+  bool wait_until_showing(std::chrono::milliseconds) { return false; }
+  void note_presented() {}
+  void hide() {}
+
+ private:
+  void (*say_)(const char* fmt, ...) = nullptr;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
+};
+
+#endif  // __ANDROID__

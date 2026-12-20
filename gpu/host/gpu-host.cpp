@@ -396,7 +396,7 @@ class Host {
     perf_.apply_placement(g_frame_hint && placement_fd_ >= 0 ? &frame_hint_ : nullptr);
   }
 
-  bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
+  bool start(DisplayOut* display, uint64_t surface_ram_bytes, RvgGuestArch guest_arch) {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
@@ -426,14 +426,16 @@ class Host {
     RvgGraphicsDeviceConfig config = {};
     config.struct_size = sizeof config;
     config.callbacks = &cb;
-    config.guest_arch = RVG_GUEST_ARCH_ARM64;
+    config.guest_arch = guest_arch;
     // The display's window, the image reader's: the library draws what is presented into it.
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
     if (display) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
+#ifdef __ANDROID__
       rvg_android_set_native_window(display->window());
+#endif
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
@@ -3869,6 +3871,11 @@ int main(int argc, char** argv) {
   bool adapt = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
+#ifdef __ANDROID__
+  RvgGuestArch guest_arch = RVG_GUEST_ARCH_ARM64;
+#else
+  RvgGuestArch guest_arch = RVG_GUEST_ARCH_X86_64;
+#endif
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -3906,6 +3913,16 @@ int main(int argc, char** argv) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
       g_frame_hint = false;
+    } else if (!strcmp(argv[arg], "--guest-arch") && arg + 1 < argc) {
+      const char* arch = argv[++arg];
+      if (!strcmp(arch, "x86_64") || !strcmp(arch, "x86-64")) {
+        guest_arch = RVG_GUEST_ARCH_X86_64;
+      } else if (!strcmp(arch, "arm64") || !strcmp(arch, "aarch64")) {
+        guest_arch = RVG_GUEST_ARCH_ARM64;
+      } else {
+        fprintf(stderr, "gpu-host: unknown --guest-arch %s (want x86_64 or arm64)\n", arch);
+        return 2;
+      }
     } else {
       break;
     }
@@ -3969,7 +3986,7 @@ int main(int argc, char** argv) {
   static Host host;
   static DisplayOut display(say);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
-  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20, guest_arch)) return 1;
   started.store(true);
   std::thread([dump_set] {
     for (int sig;;)

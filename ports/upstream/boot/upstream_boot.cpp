@@ -55,6 +55,7 @@
 #endif
 #include "darwin.h"
 #include "fileport.h"
+#include "gpu.h"
 #include "host/linux/sud/selector.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -517,11 +518,19 @@ bool prepare_session_view(const std::string& session_dir_in, bool allow_identity
 // --panel-socket/--audio-socket no listener is created at all.
 std::string g_panel_socket_storage;
 std::string g_audio_socket_storage;
+std::string g_gpu_socket_storage;
 
 bool apply_device_links(const cider::runner::CliOptions& options, std::string& error) {
   idroid::hostlink::g_port = 0;
   idroid::hostlink::g_panel_socket = nullptr;
   idroid::hostlink::g_audio_socket = nullptr;
+  if (options.has_gpu_socket && !options.gpu_socket.empty()) {
+    g_gpu_socket_storage = options.gpu_socket;
+    if (!idroid::gpu::use_host(g_gpu_socket_storage.c_str())) {
+      error = "failed to connect to --gpu host socket: " + g_gpu_socket_storage;
+      return false;
+    }
+  }
   if (!options.has_panel_socket && !options.has_audio_socket) return true;
   if (!options.has_session_dir || options.session_dir.empty()) {
     error = "--panel-socket/--audio-socket require --session-dir";

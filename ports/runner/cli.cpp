@@ -152,6 +152,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   std::string panel_socket_arg;
   bool has_audio_socket = false;
   std::string audio_socket_arg;
+  bool has_gpu_socket = false;
+  std::string gpu_socket_arg;
   std::vector<std::string> positional;
 
   struct ValueOption {
@@ -164,6 +166,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       {"--session-dir", &session_dir_arg, &has_session_dir},
       {"--panel-socket", &panel_socket_arg, &has_panel_socket},
       {"--audio-socket", &audio_socket_arg, &has_audio_socket},
+      {"--gpu", &gpu_socket_arg, &has_gpu_socket},
       {"--log", &log_arg, &has_log},
   };
 
@@ -416,6 +419,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.panel_socket = std::move(panel_socket_arg);
   out.has_audio_socket = has_audio_socket;
   out.audio_socket = std::move(audio_socket_arg);
+  out.has_gpu_socket = has_gpu_socket;
+  out.gpu_socket = std::move(gpu_socket_arg);
   out.has_log = has_log;
   out.log = std::move(log_arg);
   exit_code = kExitOk;
