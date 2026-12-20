@@ -348,6 +348,57 @@ __attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[pa
   return clone_entry(src, dst, own, scratch, 0);
 }
 
+void remove_tree(char (&p)[path::kMax], int depth) {
+  struct stat st;
+  if (lstat(p, &st) != 0) return;
+  if (!S_ISDIR(st.st_mode)) {
+    unlink(p);
+    return;
+  }
+  if (depth > 64) return;
+  DIR* dir = opendir(p);
+  if (dir) {
+    const size_t len = strlen(p);
+    while (dirent* de = readdir(dir)) {
+      if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      const size_t n = strlen(de->d_name) + 1;
+      if (len + 1 + n > path::kMax) continue;
+      p[len] = '/';
+      memcpy(p + len + 1, de->d_name, n);
+      remove_tree(p, depth + 1);
+      p[len] = 0;
+    }
+    closedir(dir);
+  }
+  rmdir(p);
+}
+
+// 跨 Linux 宿主机挂载点（例如 overlayfs /private 与隔离绑定挂载 /Users）的原子重命名回退：
+// 在 Darwin 逻辑根卷中二者同属单一可写卷，通过“同目标目录克隆 -> 原子 rename -> 删除源”保持语义一致。
+__attribute__((noinline)) int rename_cross_mount(char (&src)[path::kMax], const char* dst, unsigned lf) {
+  if (lf & 2u /*RENAME_EXCHANGE*/) return d::EXDEV_;
+  const char* slash = strrchr(dst, '/');
+  const size_t dir_len = slash ? static_cast<size_t>(slash - dst) : 0;
+  static std::atomic<uint32_t> seq_gen{0};
+  const uint32_t seq = seq_gen.fetch_add(1, std::memory_order_relaxed);
+  char tmp[path::kMax];
+  int n = dir_len ? snprintf(tmp, sizeof tmp, "%.*s/.cider-xdev.%d.%u", static_cast<int>(dir_len), dst, getpid(), seq)
+                  : snprintf(tmp, sizeof tmp, ".cider-xdev.%d.%u", getpid(), seq);
+  if (n < 0 || static_cast<size_t>(n) >= sizeof tmp) return d::ENAMETOOLONG_;
+  if (int e = clone_tree(src, tmp, false)) {
+    remove_tree(tmp, 0);
+    return e;
+  }
+  long rc = lf ? syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, dst, lf) : rename(tmp, dst);
+  if (rc != 0) {
+    int e = d::err(errno);
+    remove_tree(tmp, 0);
+    return e;
+  }
+  remove_tree(src, 0);
+  return 0;
+}
+
 uint32_t vnode_type(mode_t m) {
   if (S_ISREG(m)) return 1;
   if (S_ISDIR(m)) return 2;
@@ -1326,7 +1377,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
-      *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
+      long rc = lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2);
+      if (rc != 0 && errno == EXDEV) {
+        int xe = rename_cross_mount(hp, hp2, lf);
+        *out = xe ? Sys::fail(xe) : Sys::ok();
+      } else {
+        *out = host(rc);
+      }
       return true;
     }
     case B_symlink: case B_symlinkat: {
