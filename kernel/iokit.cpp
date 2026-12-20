@@ -664,10 +664,12 @@ void add_virtual_services() {
   // 若找不到显示 PCI 设备，则回退挂载到平台专家节点（兼容 ARM/iOS）。
   if (!gpu::present()) return;
   int gpu_parent = platform;
+  int fb_node = -1;
   const char* gpu_provider = "IOResources";
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     if (conforms(g_nodes[i], "IOFramebuffer") && g_nodes[i].parent >= 0 &&
         conforms(g_nodes[g_nodes[i].parent], "IOPCIDevice")) {
+      fb_node = static_cast<int>(i);
       gpu_parent = g_nodes[i].parent;
       gpu_provider = "IOPCIDevice";
       break;
@@ -685,6 +687,13 @@ void add_virtual_services() {
     v.b = b;
     return v;
   };
+  auto num32 = [](uint32_t x) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = 32;
+    return v;
+  };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -692,12 +701,32 @@ void add_virtual_services() {
   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
                   {"IOProviderClass", str(gpu_provider)},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
+                  {"IOAccelIndex", num32(0)},
+                  {"IOAccelRevision", num32(2)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")},
                   {"IOGLESBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESDefaultUseMetal", flag(true)}};
+  const int accel_idx = static_cast<int>(g_nodes.size());
   publish_under(gpu_parent, std::move(n));
+
+  // IOGraphicsLib 的 IOAccelFindAccelerator(fb, &accel, &fbIndex) 通过读取
+  // IOFramebuffer 节点上的 IOAccelTypes（IOService 平面路径）与 IOAccelIndex 来绑定
+  // 显示器与同卡 IOAccelerator。这里动态拼接实际路径，不硬编码机型名。
+  if (fb_node >= 0) {
+    std::vector<std::string> segs;
+    for (int cur = accel_idx; cur > 0; cur = g_nodes[cur].parent) {
+      segs.push_back(g_nodes[cur].name);
+    }
+    std::string accel_path = "IOService:";
+    for (auto it = segs.rbegin(); it != segs.rend(); ++it) {
+      accel_path += '/';
+      accel_path += *it;
+    }
+    g_nodes[fb_node].props.dict.push_back({"IOAccelTypes", str(accel_path.c_str())});
+    g_nodes[fb_node].props.dict.push_back({"IOAccelIndex", num32(0)});
+  }
 }
 
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
