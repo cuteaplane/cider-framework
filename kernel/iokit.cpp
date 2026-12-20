@@ -4384,20 +4384,48 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   identifier itself, which the library copies once the call succeeds;
           //   0x03 ContextVerifyPolicy(id, policy, ...) -> whether it is satisfied (u32)
           //   and the requirement that would satisfy it (acm.h).
+          static std::mutex s_acm_env_mu;
+          static std::map<uint32_t, std::vector<uint8_t>> s_acm_env;
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
-            case 0x19:
-              // Real ACMGetEnvironmentVariable(var_id) passes a 4-byte variable ID
-              // after the 8-byte DRCS header. Returning 4 zero bytes causes macOS
-              // SecurityAgent to think smartcard env vars are populated and stall
-              // 120s in _waitForTokenData. Return kIOReturnNotFound when unset.
-              if (inband.size() >= 12) {
-                out.ret = kIOReturnNotFound;
-                return true;
+            case 0x18: {
+              // ACMSetEnvironmentVariable: 8B 'DRCS' header + u32 var_id + value bytes.
+              if (inband.size() < 12) { out.ret = kIOReturnBadArgument; return true; }
+              uint32_t var_id = 0;
+              memcpy(&var_id, inband.data() + 8, 4);
+              std::lock_guard<std::mutex> hold(s_acm_env_mu);
+              if (inband.size() == 12) {
+                s_acm_env.erase(var_id);
+              } else {
+                s_acm_env[var_id].assign(inband.data() + 12, inband.data() + inband.size());
               }
-              [[fallthrough]];
+              inband_out = 0;
+              break;
+            }
+            case 0x19: {
+              // ACMGetEnvironmentVariable(var_id): look up var_id in the ACM env table.
+              // Unset variables return kIOReturnNotFound.
+              if (inband.size() >= 12) {
+                uint32_t var_id = 0;
+                memcpy(&var_id, inband.data() + 8, 4);
+                std::lock_guard<std::mutex> hold(s_acm_env_mu);
+                auto it = s_acm_env.find(var_id);
+                if (it == s_acm_env.end()) {
+                  out.ret = kIOReturnNotFound;
+                  return true;
+                }
+                if (inband_out < it->second.size()) { out.ret = kIOReturnNoSpace; return true; }
+                inband_out = static_cast<uint32_t>(it->second.size());
+                obytes = it->second;
+                break;
+              }
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              break;
+            }
             case 0x29:
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;

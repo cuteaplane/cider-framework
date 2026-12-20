@@ -394,10 +394,11 @@ func parseOID(s string) (uint64, error) {
 func isEOF(err error) bool { return err == io.EOF }
 
 func serve(root fs.InodeEmbedder, label, mnt string, debug, defaultPerms bool) error {
-	// The tree is immutable for the life of the mount, so cache attrs and
-	// dentries aggressively: CFBundle/LaunchServices re-stat and re-readdir the
-	// same paths many times and must hit the kernel cache instead of FUSE.
-	sec := 60 * time.Second
+	// The tree is immutable for the life of the mount, so cache attrs, positive
+	// dentries, and negative lookups aggressively: CFBundle/LaunchServices/Finder
+	// re-stat and probe missing .lproj/.plist paths thousands of times and should
+	// hit the Linux kernel VFS cache instead of taking the FUSE reader lock.
+	ttl := 1 * time.Hour
 	mopts := fuse.MountOptions{
 		FsName:  "apfsroot",
 		Name:    "apfsroot",
@@ -410,8 +411,9 @@ func serve(root fs.InodeEmbedder, label, mnt string, debug, defaultPerms bool) e
 	opts := &fs.Options{
 		MountOptions:    mopts,
 		NullPermissions: !defaultPerms,
-		AttrTimeout:     &sec,
-		EntryTimeout:    &sec,
+		AttrTimeout:     &ttl,
+		EntryTimeout:    &ttl,
+		NegativeTimeout: &ttl,
 	}
 	server, err := fs.Mount(mnt, root, opts)
 	if err != nil {
