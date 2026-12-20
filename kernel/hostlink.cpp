@@ -519,6 +519,8 @@ int accept_link(int ls, bool unix_socket) {
       errno = EPERM;
       return -1;
     }
+    const int sndbuf = 8 * 1024 * 1024;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
   } else {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);

@@ -790,6 +790,8 @@ class PanelWindow {
     }
 
     panel_fd_ = fd;
+    const int rcvbuf = 8 * 1024 * 1024;
+    (void)setsockopt(panel_fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     connect_attempts_ = 0;
     decoder_.reset();
     std::fprintf(stderr, "panel: connected to %s\n", options_.socket_path.c_str());
@@ -807,10 +809,13 @@ class PanelWindow {
   }
 
   void on_panel_readable() {
-    uint8_t buffer[64 * 1024];
+    uint8_t buffer[256 * 1024];
+    size_t read_total = 0;
+    constexpr size_t kMaxBytesPerTurn = 8 * 1024 * 1024;
     for (;;) {
       const ssize_t n = recv(panel_fd_, buffer, sizeof buffer, 0);
       if (n > 0) {
+        read_total += static_cast<size_t>(n);
         const auto error = decoder_.feed(buffer, static_cast<size_t>(n), *sink_);
         if (error != cider::panel::DecodeError::kNone) {
           std::fprintf(stderr, "panel: protocol error: %s\n",
@@ -818,6 +823,8 @@ class PanelWindow {
           disconnect_panel();
           return;
         }
+        // 单次事件循环读取上限 8 MiB 后让出，防止连续高帧率帧流饿死 Wayland 鼠标/键盘事件。
+        if (read_total >= kMaxBytesPerTurn) return;
       } else if (n == 0) {
         std::fprintf(stderr, "panel: peer closed the connection\n");
         disconnect_panel();

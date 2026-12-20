@@ -11,6 +11,9 @@
 #include <linux/input-event-codes.h>
 #include <sys/mman.h>
 #include <xkbcommon/xkbcommon.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -475,30 +478,101 @@ bool render_rgba_letterbox_xrgb(const uint8_t* src, uint32_t src_width, uint32_t
   if (dst_stride < static_cast<uint64_t>(dst_width) * 4) return false;
   if (static_cast<uint64_t>(dst_stride) * dst_height > dst_size) return false;
 
-  // Black bars: XRGB8888 little-endian bytes are B,G,R,X.
-  for (uint32_t y = 0; y < dst_height; ++y) {
-    uint8_t* row = dst + static_cast<size_t>(y) * dst_stride;
-    for (uint32_t x = 0; x < dst_width; ++x) {
-      uint8_t* p = row + static_cast<size_t>(x) * 4;
-      p[0] = 0;
-      p[1] = 0;
-      p[2] = 0;
-      p[3] = 0xFF;
+  const ContentRect rect = letterbox_rect(src_width, src_height, dst_width, dst_height);
+
+  // 仅填充上下/左右黑边区域，避免 1:1 铺满时无意义地全屏写两遍。
+  auto fill_black_span = [](uint8_t* p, uint32_t pixels) noexcept {
+    constexpr uint32_t kBlackXrgb = 0xFF000000u;
+    uint32_t i = 0;
+#ifdef __SSE2__
+    const __m128i vblack = _mm_set1_epi32(static_cast<int>(kBlackXrgb));
+    for (; i + 4 <= pixels; i += 4, p += 16) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(p), vblack);
+    }
+#endif
+    for (; i < pixels; ++i, p += 4) {
+      std::memcpy(p, &kBlackXrgb, 4);
+    }
+  };
+  const uint32_t rx0 = static_cast<uint32_t>(std::max(0, rect.x));
+  const uint32_t ry0 = static_cast<uint32_t>(std::max(0, rect.y));
+  const uint32_t rx1 = std::min(dst_width, rx0 + static_cast<uint32_t>(std::max(0, rect.width)));
+  const uint32_t ry1 = std::min(dst_height, ry0 + static_cast<uint32_t>(std::max(0, rect.height)));
+  for (uint32_t y = 0; y < ry0; ++y) {
+    fill_black_span(dst + static_cast<size_t>(y) * dst_stride, dst_width);
+  }
+  for (uint32_t y = ry1; y < dst_height; ++y) {
+    fill_black_span(dst + static_cast<size_t>(y) * dst_stride, dst_width);
+  }
+  if (rx0 > 0 || rx1 < dst_width) {
+    for (uint32_t y = ry0; y < ry1; ++y) {
+      uint8_t* row = dst + static_cast<size_t>(y) * dst_stride;
+      if (rx0 > 0) fill_black_span(row, rx0);
+      if (rx1 < dst_width) fill_black_span(row + static_cast<size_t>(rx1) * 4, dst_width - rx1);
     }
   }
 
-  const ContentRect rect = letterbox_rect(src_width, src_height, dst_width, dst_height);
+  // 1:1 像素对齐快路径：使用 SSE2 16 像素/次将 RGBA 转为小端 XRGB8888 (B,G,R,0xFF)，
+  // 彻底消除每帧百万次 64 位整数除法。
+  if (static_cast<uint32_t>(rect.width) == src_width &&
+      static_cast<uint32_t>(rect.height) == src_height) {
+#ifdef __SSE2__
+    const __m128i kMaskR = _mm_set1_epi32(0x000000FF);
+    const __m128i kMaskG = _mm_set1_epi32(0x0000FF00);
+    const __m128i kMaskB = _mm_set1_epi32(0x00FF0000);
+    const __m128i kMaskX = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    auto rgba_to_xrgb = [&](__m128i v) noexcept -> __m128i {
+      const __m128i b = _mm_srli_epi32(_mm_and_si128(v, kMaskB), 16);
+      const __m128i g = _mm_and_si128(v, kMaskG);
+      const __m128i r = _mm_slli_epi32(_mm_and_si128(v, kMaskR), 16);
+      return _mm_or_si128(_mm_or_si128(b, g), _mm_or_si128(r, kMaskX));
+    };
+#endif
+    for (uint32_t y = 0; y < src_height; ++y) {
+      const uint8_t* s = src + static_cast<size_t>(y) * src_stride;
+      uint8_t* d = dst + static_cast<size_t>(ry0 + y) * dst_stride + static_cast<size_t>(rx0) * 4;
+      uint32_t x = 0;
+#ifdef __SSE2__
+      for (; x + 16 <= src_width; x += 16, s += 64, d += 64) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 32));
+        const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 48));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d), rgba_to_xrgb(v0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16), rgba_to_xrgb(v1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32), rgba_to_xrgb(v2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 48), rgba_to_xrgb(v3));
+      }
+#endif
+      for (; x < src_width; ++x, s += 4, d += 4) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 0xFF;
+      }
+    }
+    return true;
+  }
+
+  // 非 1:1 缩放路径：预计算 X 坐标偏移表，将除法次数从 W*H 降至 W+H。
+  if (rect.width <= 0 || rect.height <= 0) return true;
+  std::vector<uint32_t> x_offsets(static_cast<size_t>(rect.width));
+  for (int dx = 0; dx < rect.width; ++dx) {
+    const uint64_t sx = (static_cast<uint64_t>(dx) * src_width) /
+                        static_cast<uint64_t>(rect.width);
+    x_offsets[static_cast<size_t>(dx)] =
+        static_cast<uint32_t>(std::min<uint64_t>(sx, src_width - 1)) * 4u;
+  }
   for (int dy = 0; dy < rect.height; ++dy) {
     const uint64_t sy = (static_cast<uint64_t>(dy) * src_height) /
                         static_cast<uint64_t>(rect.height);
     const uint8_t* src_row =
         src + static_cast<size_t>(std::min<uint64_t>(sy, src_height - 1)) * src_stride;
-    uint8_t* dst_row = dst + static_cast<size_t>(rect.y + dy) * dst_stride;
+    uint8_t* dst_row =
+        dst + static_cast<size_t>(rect.y + dy) * dst_stride + static_cast<size_t>(rect.x) * 4;
     for (int dx = 0; dx < rect.width; ++dx) {
-      const uint64_t sx = (static_cast<uint64_t>(dx) * src_width) /
-                          static_cast<uint64_t>(rect.width);
-      const uint8_t* s = src_row + static_cast<size_t>(std::min<uint64_t>(sx, src_width - 1)) * 4;
-      uint8_t* d = dst_row + static_cast<size_t>(rect.x + dx) * 4;
+      const uint8_t* s = src_row + x_offsets[static_cast<size_t>(dx)];
+      uint8_t* d = dst_row + static_cast<size_t>(dx) * 4;
       d[0] = s[2];
       d[1] = s[1];
       d[2] = s[0];
