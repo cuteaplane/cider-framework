@@ -445,7 +445,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		id:     0x100000100 - 1,
 		props: vDict{
 			{"IOKitBuildVersion", vStr("Darwin Kernel Version 27.2.0")},
-			{"IOConsoleUsers", vBool(true)},
+			// IOKit 根节点的 IOConsoleUsers 是控制台会话字典数组（IOResources 上的同名键才是资源就绪布尔值）。
+			{"IOConsoleUsers", vArray{}},
 			{"OSKernelCPUType", vU32(0x0100000C)},
 			{"OSKernelCPUSubtype", vU32(2)},
 			{"IORegistryPlanes", vDict{

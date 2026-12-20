@@ -355,3 +355,16 @@ func TestGenerateIntelRegistryOutsideSource(t *testing.T) {
 		}
 	}
 }
+
+// TestIntelRegistryRootIOConsoleUsersIsArray 验证 IOKit 根节点的 IOConsoleUsers 必须为数组类型，
+// 避免 syspolicyd 等服务调用 -[NSArray count] 时因收到 CFBoolean 而抛出异常崩溃。
+func TestIntelRegistryRootIOConsoleUsersIsArray(t *testing.T) {
+	reg := buildIntelRegistry("Darwin Kernel Version 24.6.0")
+	val, idx := reg.props.get("IOConsoleUsers")
+	if idx < 0 {
+		t.Fatal("Root registry node missing IOConsoleUsers property")
+	}
+	if _, ok := val.(vArray); !ok {
+		t.Fatalf("Root IOConsoleUsers has type %T, want vArray", val)
+	}
+}
