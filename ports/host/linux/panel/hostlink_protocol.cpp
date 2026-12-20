@@ -330,6 +330,32 @@ DecodeError FrameDecoder::feed(const uint8_t* data, size_t size, Sink& sink) {
         rate.sensor = first;
         rate.interval_us = second;
         sink.on_sensor_rate(rate);
+      } else if (magic == kMagicShmInit) {
+        const uint32_t slots = third >> 24;
+        const uint32_t stride = third & 0x00FFFFFFu;
+        if (first == 0 || second == 0 || slots == 0 || stride < static_cast<uint64_t>(first) * 4) {
+          return fail(DecodeError::kZeroDimension);
+        }
+        if (first > limits_.max_width || second > limits_.max_height || slots > 8) {
+          return fail(DecodeError::kOverLimit);
+        }
+        ShmInitMessage init;
+        init.width = first;
+        init.height = second;
+        init.stride = stride;
+        init.slots = slots;
+        sink.on_shm_init(init);
+      } else if (magic == kMagicShmFrame) {
+        ShmFrameMessage sf;
+        sf.slot = first & 0xFFu;
+        sf.sequence = first >> 8;
+        sf.dirty_x = second >> 16;
+        sf.dirty_y = second & 0xFFFFu;
+        sf.dirty_w = third >> 16;
+        sf.dirty_h = third & 0xFFFFu;
+        has_last_sequence_ = true;
+        last_sequence_ = sf.sequence;
+        sink.on_shm_frame(sf);
       } else {
         return fail(DecodeError::kUnsupportedMagic);
       }
@@ -580,6 +606,77 @@ bool render_rgba_letterbox_xrgb(const uint8_t* src, uint32_t src_width, uint32_t
     }
   }
   return true;
+}
+
+bool render_xrgb_letterbox_xrgb(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                                uint32_t src_stride, uint8_t* dst, size_t dst_size,
+                                uint32_t dst_width, uint32_t dst_height,
+                                uint32_t dst_stride) noexcept {
+  if (src == nullptr || dst == nullptr) return false;
+  if (src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0) return false;
+  if (src_stride < static_cast<uint64_t>(src_width) * 4) return false;
+  if (dst_stride < static_cast<uint64_t>(dst_width) * 4) return false;
+  if (static_cast<uint64_t>(dst_stride) * dst_height > dst_size) return false;
+
+  const ContentRect rect = letterbox_rect(src_width, src_height, dst_width, dst_height);
+  auto fill_black_span = [](uint8_t* p, uint32_t pixels) noexcept {
+    constexpr uint32_t kBlackXrgb = 0xFF000000u;
+    for (uint32_t i = 0; i < pixels; ++i, p += 4) std::memcpy(p, &kBlackXrgb, 4);
+  };
+  const uint32_t rx0 = static_cast<uint32_t>(std::max(0, rect.x));
+  const uint32_t ry0 = static_cast<uint32_t>(std::max(0, rect.y));
+  const uint32_t rx1 = std::min(dst_width, rx0 + static_cast<uint32_t>(std::max(0, rect.width)));
+  const uint32_t ry1 = std::min(dst_height, ry0 + static_cast<uint32_t>(std::max(0, rect.height)));
+  for (uint32_t y = 0; y < ry0; ++y) {
+    fill_black_span(dst + static_cast<size_t>(y) * dst_stride, dst_width);
+  }
+  for (uint32_t y = ry1; y < dst_height; ++y) {
+    fill_black_span(dst + static_cast<size_t>(y) * dst_stride, dst_width);
+  }
+  if (rx0 > 0 || rx1 < dst_width) {
+    for (uint32_t y = ry0; y < ry1; ++y) {
+      uint8_t* row = dst + static_cast<size_t>(y) * dst_stride;
+      if (rx0 > 0) fill_black_span(row, rx0);
+      if (rx1 < dst_width) fill_black_span(row + static_cast<size_t>(rx1) * 4, dst_width - rx1);
+    }
+  }
+  if (static_cast<uint32_t>(rect.width) == src_width &&
+      static_cast<uint32_t>(rect.height) == src_height) {
+    const size_t row_bytes = static_cast<size_t>(src_width) * 4;
+    for (uint32_t y = 0; y < src_height; ++y) {
+      std::memcpy(dst + static_cast<size_t>(ry0 + y) * dst_stride + static_cast<size_t>(rx0) * 4,
+                  src + static_cast<size_t>(y) * src_stride, row_bytes);
+    }
+    return true;
+  }
+  if (rect.width <= 0 || rect.height <= 0) return true;
+  std::vector<uint32_t> x_offsets(static_cast<size_t>(rect.width));
+  for (int dx = 0; dx < rect.width; ++dx) {
+    const uint64_t sx = (static_cast<uint64_t>(dx) * src_width) /
+                        static_cast<uint64_t>(rect.width);
+    x_offsets[static_cast<size_t>(dx)] =
+        static_cast<uint32_t>(std::min<uint64_t>(sx, src_width - 1)) * 4u;
+  }
+  for (int dy = 0; dy < rect.height; ++dy) {
+    const uint64_t sy = (static_cast<uint64_t>(dy) * src_height) /
+                        static_cast<uint64_t>(rect.height);
+    const uint8_t* src_row =
+        src + static_cast<size_t>(std::min<uint64_t>(sy, src_height - 1)) * src_stride;
+    uint8_t* dst_row =
+        dst + static_cast<size_t>(rect.y + dy) * dst_stride + static_cast<size_t>(rect.x) * 4;
+    for (int dx = 0; dx < rect.width; ++dx) {
+      std::memcpy(dst_row + static_cast<size_t>(dx) * 4,
+                  src_row + x_offsets[static_cast<size_t>(dx)], 4);
+    }
+  }
+  return true;
+}
+
+std::array<uint8_t, kInputRecordBytes> encode_shm_opt_in(bool enable) noexcept {
+  std::array<uint8_t, kInputRecordBytes> record{};
+  store_le32(record.data(), kMagicShmOptIn);
+  store_le32(record.data() + 4, enable ? 1u : 0u);
+  return record;
 }
 
 // ---------------------------------------------------------------------------

@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <string>
 #include <utility>
@@ -288,10 +289,17 @@ class PanelWindow {
     void on_frame(const FrameDescriptor& frame) override { window.on_frame(frame); }
     void on_power(const cider::panel::PowerMessage& power) override {
       window.screen_on_ = power.on;
+      window.shm_force_full_ = true;
       window.dirty_ = true;
       window.pump();
     }
     void on_sensor_rate(const cider::panel::SensorRateMessage& rate) override { (void)rate; }
+    void on_shm_init(const cider::panel::ShmInitMessage& init) override {
+      window.on_shm_init(init);
+    }
+    void on_shm_frame(const cider::panel::ShmFrameMessage& frame) override {
+      window.on_shm_frame(frame);
+    }
     PanelWindow& window;
   };
 
@@ -597,8 +605,44 @@ class PanelWindow {
     } else {
       destroy_slots();
     }
-    dirty_ = have_latest_;
+    shm_force_full_ = true;
+    dirty_ = have_latest_ || shm_have_frame_;
     pump();
+  }
+
+  struct ShmRingClient {
+    int fd = -1;
+    uint8_t* base = nullptr;
+    size_t total_size = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0;
+    uint32_t slots = 0;
+    std::vector<wl_buffer*> buffers;
+
+    bool valid() const noexcept {
+      return fd >= 0 && base != nullptr && !buffers.empty() && width > 0 && height > 0;
+    }
+
+    void destroy() {
+      for (wl_buffer* buf : buffers) {
+        if (buf != nullptr) wl_buffer_destroy(buf);
+      }
+      buffers.clear();
+      if (base != nullptr) munmap(base, total_size);
+      base = nullptr;
+      total_size = 0;
+      if (fd >= 0) close(fd);
+      fd = -1;
+      width = height = stride = slots = 0;
+    }
+  };
+
+  void clear_pending_shm_fds() {
+    while (!pending_shm_fds_.empty()) {
+      close(pending_shm_fds_.front());
+      pending_shm_fds_.pop_front();
+    }
   }
 
   bool has_busy_slot() const {
@@ -678,7 +722,7 @@ class PanelWindow {
   }
 
   bool render_latest(Slot* slot) {
-    if (!have_latest_) return false;
+    if (!have_latest_ && !shm_have_frame_) return false;
     const uint32_t stride = static_cast<uint32_t>(window_width_) * 4;
     if (!screen_on_) {
       // A dark panel: fill the whole client area with opaque black.
@@ -694,6 +738,14 @@ class PanelWindow {
       }
       return true;
     }
+    if (shm_have_frame_ && shm_ring_.valid() && shm_latest_slot_ < shm_ring_.slots) {
+      const size_t slot_bytes = static_cast<size_t>(shm_ring_.stride) * shm_ring_.height;
+      const uint8_t* src = shm_ring_.base + static_cast<size_t>(shm_latest_slot_) * slot_bytes;
+      return cider::panel::render_xrgb_letterbox_xrgb(
+          src, shm_ring_.width, shm_ring_.height, shm_ring_.stride, slot->pixels, slot->size,
+          static_cast<uint32_t>(window_width_), static_cast<uint32_t>(window_height_), stride);
+    }
+    if (!have_latest_) return false;
     return cider::panel::render_rgba_letterbox_xrgb(
         latest_.data(), latest_width_, latest_height_, latest_width_ * 4, slot->pixels,
         slot->size, static_cast<uint32_t>(window_width_), static_cast<uint32_t>(window_height_),
@@ -701,8 +753,38 @@ class PanelWindow {
   }
 
   void pump() {
-    if (!configured_ || !have_latest_ || !dirty_ || !frame_ready_) return;
+    if (!configured_ || (!have_latest_ && !shm_have_frame_) || !dirty_ || !frame_ready_) return;
     if (window_width_ <= 0 || window_height_ <= 0) return;
+
+    // 1:1 零拷贝直通路径：直接将共享 memfd 对应槽位的 wl_buffer 挂到 surface，
+    // 并仅上报精确脏矩形 damage，彻底消除像素拷贝与格式转换。
+    if (screen_on_ && shm_have_frame_ && shm_ring_.valid() &&
+        shm_latest_slot_ < shm_ring_.buffers.size() &&
+        static_cast<uint32_t>(window_width_) == shm_ring_.width &&
+        static_cast<uint32_t>(window_height_) == shm_ring_.height) {
+      int32_t dx = 0, dy = 0, dw = window_width_, dh = window_height_;
+      if (!shm_force_full_ && shm_dirty_valid_ && shm_dirty_x1_ > shm_dirty_x0_ &&
+          shm_dirty_y1_ > shm_dirty_y0_) {
+        dx = static_cast<int32_t>(shm_dirty_x0_);
+        dy = static_cast<int32_t>(shm_dirty_y0_);
+        dw = static_cast<int32_t>(shm_dirty_x1_ - shm_dirty_x0_);
+        dh = static_cast<int32_t>(shm_dirty_y1_ - shm_dirty_y0_);
+      }
+      wl_surface_attach(surface_, shm_ring_.buffers[shm_latest_slot_], 0, 0);
+      if (compositor_version_ >= 4) {
+        wl_surface_damage_buffer(surface_, dx, dy, dw, dh);
+      } else {
+        wl_surface_damage(surface_, dx, dy, dw, dh);
+      }
+      request_frame_callback();
+      wl_surface_commit(surface_);
+      dirty_ = false;
+      frame_ready_ = false;
+      shm_force_full_ = false;
+      shm_dirty_valid_ = false;
+      return;
+    }
+
     if (slots_dirty_ && has_busy_slot()) return;
     if (!ensure_slots()) return;
     Slot* free_slot = nullptr;
@@ -725,9 +807,89 @@ class PanelWindow {
     wl_surface_commit(surface_);
     dirty_ = false;
     frame_ready_ = false;
+    shm_force_full_ = false;
+    shm_dirty_valid_ = false;
+  }
+
+  void on_shm_init(const cider::panel::ShmInitMessage& init) {
+    shm_ring_.destroy();
+    shm_have_frame_ = false;
+    shm_dirty_valid_ = false;
+    shm_force_full_ = true;
+    if (pending_shm_fds_.empty()) {
+      std::fprintf(stderr, "panel: IDSM received without attached memfd\n");
+      return;
+    }
+    const int fd = pending_shm_fds_.front();
+    pending_shm_fds_.pop_front();
+    const size_t slot_bytes = static_cast<size_t>(init.stride) * init.height;
+    const size_t total = slot_bytes * init.slots;
+    void* mem = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+      std::fprintf(stderr, "panel: mmap shared memfd failed: %s\n", std::strerror(errno));
+      close(fd);
+      return;
+    }
+    wl_shm_pool* pool = wl_shm_create_pool(shm_, fd, static_cast<int32_t>(total));
+    if (pool == nullptr) {
+      munmap(mem, total);
+      close(fd);
+      return;
+    }
+    shm_ring_.fd = fd;
+    shm_ring_.base = static_cast<uint8_t*>(mem);
+    shm_ring_.total_size = total;
+    shm_ring_.width = init.width;
+    shm_ring_.height = init.height;
+    shm_ring_.stride = init.stride;
+    shm_ring_.slots = init.slots;
+    shm_ring_.buffers.reserve(init.slots);
+    for (uint32_t i = 0; i < init.slots; ++i) {
+      wl_buffer* buf = wl_shm_pool_create_buffer(
+          pool, static_cast<int32_t>(i * slot_bytes), static_cast<int32_t>(init.width),
+          static_cast<int32_t>(init.height), static_cast<int32_t>(init.stride),
+          WL_SHM_FORMAT_XRGB8888);
+      if (buf == nullptr) {
+        wl_shm_pool_destroy(pool);
+        shm_ring_.destroy();
+        return;
+      }
+      shm_ring_.buffers.push_back(buf);
+    }
+    wl_shm_pool_destroy(pool);
+    std::fprintf(stderr, "panel: zero-copy memfd active (%ux%u x %u slots)\n",
+                 init.width, init.height, init.slots);
+  }
+
+  void on_shm_frame(const cider::panel::ShmFrameMessage& frame) {
+    if (!shm_ring_.valid() || frame.slot >= shm_ring_.slots) return;
+    shm_latest_slot_ = frame.slot;
+    shm_have_frame_ = true;
+    const uint32_t x0 = std::min(frame.dirty_x, shm_ring_.width);
+    const uint32_t y0 = std::min(frame.dirty_y, shm_ring_.height);
+    const uint32_t x1 = std::min(shm_ring_.width, x0 + frame.dirty_w);
+    const uint32_t y1 = std::min(shm_ring_.height, y0 + frame.dirty_h);
+    if (!shm_dirty_valid_) {
+      shm_dirty_x0_ = x0;
+      shm_dirty_y0_ = y0;
+      shm_dirty_x1_ = x1;
+      shm_dirty_y1_ = y1;
+      shm_dirty_valid_ = true;
+    } else {
+      shm_dirty_x0_ = std::min(shm_dirty_x0_, x0);
+      shm_dirty_y0_ = std::min(shm_dirty_y0_, y0);
+      shm_dirty_x1_ = std::max(shm_dirty_x1_, x1);
+      shm_dirty_y1_ = std::max(shm_dirty_y1_, y1);
+    }
+    dirty_ = true;
+    input_->set_panel_size(shm_ring_.width, shm_ring_.height);
+    input_->set_surface_size(static_cast<uint32_t>(window_width_),
+                             static_cast<uint32_t>(window_height_));
+    pump();
   }
 
   void on_frame(const FrameDescriptor& frame) {
+    shm_have_frame_ = false;
     latest_.assign(frame.pixels, frame.pixels + frame.pixel_bytes);
     latest_width_ = frame.width;
     latest_height_ = frame.height;
@@ -794,6 +956,12 @@ class PanelWindow {
     (void)setsockopt(panel_fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     connect_attempts_ = 0;
     decoder_.reset();
+    shm_ring_.destroy();
+    shm_have_frame_ = false;
+    clear_pending_shm_fds();
+    // 主动向 Unix socket 服务端协商开启三缓冲 memfd 零拷贝 + 脏区通知。
+    const auto shm_opt = cider::panel::encode_shm_opt_in(true);
+    send_input(shm_opt.data(), shm_opt.size());
     std::fprintf(stderr, "panel: connected to %s\n", options_.socket_path.c_str());
     return true;
   }
@@ -804,17 +972,39 @@ class PanelWindow {
       panel_fd_ = -1;
     }
     decoder_.reset();
+    shm_ring_.destroy();
+    shm_have_frame_ = false;
+    shm_dirty_valid_ = false;
+    clear_pending_shm_fds();
     input_queue_.clear();
     next_connect_ms_ = now_ms() + static_cast<uint64_t>(std::max(0, options_.retry_delay_ms));
   }
 
   void on_panel_readable() {
     uint8_t buffer[256 * 1024];
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)];
     size_t read_total = 0;
     constexpr size_t kMaxBytesPerTurn = 8 * 1024 * 1024;
     for (;;) {
-      const ssize_t n = recv(panel_fd_, buffer, sizeof buffer, 0);
+      iovec iov{buffer, sizeof buffer};
+      msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = cbuf;
+      msg.msg_controllen = sizeof cbuf;
+      const ssize_t n = recvmsg(panel_fd_, &msg, MSG_CMSG_CLOEXEC);
       if (n > 0) {
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+          if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            const size_t fd_bytes = cmsg->cmsg_len - CMSG_LEN(0);
+            const size_t count = fd_bytes / sizeof(int);
+            const auto* fds = reinterpret_cast<const int*>(CMSG_DATA(cmsg));
+            for (size_t i = 0; i < count; ++i) {
+              if (fds[i] >= 0) pending_shm_fds_.push_back(fds[i]);
+            }
+          }
+        }
         read_total += static_cast<size_t>(n);
         const auto error = decoder_.feed(buffer, static_cast<size_t>(n), *sink_);
         if (error != cider::panel::DecodeError::kNone) {
@@ -860,6 +1050,8 @@ class PanelWindow {
   }
 
   void cleanup() {
+    shm_ring_.destroy();
+    clear_pending_shm_fds();
     destroy_slots();
     if (frame_cb_ != nullptr) {
       wl_callback_destroy(frame_cb_);
@@ -972,6 +1164,16 @@ class PanelWindow {
   uint32_t latest_height_ = 0;
   bool have_latest_ = false;
   bool dirty_ = false;
+  ShmRingClient shm_ring_;
+  std::deque<int> pending_shm_fds_;
+  uint32_t shm_latest_slot_ = 0;
+  bool shm_have_frame_ = false;
+  bool shm_dirty_valid_ = false;
+  bool shm_force_full_ = true;
+  uint32_t shm_dirty_x0_ = 0;
+  uint32_t shm_dirty_y0_ = 0;
+  uint32_t shm_dirty_x1_ = 0;
+  uint32_t shm_dirty_y1_ = 0;
 };
 
 }  // namespace

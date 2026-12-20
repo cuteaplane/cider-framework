@@ -638,6 +638,63 @@ void test_input_write_queue_backpressure() {
   close(fds[0]);
 }
 
+void test_shm_zero_copy_protocol() {
+  const auto opt_on = cider::panel::encode_shm_opt_in(true);
+  CHECK_EQ(cider::panel::load_le32(opt_on.data()), cider::panel::kMagicShmOptIn);
+  CHECK_EQ(cider::panel::load_le32(opt_on.data() + 4), 1u);
+  const auto opt_off = cider::panel::encode_shm_opt_in(false);
+  CHECK_EQ(cider::panel::load_le32(opt_off.data() + 4), 0u);
+
+  struct ShmSink final : FrameDecoder::Sink {
+    void on_frame(const FrameDescriptor&) override {}
+    void on_shm_init(const cider::panel::ShmInitMessage& init) override { inits.push_back(init); }
+    void on_shm_frame(const cider::panel::ShmFrameMessage& f) override { frames.push_back(f); }
+    std::vector<cider::panel::ShmInitMessage> inits;
+    std::vector<cider::panel::ShmFrameMessage> frames;
+  } sink;
+
+  std::vector<uint8_t> wire(32, 0);
+  cider::panel::store_le32(wire.data() + 0, cider::panel::kMagicShmInit);
+  cider::panel::store_le32(wire.data() + 4, 1440u);
+  cider::panel::store_le32(wire.data() + 8, 900u);
+  cider::panel::store_le32(wire.data() + 12, (3u << 24) | (1440u * 4u));
+  cider::panel::store_le32(wire.data() + 16, cider::panel::kMagicShmFrame);
+  cider::panel::store_le32(wire.data() + 20, 2u | (42u << 8));
+  cider::panel::store_le32(wire.data() + 24, (100u << 16) | 200u);
+  cider::panel::store_le32(wire.data() + 28, (300u << 16) | 400u);
+
+  FrameDecoder decoder;
+  for (size_t i = 0; i < wire.size(); i += 5) {
+    const size_t n = std::min<size_t>(5, wire.size() - i);
+    CHECK(decoder.feed(wire.data() + i, n, sink) == DecodeError::kNone);
+  }
+  CHECK_EQ(sink.inits.size(), 1u);
+  if (sink.inits.size() == 1u) {
+    CHECK_EQ(sink.inits[0].width, 1440u);
+    CHECK_EQ(sink.inits[0].height, 900u);
+    CHECK_EQ(sink.inits[0].stride, 5760u);
+    CHECK_EQ(sink.inits[0].slots, 3u);
+  }
+  CHECK_EQ(sink.frames.size(), 1u);
+  if (sink.frames.size() == 1u) {
+    CHECK_EQ(sink.frames[0].slot, 2u);
+    CHECK_EQ(sink.frames[0].sequence, 42u);
+    CHECK_EQ(sink.frames[0].dirty_x, 100u);
+    CHECK_EQ(sink.frames[0].dirty_y, 200u);
+    CHECK_EQ(sink.frames[0].dirty_w, 300u);
+    CHECK_EQ(sink.frames[0].dirty_h, 400u);
+  }
+
+  const std::vector<uint8_t> src_xrgb = {
+      0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF,
+      0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF,
+  };
+  std::vector<uint8_t> dst_1to1(16, 0);
+  CHECK(cider::panel::render_xrgb_letterbox_xrgb(src_xrgb.data(), 2, 2, 8, dst_1to1.data(),
+                                                 dst_1to1.size(), 2, 2, 8));
+  CHECK(dst_1to1 == src_xrgb);
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -663,6 +720,7 @@ int main() {
       {"pointer_mapping_and_buttons", test_pointer_mapping_and_buttons},
       {"wheel_directions", test_wheel_directions},
       {"input_write_queue_backpressure", test_input_write_queue_backpressure},
+      {"shm_zero_copy_protocol", test_shm_zero_copy_protocol},
   };
 
   int failed_tests = 0;

@@ -46,6 +46,11 @@ inline constexpr uint32_t kMagicCursorImage = 0x42434449u;    // 'IDCB'
 inline constexpr uint32_t kMagicCursorPosition = 0x50434449u; // 'IDCP'
 inline constexpr uint32_t kMagicCursorOptIn = 0x55434449u;    // 'IDCU'
 
+// Unix-socket shared-memory zero-copy extension ('IDHS' -> 'IDSM' + SCM_RIGHTS fd + 'IDSF').
+inline constexpr uint32_t kMagicShmOptIn = 0x53484449u;       // 'IDHS'
+inline constexpr uint32_t kMagicShmInit = 0x4d534449u;        // 'IDSM'
+inline constexpr uint32_t kMagicShmFrame = 0x46534449u;       // 'IDSF'
+
 inline constexpr uint16_t kHidPageGenericDesktop = 0x01;
 inline constexpr uint16_t kHidPageKeyboard = 0x07;
 inline constexpr uint16_t kHidPageConsumer = 0x0C;
@@ -103,6 +108,22 @@ struct PowerMessage {
 struct SensorRateMessage {
   uint32_t sensor = 0;       // 1 accelerometer ... 5 orientation
   uint32_t interval_us = 0;  // 0: sensor off
+};
+
+struct ShmInitMessage {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t stride = 0;
+  uint32_t slots = 0;
+};
+
+struct ShmFrameMessage {
+  uint32_t slot = 0;
+  uint32_t sequence = 0;
+  uint32_t dirty_x = 0;
+  uint32_t dirty_y = 0;
+  uint32_t dirty_w = 0;
+  uint32_t dirty_h = 0;
 };
 
 // A frame format.  Phase 2 sends only CPU pixels; the DMA-BUF value and the
@@ -193,6 +214,8 @@ class FrameDecoder {
     virtual void on_frame(const FrameDescriptor& frame) = 0;
     virtual void on_power(const PowerMessage& power) { (void)power; }
     virtual void on_sensor_rate(const SensorRateMessage& rate) { (void)rate; }
+    virtual void on_shm_init(const ShmInitMessage& init) { (void)init; }
+    virtual void on_shm_frame(const ShmFrameMessage& frame) { (void)frame; }
   };
 
   explicit FrameDecoder(FrameLimits limits = {});
@@ -298,6 +321,16 @@ bool render_rgba_letterbox_xrgb(const uint8_t* src, uint32_t src_width, uint32_t
                                 uint32_t src_stride, uint8_t* dst, size_t dst_size,
                                 uint32_t dst_width, uint32_t dst_height,
                                 uint32_t dst_stride) noexcept;
+
+// Renders a little-endian XRGB8888 source (such as a shared memfd slot) into an
+// XRGB8888 surface with aspect-preserving letterboxing and black bars.
+bool render_xrgb_letterbox_xrgb(const uint8_t* src, uint32_t src_width, uint32_t src_height,
+                                uint32_t src_stride, uint8_t* dst, size_t dst_size,
+                                uint32_t dst_width, uint32_t dst_height,
+                                uint32_t dst_stride) noexcept;
+
+// Encodes the 20-byte 'IDHS' client->server shared-memory opt-in record.
+std::array<uint8_t, kInputRecordBytes> encode_shm_opt_in(bool enable) noexcept;
 
 // Client-side input state machine.  It owns the XKB modifier state, de-dupes
 // repeated presses/releases, and releases every held key/button when focus is

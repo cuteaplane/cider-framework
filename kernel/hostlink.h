@@ -59,6 +59,9 @@
 //   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
 //     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
 //     do not receive cursor packets.
+//   shared-memory zero-copy opt-in (Unix socket only): u32 'IDHS', u32 enable (1: server
+//     sends 'IDSM' with an SCM_RIGHTS memfd of N XRGB8888 slots followed by 16-byte 'IDSF'
+//     dirty-rect notifications instead of inline 'IDFB' frames; 0: revert to 'IDFB').
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //

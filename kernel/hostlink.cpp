@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -81,6 +82,9 @@ constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
+constexpr uint32_t kShmOptInMagic = 0x53484449;     // 'IDHS'
+constexpr uint32_t kShmInitMagic = 0x4d534449;      // 'IDSM'
+constexpr uint32_t kShmFrameMagic = 0x46534449;     // 'IDSF'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
@@ -114,9 +118,11 @@ uint32_t g_cursor_pos_hdr[3] = {};  // under g_lock
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
+  bool is_unix = false;
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
+  bool wants_shm = false;     // opted into 'IDSM'/'IDSF' memfd zero-copy via 'IDHS' (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -131,6 +137,31 @@ bool write_all(int fd, const void* p, size_t n) {
     n -= static_cast<size_t>(w);
   }
   return true;
+}
+
+// 发送 16 字节控制头并随附 1 个 SCM_RIGHTS 文件描述符（用于 'IDSM' memfd 握手）。
+bool send_header_with_fd(int sock_fd, const uint32_t hdr[4], int attached_fd) {
+  iovec iov{};
+  iov.iov_base = const_cast<uint32_t*>(hdr);
+  iov.iov_len = 16;
+  alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof(cbuf);
+  cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &attached_fd, sizeof(int));
+  for (;;) {
+    const ssize_t sent = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
+    if (sent < 0 && errno == EINTR) continue;
+    if (sent <= 0) return false;
+    if (static_cast<size_t>(sent) == 16) return true;
+    return write_all(sock_fd, reinterpret_cast<const uint8_t*>(hdr) + sent, 16 - static_cast<size_t>(sent));
+  }
 }
 
 // Reads the client's input until it closes the connection.
@@ -208,6 +239,12 @@ void* touch_main(void* arg) {
     } else if (magic == kCursorOptInMagic) {
       pthread_mutex_lock(&g_lock);
       client->wants_cursor = w[0] != 0;
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kShmOptInMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->wants_shm = client->is_unix && (w[0] != 0);
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
@@ -344,10 +381,199 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   return hash ? hash : 1;
 }
 
+// 三缓冲 memfd 零拷贝共享帧环：与 Wayland WL_SHM_FORMAT_XRGB8888 及 macOS BGRX VRAM 同布局，
+// 通过单遍 SSE2 逐行比对检测脏矩形，仅将脏行写入共享槽位。
+struct ShmRing {
+  static constexpr uint32_t kSlots = 3;
+  int fd = -1;
+  uint8_t* base = nullptr;
+  size_t total_bytes = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t stride = 0;
+  uint32_t next_slot = 0;
+  std::vector<uint8_t> shadow;
+  std::vector<uint8_t> slot_dirty[kSlots];
+
+  ~ShmRing() { reset(); }
+
+  void reset() {
+    if (base && base != MAP_FAILED) munmap(base, total_bytes);
+    base = nullptr;
+    total_bytes = 0;
+    if (fd >= 0) close(fd);
+    fd = -1;
+    width = height = stride = 0;
+    next_slot = 0;
+    shadow.clear();
+    for (auto& d : slot_dirty) d.clear();
+  }
+
+  bool ensure(uint32_t w, uint32_t h, bool* recreated) {
+    *recreated = false;
+    if (w == 0 || h == 0 || w > 4096 || h > 2160) return false;
+    if (fd >= 0 && width == w && height == h) return true;
+    reset();
+    const uint32_t s = w * 4u;
+    const size_t slot_sz = static_cast<size_t>(s) * h;
+    const size_t total = slot_sz * kSlots;
+    int mfd = memfd_create("cider-panel-shm", MFD_CLOEXEC);
+    if (mfd < 0) return false;
+    if (ftruncate(mfd, static_cast<off_t>(total)) != 0) {
+      close(mfd);
+      return false;
+    }
+    void* mem = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (mem == MAP_FAILED) {
+      close(mfd);
+      return false;
+    }
+    fd = mfd;
+    base = static_cast<uint8_t*>(mem);
+    total_bytes = total;
+    width = w;
+    height = h;
+    stride = s;
+    next_slot = 0;
+    shadow.assign(slot_sz, 0);
+    for (auto& d : slot_dirty) d.assign(h, 1);
+    *recreated = true;
+    return true;
+  }
+
+  // 逐行比对并更新 shadow，计算本帧脏矩形；仅将目标槽位的脏行同步至 memfd。
+  // 返回 true 表示存在新画面需要通知客户端；false 表示画面无变化或无 scanout。
+  bool scan_and_present(uint32_t* out_slot, uint32_t* out_dx, uint32_t* out_dy,
+                        uint32_t* out_dw, uint32_t* out_dh, bool* out_init) {
+    *out_init = false;
+    auto lock = g_scanout_lock.load();
+    auto unlock = g_scanout_unlock.load();
+    Picture p;
+    if (!lock || !unlock || !lock(&p)) return false;
+
+    bool recreated = false;
+    if (!ensure(p.width, p.height, &recreated)) {
+      unlock();
+      return false;
+    }
+
+    uint32_t min_x = width, min_y = height, max_x = 0, max_y = 0;
+    bool any_change = recreated;
+    const size_t row_bytes = stride;
+
+    for (uint32_t y = 0; y < height; ++y) {
+      const uint8_t* src = p.pixels + static_cast<size_t>(y) * p.bytes_per_row;
+      uint8_t* sh = shadow.data() + static_cast<size_t>(y) * row_bytes;
+      if (p.rgba16f) {
+        bool row_changed = recreated;
+        for (uint32_t x = 0; x < width; ++x, src += 8, sh += 4) {
+          Half ch[4];
+          memcpy(ch, src, sizeof ch);
+          uint8_t px[4];
+          for (int c = 0; c < 3; ++c) {
+            float v = ch[2 - c];
+            px[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
+          }
+          px[3] = 0xff;
+          if (memcmp(sh, px, 4) != 0) {
+            memcpy(sh, px, 4);
+            row_changed = true;
+            if (x < min_x) min_x = x;
+            if (x + 1 > max_x) max_x = x + 1;
+          }
+        }
+        if (row_changed) {
+          any_change = true;
+          if (y < min_y) min_y = y;
+          if (y + 1 > max_y) max_y = y + 1;
+          for (uint32_t s = 0; s < kSlots; ++s) slot_dirty[s][y] = 1;
+        }
+        continue;
+      }
+
+      if (!recreated) {
+        // 快速行级比对：未变化行直接跳过，零写入。
+        if (memcmp(src, sh, row_bytes) == 0) continue;
+      }
+
+      // 仅对变化行定位精确水平脏区间 [rx0, rx1)，再拷贝到 shadow。
+      uint32_t rx0 = 0, rx1 = width;
+      if (!recreated) {
+        uint32_t x = 0;
+#ifdef __SSE2__
+        for (; x + 4 <= width; x += 4) {
+          const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4));
+          const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sh + x * 4));
+          if (_mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) != 0xFFFF) break;
+        }
+#endif
+        while (x < width && memcmp(src + x * 4, sh + x * 4, 4) == 0) ++x;
+        rx0 = x;
+        uint32_t xe = width;
+#ifdef __SSE2__
+        while (xe >= rx0 + 4) {
+          const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + (xe - 4) * 4));
+          const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sh + (xe - 4) * 4));
+          if (_mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) != 0xFFFF) break;
+          xe -= 4;
+        }
+#endif
+        while (xe > rx0 && memcmp(src + (xe - 1) * 4, sh + (xe - 1) * 4, 4) == 0) --xe;
+        rx1 = xe;
+      }
+      if (rx0 < rx1) {
+        memcpy(sh + rx0 * 4, src + rx0 * 4, static_cast<size_t>(rx1 - rx0) * 4);
+        any_change = true;
+        if (rx0 < min_x) min_x = rx0;
+        if (rx1 > max_x) max_x = rx1;
+        if (y < min_y) min_y = y;
+        if (y + 1 > max_y) max_y = y + 1;
+        for (uint32_t s = 0; s < kSlots; ++s) slot_dirty[s][y] = 1;
+      }
+    }
+    unlock();
+
+    if (!any_change) return false;
+
+    const uint32_t slot = next_slot;
+    next_slot = (next_slot + 1) % kSlots;
+    uint8_t* dst_slot = base + static_cast<size_t>(slot) * (static_cast<size_t>(stride) * height);
+    auto& dirty = slot_dirty[slot];
+    for (uint32_t y = 0; y < height; ++y) {
+      if (!dirty[y]) continue;
+      memcpy(dst_slot + static_cast<size_t>(y) * row_bytes,
+             shadow.data() + static_cast<size_t>(y) * row_bytes, row_bytes);
+      dirty[y] = 0;
+    }
+
+    *out_slot = slot;
+    if (recreated || min_x >= max_x || min_y >= max_y) {
+      *out_dx = 0;
+      *out_dy = 0;
+      *out_dw = width;
+      *out_dh = height;
+    } else {
+      *out_dx = min_x;
+      *out_dy = min_y;
+      *out_dw = max_x - min_x;
+      *out_dh = max_y - min_y;
+    }
+    *out_init = recreated;
+    return true;
+  }
+};
+
+struct ClientLaunch {
+  int fd;
+  bool is_unix;
+};
+
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
 // it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
-  PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
+  auto* launch = static_cast<ClientLaunch*>(arg);
+  PanelClient client{launch->fd, launch->is_unix};
+  delete launch;
   const int fd = client.fd;
   pthread_mutex_lock(&g_lock);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
@@ -362,6 +588,8 @@ void* serve_client(void* arg) {
     return nullptr;
   }
   std::vector<uint8_t> out;
+  ShmRing shm_ring;
+  bool was_shm = false;
   uint64_t sent_hash = 0;
   ScanPacer pacer;
   int sent_power = -1;
@@ -382,11 +610,13 @@ void* serve_client(void* arg) {
     int sensor = 0;
     bool cursor_img = false;
     bool cursor_pos_changed = false;
+    bool use_shm = false;
     int scan_cap_fps = kMaxFps;
 
     pthread_mutex_lock(&g_lock);
     while (true) {
       gone = client.gone;
+      use_shm = client.wants_shm;
       power_changed = !gone && (sent_power != g_power || sent_brightness != g_brightness);
       sensor = (gone || power_changed) ? 0 : sensor_changed();
       cursor_img = !gone && !power_changed && !sensor && client.wants_cursor &&
@@ -394,6 +624,13 @@ void* serve_client(void* arg) {
       cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
                            client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
       if (gone || power_changed || sensor || cursor_img || cursor_pos_changed) break;
+
+      if (use_shm != was_shm) {
+        // 客户端切换共享内存模式时立即触发一次首帧同步。
+        seen = g_changes;
+        seen_host = g_host_changes;
+        break;
+      }
 
       if (g_changes == seen) {
         pthread_cond_wait(&g_cond, &g_lock);
@@ -459,6 +696,36 @@ void* serve_client(void* arg) {
       continue;
     }
     pacer.note_scan(now_us(), scan_cap_fps);
+    if (use_shm) {
+      if (!was_shm) {
+        shm_ring.reset();
+        was_shm = true;
+      }
+      uint32_t slot = 0, dx = 0, dy = 0, dw = 0, dh = 0;
+      bool need_init = false;
+      if (shm_ring.scan_and_present(&slot, &dx, &dy, &dw, &dh, &need_init)) {
+        if (need_init) {
+          uint32_t init_hdr[4] = {
+              kShmInitMagic,
+              shm_ring.width,
+              shm_ring.height,
+              (ShmRing::kSlots << 24) | (shm_ring.stride & 0x00FFFFFFu),
+          };
+          if (!send_header_with_fd(fd, init_hdr, shm_ring.fd)) break;
+        }
+        hdr[0] = kShmFrameMagic;
+        hdr[1] = (slot & 0xFFu) | (seen << 8);
+        hdr[2] = ((dx & 0xFFFFu) << 16) | (dy & 0xFFFFu);
+        hdr[3] = ((dw & 0xFFFFu) << 16) | (dh & 0xFFFFu);
+        if (!write_all(fd, hdr, sizeof hdr)) break;
+      }
+      continue;
+    }
+    if (was_shm) {
+      shm_ring.reset();
+      was_shm = false;
+      sent_hash = 0;
+    }
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
@@ -556,9 +823,10 @@ void* listen_main(void*) {
       }
       ensure_brightness_watch();
       pthread_t thread;
-      const int err = create_host_thread(&thread, nullptr, serve_client,
-                                         reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
+      auto* launch = new ClientLaunch{fd, i == 0};
+      const int err = create_host_thread(&thread, nullptr, serve_client, launch);
       if (err != 0) {
+        delete launch;
         logf("ikernel: panel link: cannot start client thread: errno %d", err);
         close(fd);
         continue;
