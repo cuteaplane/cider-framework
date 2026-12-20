@@ -29,6 +29,31 @@ TITLE="${CIDER_TITLE:-Cider macOS Desktop}"
 TIMEOUT="${CIDER_TIMEOUT:-}"
 HEADLESS="${CIDER_HEADLESS:-0}"
 KEEP_SESSION="${CIDER_KEEP_SESSION:-0}"
+STATE_DIR="${CIDER_STATE_DIR:-$STAGE_DIR/state}"
+FRESH=0
+
+while (($#)); do
+  case "$1" in
+    --state-dir)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --state-dir 需要目录参数" >&2; exit 2; }
+      STATE_DIR="$2"
+      shift 2
+      ;;
+    --state-dir=*)
+      STATE_DIR="${1#*=}"
+      [[ -n "$STATE_DIR" ]] || { echo "ERROR: --state-dir 需要目录参数" >&2; exit 2; }
+      shift
+      ;;
+    --fresh) FRESH=1; shift ;;
+    -h|--help)
+      echo "用法: $0 [--state-dir 目录] [--fresh]"
+      echo "状态目录默认由 CIDER_STATE_DIR 指定，否则为 CIDER_STAGE_DIR/state。"
+      echo "--fresh 清除该目录内由本脚本管理的持久状态。"
+      exit 0
+      ;;
+    *) echo "ERROR: 未知参数: $1" >&2; exit 2 ;;
+  esac
+done
 
 [[ -d "$FR/System" && -e "$FR/System/Library/dyld" ]] || {
   echo "ERROR: 需要已挂载的只读合并根 CIDER_FULLROOT=$FR" >&2
@@ -44,15 +69,104 @@ mkdir -p "$STAGE_DIR/base"
 exec 9>"$STAGE_DIR/.boot.lock"
 flock -n 9 || { echo "ERROR: 另一个 Cider 桌面会话正在运行" >&2; exit 75; }
 
+mkdir -p "$STATE_DIR"
+STATE_DIR="$(cd "$STATE_DIR" && pwd -P)"
+exec 8>"$STATE_DIR/.cider-desktop.lock"
+flock -n 8 || { echo "ERROR: 此状态目录已被其他 Cider 会话使用: $STATE_DIR" >&2; exit 75; }
+
+# 只管理专用子目录；拒绝删除或使用未标记的现有目录。
+O="$STATE_DIR/cider-desktop-data"
+if [[ -L "$O" || ( -e "$O" && ! -d "$O" ) ]]; then
+  echo "ERROR: 状态数据路径不是普通目录: $O" >&2
+  exit 2
+fi
+if [[ -d "$O" && ( ! -f "$O/.cider-managed" || -L "$O/.cider-managed" ) ]]; then
+  echo "ERROR: 拒绝使用未标记的状态目录: $O" >&2
+  exit 2
+fi
+if [[ "$FRESH" == 1 && -d "$O" ]]; then
+  # 不跨越状态目录内的挂载点，即使它是同一文件系统的 bind mount。
+  python3 - "$O" <<'PY'
+import os, re, sys
+root = os.path.realpath(sys.argv[1])
+with open('/proc/self/mountinfo', encoding='utf-8') as mounts:
+    for line in mounts:
+        mountpoint = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), line.split()[4])
+        if os.path.commonpath((root, mountpoint)) == root:
+            sys.exit(f'ERROR: 状态目录包含挂载点，拒绝清理: {mountpoint}')
+PY
+  chmod -R u+rwx "$O" 2>/dev/null || true
+  rm -rf -- "$O"
+fi
+if [[ ! -d "$O" ]]; then
+  mkdir -- "$O"
+  : > "$O/.cider-managed"
+fi
+
 S="$(mktemp -d "$STAGE_DIR/base/cider-desktop-XXXXXX")"
 R="$S/root"
 L="$S/logs"
-O="$S/ovl"
-mkdir -p "$R" "$L" "$S/sockets" "$O"
+mkdir -p "$R" "$L" "$S/sockets"
 echo "session=$S"
+echo "state=$STATE_DIR"
 
-# 为每个统一 overlay 挂载点准备 upper/work 目录
+panel_pid=""
+cleanup() {
+  if [[ -n "$panel_pid" ]]; then
+    kill "$panel_pid" 2>/dev/null || true
+    wait "$panel_pid" 2>/dev/null || true
+  fi
+  if [[ "$KEEP_SESSION" != "1" && -d "$S" ]]; then
+    rm -rf -- "$S"
+  fi
+}
+trap cleanup EXIT
+
+# 清理 overlay 的临时数据，避免旧锁、PID 和 socket 跨会话残留。
+# 只处理指定路径；不穿过符号链接或挂载点，并先恢复删除所需的权限。
+python3 - "$O" <<'PY'
+import os, re, shutil, stat, sys
+root = sys.argv[1]
+targets = [f'{layer}.work' for layer in ('private', 'Library', 'sys-caches', 'sys-xpc')]
+targets += ['private.upper/tmp', 'private.upper/var/run']
+with open('/proc/self/mountinfo', encoding='utf-8') as mounts:
+    mountpoints = [re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), line.split()[4]) for line in mounts]
+for rel in targets:
+    parts = rel.split('/')
+    parent = root
+    for part in parts[:-1]:
+        parent = os.path.join(parent, part)
+        if os.path.islink(parent):
+            sys.exit(f'ERROR: 临时目录的上级是符号链接: {parent}')
+        if not os.path.exists(parent):
+            break
+        if not os.path.isdir(parent):
+            sys.exit(f'ERROR: 临时目录的上级不是目录: {parent}')
+    else:
+        path = os.path.join(root, rel)
+        if not os.path.lexists(path):
+            continue
+        if os.path.islink(path):
+            os.unlink(path)
+            continue
+        if any(os.path.commonpath((path, mountpoint)) == path for mountpoint in mountpoints):
+            sys.exit(f'ERROR: 临时目录包含挂载点，拒绝清理: {path}')
+        if os.path.isdir(path):
+            os.chmod(path, os.stat(path, follow_symlinks=False).st_mode | stat.S_IRWXU, follow_symlinks=False)
+            for current, dirs, files in os.walk(path, topdown=True, followlinks=False, onerror=lambda e: (_ for _ in ()).throw(e)):
+                os.chmod(current, os.stat(current, follow_symlinks=False).st_mode | stat.S_IRWXU, follow_symlinks=False)
+                for name in dirs + files:
+                    child = os.path.join(current, name)
+                    if not os.path.islink(child):
+                        os.chmod(child, os.stat(child, follow_symlinks=False).st_mode | stat.S_IRWXU, follow_symlinks=False)
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+PY
+
+# upper 保持持久化；overlayfs 的 work 必须在同一文件系统且每次为空。
 for layer in private Library sys-caches sys-xpc; do
+  [[ ! -L "$O/$layer.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/$layer.upper" >&2; exit 2; }
   mkdir -p "$O/$layer.upper" "$O/$layer.work"
 done
 
@@ -68,7 +182,7 @@ mkdir -p \
   "$O/iso-fseventsd"
 chmod 0755 "$O/iso-Keychains" "$O/iso-trustd" "$O/iso-fseventsd" "$O/iso-Users"
 chmod 1777 "$O/iso-mds" "$O/iso-Users/Shared"
-chmod -R 0777 "$O/iso-Users/darwin"
+chmod 0777 "$O/iso-Users/darwin"
 
 # 仅复制原盘系统账户（uid < 500）与全部系统组，排除真实用户
 python3 - "$FR/private/var/db/dslocal/nodes/Default" "$O/iso-dslocal/nodes/Default" <<'PY'
@@ -88,13 +202,15 @@ for kind in ('users', 'groups'):
                     continue
             except Exception:
                 continue
-        shutil.copy2(f, os.path.join(dst, kind, os.path.basename(f)))
+        target = os.path.join(dst, kind, os.path.basename(f))
+        if not os.path.exists(target):
+            shutil.copy2(f, target)
 PY
 
 # 预置 Cider 身份与 IORegistry 镜像（如提供）
 if [[ -d "$IDROID_SEED_DIR" ]]; then
   mkdir -p "$O/sys-caches.upper/idroid"
-  cp -a "$IDROID_SEED_DIR/." "$O/sys-caches.upper/idroid/" 2>/dev/null || true
+  cp -an "$IDROID_SEED_DIR/." "$O/sys-caches.upper/idroid/" 2>/dev/null || true
 fi
 if [[ -f "$REGISTRY_BIN" ]]; then
   mkdir -p "$O/sys-caches.upper/idroid"
@@ -134,6 +250,7 @@ wrap=(
   --proc /proc
   --dev /dev
   --bind "$S" "$S"
+  --bind "$STATE_DIR" "$STATE_DIR"
 )
 
 ln -sfn private/etc "$R/etc"
@@ -232,8 +349,9 @@ user = {
 }
 p = os.path.join(root, 'private/var/db/dslocal/nodes/Default/users/darwin.plist')
 os.makedirs(os.path.dirname(p), exist_ok=True)
-plistlib.dump(user, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
-os.chmod(p, 0o600)
+if not os.path.exists(p):
+    plistlib.dump(user, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+    os.chmod(p, 0o600)
 
 # 动态读取当前系统的 SystemVersion.plist（不硬编码特定版本号），
 # 为新建测试账户预置标准 OOBE 已完成偏好，避免首次登录被 MiniLauncher/SetupAssistant 向导阻塞。
@@ -274,22 +392,10 @@ sa_plist = {
 prefs_dir = os.path.join(root, 'Users/darwin/Library/Preferences')
 os.makedirs(prefs_dir, exist_ok=True)
 sa_path = os.path.join(prefs_dir, 'com.apple.SetupAssistant.plist')
-plistlib.dump(sa_plist, open(sa_path, 'wb'), fmt=plistlib.FMT_BINARY)
-os.chmod(sa_path, 0o666)
+if not os.path.exists(sa_path):
+    plistlib.dump(sa_plist, open(sa_path, 'wb'), fmt=plistlib.FMT_BINARY)
+    os.chmod(sa_path, 0o666)
 PY
-
-panel_pid=""
-cleanup() {
-  if [[ -n "$panel_pid" ]]; then
-    kill "$panel_pid" 2>/dev/null || true
-    wait "$panel_pid" 2>/dev/null || true
-  fi
-  if [[ "$KEEP_SESSION" != "1" && -d "$S" ]]; then
-    chmod -R u+rwx "$O" 2>/dev/null || true
-    rm -rf "$S"
-  fi
-}
-trap cleanup EXIT
 
 if [[ "$HEADLESS" != "1" ]]; then
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"

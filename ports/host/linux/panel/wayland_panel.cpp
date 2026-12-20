@@ -179,6 +179,8 @@ class PanelWindow {
   explicit PanelWindow(Options options)
       : options_(std::move(options)), decoder_(FrameLimits{options_.max_width, options_.max_height}) {
     g_window = this;
+    const char* stats = std::getenv("CIDER_PANEL_STATS");
+    stats_enabled_ = stats != nullptr && std::strcmp(stats, "1") == 0;
     input_ = std::make_unique<InputEncoder>(
         [this](const uint8_t* record, size_t size) { send_input(record, size); });
     sink_ = std::make_unique<SinkImpl>(*this);
@@ -189,10 +191,12 @@ class PanelWindow {
   int run() {
     if (!init_wayland()) return 77;
     next_connect_ms_ = now_ms();
+    if (stats_enabled_) stats_start_ms_ = next_connect_ms_;
 
     int exit_code = 0;
     while (!quit_) {
       const uint64_t now = now_ms();
+      if (stats_enabled_) report_stats(now);
       if (panel_fd_ < 0 && now >= next_connect_ms_) {
         if (!try_connect_panel()) {
           if (blocked_) {
@@ -219,6 +223,13 @@ class PanelWindow {
         timeout_ms = next_connect_ms_ > now2
                          ? static_cast<int>(std::min<uint64_t>(next_connect_ms_ - now2, 1000))
                          : 0;
+      }
+
+      if (stats_enabled_) {
+        const uint64_t current = now_ms();
+        const uint64_t deadline = stats_start_ms_ + 2000;
+        timeout_ms = std::min(timeout_ms, deadline > current
+            ? static_cast<int>(deadline - current) : 0);
       }
 
       pollfd fds[2]{};
@@ -276,6 +287,49 @@ class PanelWindow {
   }
 
  private:
+  // 统计实际提交到 surface 的 damage，不读取或复制像素。
+  void record_present(uint32_t width, uint32_t height, uint32_t full_width, uint32_t full_height) {
+    if (!stats_enabled_) return;
+    const uint64_t now = now_ms();
+    if (stats_last_frame_ms_ != 0) {
+      const uint64_t interval = now - stats_last_frame_ms_;
+      stats_interval_sum_ms_ += interval;
+      stats_interval_max_ms_ = std::max(stats_interval_max_ms_, interval);
+      ++stats_intervals_;
+    }
+    stats_last_frame_ms_ = now;
+    ++stats_frames_;
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    const uint64_t full_pixels = static_cast<uint64_t>(full_width) * full_height;
+    stats_dirty_pixels_ += pixels;
+    stats_dirty_width_ += width;
+    stats_dirty_height_ += height;
+    stats_full_pixels_ += full_pixels;
+    if (pixels == full_pixels) ++stats_full_frames_;
+  }
+
+  void report_stats(uint64_t now) {
+    const uint64_t elapsed = now - stats_start_ms_;
+    if (elapsed < 2000) return;
+    std::fprintf(stderr,
+        "panel-stats: fps=%.2f frames=%llu interval_avg_ms=%.2f interval_max_ms=%llu "
+        "damage_rects=%llu avg_dirty=%.2fx%.2f damage_pixels=%llu damage_percent=%.2f full_frames=%llu\n",
+        1000.0 * static_cast<double>(stats_frames_) / static_cast<double>(elapsed),
+        static_cast<unsigned long long>(stats_frames_),
+        stats_intervals_ ? static_cast<double>(stats_interval_sum_ms_) / stats_intervals_ : 0.0,
+        static_cast<unsigned long long>(stats_interval_max_ms_),
+        static_cast<unsigned long long>(stats_frames_),
+        stats_frames_ ? static_cast<double>(stats_dirty_width_) / stats_frames_ : 0.0,
+        stats_frames_ ? static_cast<double>(stats_dirty_height_) / stats_frames_ : 0.0,
+        static_cast<unsigned long long>(stats_dirty_pixels_),
+        stats_full_pixels_ ? 100.0 * static_cast<double>(stats_dirty_pixels_) / stats_full_pixels_ : 0.0,
+        static_cast<unsigned long long>(stats_full_frames_));
+    stats_start_ms_ = now;
+    stats_frames_ = stats_intervals_ = stats_interval_sum_ms_ = stats_interval_max_ms_ = 0;
+    stats_dirty_pixels_ = stats_dirty_width_ = stats_dirty_height_ = 0;
+    stats_full_pixels_ = stats_full_frames_ = 0;
+  }
+
   struct Slot {
     wl_buffer* buffer = nullptr;
     uint8_t* pixels = nullptr;
@@ -778,6 +832,7 @@ class PanelWindow {
       }
       request_frame_callback();
       wl_surface_commit(surface_);
+      record_present(dw, dh, window_width_, window_height_);
       dirty_ = false;
       frame_ready_ = false;
       shm_force_full_ = false;
@@ -805,6 +860,7 @@ class PanelWindow {
     }
     request_frame_callback();
     wl_surface_commit(surface_);
+    record_present(window_width_, window_height_, window_width_, window_height_);
     dirty_ = false;
     frame_ready_ = false;
     shm_force_full_ = false;
@@ -1130,6 +1186,18 @@ class PanelWindow {
   static constexpr wl_buffer_listener s_buffer_listener = {buffer_release};
   static constexpr wl_callback_listener s_frame_listener = {frame_done};
 
+  bool stats_enabled_ = false;
+  uint64_t stats_start_ms_ = 0;
+  uint64_t stats_last_frame_ms_ = 0;
+  uint64_t stats_frames_ = 0;
+  uint64_t stats_intervals_ = 0;
+  uint64_t stats_interval_sum_ms_ = 0;
+  uint64_t stats_interval_max_ms_ = 0;
+  uint64_t stats_dirty_pixels_ = 0;
+  uint64_t stats_dirty_width_ = 0;
+  uint64_t stats_dirty_height_ = 0;
+  uint64_t stats_full_pixels_ = 0;
+  uint64_t stats_full_frames_ = 0;
   Options options_;
   FrameDecoder decoder_;
   std::unique_ptr<InputEncoder> input_;
