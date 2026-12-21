@@ -104,6 +104,7 @@ using mig::ReplySpec;
 using mig::Request;
 
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
+constexpr int32_t kIOReturnError = static_cast<int32_t>(0xe00002bc);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
@@ -159,6 +160,8 @@ struct DictEntry {
   std::string first;
   Value second;
 };
+
+void set_prop(Value& dict, const char* key, Value val);
 
 inline const Value* Value::get(const char* key) const {
   for (const auto& kv : dict)
@@ -807,6 +810,13 @@ void add_virtual_services() {
     v.bits = 32;
     return v;
   };
+  auto num64 = [](uint64_t x) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = 64;
+    return v;
+  };
   auto le4 = [](uint32_t x) {
     Value v;
     v.t = Value::kData;
@@ -841,15 +851,39 @@ void add_virtual_services() {
     publish(std::move(dev));
     gpu_parent = static_cast<int>(g_nodes.size() - 1);
   }
+  // 从 host 握手（RgfxDeviceInfo::sizes[0] = recommendedMaxWorkingSetSize，与官方
+  // RgfxMemorySize.hpp 一致）读取真实 GPU 显存工作集，发布到 RgfxAccelerator 与显示 PCI 设备；
+  // 不覆盖 IOFBMemorySize（它表示单帧 framebuffer 大小，与 intel_display.cpp 映射一致）。
+  uint64_t vram_bytes = 0;
+  bool vram_unified = false;
+  const bool have_vram = gpu::memory_size(&vram_bytes, &vram_unified);
+  (void)vram_unified;
+  const uint64_t vram_mb64 = vram_bytes >> 20;
+  const uint32_t reported_vram_mb =
+      have_vram && vram_mb64 != 0 && vram_mb64 <= 0xffffffffull ? static_cast<uint32_t>(vram_mb64) : 0;
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
              "IOAccelerator", "IOService", "IORegistryEntry", "OSObject"};
+  Value pipe_caps;
+  pipe_caps.t = Value::kDict;
+  pipe_caps.dict = {{"DisplayPipeSupported", flag(true)},
+                    {"TransactionsSupported", flag(true)}};
+  Value accel_props;
+  accel_props.t = Value::kDict;
+  accel_props.dict = {{"IOAccelDisplayPipeCapabilities", pipe_caps},
+                      {"IOMatchCategory", str("IOAccelerator")}};
+  Value display_ports;
+  display_ports.t = Value::kNumber;
+  display_ports.num = 1;
+  display_ports.bits = 64;
   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
                   {"IOProviderClass", str(gpu_provider)},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"IOAccelIndex", num32(0)},
                   {"IOAccelRevision", num32(2)},
+                  {"AcceleratorProperties", accel_props},
+                  {"DisplayPortCount", display_ports},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")},
                   {"IOGLBundleName", str("AppleMetalOpenGLRenderer")},
@@ -857,8 +891,19 @@ void add_virtual_services() {
                   {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESDefaultUseMetal", flag(true)},
                   {"model", str("GPU")}};
+  if (reported_vram_mb) {
+    n.props.dict.push_back({"VRAM,totalMB", num32(reported_vram_mb)});
+    n.props.dict.push_back({"VRAM,totalsize", num64(vram_bytes)});
+  }
   const int accel_idx = static_cast<int>(g_nodes.size());
   publish_under(gpu_parent, std::move(n));
+
+  // 显示 PCI 设备同步发布真实显存属性，供 SystemProfiler / CoreDisplay 读取；
+  // 保留 IONDRVFramebuffer 的 IOFBMemorySize 作为单帧 framebuffer 大小。
+  if (reported_vram_mb && gpu_parent >= 0 && gpu_parent < static_cast<int>(g_nodes.size())) {
+    set_prop(g_nodes[gpu_parent].props, "VRAM,totalMB", num32(reported_vram_mb));
+    set_prop(g_nodes[gpu_parent].props, "VRAM,totalsize", num64(vram_bytes));
+  }
 
   // IOGraphicsLib 的 IOAccelFindAccelerator(fb, &accel, &fbIndex) 通过读取
   // IOFramebuffer 节点上的 IOAccelTypes（IOService 平面路径）与 IOAccelIndex 来绑定
@@ -876,6 +921,19 @@ void add_virtual_services() {
     g_nodes[fb_node].props.dict.push_back({"IOAccelTypes", str(accel_path.c_str())});
     g_nodes[fb_node].props.dict.push_back({"IOAccelIndex", num32(0)});
   }
+
+  // AppleGraphicsDeviceControl（AGDC/RgfxDeviceControl）：与 framebuffer 和加速器挂在同一
+  // PCI 显示设备下；CoreDisplay / IOPresentment 通过它建立显示管线与 DisplayPipe 绑定。
+  Node dc;
+  dc.name = dc.cls = "RgfxDeviceControl";
+  dc.chain = {"RgfxDeviceControl", "AppleGraphicsDeviceControl", "IOService", "IORegistryEntry",
+              "OSObject"};
+  dc.props.dict = {{"IOClass", str("RgfxDeviceControl")},
+                   {"IOProviderClass", str(gpu_provider)},
+                   {"IOMatchCategory", str("RgfxDeviceControl")},
+                   {"IOUserClientClass", str("AppleGraphicsDeviceControl")},
+                   {"model", str("ReimsGraphics")}};
+  publish_under(gpu_parent, std::move(dc));
 }
 
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
@@ -2629,14 +2687,25 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
        (unsigned long long)e.name, (unsigned long long)e.value);
 }
 
+struct PresentOutcome {
+  bool copied = false;     // 宿主机是否把画面复制到自身显示缓冲（可能被直出/持有取代）
+  bool presented = false;  // 是否成功更新 front buffer 并完成呈递
+  bool on_host = false;    // 是否由 gpu-host 直接持有/直出（--gpu-direct）
+};
+
 // A null swap is the CPU-only path (synchronous or composed). Return true when
 // the host copied the picture, with any signals it already posted removed from
 // the swap. `not_before_ns`: the time the screen is not to show the picture
 // before (0: none; kernel/frame_pace.h).
-bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
-             uint64_t not_before_ns = 0) {
+PresentOutcome present_impl(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr,
+                            bool combine = false, uint64_t not_before_ns = 0) {
   using Result = gpulink::SwapResult;
-  const bool changed = surface_id != g_front.id;
+  uint32_t prev_front_id = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_front.lock);
+    prev_front_id = g_front.id;
+  }
+  const bool changed = surface_id != prev_front_id;
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
@@ -2664,7 +2733,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
       gpu::present_surface(0);
       if (old) iosurface::unhold(old);
       if (changed) iosurface::unhold(surface_id);
-      return false;
+      return {};
     }
     if (result == Result::WaitFailed) wait_failed(swap_id, w);
     if (result == Result::Released) {
@@ -2680,7 +2749,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     for (const SwapEvent& e : swap->waits)
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
   }
-  if (!valid) return false;
+  if (!valid) return {};
   if (changed) {
     uint32_t old;
     {
@@ -2704,7 +2773,34 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.
   if (!on_host || frame_info_untold()) frame_info_tell(swap_id, 0, 0);
-  return copied;
+  return {copied, true, on_host};
+}
+
+bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
+             uint64_t not_before_ns = 0) {
+  return present_impl(swap_id, surface_id, swap, combine, not_before_ns).copied;
+}
+
+// DisplayPipe 事务提交的呈现桥接：复用与 IOMobileFramebuffer 相同的 front buffer、
+// hostlink scanout 和 GPU host present_surface 路径（兼容 --gpu 软面板与 --gpu-direct 直出）。
+std::mutex g_pipe_present_lock;
+gpu::PipePresentStatus pipe_present_surface(uint32_t surface_id, uint32_t swap_id, uint64_t not_before_ns) {
+  if (!surface_id) return gpu::PipePresentStatus::kSkipped;  // 空 surface 事务保持当前显示的画面，不清屏
+  std::lock_guard<std::mutex> hold(g_pipe_present_lock);
+  Swap swap;
+  swap.id = swap_id;
+  swap.surface = surface_id;
+  swap.queued_ns = frames_now_ns();
+  const PresentOutcome out = present_impl(swap_id, surface_id, &swap, false, not_before_ns);
+  if (!out.presented) return gpu::PipePresentStatus::kFailed;
+  if (out.on_host) {
+    // gpu-host 直出呈现成功：按 host_shown 语义通知 hostlink（from_host=true），
+    // 避免绕开 hostlink.cpp 对 host_shown 客户端的过滤逻辑。
+    hostlink::changed(true);
+    return gpu::PipePresentStatus::kHostPresented;
+  }
+  // on_host=false 时 present_impl 已调用无参 hostlink::changed() 唤醒面板链路客户端。
+  return gpu::PipePresentStatus::kPanelCarried;
 }
 
 // The surface the panel shows for a swap. A phone's display pipe scans out up to four layers,
@@ -3163,7 +3259,9 @@ void reset_after_fork() {
   new (&g_composer) Composer();
   // Held, perhaps, by the parent's panel link and button threads, which are not here.
   new (&g_front.lock) std::mutex();
+  new (&g_pipe_present_lock) std::mutex();
   reset_hid_after_fork();
+  gpu::set_pipe_presenter(pipe_present_surface);
 }
 
 namespace {
@@ -4978,6 +5076,281 @@ void* deliver_buttons(void*) {
   }
 }
 
+// AppleGraphicsDeviceControl（AGDC/RgfxDeviceControl）用户客户端支持。
+// 官方 AppleGraphicsDeviceControlClient 将 selector 直接作为设备属性号转发给
+// filtered_doDeviceAttribute；子类属性（描述、显示器列表、查询、EDID）与基类属性
+// （0x3 InitFlags、0x10 全局标志、0x80/0x81 客户端注册、0x301 GPU 索引）在此统一回答。
+namespace agdc {
+
+uint32_t g_attr10 = 0;              // 属性 0x10 的全局使能/初始化值
+uint32_t g_init_flags = 3;          // 属性 0x3：framebuffers(1) | accelerator(2)
+uint32_t g_wrangler_gpu_index = 0;  // 属性 0x301：AppleGPUWrangler 分配的 GPU 索引
+
+uint32_t rd32(const uint8_t* p) {
+  uint32_t v = 0;
+  memcpy(&v, p, 4);
+  return v;
+}
+void wr16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
+  if (off + 2 <= b.size()) memcpy(b.data() + off, &v, 2);
+}
+void wr32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+  if (off + 4 <= b.size()) memcpy(b.data() + off, &v, 4);
+}
+void wr64(std::vector<uint8_t>& b, size_t off, uint64_t v) {
+  if (off + 8 <= b.size()) memcpy(b.data() + off, &v, 8);
+}
+
+// 生成内置 1440x900 面板的 128 字节 EDID 1.4 块（与显示适配器一致）。
+std::vector<uint8_t> make_edid() {
+  std::vector<uint8_t> e(128, 0);
+  const uint8_t header[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+  memcpy(e.data(), header, sizeof header);
+  e[8] = 0x55;
+  e[9] = 0xcb;
+  const uint16_t product = 0x0717;
+  memcpy(e.data() + 10, &product, 2);
+  e[16] = 0;
+  e[17] = 30;
+  e[18] = 1;
+  e[19] = 4;
+  e[20] = 0xa5;
+  e[21] = 33;
+  e[22] = 21;
+  e[23] = 120;
+  e[24] = 0x02;
+  static constexpr double kPrimaries[8] = {0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290};
+  uint16_t c[8];
+  for (int i = 0; i < 8; ++i) c[i] = static_cast<uint16_t>(kPrimaries[i] * 1024.0 + 0.5);
+  e[25] = static_cast<uint8_t>((c[0] & 3) << 6 | (c[1] & 3) << 4 | (c[2] & 3) << 2 | (c[3] & 3));
+  e[26] = static_cast<uint8_t>((c[4] & 3) << 6 | (c[5] & 3) << 4 | (c[6] & 3) << 2 | (c[7] & 3));
+  for (int i = 0; i < 8; ++i) e[27 + i] = static_cast<uint8_t>(c[i] >> 2);
+  for (int i = 38; i < 54; i += 2) e[i] = e[i + 1] = 1;
+  const uint32_t width = g_panel_width ? g_panel_width : 1440;
+  const uint32_t height = g_panel_height ? g_panel_height : 900;
+  const uint16_t h_active = static_cast<uint16_t>(width);
+  const uint16_t v_active = static_cast<uint16_t>(height);
+  const uint16_t h_blank = 464, v_blank = 34;
+  const uint16_t clk10k = static_cast<uint16_t>(106500000 / 10000);
+  uint8_t* d = e.data() + 54;
+  memcpy(d, &clk10k, 2);
+  d[2] = static_cast<uint8_t>(h_active & 0xff);
+  d[3] = static_cast<uint8_t>(h_blank & 0xff);
+  d[4] = static_cast<uint8_t>((h_active >> 8) << 4 | (h_blank >> 8));
+  d[5] = static_cast<uint8_t>(v_active & 0xff);
+  d[6] = static_cast<uint8_t>(v_blank & 0xff);
+  d[7] = static_cast<uint8_t>((v_active >> 8) << 4 | (v_blank >> 8));
+  d[8] = 80;
+  d[9] = 152;
+  d[10] = static_cast<uint8_t>(3 << 4 | 6);
+  d[11] = 0;
+  const uint16_t h_image_mm = 330, v_image_mm = 210;
+  d[12] = static_cast<uint8_t>(h_image_mm & 0xff);
+  d[13] = static_cast<uint8_t>(v_image_mm & 0xff);
+  d[14] = static_cast<uint8_t>((h_image_mm >> 8) << 4 | (v_image_mm >> 8));
+  d[17] = 0x1c;
+  static constexpr char kName[] = "CiderFB\n     ";
+  memcpy(e.data() + 72, "\x00\x00\x00\xfc\x00", 5);
+  memcpy(e.data() + 77, kName, 13);
+  const uint8_t empty_descriptor[5] = {0x00, 0x00, 0x00, 0x10, 0x00};
+  memcpy(e.data() + 90, empty_descriptor, sizeof empty_descriptor);
+  memcpy(e.data() + 108, empty_descriptor, sizeof empty_descriptor);
+  e[126] = 0;
+  uint8_t sum = 0;
+  for (int i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + e[i]);
+  e[127] = static_cast<uint8_t>(-sum);
+  return e;
+}
+
+uint64_t provider_registry_id(const Node& dc) {
+  if (dc.parent < 0 || dc.parent >= static_cast<int>(g_nodes.size())) return 0;
+  return g_nodes[dc.parent].id;
+}
+
+uint64_t framebuffer_registry_id(const Node& dc) {
+  if (dc.parent < 0 || dc.parent >= static_cast<int>(g_nodes.size())) return 0;
+  const Node& parent = g_nodes[dc.parent];
+  for (int c : parent.children) {
+    if (c >= 0 && c < static_cast<int>(g_nodes.size()) && conforms(g_nodes[c], "IOFramebuffer"))
+      return g_nodes[c].id;
+  }
+  return 0;
+}
+
+int32_t method(const Node& dc, uint32_t conn_type, uint32_t selector,
+               std::span<const uint64_t> /*scalars*/, const std::string& inband,
+               uint64_t out_cap, std::vector<uint8_t>& out) {
+  out.clear();
+  // type 2 为 AppleGraphicsDeviceControlClient，selector 即设备属性号。
+  if (conn_type == 2) {
+    switch (selector) {
+      case 0x1: {  // Description（0x2c = 44 字节）
+        if (out_cap < 0x2c) return kIOReturnBadArgument;
+        out.assign(0x2c, 0);
+        wr32(out, 0x00, 0x10000u);
+        memcpy(out.data() + 0x04, "ReimsGraphics", 13);
+        wr16(out, 0x24, 0x106bu);
+        wr16(out, 0x26, 0x5247u);
+        wr32(out, 0x28, 2u);
+        return 0;
+      }
+      case 0x3: {  // Init：输出 4B 能力位图（framebuffers|accelerator），输入 4B 记录 InitFlags
+        if (out_cap >= 4 && inband.empty()) {
+          out.assign(4, 0);
+          wr32(out, 0, g_init_flags);
+          return 0;
+        }
+        if (inband.size() >= 4) {
+          g_init_flags = rd32(reinterpret_cast<const uint8_t*>(inband.data()));
+          if (out_cap >= 4) {
+            out.assign(4, 0);
+            wr32(out, 0, g_init_flags);
+          }
+          return 0;
+        }
+        if (out_cap >= 4) {
+          out.assign(4, 0);
+          wr32(out, 0, g_init_flags);
+          return 0;
+        }
+        return kIOReturnBadArgument;
+      }
+      case 0x10: {  // 基类全局使能/初始化标志（8 字节 in/out）
+        if (out_cap >= 8) {
+          out.assign(8, 0);
+          wr64(out, 0, g_attr10);
+        }
+        if (inband.size() >= 8) {
+          const uint8_t* p = reinterpret_cast<const uint8_t*>(inband.data());
+          uint64_t v = 0;
+          memcpy(&v, p, 8);
+          if (v != 0) g_attr10 = 1;
+          return 0;
+        }
+        return out_cap >= 8 ? 0 : kIOReturnBadArgument;
+      }
+      case 0x20: {  // 基类属性 0x20（8 字节输入）
+        if (inband.size() >= 8 || out_cap >= 8) {
+          if (out_cap >= 8) out.assign(8, 0);
+          return 0;
+        }
+        return kIOReturnBadArgument;
+      }
+      case 0x80: {  // 客户端就绪探测（0x80 = 128 字节输出）
+        if (out_cap < 0x80) return kIOReturnBadArgument;
+        out.assign(0x80, 0);
+        out[0] = 1;
+        return 0;
+      }
+      case 0x81:  // 客户端状态注册（0x40 字节输入）
+        return inband.size() >= 0x40 ? 0 : kIOReturnBadArgument;
+      case 0x301: {  // AppleGPUWrangler 分配的 GPU 索引（2 字节输入）
+        if (inband.size() < 2) return kIOReturnBadArgument;
+        uint16_t idx = 0;
+        memcpy(&idx, inband.data(), 2);
+        g_wrangler_gpu_index = idx;
+        return 0;
+      }
+      case 0x921: {  // 0xb0 = 176 字节能力块
+        if (out_cap < 0xb0) return kIOReturnBadArgument;
+        out.assign(0xb0, 0);
+        wr64(out, 0x08, 1);
+        wr32(out, 0x1c, 0x500);
+        wr32(out, 0x20, 0x400);
+        wr32(out, 0x44, 0x500);
+        wr32(out, 0x54, 0x400);
+        wr32(out, 0x84, 1);
+        return 0;
+      }
+      case 0x925: {  // 显示连接状态（12 字节 in/out；macOS 15 用 0 起命名，旧版用 1 起）
+        if (inband.size() != 12) return kIOReturnError;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(inband.data());
+        const uint32_t named = rd32(p);
+        if (named != 0 && named != 1) return kIOReturnError;
+        if (out_cap >= 12) {
+          out.assign(12, 0);
+          memcpy(out.data(), p, 8);
+          wr32(out, 8, 1);  // connected
+        }
+        return 0;
+      }
+      case 0x980: {  // RgfxAgdcDisplays（0xdc = 220 字节）：列出本设备的 framebuffer
+        if (out_cap < 0xdc) return kIOReturnUnsupported;
+        out.assign(0xdc, 0);
+        const uint64_t ports = 2ull;  // 单显示：bit 1
+        wr64(out, 0x00, ports);
+        wr64(out, 0x08, ports);
+        wr64(out, 0x10, ports);
+        wr64(out, 0x18, ports);
+        for (int i = 0; i < 5; ++i) wr32(out, 0x20 + 4 * i, 1);
+        wr64(out, 0x34, provider_registry_id(dc));
+        wr64(out, 0x3c, framebuffer_registry_id(dc));
+        return 0;
+      }
+      case 0x711: {  // 显示能力查询（0x196c = 6508 字节 in/out）
+        if (inband.size() != 0x196c) return kIOReturnError;
+        if (out_cap < 0x196c) return kIOReturnNoSpace;
+        const uint8_t* in = reinterpret_cast<const uint8_t*>(inband.data());
+        const uint32_t disp = rd32(in);
+        const uint32_t req = rd32(in + 4);
+        if (!req || (req & (req - 1))) return kIOReturnUnsupported;
+        if (disp != 0) return kIOReturnError;
+        out.assign(0x196c, 0);
+        memcpy(out.data(), in, 8);  // 保留前两个头 word
+        wr32(out, 0x08, 1);         // entry count = 1
+        if (req == 0x1) {
+          wr32(out, 0x0c + 0x00, 5);
+          wr32(out, 0x0c + 0x10, 8);
+          wr32(out, 0x0c + 0x20, 0x30300u);
+          wr32(out, 0x0c + 0x24, 0xbf800000u);  // -1.0f
+          wr32(out, 0x0c + 0x28, 0x3f800000u);  // 1.0f
+        } else if (req == 0x2) {
+          // RgfxGammaCapability：plane 0，8-bit，256 项，[0.0, 1.0]
+          wr32(out, 0x0c + 0x00, 0x88005u);
+          wr64(out, 0x0c + 0x04, 1ull);
+          wr32(out, 0x0c + 0x0c, 0);
+          wr32(out, 0x0c + 0x10, 0x10u);
+          wr32(out, 0x0c + 0x14, 0);
+          wr64(out, 0x0c + 0x18, 0);
+          wr32(out, 0x0c + 0x20, 0);
+          wr32(out, 0x0c + 0x24, 0x3f800000u);
+          wr64(out, 0x0c + 0x28, 256ull);
+        } else if (req == 0x10) {
+          const uint32_t w = g_panel_width ? g_panel_width : 1440;
+          const uint32_t h = g_panel_height ? g_panel_height : 900;
+          for (int k = 0; k < 2; ++k) {
+            const size_t base = 0x0c + 0x1c + static_cast<size_t>(k) * 0x188;
+            wr64(out, base + 0x00, 1ull);
+            wr32(out, base + 0x08, h);
+            wr32(out, base + 0x0c, w);
+            wr32(out, base + 0x10, h);
+            wr32(out, base + 0x14, w);
+            wr32(out, base + 0x18, 0x10000u);
+          }
+        }
+        return 0;
+      }
+      case 0x986: {  // 显示 EDID（0x90 = 144 字节 in/out，display 索引从 1 起）
+        if (inband.size() != 0x90) return kIOReturnError;
+        if (out_cap < 0x90) return kIOReturnError;
+        const uint8_t* in = reinterpret_cast<const uint8_t*>(inband.data());
+        const uint32_t named = rd32(in);
+        if ((named != 0 && named != 1) || rd32(in + 8) >= 0xffu) return kIOReturnError;
+        out.assign(0x90, 0);
+        memcpy(out.data(), in, 12);
+        const std::vector<uint8_t> edid = make_edid();
+        memcpy(out.data() + 0x0c, edid.data(), edid.size());
+        return 0;
+      }
+      default:
+        break;
+    }
+  }
+  return kIOReturnUnsupported;
+}
+
+}  // namespace agdc
+
 int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
                       const std::string& input) {
   switch (selector) {
@@ -5779,18 +6152,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool gpu_client = conn && conn->type != kHidFastPathClientType &&
                               g_nodes[conn->node].socket.empty() && conforms(g_nodes[conn->node], gpu::kServiceClass);
       const bool gpu_call = (event_port || (gpu_client && (conn->type == gpu::kBundleClient ||
-                                                         conn->type == 0 || conn->type == 0x20))) &&
+                                                         conn->type == 0 || conn->type == 0x20 ||
+                                                         conn->type == gpu::kDisplayPipeClient))) &&
                              !log_on(Log::kTrap);
       if (!event_port && !conn) {
         out.ret = kIOReturnBadArgument;
         return true;
       }
       bool async = rq.id == 2866;
+      uint32_t async_wake_port = 0;
+      uint32_t async_ref_count = 0;
+      uint64_t async_refs[8] = {};
       if (async) {
-        // (wake_port, reference[*:8], ...): the completion would go to wake_port with
-        // the reference; nothing here completes later, so both are dropped.
-        uint32_t nref = rd.u32();
-        for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
+        // (wake_port, reference[*:8], ...): DisplayPipe 的异步通知（VBL / 事务完成）发回 wake_port。
+        async_wake_port = rq.nports ? rq.ports[0] : 0;
+        async_ref_count = rd.u32();
+        for (uint32_t k = 0; k < async_ref_count && k < 8; ++k) async_refs[k] = rd.u64();
       }
       uint32_t selector = rd.u32();
       // GPU calls carry at most kScalars words on the link. Copy from the (possibly
@@ -5840,6 +6217,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Connection cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
+      const bool is_agdc = conforms(g_nodes[cn.node], "AppleGraphicsDeviceControl");
       // So are the display's calls of a swap and a method of IOSurface's that is not here,
       // which the compositor calls four times a frame: seven calls a frame, a hundred and
       // fifty megabytes of log an hour at 120 frames a second.
@@ -5863,7 +6241,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
              selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
-      if (inband_out > 4096) inband_out = 4096;
+      if (!is_agdc && inband_out > 4096) inband_out = 4096;
       scalar_out = std::min(scalar_out, gpulink::kScalars);
       if (gpu_client) {
         // Serialize the actual GPU reply without first allocating the caller's maximum.
@@ -5871,7 +6249,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::span<uint64_t> oscal(result, scalar_out);
         std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, inputs, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so, rq.kobj_data);
+                                oscal, so, rq.kobj_data, async_wake_port, async_ref_count, async_refs);
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
@@ -5893,7 +6271,34 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
-      if (!g_nodes[cn.node].socket.empty()) {
+      if (is_agdc) {
+        if (async) { out.ret = kIOReturnUnsupported; return true; }
+        std::vector<uint8_t> so;
+        int32_t r = agdc::method(g_nodes[cn.node], cn.type, selector, scalars, inband,
+                                 ool_addr && ool_out ? ool_out : inband_out, so);
+        if (r) {
+          ILOG(kMissing, "AGDC client %#x selector %#x -> %#x", cn.type, selector, r);
+          out.ret = r;
+          return true;
+        }
+        if (ool_addr && ool_out) {
+          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          if (!so.empty()) memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          ool_written = so.size();
+          inband_out = 0;
+          obytes.clear();
+        } else {
+          if (so.size() > inband_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          obytes = std::move(so);
+          inband_out = static_cast<uint32_t>(obytes.size());
+        }
+      } else if (!g_nodes[cn.node].socket.empty()) {
         // A package's service: its daemon answers (iokit_package.h).
         if (async) { out.ret = kIOReturnUnsupported; return true; }
         const bool ool = ool_addr && ool_out;
@@ -6594,6 +6999,7 @@ void set_serial(const char* serial) {
 void init() {
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
+  gpu::set_pipe_presenter(pipe_present_surface);
 }
 
 }  // namespace idroid::iokit

@@ -89,6 +89,7 @@ void fb_release(FbState& fb) {
   fb.vram_addr = fb.vram_bytes = 0;
   fb.cursor_addr = fb.cursor_bytes = 0;
   fb.cursor_version = 0;
+  fb.window_server_active = 0;
   fb.virtual_bounds = {};
   fb.cursor_width = fb.cursor_height = 0;
   fb.width = fb.height = 0;
@@ -190,6 +191,19 @@ int32_t fb_method(FbState& fb, uint32_t selector, const std::vector<uint64_t>& s
       reply.scalars[1] = 0;
       return kIOReturnSuccess;
     }
+    case 3: {  // setDisplayMode(modeID, depth)
+      if (scalars.size() < 2) {
+        reply.ret = kIOReturnUnsupported;
+        return reply.ret;
+      }
+      const uint32_t mode = static_cast<uint32_t>(scalars[0]);
+      const uint32_t depth = static_cast<uint32_t>(scalars[1]);
+      if (mode == static_cast<uint32_t>(kFbModeId) && depth == 0) {
+        return kIOReturnSuccess;
+      }
+      reply.ret = kIOReturnUnsupported;
+      return reply.ret;
+    }
     case 5: {  // a mode's IODisplayModeInformation
       if (scalars.empty() || static_cast<int32_t>(scalars[0]) != kFbModeId) {
         reply.ret = kIOReturnBadArgument;
@@ -245,7 +259,40 @@ int32_t fb_method(FbState& fb, uint32_t selector, const std::vector<uint64_t>& s
       return kIOReturnSuccess;
     }
     case 17:  // validate detailed timing: not modelled
-    case 18:  // set attribute: no hardware cursor / power attribute here
+      reply.ret = kIOReturnUnsupported;
+      return reply.ret;
+    case 18: {  // getAttribute(attribute) -> value
+      if (scalars.empty()) {
+        reply.ret = kIOReturnUnsupported;
+        return reply.ret;
+      }
+      const uint32_t attr = static_cast<uint32_t>(scalars[0]);
+      if (attr == kFbWindowServerActiveAttribute) {
+        if (!need_scalars(1)) return reply.ret;
+        reply.scalars[0] = fb.window_server_active;
+        return kIOReturnSuccess;
+      }
+      if (attr == kFbHardwareCursorAttribute) {
+        if (!need_scalars(1)) return reply.ret;
+        reply.scalars[0] = 1;
+        return kIOReturnSuccess;
+      }
+      reply.ret = kIOReturnUnsupported;
+      return reply.ret;
+    }
+    case 19: {  // setAttribute(attribute, value)
+      if (scalars.size() < 2) {
+        reply.ret = kIOReturnUnsupported;
+        return reply.ret;
+      }
+      const uint32_t attr = static_cast<uint32_t>(scalars[0]);
+      if (attr == kFbWindowServerActiveAttribute) {
+        fb.window_server_active = static_cast<uint32_t>(scalars[1]);
+        return kIOReturnSuccess;
+      }
+      reply.ret = kIOReturnUnsupported;
+      return reply.ret;
+    }
     default:
       // Every selector not verified above is refused, never a blanket success.
       reply.ret = kIOReturnUnsupported;

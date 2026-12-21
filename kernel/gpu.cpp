@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,15 +18,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <initializer_list>
 #include <map>
 #include <mutex>
 #include <new>
 #include <string_view>
 
+#include "commpage.h"
 #include "fileport.h"
 #include "gpu_link.h"
+#include "hostlink.h"
 #include "iosurface.h"
+#include "ipc.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -45,7 +51,11 @@ constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xE00002BD);
 constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xE00002BE);
 constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xE00002C5);
+constexpr int32_t kIOReturnBusy = static_cast<int32_t>(0xE00002D5);
+constexpr int32_t kIOReturnTimeout = static_cast<int32_t>(0xE00002D6);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
+constexpr int32_t kIOReturnNotAttached = static_cast<int32_t>(0xE00002D9);
+constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xE00002DB);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
 
 // ---- the two interfaces, as their clients speak them ---------------------------------------------
@@ -57,6 +67,7 @@ constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
 constexpr uint32_t kIOGPUDeviceClient = 1;
 constexpr uint32_t kIOGPUSelConfig = 0, kIOGPUSelDeviceInfo = 2;
 constexpr uint32_t kIOGPUConfigSize = 0x40, kIOGPUDeviceInfoSize = 0x218;
+constexpr uint32_t kIOGPUConfigDedicatedMemory = 0x10;  // u64: dedicatedMemorySize (0 when unified)
 constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's size
 // IOGPU.framework trap 13 (IOConnectTrap1 from supportsBackgroundAppRole): returns 0 when
 // the process is permitted to submit GPU work, which RenderBox uses to seed its initial
@@ -124,9 +135,16 @@ constexpr size_t kDeviceInfoArchNameLenAt = 8;
 constexpr size_t kDeviceInfoRowAlignmentAt = 0x454;
 constexpr size_t kDeviceInfoArchNameAt = 0x458 + 256;  // after name[RGFX_DEVICE_NAME_LEN]
 constexpr size_t kDeviceInfoArchNameMax = 64;
+// RgfxDeviceInfo 中的显存字段偏移（reims_graphics_wire.h）：
+// sizes[0] = recommended_max_working_set_size（0x138），identity_flags[3] = has_unified_memory（0x439+3）。
+constexpr size_t kDeviceInfoSizesAt = 0x138;
+constexpr size_t kDeviceInfoIdentityFlagsAt = 0x439;
+constexpr size_t kDeviceInfoHasUnifiedMemoryIdx = 3;
 // From the device info, at adopt (before the first fork).
 uint32_t g_surface_rows = kSurfaceRowsLeast;
 uint32_t g_vendor_id = 0, g_device_id = 0;
+uint64_t g_working_set = 0;
+bool g_unified = false;
 
 bool parse_hex_u32(std::string_view s, uint32_t* out) {
   if (s.empty() || s.size() > 8) return false;
@@ -235,6 +253,19 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
   g_present = true;
   g_surface_rows = row_alignment_of(g_info, r.device_info_size);
   parse_pci_ids(g_info, r.device_info_size, &g_vendor_id, &g_device_id);
+  g_working_set = 0;
+  g_unified = false;
+  if (r.device_info_size >= kDeviceInfoSizesAt + sizeof(uint64_t) &&
+      r.device_info_size >= kDeviceInfoIdentityFlagsAt + kDeviceInfoHasUnifiedMemoryIdx + 1) {
+    uint32_t version = 0;
+    memcpy(&version, g_info.data(), sizeof version);
+    if (version == kDeviceInfoVersion) {
+      memcpy(&g_working_set, g_info.data() + kDeviceInfoSizesAt, sizeof g_working_set);
+      g_unified = g_info[kDeviceInfoIdentityFlagsAt + kDeviceInfoHasUnifiedMemoryIdx] != 0;
+    }
+  }
+  // 若旧 host 未填 recommendedMaxWorkingSetSize，回退到真实分配的 GPU region 大小（非硬编码）。
+  if (g_working_set == 0) g_working_set = r.region_size;
   if (g_surface_rows > kSurfaceRowsLeast)
     logf("ikernel: IOSurface aligns the bytes per row and plane offsets it works out to %u, as the "
          "GPU's host takes linear images in place", g_surface_rows);
@@ -725,6 +756,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
 struct AccelSurfaceState {
   uint32_t surf_id = 0;
   uint32_t flags = 0;
+  uint32_t mode_bits = 0;
   uint64_t pixel_base = 0;
   uint32_t row_bytes = 0;
   uint64_t total_bytes = 0;
@@ -735,6 +767,7 @@ struct AccelSurfaceState {
   uint16_t shape_w = 0;
   uint16_t shape_h = 0;
   uint32_t pixel_format = 0;
+  bool has_shape = false;
   bool bound = false;
 };
 std::mutex g_accel_lock;
@@ -781,6 +814,8 @@ int32_t io_accel_method(uint64_t conn, uint32_t type, uint32_t selector,
       if (in.size() < 2) return kIOReturnBadArgument;
       st.surf_id = static_cast<uint32_t>(in[0]);
       st.flags = static_cast<uint32_t>(in[1]);
+      st.mode_bits = static_cast<uint32_t>(in[1]);
+      st.pixel_format = st.mode_bits & 0xffu;
       return 0;
     }
     case 9: {  // kIOAccelSurfaceSetShape：2 个 scalar + 本帧更新区域 shape
@@ -790,6 +825,7 @@ int32_t io_accel_method(uint64_t conn, uint32_t type, uint32_t selector,
       st.shape_y = sy;
       st.shape_w = w;
       st.shape_h = h;
+      st.has_shape = true;
       return 0;
     }
     case 17: {  // kIOAccelSurfaceSetShapeBackingAndLength：5 个 scalar + surface shape/backing
@@ -800,11 +836,14 @@ int32_t io_accel_method(uint64_t conn, uint32_t type, uint32_t selector,
         st.shape_y = sy;
         st.shape_w = w;
         st.shape_h = h;
+        st.has_shape = true;
         st.pixel_base = in[2];
         st.row_bytes = static_cast<uint32_t>(in[3]);
         st.total_bytes = in[4];
-        st.width = w;
-        st.height = h;
+        if (w && h) {
+          st.width = w;
+          st.height = h;
+        }
       }
       return 0;
     }
@@ -814,15 +853,30 @@ int32_t io_accel_method(uint64_t conn, uint32_t type, uint32_t selector,
     case 14: {  // kIOAccelSurfaceWriteLock
       AccelSurfaceState info = st;
       if (struct_out_max > 0) {
+        const uint16_t sw = st.shape_w ? st.shape_w : st.width;
+        const uint16_t sh = st.shape_h ? st.shape_h : st.height;
         if (info.pixel_base == 0) {
           std::lock_guard<std::mutex> bh(g_surface_backing_lock);
-          info.pixel_base = g_surface_backing_base;
-          if (info.width == 0) info.width = static_cast<uint16_t>(g_surface_backing_width);
-          if (info.height == 0) info.height = static_cast<uint16_t>(g_surface_backing_height);
-          if (info.row_bytes == 0) info.row_bytes = g_surface_backing_row_bytes;
+          const uint64_t base = g_surface_backing_base;
+          const uint32_t full_w = g_surface_backing_width;
+          const uint32_t full_h = g_surface_backing_height;
+          const uint32_t row = g_surface_backing_row_bytes ? g_surface_backing_row_bytes
+                                                           : full_w * 4u;
+          const uint32_t w = sw ? sw : static_cast<uint16_t>(full_w);
+          const uint32_t h = sh ? sh : static_cast<uint16_t>(full_h);
+          const uint64_t off = static_cast<uint64_t>(st.shape_y) * row +
+                               static_cast<uint64_t>(st.shape_x) * 4ull;
+          info.pixel_base = base ? base + off : 0;
+          info.row_bytes = row;
+          info.width = static_cast<uint16_t>(w);
+          info.height = static_cast<uint16_t>(h);
+          if (info.pixel_format == 0) info.pixel_format = st.mode_bits & 0xffu;
+        } else {
+          if (info.row_bytes == 0 && sw != 0) info.row_bytes = static_cast<uint32_t>(sw) * 4;
+          info.width = sw;
+          info.height = sh;
+          if (info.pixel_format == 0) info.pixel_format = st.mode_bits & 0xffu;
         }
-        if (info.row_bytes == 0 && info.width != 0)
-          info.row_bytes = static_cast<uint32_t>(info.width) * 4;
         fill_surface_info(info, struct_out);
         if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
       }
@@ -830,13 +884,422 @@ int32_t io_accel_method(uint64_t conn, uint32_t type, uint32_t selector,
     }
     case 1:   // kIOAccelSurfaceReadUnlockOptions
     case 4:   // kIOAccelSurfaceWriteUnlockOptions
-    case 10:  // kIOAccelSurfaceFlush
     case 13:  // kIOAccelSurfaceReadUnlock
     case 15:  // kIOAccelSurfaceWriteUnlock
+      return 0;
+    case 10:  // kIOAccelSurfaceFlush
       return 0;
     case 16: {  // kIOAccelSurfaceControl：2 scalar in, 1 scalar out
       if (!out.empty()) out[0] = 0;
       return 0;
+    }
+    default:
+      return kIOReturnUnsupported;
+  }
+}
+
+// ---- RgfxDisplayPipeUserClient (type 4) ---------------------------------------------------------
+//
+// WindowServer/CoreDisplay 通过 IOAccelDisplayPipeCreate 打开 RgfxAccelerator 的 type 4 连接：
+//  - selector 0 associate：绑定 display 0，返回 accelerator id
+//  - selector 2 capabilities：返回含 DisplayPipeSupported / TransactionsSupported 的 XML plist
+//  - selector 3 async notify：注册 VBL（kind=0）或事务完成（kind=1）唤醒端口与 reference
+//  - selector 4 begin / selector 8 submit / selector 9 wait：事务状态机
+//  - selector 8 的 plane0 IOSurface 通过 PipePresenter 回调桥接到 kernel/iokit.cpp 的呈现路径
+// 通知格式与 macOS IOUserClient::_sendAsyncResult64 一致（OSNotificationHeader64 + result + args）。
+
+constexpr uint32_t kPipeAcceleratorId = 1;
+constexpr uint32_t kPipeMaxVblRequests = 4;
+constexpr uint32_t kPipeTransactionBytes = 0x118;
+constexpr uint32_t kPipeTransactionBytesShort = 0x108;
+constexpr uint32_t kPipeCompletionWordsMax = 11;
+constexpr uint32_t kOSNotificationMessageID = 53;
+constexpr uint32_t kIOAsyncCompletionNotificationType = 150;
+constexpr uint64_t kIOUCAsync64Flag = 1;
+constexpr uint32_t kPipeNotifyKindVbl = 0;
+constexpr uint32_t kPipeNotifyKindTransaction = 1;
+
+struct PipeAsyncRef {
+  uint32_t wake_port = 0;
+  uint64_t wake_key = 0;  // ipc::io_interest_create(wake_port, 0) 的存活守护 key
+  uint64_t refs[8] = {};
+};
+
+struct PipeVblRequest {
+  PipeAsyncRef wake;
+  uint64_t callback = 0;
+  uint64_t refcon = 0;
+};
+
+struct PipeConnState {
+  uint64_t conn = 0;
+  bool associated = false;
+  uint32_t next_transaction = 0;
+  uint32_t begun = 0;
+  uint32_t completed = 0;
+  uint32_t completion_words = 0;
+  bool registered = false;
+  PipeAsyncRef txn_wake;
+  std::vector<PipeVblRequest> vbl_requests;
+};
+
+std::mutex g_pipe_lock;
+std::mutex g_pipe_submit_lock;
+std::condition_variable g_pipe_cv;
+std::map<uint64_t, PipeConnState> g_pipes;
+std::atomic<bool> g_pipe_thread_started{false};
+std::atomic<PipePresenter> g_pipe_presenter{nullptr};
+std::atomic<uint32_t> g_pipe_swap_counter{0};
+
+uint32_t rd_le32(const std::string& s, size_t off) {
+  uint32_t v = 0;
+  if (off + sizeof v <= s.size()) std::memcpy(&v, s.data() + off, sizeof v);
+  return v;
+}
+
+uint64_t rd_le64(const std::string& s, size_t off) {
+  uint64_t v = 0;
+  if (off + sizeof v <= s.size()) std::memcpy(&v, s.data() + off, sizeof v);
+  return v;
+}
+
+bool send_pipe_async_reply(const PipeAsyncRef& wake, int32_t result, const uint64_t* args, uint32_t num_args) {
+  if (!wake.wake_port || !wake.wake_key || !args || num_args > 16) return false;
+  if (!ipc::io_interest_alive(wake.wake_key)) return false;
+  // mach_msg_header_t (24) + OSNotificationHeader64 (72) + IOAsyncCompletionContent (4) + packed args
+  uint8_t buf[24 + 72 + 4 + 16 * 8] = {};
+  const uint32_t total = 24 + 72 + 4 + num_args * 8;
+  const uint32_t bits = 19;  // MACH_MSG_TYPE_COPY_SEND（kernel_send 清除 disposition 位）
+  const uint32_t remote = wake.wake_port;
+  const uint32_t local = 0, voucher = 0;
+  const int32_t msg_id = static_cast<int32_t>(kOSNotificationMessageID);
+  const uint32_t content_size = 4 + num_args * 8;
+  const uint32_t notify_type = kIOAsyncCompletionNotificationType;
+  memcpy(buf + 0, &bits, 4);
+  memcpy(buf + 4, &total, 4);
+  memcpy(buf + 8, &remote, 4);
+  memcpy(buf + 12, &local, 4);
+  memcpy(buf + 16, &voucher, 4);
+  memcpy(buf + 20, &msg_id, 4);
+  memcpy(buf + 24, &content_size, 4);
+  memcpy(buf + 28, &notify_type, 4);
+  memcpy(buf + 32, wake.refs, sizeof wake.refs);
+  memcpy(buf + 96, &result, 4);
+  if (num_args) memcpy(buf + 100, args, num_args * 8);
+  uint64_t kr = ipc::kernel_send(wake.wake_port, 19, buf, total);
+  if (kr != 0) kr = ipc::kernel_send(wake.wake_port, 20, buf, total);
+  if (kr != 0) {
+    static std::atomic<uint32_t> errors{0};
+    if (errors.fetch_add(1, std::memory_order_relaxed) < 8 && log_on(Log::kMissing))
+      logf("ikernel: DisplayPipe async reply (id %d, %u words) -> port %#x failed: %#llx",
+           msg_id, num_args, wake.wake_port, (unsigned long long)kr);
+  }
+  return kr == 0;
+}
+
+bool make_pipe_wake(uint32_t wake_port, uint32_t ref_count, const uint64_t* refs, PipeAsyncRef* out) {
+  if (!wake_port || ref_count < 3 || !refs) return false;
+  const uint64_t key = ipc::io_interest_create(wake_port, 0);
+  if (!key) return false;
+  out->wake_port = wake_port;
+  out->wake_key = key;
+  // 内核在 is_io_connect_async_method 中把 reference[0] 设为 wake_port | kIOUCAsync64Flag，
+  // 其余 reference[1..] 原样返回给用户态异步回调派发器。
+  out->refs[0] = static_cast<uint64_t>(wake_port) | kIOUCAsync64Flag;
+  for (uint32_t i = 1; i < 8; ++i) out->refs[i] = (i < ref_count) ? refs[i] : 0;
+  return true;
+}
+
+bool pipe_has_vbl_locked() {
+  for (const auto& kv : g_pipes)
+    if (!kv.second.vbl_requests.empty()) return true;
+  return false;
+}
+
+void* pipe_vbl_loop(void*) {
+  using Clock = std::chrono::steady_clock;
+  const uint64_t hz_val = (hostlink::g_refresh_hz > 0) ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60ull;
+  const auto period = std::chrono::nanoseconds(1000000000ull / hz_val);
+  Clock::time_point next_tick{};  // 保留 VBL 相位锚点，空闲期间不重置
+  for (;;) {
+    if (thread_ending()) return nullptr;
+    std::vector<PipeVblRequest> due;
+    {
+      std::unique_lock<std::mutex> lock(g_pipe_lock);
+      for (;;) {
+        if (thread_ending()) return nullptr;
+        if (!pipe_has_vbl_locked()) {
+          // 空闲时停睡，不清 next_tick，保留相位锚点
+          g_pipe_cv.wait(lock, [] { return thread_ending() || pipe_has_vbl_locked(); });
+          continue;
+        }
+        const auto now = Clock::now();
+        if (next_tick == Clock::time_point{}) {
+          next_tick = now + period;
+        } else if (now >= next_tick) {
+          // 已到（或超过）相位锚点：先处理本拍，再按周期锚点跳过空闲/阻塞期间漏掉的拍。
+          const auto missed = (now - next_tick) / period;
+          next_tick += period * (missed + 1);
+          for (auto& kv : g_pipes) {
+            for (const auto& r : kv.second.vbl_requests) due.push_back(r);
+            kv.second.vbl_requests.clear();
+          }
+          break;
+        }
+        if (g_pipe_cv.wait_until(lock, next_tick) == std::cv_status::timeout) {
+          const auto tick = Clock::now();
+          for (auto& kv : g_pipes) {
+            for (const auto& r : kv.second.vbl_requests) due.push_back(r);
+            kv.second.vbl_requests.clear();
+          }
+          // 按相位锚点推进到下一个严格未来的拍，避免唤醒/延迟造成累积漂移
+          const auto missed = (tick > next_tick) ? ((tick - next_tick) / period) : 0;
+          next_tick += period * (missed + 1);
+          break;
+        }
+      }
+    }
+    if (due.empty()) continue;
+    const uint64_t time = commpage::absolute_time();
+    const uint64_t next = time + commpage::kFrequency / hz_val;
+    for (const auto& r : due) {
+      uint64_t words[6];
+      words[0] = r.callback;
+      words[1] = r.refcon;
+      words[2] = time & 0xffffffffull;
+      words[3] = time >> 32;
+      words[4] = next & 0xffffffffull;
+      words[5] = next >> 32;
+      send_pipe_async_reply(r.wake, 0, words, 6);
+      // 一次性 VBL 请求出队后无论发送成败都必须释放 interest 与 wake 端口引用，
+      // 否则 60Hz 持续泄漏 kIoInterest 端口直至耗尽全局端口表。
+      ipc::io_interest_cancel(r.wake.wake_key);
+    }
+  }
+}
+
+bool ensure_pipe_vbl_thread() {
+  if (g_pipe_thread_started.load(std::memory_order_acquire)) return true;
+  bool expected = false;
+  if (!g_pipe_thread_started.compare_exchange_strong(expected, true)) return true;
+  pthread_t thread;
+  if (create_host_thread(&thread, nullptr, pipe_vbl_loop, nullptr) != 0) {
+    g_pipe_thread_started.store(false, std::memory_order_release);
+    return false;
+  }
+  pthread_setname_np(thread, "pipe-vbl");
+  pthread_detach(thread);
+  return true;
+}
+
+void close_all_pipes() {
+  std::vector<uint64_t> keys;
+  {
+    std::lock_guard<std::mutex> hold(g_pipe_lock);
+    for (auto& kv : g_pipes) {
+      PipeConnState& st = kv.second;
+      if (st.txn_wake.wake_key) keys.push_back(st.txn_wake.wake_key);
+      for (const auto& r : st.vbl_requests) if (r.wake.wake_key) keys.push_back(r.wake.wake_key);
+    }
+    g_pipes.clear();
+    g_pipe_cv.notify_all();
+  }
+  for (uint64_t key : keys) ipc::io_interest_cancel(key);
+}
+
+int32_t display_pipe_method(uint64_t conn, uint32_t selector, std::span<const uint64_t> in,
+                            const std::string& struct_in, uint64_t struct_out_max,
+                            std::span<uint64_t> out, std::vector<uint8_t>& struct_out,
+                            uint32_t async_wake_port, uint32_t async_ref_count,
+                            const uint64_t* async_refs) {
+  switch (selector) {
+    case 0: {  // sAssociate
+      if (in.empty()) return kIOReturnBadArgument;
+      const uint32_t index = static_cast<uint32_t>(in[0]);
+      if (index != 0xffffffffu && index != 0) return kIOReturnBadArgument;
+      {
+        std::lock_guard<std::mutex> hold(g_pipe_lock);
+        PipeConnState& st = g_pipes[conn];
+        st.conn = conn;
+        st.associated = true;
+      }
+      if (!out.empty()) out[0] = kPipeAcceleratorId;
+      return 0;
+    }
+    case 1:  // sModeScaler
+      return kIOReturnUnsupported;
+    case 2: {  // sCapabilities（XML plist，含终止 NUL，与 OSUnserializeXML 一致）
+      static constexpr char kCaps[] =
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+          "<plist version=\"1.0\">\n"
+          "<dict>\n"
+          "\t<key>DisplayPipeSupported</key>\n"
+          "\t<true/>\n"
+          "\t<key>TransactionsSupported</key>\n"
+          "\t<true/>\n"
+          "</dict>\n"
+          "</plist>\n";
+      constexpr size_t kCapsSize = sizeof(kCaps);
+      if (struct_out_max < kCapsSize) return kIOReturnNoSpace;
+      struct_out.assign(kCaps, kCaps + kCapsSize);
+      return 0;
+    }
+    case 3: {  // sRequestNotify（异步通知注册：kind=0 VBL / kind=1 事务完成）
+      if (struct_in.size() < 24) return kIOReturnBadArgument;
+      const uint32_t kind = rd_le32(struct_in, 0x10);
+      if (kind > kPipeNotifyKindTransaction) return kIOReturnBadArgument;
+      PipeAsyncRef wake{};
+      if (!make_pipe_wake(async_wake_port, async_ref_count, async_refs, &wake))
+        return kIOReturnBadArgument;
+      if (kind == kPipeNotifyKindVbl) {
+        const uint64_t callback = rd_le64(struct_in, 0x0);
+        const uint64_t refcon = rd_le64(struct_in, 0x8);
+        if (!ensure_pipe_vbl_thread()) {
+          ipc::io_interest_cancel(wake.wake_key);
+          return kIOReturnNoResources;
+        }
+        int32_t err = 0;
+        {
+          std::lock_guard<std::mutex> hold(g_pipe_lock);
+          auto it = g_pipes.find(conn);
+          if (it == g_pipes.end() || !it->second.associated) {
+            err = kIOReturnNotAttached;
+          } else if (it->second.vbl_requests.size() >= kPipeMaxVblRequests) {
+            err = kIOReturnNoResources;
+          } else {
+            it->second.vbl_requests.push_back(PipeVblRequest{wake, callback, refcon});
+          }
+        }
+        if (err) {
+          ipc::io_interest_cancel(wake.wake_key);
+          return err;
+        }
+        g_pipe_cv.notify_all();
+        return 0;
+      }
+      bool attached = true, busy = false;
+      {
+        std::lock_guard<std::mutex> hold(g_pipe_lock);
+        auto it = g_pipes.find(conn);
+        if (it == g_pipes.end() || !it->second.associated) {
+          attached = false;
+        } else if (it->second.registered) {
+          busy = true;
+        } else {
+          it->second.txn_wake = wake;
+          it->second.registered = true;
+        }
+      }
+      if (!attached || busy) {
+        ipc::io_interest_cancel(wake.wake_key);
+        return !attached ? kIOReturnNotAttached : kIOReturnBusy;
+      }
+      return 0;
+    }
+    case 4: {  // sBegin
+      std::lock_guard<std::mutex> hold(g_pipe_lock);
+      auto it = g_pipes.find(conn);
+      if (it == g_pipes.end() || !it->second.associated) return kIOReturnNotAttached;
+      PipeConnState& st = it->second;
+      if (++st.next_transaction == 0) st.next_transaction = 1;
+      st.begun = st.next_transaction;
+      if (!out.empty()) out[0] = st.begun;
+      return 0;
+    }
+    case 5:
+    case 6:
+      return kIOReturnUnsupported;
+    case 7: {  // sSeven
+      std::lock_guard<std::mutex> hold(g_pipe_lock);
+      auto it = g_pipes.find(conn);
+      if (it == g_pipes.end() || !it->second.associated) return kIOReturnNotAttached;
+      return 0;
+    }
+    case 8: {  // sSubmit
+      if (struct_in.size() != kPipeTransactionBytes && struct_in.size() != kPipeTransactionBytesShort)
+        return kIOReturnBadArgument;
+      std::lock_guard<std::mutex> submit_hold(g_pipe_submit_lock);
+      const uint32_t id = rd_le32(struct_in, 0x10);
+      const uint32_t plane_type = rd_le32(struct_in, 0x18);
+      const uint32_t surface = rd_le32(struct_in, 0x20);
+      const uint64_t cookie = rd_le64(struct_in, 0x100);
+      bool notify = false;
+      PipeAsyncRef txn_wake{};
+      uint32_t completion_words = 0;
+      {
+        std::lock_guard<std::mutex> hold(g_pipe_lock);
+        auto it = g_pipes.find(conn);
+        if (it == g_pipes.end() || !it->second.associated) return kIOReturnNotAttached;
+        PipeConnState& st = it->second;
+        if (id == 0 || st.next_transaction == 0 || id > st.next_transaction)
+          return kIOReturnBadArgument;
+        if (!st.completion_words) {
+          st.completion_words = (struct_in.size() == kPipeTransactionBytesShort) ? 8 : 11;
+        }
+        if (st.begun == id) st.begun = 0;
+        if (cookie != 0 && st.registered && st.completion_words > 0) {
+          notify = true;
+          txn_wake = st.txn_wake;
+          completion_words = st.completion_words;
+        }
+      }
+      if (plane_type == 1 && surface != 0) {
+        PipePresenter presenter = g_pipe_presenter.load(std::memory_order_acquire);
+        if (!presenter) return kIOReturnNotAttached;
+        uint32_t swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (swap_id == 0) swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (presenter(surface, swap_id, 0) == PipePresentStatus::kFailed) return kIOReturnBadArgument;
+      }
+      {
+        std::lock_guard<std::mutex> hold(g_pipe_lock);
+        auto it = g_pipes.find(conn);
+        if (it == g_pipes.end()) return kIOReturnNotAttached;
+        if (id > it->second.completed) it->second.completed = id;
+      }
+      g_pipe_cv.notify_all();
+      if (notify) {
+        uint64_t words[kPipeCompletionWordsMax] = {};
+        words[0] = cookie;
+        words[1] = static_cast<uint64_t>(id) << 32;
+        words[3] = commpage::absolute_time();
+        if (completion_words > 8) words[8] = 1;
+        send_pipe_async_reply(txn_wake, 0, words, completion_words);
+      }
+      return 0;
+    }
+    case 9: {  // sWait
+      if (struct_in.size() < 12) return kIOReturnBadArgument;
+      const uint32_t id = rd_le32(struct_in, 0);
+      const uint32_t ms = rd_le32(struct_in, 8);
+      int32_t wait_ret = 0;
+      {
+        std::unique_lock<std::mutex> lock(g_pipe_lock);
+        auto it = g_pipes.find(conn);
+        if (it == g_pipes.end() || !it->second.associated) {
+          wait_ret = kIOReturnNotAttached;
+        } else {
+          PipeConnState& st = it->second;
+          if (id == 0 || id > st.next_transaction) {
+            wait_ret = kIOReturnBadArgument;
+          } else if (id == st.begun) {
+            wait_ret = kIOReturnNotReady;
+          } else if (id <= st.completed) {
+            wait_ret = 0;
+          } else if (ms == 0) {
+            wait_ret = kIOReturnTimeout;
+          } else {
+            const bool done = g_pipe_cv.wait_for(lock, std::chrono::milliseconds(ms), [&] {
+              auto cur = g_pipes.find(conn);
+              return cur == g_pipes.end() || cur->second.completed >= id || thread_ending();
+            });
+            auto cur = g_pipes.find(conn);
+            if (!done || cur == g_pipes.end() || cur->second.completed < id) wait_ret = kIOReturnTimeout;
+          }
+        }
+      }
+      return wait_ret;
     }
     default:
       return kIOReturnUnsupported;
@@ -902,6 +1365,12 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
+bool memory_size(uint64_t* working_set_bytes, bool* unified) {
+  if (!g_present || !g_working_set) return false;
+  if (working_set_bytes) *working_set_bytes = g_working_set;
+  if (unified) *unified = g_unified;
+  return true;
+}
 bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
   if (!g_present || g_vendor_id == 0) return false;
   if (vendor_id) *vendor_id = g_vendor_id;
@@ -984,6 +1453,7 @@ bool kept_from_here() {
 
 int32_t open(uint32_t type) {
   if (!g_present) return kIOReturnUnsupported;
+  if (type == kDisplayPipeClient) return 0;
   if (type == kRgfxClient) {
     std::lock_guard<std::mutex> hold(g_lock);
     g_opens++;
@@ -996,6 +1466,12 @@ int32_t open(uint32_t type) {
 }
 
 void bind_connection(uint64_t conn, uint32_t type) {
+  if (type == kDisplayPipeClient) {
+    std::lock_guard<std::mutex> hold(g_pipe_lock);
+    PipeConnState& st = g_pipes[conn];
+    st.conn = conn;
+    return;
+  }
   if (type != 0 && type != 0x20) return;
   std::lock_guard<std::mutex> hold(g_accel_lock);
   AccelSurfaceState& st = g_accel_surfaces[conn];
@@ -1010,7 +1486,27 @@ void set_surface_backing(uint64_t addr, uint32_t row_bytes, uint32_t width, uint
   g_surface_backing_height = height;
 }
 
+void set_pipe_presenter(PipePresenter presenter) {
+  g_pipe_presenter.store(presenter, std::memory_order_release);
+}
+
 void close(uint32_t type, uint64_t conn) {
+  if (type == kDisplayPipeClient) {
+    std::vector<uint64_t> keys;
+    {
+      std::lock_guard<std::mutex> hold(g_pipe_lock);
+      auto it = g_pipes.find(conn);
+      if (it != g_pipes.end()) {
+        if (it->second.txn_wake.wake_key) keys.push_back(it->second.txn_wake.wake_key);
+        for (const auto& r : it->second.vbl_requests)
+          if (r.wake.wake_key) keys.push_back(r.wake.wake_key);
+        g_pipes.erase(it);
+      }
+      g_pipe_cv.notify_all();
+    }
+    for (uint64_t key : keys) ipc::io_interest_cancel(key);
+    return;
+  }
   if (type == 0 || type == 0x20) {
     std::lock_guard<std::mutex> hold(g_accel_lock);
     g_accel_surfaces.erase(conn);
@@ -1036,6 +1532,7 @@ void close(uint32_t type, uint64_t conn) {
 }
 
 void reset() {
+  close_all_pipes();
   {
     std::lock_guard<std::mutex> hold(g_calls_lock);
     g_calls = {};
@@ -1058,9 +1555,11 @@ void before_fork() {
   g_plain_lock.lock();
   // Keep recvmsg, relocation and cache publication on one side of fork.
   g_ram_lock.lock();
+  g_pipe_lock.lock();
 }
 
 void after_fork(bool child) {
+  g_pipe_lock.unlock();
   g_ram_lock.unlock();
   if (child) close_plain();
   g_plain_lock.unlock();
@@ -1073,7 +1572,12 @@ void reset_after_fork() {
   new (&g_connect_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   new (&g_accel_lock) std::mutex();
+  new (&g_pipe_lock) std::mutex();
+  new (&g_pipe_submit_lock) std::mutex();
+  new (&g_pipe_cv) std::condition_variable();
   g_accel_surfaces.clear();
+  g_pipes.clear();  // 不清父进程的 IPC notifier key，子进程仅丢弃本地映射
+  g_pipe_thread_started.store(false, std::memory_order_relaxed);
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
   // Exec can also reach here without before_fork. Drop low slots before
@@ -1108,9 +1612,15 @@ void reset_after_fork() {
 
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
-               std::vector<uint8_t>& struct_out, uint64_t conn) {
+               std::vector<uint8_t>& struct_out, uint64_t conn,
+               uint32_t async_wake_port, uint32_t async_ref_count, const uint64_t* async_refs) {
   struct_out.clear();
   if (!g_present) return kIOReturnUnsupported;
+
+  if (type == kDisplayPipeClient) {
+    return display_pipe_method(conn, selector, in, struct_in, struct_out_max, out, struct_out,
+                               async_wake_port, async_ref_count, async_refs);
+  }
 
   if (type == 0 || type == 0x20) {
     // IOAccelSurface 用户客户端方法分发（intel IOGraphicsFamily ABI）。
@@ -1126,8 +1636,10 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
       return 0;
     }
     if (selector == kIOGPUSelConfig && struct_out_max == kIOGPUConfigSize) {
-      // No memory of the GPU's own (0x10); the shared memory is the region's.
       struct_out.assign(kIOGPUConfigSize, 0);
+      if (!g_unified && g_working_set) {
+        memcpy(struct_out.data() + kIOGPUConfigDedicatedMemory, &g_working_set, 8);
+      }
       memcpy(struct_out.data() + kIOGPUConfigSharedMemory, &g_record.region_size, 8);
       return 0;
     }

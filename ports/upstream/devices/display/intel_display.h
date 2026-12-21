@@ -130,6 +130,10 @@ struct FbBounds {
 static_assert(sizeof(FbBounds) == 8);
 inline constexpr std::size_t kFbCursorSaveRectOffset = 12;
 
+// IOFramebuffer attribute selectors (IOGraphicsTypes.h): WindowServer 的显示接管状态与硬件光标能力。
+inline constexpr uint32_t kFbWindowServerActiveAttribute = 0x77737276u;  // 'wsrv'
+inline constexpr uint32_t kFbHardwareCursorAttribute = 0x68637273u;      // 'hcrs'
+
 struct FbState {
   FbBounds virtual_bounds{};
   uint32_t width = 0;
@@ -141,6 +145,7 @@ struct FbState {
   uint32_t cursor_version = 0;
   uint32_t cursor_width = 0;
   uint32_t cursor_height = 0;
+  uint32_t window_server_active = 0;
   bool watched = false;
   FbMemory memory{nullptr, fb_default_alloc, fb_default_free};
   uint32_t vram_maps = 0;

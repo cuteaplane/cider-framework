@@ -25,6 +25,18 @@ namespace idroid::gpu {
 inline constexpr char kServiceClass[] = "IOAcceleratorES";
 // The connect type of the bundle's own client on it ('RGFX'): the one whose calls are many.
 inline constexpr uint32_t kBundleClient = 0x52474658;
+// RgfxDisplayPipeUserClient 的连接类型（IOAccelDisplayPipeCreate 打开的 type 4）。
+inline constexpr uint32_t kDisplayPipeClient = 4;
+// DisplayPipe 提交呈现结果状态：明确区分“无需呈现 / 失败 / 面板链路呈现 / 宿主直出呈现”。
+enum class PipePresentStatus : uint8_t {
+  kSkipped = 0,        // surface == 0 或无需呈现（保持当前画面）
+  kFailed = 1,         // 呈现失败（surface 无效或布局非法）
+  kPanelCarried = 2,   // front buffer 已更新，由面板链路从 CPU 读取（on_host=false）
+  kHostPresented = 3,  // 由 gpu-host 持有/直出呈现（on_host=true）
+};
+// DisplayPipe 事务提交主画面时的呈现回调，由 iokit.cpp 注册以复用 front buffer/hostlink/present_surface 路径。
+using PipePresenter = PipePresentStatus (*)(uint32_t surface_id, uint32_t swap_id, uint64_t not_before_ns);
+void set_pipe_presenter(PipePresenter presenter);
 
 // --gpu-record FILE (a host path): the device the accelerator answers for. False, with
 // the reason logged, where the file is not a record this kernel reads.
@@ -36,6 +48,9 @@ bool use_host(const char* socket_path);
 bool present();
 // The Vulkan vendor and device IDs parsed from the device info's architecture name, if present.
 bool pci_ids(uint32_t* vendor_id, uint32_t* device_id);
+// host 握手提供的真实 GPU 显存预算（RgfxDeviceInfo::sizes[0] 推荐工作集与
+// identity_flags[3] 是否统一内存）；无有效值时返回 false，不编造默认值。
+bool memory_size(uint64_t* working_set_bytes, bool* unified = nullptr);
 // A recorded accelerator can be enumerated but cannot execute Metal blits.
 bool has_host();
 // The immutable boot-time liveness descriptor, inherited by guest forks.
@@ -74,7 +89,9 @@ void reset_after_fork();
 // struct_out is resized to the bytes produced.
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
-               std::vector<uint8_t>& struct_out, uint64_t conn = 0);
+               std::vector<uint8_t>& struct_out, uint64_t conn = 0,
+               uint32_t async_wake_port = 0, uint32_t async_ref_count = 0,
+               const uint64_t* async_refs = nullptr);
 // iokit_user_client_trap on a connection of `type`: index and its arguments. Returns an IOReturn.
 int32_t trap(uint32_t type, uint32_t index, const uint64_t* args);
 
