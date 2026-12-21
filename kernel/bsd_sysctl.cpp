@@ -157,7 +157,8 @@ const Entry kEntries[] = {
     // Without a controller bluetoothd would exit on chip boot failure and
     // launchd would restart it forever. In a VM it stays up, idle (#1128).
     {"kern.hv_vmm_present", {0}, [] {
-      return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
+      return i32(identity::mac() ||
+                 (identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path));
     }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},

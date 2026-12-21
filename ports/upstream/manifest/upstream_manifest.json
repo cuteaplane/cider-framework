@@ -12,7 +12,7 @@
   "policy": {
     "compile_in_place": true,
     "no_ports_copies": true,
-    "min_byte_identical_cpp": 29,
+    "min_byte_identical_cpp": 28,
     "direct_byte_identical_required": true,
     "toolchains": [
       "gcc-15.2.0",
@@ -21,8 +21,8 @@
   },
   "counts": {
     "compiled_total": 41,
-    "direct": 29,
-    "patched": 12,
+    "direct": 28,
+    "patched": 13,
     "excluded": 12,
     "upstream_units_total": 53
   },
@@ -39,9 +39,9 @@
     {
       "name": "darwin.cpp",
       "path": "kernel/darwin.cpp",
-      "classification": "direct",
-      "owner": "none",
-      "patch_reason": null,
+      "classification": "patched",
+      "owner": "cider",
+      "patch_reason": "is_macos_sealed_guest_path 放行已建模为可写卷的 /System/Volumes/Preboot。",
       "verification_focus": "复用 errno、标志和结构转换，核验 x86_64 LP64 布局。",
       "upstream_blob_sha1": "d4c0b2bd9fc4738864f7faeae6e92dc4f081cf05"
     },

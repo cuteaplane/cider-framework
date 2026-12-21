@@ -213,7 +213,7 @@ for rel in targets:
 PY
 
 # upper 保持持久化；overlayfs 的 work 必须在同一文件系统且每次为空。
-for layer in private Library sys-caches sys-xpc; do
+for layer in private Library sys-caches sys-xpc sys-preboot; do
   [[ ! -L "$O/$layer.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/$layer.upper" >&2; exit 2; }
   mkdir -p "$O/$layer.upper" "$O/$layer.work"
 done
@@ -386,6 +386,13 @@ wrap+=(
   --overlay-src "$FR/System/Library/Caches" --overlay "$O/sys-caches.upper" "$O/sys-caches.work" "$R/System/Library/Caches"
   --overlay-src "$FR/System/Library/xpc" --overlay "$O/sys-xpc.upper" "$O/sys-xpc.work" "$R/System/Library/xpc"
 )
+
+if [[ -d "$FR/System/Volumes/Preboot" ]]; then
+  wrap+=(
+    --overlay-src "$FR/System/Volumes/Preboot" \
+    --overlay "$O/sys-preboot.upper" "$O/sys-preboot.work" "$R/System/Volumes/Preboot"
+  )
+fi
 
 if [[ "$ENABLE_GPU" == "1" ]]; then
   mkdir -p "$S/gpu-ext.upper/reims-graphics.bundle" "$S/gpu-ext.work"

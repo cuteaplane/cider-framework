@@ -812,6 +812,8 @@ int boot_main(const cider::runner::CliOptions& options) {
   clear_shm_dir();
 
   // 4. CPU topology, shared arena, shared locks/caches and soft devices.
+  // 在首次 fork 前初始化全局唯一的 kern.bootsessionuuid，避免 timed 等守护进程读到空 UUID 崩溃。
+  idroid::trap::init_boot_session_uuid();
   idroid::device_id::init();
   idroid::cpu_topo::init();
   idroid::shm::init();
