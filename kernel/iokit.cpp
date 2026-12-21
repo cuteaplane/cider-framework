@@ -315,6 +315,7 @@ void ser(std::vector<uint8_t>& o, const Value& v, bool last) {
       bytes(&v.num, 8);
       break;
     case Value::kString:
+      // OSSerializeBinary：symbol(0x08) 长度含 NUL，string(0x09) 长度不含 NUL。
       word(0x09000000u | e | static_cast<uint32_t>(v.s.size()));
       bytes(v.s.data(), v.s.size());
       break;
@@ -2208,7 +2209,9 @@ std::vector<uint8_t> g_ool;
 void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
   g_ool = bytes;
   out.has_ool = true;
-  out.ool = g_ool.data();
+  // 空数据（例如属性已直接拷入调用者 buf）必须让 OOL 地址为 0，
+  // 否则客户端会以 ool_addr != 0 且 ool_size == 0 走 OOL 分支而反序列化失败。
+  out.ool = g_ool.empty() ? nullptr : g_ool.data();
   out.ool_len = static_cast<uint32_t>(g_ool.size());
 }
 
@@ -5323,6 +5326,33 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.cstr(p.c_str(), p.size() + 1);
       return true;
     }
+    case 2885: {  // io_registry_entry_get_path_ool(plane)
+      if (!need_node()) return true;
+      std::string plane = rd.cstr();
+      std::string p = path_of(node, plane);
+      // IOKit MIG complex 回复布局：1 个 OOL 描述符 + NDR + 固定 8 字节
+      // (0, path_len) + inband 路径字符串(padded) + 末尾 u32(ool_len)。
+      // OOL 描述符地址/长度为 0，调用方 (IORegistryEntryCopyPath) 使用 inband 路径；
+      // 这样不会触发客户端对 OOL 地址的 vm_deallocate。
+      const uint32_t plen = static_cast<uint32_t>(p.size() + 1);
+      std::vector<uint8_t> payload;
+      payload.reserve(12 + ((p.size() + 4) & ~size_t{3}));
+      uint32_t zero = 0;
+      payload.insert(payload.end(), reinterpret_cast<const uint8_t*>(&zero),
+                     reinterpret_cast<const uint8_t*>(&zero) + 4);
+      payload.insert(payload.end(), reinterpret_cast<const uint8_t*>(&plen),
+                     reinterpret_cast<const uint8_t*>(&plen) + 4);
+      payload.insert(payload.end(), p.begin(), p.end());
+      payload.push_back(0);
+      while (payload.size() & 3) payload.push_back(0);
+      payload.insert(payload.end(), reinterpret_cast<const uint8_t*>(&zero),
+                     reinterpret_cast<const uint8_t*>(&zero) + 4);
+      out.has_ool = true;
+      out.ool = nullptr;
+      out.ool_len = 0;
+      out.payload = std::move(payload);
+      return true;
+    }
     case 2829: {  // io_registry_entry_in_plane
       std::string plane = rd.cstr();
       out.u32(node >= 0 && (g_nodes[node].planes & plane_bit(plane)) ? 1 : 0);
@@ -5636,7 +5666,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
           cn.report_queue = 0;
         }
-        if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
+        if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type, rq.kobj_data);
         release_fast_path(*conn);
         if (!g_nodes[conn->node].socket.empty()) {
           std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
@@ -5699,6 +5729,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const uint64_t opened = g_conns.add(node, type, generation);
       g_conns.at(opened)->package_fd = package_fd;
+      if (conforms(g_nodes[node], gpu::kServiceClass)) gpu::bind_connection(opened, type);
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || (m->sensor != hostlink::kDeviceMotion && m->sensor != hostlink::kCompassMotion)) {
@@ -5746,7 +5777,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
       const bool gpu_client = conn && conn->type != kHidFastPathClientType &&
                               g_nodes[conn->node].socket.empty() && conforms(g_nodes[conn->node], gpu::kServiceClass);
-      const bool gpu_call = (event_port || (gpu_client && conn->type == gpu::kBundleClient)) && !log_on(Log::kTrap);
+      const bool gpu_call = (event_port || (gpu_client && (conn->type == gpu::kBundleClient ||
+                                                         conn->type == 0 || conn->type == 0x20))) &&
+                             !log_on(Log::kTrap);
       if (!event_port && !conn) {
         out.ret = kIOReturnBadArgument;
         return true;
@@ -5837,7 +5870,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::span<uint64_t> oscal(result, scalar_out);
         std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, inputs, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so);
+                                oscal, so, rq.kobj_data);
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
@@ -6028,6 +6061,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             obytes = so;
             inband_out = static_cast<uint32_t>(so.size());
           }
+        }
+      } else if (cls == "IODisplayWrangler" && gpu::present()) {
+        // Intel IOGraphics 的 IOAccelCreateAccelID / IOAccelDestroyAccelID 经由
+        // IODisplayWrangler 用户客户端：selector 0 分配显示加速 ID（scalar_in={service, old_id}，
+        // scalar_out={new_id}）；selector 1 释放（scalar_in={service, id}）。
+        static std::atomic<uint32_t> next_accel_id{0xffu};
+        if (selector == 0 && scalars.size() >= 2 && scalar_out >= 1) {
+          uint32_t id = ++next_accel_id;
+          if (!id) id = ++next_accel_id;
+          oscal[0] = id;
+        } else if (selector == 1 && scalars.size() >= 2) {
+          oscal.clear();
+        } else {
+          out.ret = kIOReturnUnsupported;
+          return true;
         }
       } else if (cls == "IOMobileFramebufferShim") {
         // The panel geometry (CLI --panel override or identity::get()). Everything else answers

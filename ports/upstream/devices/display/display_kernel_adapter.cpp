@@ -30,6 +30,7 @@
 #include "intel_display.h"
 #include "iokit.h"
 #include "ipc.h"
+#include "gpu.h"
 #include "mig.h"
 #include "vm.h"
 
@@ -243,6 +244,10 @@ bool ensure_fb_locked(uint64_t fb_node) {
   if (g_fb.vram_addr == 0 &&
       dd::fb_ensure(g_fb, dd::kIntelDisplayWidth, dd::kIntelDisplayHeight) != dd::kIOReturnSuccess)
     return false;
+  if (g_fb.vram_addr) {
+    idroid::gpu::set_surface_backing(
+        g_fb.vram_addr, g_fb.width * dd::kIntelDisplayBytesPerPixel, g_fb.width, g_fb.height);
+  }
   record_ids(fb_node);
   return true;
 }
@@ -257,6 +262,23 @@ void discover_fb_locked() {
     if (cls == "IONDRVFramebuffer" || cls == "IOFramebuffer") {
       record_ids(i);
       if (g_wr.fb_registry_id) return;
+    }
+  }
+}
+
+// 查找加速器服务（IOAccelerator 子类，例如 RgfxAccelerator）的 registry ID，
+// 填入 GPUWrangler 卡记录，供 CoreDisplay 解析并打开 IOAccelSurface 连接。
+void discover_accel_locked() {
+  if (g_wr.accel_registry_id) return;
+  for (uint64_t i = 0; i < 256; ++i) {
+    std::string cls;
+    if (!io_class(i, &cls)) continue;
+    if (cls == "RgfxAccelerator" || io_conforms(i, "IOAccelerator")) {
+      uint64_t aid = 0;
+      if (io_reg_id(i, &aid) && aid) {
+        g_wr.accel_registry_id = aid;
+        return;
+      }
     }
   }
 }
@@ -439,6 +461,7 @@ bool serve_impl(Kobj kind, const Request& rq, ReplySpec& out) {
   } else if (g_wr.fb_registry_id == 0) {
     discover_fb_locked();
   }
+  if (g_wr.accel_registry_id == 0) discover_accel_locked();
   if (rq.id == 2863) {
     if (!is_fb) return false;  // AppleGPUWrangler has no memory map
     return serve_2863_locked(node, rq, out);
@@ -502,6 +525,8 @@ void cider_display_mig_shutdown() {
   dd::fb_release(g_fb);
   g_wr.fb_registry_id = 0;
   g_wr.card_registry_id = 0;
+  g_wr.accel_registry_id = 0;
+  idroid::gpu::set_surface_backing(0, 0, 0, 0);
 }
 
 }  // namespace idroid::mig

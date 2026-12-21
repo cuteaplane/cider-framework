@@ -719,6 +719,130 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   return 0;
 }
 
+// Intel IOGraphicsFamily IOAccelSurface 用户客户端（connect type 0 / 0x20）。
+// 每个 IOAccelSurface 持有独立连接，因此按连接索引记录 SetShape/SetIDMode 下发的
+// 像素基址、行跨距、宽高与 surface 标志；锁定时返回 IOAccelSurfaceInformation。
+struct AccelSurfaceState {
+  uint32_t surf_id = 0;
+  uint32_t flags = 0;
+  uint64_t pixel_base = 0;
+  uint32_t row_bytes = 0;
+  uint64_t total_bytes = 0;
+  uint16_t width = 0;
+  uint16_t height = 0;
+  uint16_t shape_x = 0;
+  uint16_t shape_y = 0;
+  uint16_t shape_w = 0;
+  uint16_t shape_h = 0;
+  uint32_t pixel_format = 0;
+  bool bound = false;
+};
+std::mutex g_accel_lock;
+std::map<uint64_t, AccelSurfaceState> g_accel_surfaces;
+std::mutex g_surface_backing_lock;
+uint64_t g_surface_backing_base = 0;
+uint32_t g_surface_backing_row_bytes = 0;
+uint32_t g_surface_backing_width = 0;
+uint32_t g_surface_backing_height = 0;
+
+void fill_surface_info(const AccelSurfaceState& st, std::vector<uint8_t>& struct_out) {
+  struct_out.assign(0x58, 0);
+  uint64_t addr[4] = {st.pixel_base, 0, 0, 0};
+  memcpy(struct_out.data() + 0x00, addr, sizeof addr);
+  memcpy(struct_out.data() + 0x20, &st.row_bytes, 4);
+  uint32_t w = st.width, h = st.height;
+  memcpy(struct_out.data() + 0x24, &w, 4);
+  memcpy(struct_out.data() + 0x28, &h, 4);
+  memcpy(struct_out.data() + 0x2c, &st.pixel_format, 4);
+  uint32_t flags = 0;
+  memcpy(struct_out.data() + 0x30, &flags, 4);
+}
+
+void parse_shape(const std::string& struct_in, uint16_t* x, uint16_t* y, uint16_t* w, uint16_t* h) {
+  *x = *y = *w = *h = 0;
+  if (struct_in.size() >= 0xc) {
+    std::memcpy(x, struct_in.data() + 4, 2);
+    std::memcpy(y, struct_in.data() + 6, 2);
+    std::memcpy(w, struct_in.data() + 8, 2);
+    std::memcpy(h, struct_in.data() + 10, 2);
+  }
+}
+
+int32_t io_accel_method(uint64_t conn, uint32_t type, uint32_t selector,
+                        std::span<const uint64_t> in, const std::string& struct_in,
+                        uint64_t struct_out_max, std::span<uint64_t> out,
+                        std::vector<uint8_t>& struct_out) {
+  (void)type;
+  std::lock_guard<std::mutex> hold(g_accel_lock);
+  AccelSurfaceState& st = g_accel_surfaces[conn];
+  st.bound = true;
+  switch (selector) {
+    case 7: {  // kIOAccelSurfaceSetIDMode（IOAccelCreateSurface 下发 surf_id/flags）
+      if (in.size() < 2) return kIOReturnBadArgument;
+      st.surf_id = static_cast<uint32_t>(in[0]);
+      st.flags = static_cast<uint32_t>(in[1]);
+      return 0;
+    }
+    case 9: {  // kIOAccelSurfaceSetShape：2 个 scalar + 本帧更新区域 shape
+      uint16_t sx = 0, sy = 0, w = 0, h = 0;
+      parse_shape(struct_in, &sx, &sy, &w, &h);
+      st.shape_x = sx;
+      st.shape_y = sy;
+      st.shape_w = w;
+      st.shape_h = h;
+      return 0;
+    }
+    case 17: {  // kIOAccelSurfaceSetShapeBackingAndLength：5 个 scalar + surface shape/backing
+      if (in.size() >= 5) {
+        uint16_t sx = 0, sy = 0, w = 0, h = 0;
+        parse_shape(struct_in, &sx, &sy, &w, &h);
+        st.shape_x = sx;
+        st.shape_y = sy;
+        st.shape_w = w;
+        st.shape_h = h;
+        st.pixel_base = in[2];
+        st.row_bytes = static_cast<uint32_t>(in[3]);
+        st.total_bytes = in[4];
+        st.width = w;
+        st.height = h;
+      }
+      return 0;
+    }
+    case 0:   // kIOAccelSurfaceReadLockOptions
+    case 3:   // kIOAccelSurfaceWriteLockOptions
+    case 12:  // kIOAccelSurfaceReadLock
+    case 14: {  // kIOAccelSurfaceWriteLock
+      AccelSurfaceState info = st;
+      if (struct_out_max > 0) {
+        if (info.pixel_base == 0) {
+          std::lock_guard<std::mutex> bh(g_surface_backing_lock);
+          info.pixel_base = g_surface_backing_base;
+          if (info.width == 0) info.width = static_cast<uint16_t>(g_surface_backing_width);
+          if (info.height == 0) info.height = static_cast<uint16_t>(g_surface_backing_height);
+          if (info.row_bytes == 0) info.row_bytes = g_surface_backing_row_bytes;
+        }
+        if (info.row_bytes == 0 && info.width != 0)
+          info.row_bytes = static_cast<uint32_t>(info.width) * 4;
+        fill_surface_info(info, struct_out);
+        if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
+      }
+      return 0;
+    }
+    case 1:   // kIOAccelSurfaceReadUnlockOptions
+    case 4:   // kIOAccelSurfaceWriteUnlockOptions
+    case 10:  // kIOAccelSurfaceFlush
+    case 13:  // kIOAccelSurfaceReadUnlock
+    case 15:  // kIOAccelSurfaceWriteUnlock
+      return 0;
+    case 16: {  // kIOAccelSurfaceControl：2 scalar in, 1 scalar out
+      if (!out.empty()) out[0] = 0;
+      return 0;
+    }
+    default:
+      return kIOReturnUnsupported;
+  }
+}
+
 }  // namespace
 
 bool use_record(const char* host_path) {
@@ -865,11 +989,33 @@ int32_t open(uint32_t type) {
     g_opens++;
     return 0;
   }
+  // IOAccelSurface 用户客户端：type 0（普通）或 0x20（主显示/选项）。
+  if (type == 0 || type == 0x20) return 0;
   if ((type & 0xffff) == kIOGPUDeviceClient || (type & 0xffff) == 5) return 0;
   return kIOReturnUnsupported;
 }
 
-void close(uint32_t type) {
+void bind_connection(uint64_t conn, uint32_t type) {
+  if (type != 0 && type != 0x20) return;
+  std::lock_guard<std::mutex> hold(g_accel_lock);
+  AccelSurfaceState& st = g_accel_surfaces[conn];
+  st.bound = true;
+}
+
+void set_surface_backing(uint64_t addr, uint32_t row_bytes, uint32_t width, uint32_t height) {
+  std::lock_guard<std::mutex> hold(g_surface_backing_lock);
+  g_surface_backing_base = addr;
+  g_surface_backing_row_bytes = row_bytes;
+  g_surface_backing_width = width;
+  g_surface_backing_height = height;
+}
+
+void close(uint32_t type, uint64_t conn) {
+  if (type == 0 || type == 0x20) {
+    std::lock_guard<std::mutex> hold(g_accel_lock);
+    g_accel_surfaces.erase(conn);
+    return;
+  }
   if (type != kRgfxClient) return;
   std::lock_guard<std::mutex> hold(g_lock);
   if (g_opens > 0) g_opens--;
@@ -893,6 +1039,10 @@ void reset() {
   {
     std::lock_guard<std::mutex> hold(g_calls_lock);
     g_calls = {};
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_accel_lock);
+    g_accel_surfaces.clear();
   }
   std::lock_guard<std::mutex> hold(g_lock);
   g_opens = 0;
@@ -922,6 +1072,8 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   new (&g_connect_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
+  new (&g_accel_lock) std::mutex();
+  g_accel_surfaces.clear();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
   // Exec can also reach here without before_fork. Drop low slots before
@@ -956,9 +1108,14 @@ void reset_after_fork() {
 
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
-               std::vector<uint8_t>& struct_out) {
+               std::vector<uint8_t>& struct_out, uint64_t conn) {
   struct_out.clear();
   if (!g_present) return kIOReturnUnsupported;
+
+  if (type == 0 || type == 0x20) {
+    // IOAccelSurface 用户客户端方法分发（intel IOGraphicsFamily ABI）。
+    return io_accel_method(conn, type, selector, in, struct_in, struct_out_max, out, struct_out);
+  }
 
   if (type != kRgfxClient) {
     // The IOGPU base's device client.

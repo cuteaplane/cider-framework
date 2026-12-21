@@ -53,8 +53,13 @@ bool kept_from(const char* program);
 
 // IOServiceOpen on the accelerator with this connect type. Returns an IOReturn.
 int32_t open(uint32_t type);
+// 将内核连接对象索引与 GPU 客户端连接绑定（用于按连接追踪 IOAccelSurface 状态）。
+void bind_connection(uint64_t conn, uint32_t type);
+// 默认 IOAccelSurface backing（IOFramebuffer 的 VRAM），供未显式指定 backing 的
+// surface（如主显示 surface）锁定时返回。
+void set_surface_backing(uint64_t addr, uint32_t row_bytes, uint32_t width, uint32_t height);
 // IOServiceClose of such a connection.
-void close(uint32_t type);
+void close(uint32_t type, uint64_t conn = 0);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
 // Keep clientless sockets and the surface RAM descriptor stable across
@@ -69,7 +74,7 @@ void reset_after_fork();
 // struct_out is resized to the bytes produced.
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
-               std::vector<uint8_t>& struct_out);
+               std::vector<uint8_t>& struct_out, uint64_t conn = 0);
 // iokit_user_client_trap on a connection of `type`: index and its arguments. Returns an IOReturn.
 int32_t trap(uint32_t type, uint32_t index, const uint64_t* args);
 

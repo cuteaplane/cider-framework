@@ -669,9 +669,11 @@ class DisplayOut {
 #include <string>
 
 #include "display_link.h"
+#include "gpu_link.h"
 
 class DisplayOut {
  public:
+  using Shown = idroid::gpulink::Shown;
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
@@ -688,7 +690,12 @@ class DisplayOut {
   int64_t display_period_ns() const { return 0; }
   bool showing() const { return false; }
   bool wait_until_showing(std::chrono::milliseconds) { return false; }
-  void note_presented() {}
+  void note_presented(uint32_t /*swap*/, uint64_t /*not_before_ns*/ = 0) {}
+  void forget_presented(uint32_t /*swap*/) {}
+  void note_drawn(uint32_t /*swap*/) {}
+  int take_shown(Shown* /*out*/, int /*max*/, uint64_t /*timeout_ms*/, unsigned /*feedback*/) {
+    return 0;
+  }
   void hide() {}
 
  private:

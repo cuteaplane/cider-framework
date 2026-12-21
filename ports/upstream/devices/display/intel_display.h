@@ -87,6 +87,9 @@ inline constexpr uint32_t kGpuWranglerWaitForPublish = 0xa0000004;
 inline constexpr uint32_t kGpuWranglerCardRecordSize = 568;
 inline constexpr uint32_t kGpuWranglerCardCount = 16;
 inline constexpr uint32_t kGpuWranglerFirstRecordOffset = 60;
+// GPUWrangler 卡记录中加速器服务 IORegistryEntryID 的偏移（CoreDisplay
+// 通过 kIORegistryEntryIDMatching 读取该值并打开 RgfxAccelerator）。
+inline constexpr uint32_t kGpuWranglerAccelRegistryIdOffset = 0x220;
 inline constexpr uint32_t kGpuWranglerFlagsIntegrated = 0x10;
 inline constexpr uint32_t kGpuWranglerCardsBytes =
     kGpuWranglerFirstRecordOffset + kGpuWranglerCardRecordSize * kGpuWranglerCardCount;  // 0x23bc
@@ -204,6 +207,8 @@ struct GpuWranglerState {
   uint64_t card_registry_id = 0;
   // The frame buffer's registry ID (IONDRVFramebuffer).
   uint64_t fb_registry_id = 0;
+  // The accelerator service's registry ID (RgfxAccelerator / IOAccelerator).
+  uint64_t accel_registry_id = 0;
   uint32_t card_record_id = 0x100;
   uint32_t card_flags = kGpuWranglerFlagsIntegrated;
   uint32_t fb_count = 1;

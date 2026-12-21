@@ -386,6 +386,8 @@ int32_t gpu_wrangler_method(const GpuWranglerState& state, uint32_t selector,
         put_u64(reply.bytes, at + 16, state.card_registry_id);
         put_u64(reply.bytes, at + 24, state.fb_count);
         put_u64(reply.bytes, at + 32, state.fb_registry_id);
+        if (state.accel_registry_id)
+          put_u64(reply.bytes, at + kGpuWranglerAccelRegistryIdOffset, state.accel_registry_id);
       }
       return kIOReturnSuccess;
     }
