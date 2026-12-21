@@ -3706,15 +3706,31 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B___sigwait:
       return Sys::ok();
     case B_kill: return proc::kill(c, a);
-    case B___pthread_kill:
-      // Signal zero only probes for a live thread. A joinable pthread can
-      // outlive its kernel thread, so check the port in the caller's task.
-      if (static_cast<int>(a[1]) == 0) {
+    case B___pthread_kill: {
+      // 信号 0 仅探测目标线程是否存活（可 join 的 pthread 可能晚于内核线程退出）。
+      if (a[1] == 0) {
         const bool live = thread_with_port(static_cast<uint32_t>(a[0]), [](ThreadHost*, void*) {}, nullptr);
         return live ? Sys::ok() : Sys::fail(d::ESRCH_);
       }
-      ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);
+      const uint64_t dsig_u = a[1];
+      if (dsig_u >= 32) return Sys::fail(d::EINVAL_);
+      const int dsig = static_cast<int>(dsig_u);
+      int32_t host_tid = 0;
+      const bool live = thread_with_port(
+          static_cast<uint32_t>(a[0]),
+          [](ThreadHost* th, void* ctx) { *static_cast<int32_t*>(ctx) = th ? th->host_tid : 0; },
+          &host_tid);
+      if (!live || host_tid <= 0) return Sys::fail(d::ESRCH_);
+      // 向进程投递信号计数，保证 EVFILT_SIGNAL 监听者即使信号被屏蔽/忽略也会触发。
+      proc::post_signal(proc::self_pid(), dsig);
+      const int lsig = proc::darwin_signal_to_linux(dsig);
+      if (lsig <= 0) return Sys::ok();
+      // 按通用 Darwin 语义向目标宿主线程投递信号（如 abort() 发 SIGABRT）：
+      // 未捕获信号由 Linux SIG_DFL 直接终止进程，避免返回 libc 落到 ud2 回退路径。
+      if (syscall(SYS_tgkill, getpid(), host_tid, lsig) != 0)
+        return Sys::fail(d::err(errno));
       return Sys::ok();
+    }
 
     case B_shared_region_check_np:
       // -1 (DYLD_VM_END_MWL): dyld is done with map_with_linking_np.
@@ -3736,6 +3752,34 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(&args, gp<uint8_t>(a[2]), 16);
         uint64_t out = 0x3FF;
         if (args.out_ptr) memcpy(gp<uint8_t>(args.out_ptr), &out, 8);
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "AMFI") == 0 && call == 95) {
+        // amfi_interface_cdhash_in_trustcache(cdhash[20], len, uint64_t* out)：
+        // x86_64 __mac_syscall 入参结构体 0x20 字节：
+        //   +0x00 uint8_t cdhash[20]（20 字节代码目录哈希）
+        //   +0x14 uint32_t pad（wrapper 写入 0xaaaaaaaa 对齐填充）
+        //   +0x18 uint64_t out（8 字节输出：非 0 表示命中 trustcache）
+        struct {
+          uint8_t cdhash[20];
+          uint32_t pad;
+          uint64_t out;
+        } args{};
+        static_assert(sizeof(args) == 0x20 && __builtin_offsetof(decltype(args), out) == 0x18);
+        if (!copy_in(&args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        args.out = 0;  // 当前无内核 trustcache，返回未命中但查询成功
+        if (!copy_out(a[2] + __builtin_offsetof(decltype(args), out), &args.out, sizeof args.out))
+          return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "AMFI") == 0 && call == 96) {
+        // amfi_interface_query_bootarg_state(uint64_t* out)：
+        // x86_64 __mac_syscall 入参结构体 8 字节：
+        //   +0x00 uint64_t state（bootarg 状态位图；bit 2 = 0x4 对应 amfi_get_out_of_my_way）
+        uint64_t state = 0;
+        if (!copy_in(&state, a[2], sizeof state)) return Sys::fail(d::EFAULT_);
+        state = 0;  // 未开启特殊 AMFI bootarg
+        if (!copy_out(a[2], &state, sizeof state)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "AMFI") == 0 && call == 102) {
