@@ -498,7 +498,7 @@ fi
 
 # 预置标准测试账户 darwin (uid 501, 密码: darwin)
 "${wrap[@]}" python3 - "$R" <<'PY'
-import hashlib, os, plistlib, sys
+import hashlib, os, plistlib, struct, sys, zlib
 root = sys.argv[1]
 salt = hashlib.sha256(b'idroid-macos-darwin-501').digest()
 entropy = hashlib.pbkdf2_hmac('sha512', b'darwin', salt, 40000, 128)
@@ -509,6 +509,7 @@ policy = (
     b'<plist version="1.0"><dict><key>failedLoginCount</key><integer>0</integer>'
     b'<key>failedLoginTimestamp</key><integer>0</integer></dict></plist>\n'
 )
+user_guid = 'DAC00501-0000-4000-8000-000000000501'
 user = {
     'name': ['darwin'],
     'realname': ['Darwin'],
@@ -518,7 +519,7 @@ user = {
     'shell': ['/bin/zsh'],
     'passwd': ['********'],
     'hint': ['Password: darwin'],
-    'generateduid': ['DAC00501-0000-4000-8000-000000000501'],
+    'generateduid': [user_guid],
     'record_daemon_version': ['10070000'],
     'authentication_authority': [';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>'],
     'ShadowHashData': [shadow],
@@ -529,6 +530,30 @@ os.makedirs(os.path.dirname(p), exist_ok=True)
 if not os.path.exists(p):
     plistlib.dump(user, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
     os.chmod(p, 0o600)
+
+# 为预置账户的 generateduid 补齐默认登录壁纸（不覆盖已有文件）：
+# SecurityAgent/LoginUIKit 加载登录界面时会读取 /var/db/Wallpapers/<GUID>/Wallpaper.png，
+# 缺失会导致 NSCocoaErrorDomain (4864) 并卡在黑屏不发出 securityAgentUIShown。
+wp_root = os.path.join(root, 'private/var/db/Wallpapers')
+wp_dir = os.path.join(wp_root, user_guid)
+wp_path = os.path.join(wp_dir, 'Wallpaper.png')
+os.makedirs(wp_dir, exist_ok=True)
+os.chmod(wp_root, 0o755)
+os.chmod(wp_dir, 0o755)
+if not os.path.exists(wp_path):
+    def _png_chunk(tag, data):
+        return (struct.pack('>I', len(data)) + tag + data +
+                struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF))
+    w, h = 1440, 900
+    row = b'\x00' + bytes((36, 48, 66)) * w
+    raw = zlib.compress(row * h, level=1)
+    png = (b'\x89PNG\r\n\x1a\n' +
+           _png_chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
+           _png_chunk(b'IDAT', raw) +
+           _png_chunk(b'IEND', b''))
+    with open(wp_path, 'wb') as f:
+        f.write(png)
+    os.chmod(wp_path, 0o644)
 
 # 动态读取当前系统的 SystemVersion.plist（不硬编码特定版本号），
 # 为新建测试账户预置标准 OOBE 已完成偏好，避免首次登录被 MiniLauncher/SetupAssistant 向导阻塞。
