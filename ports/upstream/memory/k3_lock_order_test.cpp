@@ -340,6 +340,113 @@ void test_ag_remap_growth() {
     vm::release(t.addr, t.size);
   }
 
+  // C. 模拟 kernel/bsd.cpp:do_mmap 非 MAP_FIXED 与 B_mprotect 的账本保护同步：
+  //    vm::allocate 预占后账本为 PROT_NONE，host map_file 建立 RW 映射；
+  //    未同步时 mach_vm_remap_new 会把源当成 PROT_NONE 并共享成 ---s（C1 锁定旧缺陷），
+  //    同步后新/旧表保持 RW 双向可见（C2），mprotect + vm::mark 也能被 copy remap 观察到（C3）。
+  auto do_mmap_like = [](uint64_t want, bool mark_ledger) -> uint64_t {
+    const uint64_t a = vm::allocate(want, vm::kAllocHint, vm::kPage, false);
+    if (a == 0) return 0;
+    void* p = ::mmap(reinterpret_cast<void*>(a), want, PROT_READ | PROT_WRITE,
+                     MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != reinterpret_cast<void*>(a)) {
+      vm::release(a, want);
+      return 0;
+    }
+    if (mark_ledger) vm::mark(a, want, true);
+    return a;
+  };
+
+  // C1：do_mmap 未调用 vm::mark 时，账本保护仍为 0，remap 会把共享段降级为 PROT_NONE。
+  {
+    vm::reset();
+    const uint64_t old_bad = do_mmap_like(0x100000, false);
+    const uint64_t new_bad = do_mmap_like(0x400000, false);
+    require(old_bad != 0 && new_bad != 0, "AG unmarked do_mmap allocations");
+    *reinterpret_cast<volatile uint8_t*>(old_bad + 0x43200) = 0x11;
+    *reinterpret_cast<volatile uint8_t*>(new_bad + 0x100018) = 0xA5;
+    int cur = 0, max = 0;
+    uint64_t out = new_bad;
+    const int kr = memobj::remap(&out, 0x100000, 0, 0x4000, old_bad, false, &cur, &max, true);
+    require(kr == 0 && out == new_bad, "AG unmarked remap succeeds");
+    require(cur == 0, "AG unmarked ledger lookup loses RW");
+    require(!ag_access_ok([&] {
+      return *reinterpret_cast<volatile uint8_t*>(new_bad + 0x43200) == 0x11;
+    }), "AG unmarked do_mmap leaves shared front PROT_NONE (old bug locked)");
+    vm::release(old_bad, 0x100000);
+    vm::release(new_bad, 0x400000);
+  }
+
+  // C2：do_mmap 走 vm::mark 同步后，remap 继承源 RW 并保持旧/新表共享读写。
+  {
+    vm::reset();
+    const uint64_t old_ok = do_mmap_like(0x100000, true);
+    const uint64_t new_ok = do_mmap_like(0x400000, true);
+    require(old_ok != 0 && new_ok != 0, "AG marked do_mmap allocations");
+    *reinterpret_cast<volatile uint8_t*>(old_ok + 0x43200) = 0x11;
+    *reinterpret_cast<volatile uint8_t*>(new_ok + 0x100018) = 0xA5;
+    int cur = 0, max = 0;
+    uint64_t out = new_ok;
+    const int kr = memobj::remap(&out, 0x100000, 0, 0x4000, old_ok, false, &cur, &max, true);
+    require(kr == 0 && out == new_ok, "AG marked remap succeeds");
+    require(cur == (PROT_READ | PROT_WRITE) && max == 7, "AG marked remap preserves RW inout");
+    require(ag_access_ok([&] {
+      if (*reinterpret_cast<volatile uint8_t*>(new_ok + 0x43200) != 0x11) return false;
+      *reinterpret_cast<volatile uint8_t*>(new_ok + 0x43200) = 0x22;
+      if (*reinterpret_cast<volatile uint8_t*>(old_ok + 0x43200) != 0x22) return false;
+      *reinterpret_cast<volatile uint8_t*>(old_ok + 0x200) = 0x33;
+      if (*reinterpret_cast<volatile uint8_t*>(new_ok + 0x200) != 0x33) return false;
+      if (*reinterpret_cast<volatile uint8_t*>(new_ok + 0x100018) != 0xA5) return false;
+      *reinterpret_cast<volatile uint8_t*>(new_ok + 0x3FFFFF) = 0x42;
+      return *reinterpret_cast<volatile uint8_t*>(new_ok + 0x3FFFFF) == 0x42;
+    }), "AG marked remap shared reads/writes and tail writable");
+    vm::release(old_ok, 0x100000);
+    vm::release(new_ok, 0x400000);
+  }
+
+  // C3：host mprotect + vm::mark 同步后，账本查询与 copy remap 必须观察到 PROT_READ。
+  {
+    vm::reset();
+    const uint64_t src = do_mmap_like(0x20000, true);
+    const uint64_t dst = do_mmap_like(0x20000, true);
+    require(src != 0 && dst != 0, "AG mprotect ledger mappings");
+    require(::mprotect(reinterpret_cast<void*>(src), vm::kPage, PROT_READ) == 0,
+            "AG host mprotect RO");
+    vm::mark(src, vm::kPage, true);
+    struct VisitCtx {
+      uint64_t want;
+      uint64_t hi;
+      int prot;
+      bool found;
+    } vctx{src, 0, -1, false};
+    auto visitor = [](void* raw, const vm::GuestMapRecord& rec) -> bool {
+      auto* c = static_cast<VisitCtx*>(raw);
+      if (rec.lo <= c->want && rec.hi > c->want) {
+        c->hi = rec.hi;
+        c->prot = rec.prot;
+        c->found = true;
+        return false;
+      }
+      return true;
+    };
+    require(vm::guest_visit_maps(src, visitor, &vctx) && vctx.found &&
+            vctx.prot == PROT_READ && vctx.hi == src + vm::kPage,
+            "AG mprotect + vm::mark updates ledger protection");
+    int cur = 0, max = 0;
+    uint64_t copy_dst = dst;
+    const int kr = memobj::remap(&copy_dst, vm::kPage, 0, 0x4000, src, true, &cur, &max, true);
+    require(kr == 0 && copy_dst == dst, "AG copy remap after mprotect succeeds");
+    require(cur == PROT_READ && max == 7, "AG copy remap observes RO protection");
+    require(ag_access_ok([&] {
+      return *reinterpret_cast<volatile uint8_t*>(dst) == 0;
+    }), "AG RO copy remap destination readable");
+    require(ag_store_faults([&] {
+      *reinterpret_cast<volatile uint8_t*>(dst) = 0x55;
+    }), "AG RO copy remap destination rejects store");
+    vm::release(src, 0x20000);
+    vm::release(dst, 0x20000);
+  }
+
   sigaction(SIGSEGV, &old_sa, nullptr);
 }
 

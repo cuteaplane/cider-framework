@@ -627,6 +627,53 @@ void test_shared_remap_growth() {
   reset();
 }
 
+void test_do_mmap_mark_protection_sync() {
+  using namespace idroid::vm;
+  reset();
+  constexpr uint64_t kSize = 0x100000;
+  uint64_t a = allocate(kSize, kAllocHint, kPage, false);
+  CHECK(a != 0);
+  if (a == 0) return;
+  // do_mmap 非 MAP_FIXED：vm::allocate 先以 PROT_NONE 预留账本，host map_file 建 RW。
+  void* p = ::mmap(reinterpret_cast<void*>(a), kSize, PROT_READ | PROT_WRITE,
+                   MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(p == reinterpret_cast<void*>(a));
+  if (p != reinterpret_cast<void*>(a)) {
+    release(a, kSize);
+    reset();
+    return;
+  }
+  SparseRegion reg{};
+  CHECK(find_ledger(a, reg));
+  CHECK(reg.protection == MemoryProtection::none);
+
+  // 模拟 kernel/bsd.cpp:do_mmap 修复后的 vm::mark 同步。
+  mark(a, kSize, true);
+  CHECK(find_ledger(a, reg));
+  CHECK(reg.protection == (MemoryProtection::read | MemoryProtection::write));
+
+  // 模拟 kernel/bsd.cpp:B_mprotect 在 host mprotect 后通过 vm::mark 同步新保护。
+  CHECK(::mprotect(reinterpret_cast<void*>(a), kPage, PROT_READ) == 0);
+  mark(a, kPage, true);
+  SparseRegion first{};
+  CHECK(find_ledger(a, first));
+  CHECK(first.protection == MemoryProtection::read);
+  CHECK(first.range.end == a + kPage);
+  SparseRegion rest{};
+  CHECK(find_ledger(a + kPage, rest));
+  CHECK(rest.protection == (MemoryProtection::read | MemoryProtection::write));
+
+  CHECK(::mprotect(reinterpret_cast<void*>(a), kPage, PROT_READ | PROT_WRITE) == 0);
+  mark(a, kPage, true);
+  SparseRegion whole{};
+  CHECK(find_ledger(a, whole));
+  CHECK(whole.protection == (MemoryProtection::read | MemoryProtection::write));
+  CHECK(whole.range.end >= a + kPage);
+
+  release(a, kSize);
+  reset();
+}
+
 void test_map_and_visit_queries() {
   using namespace idroid::vm;
   reset();
@@ -671,6 +718,7 @@ int main() {
   test_mark_and_reset_keeping();
   test_remote_snapshot_after_fork();
   test_shared_remap_growth();
+  test_do_mmap_mark_protection_sync();
   test_map_and_visit_queries();
   std::printf("k3 memory test: checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

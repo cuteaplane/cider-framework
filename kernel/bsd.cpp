@@ -1274,7 +1274,10 @@ Sys do_mmap(const uint64_t* a) {
       }
     }
   }
-  if (flags & d::MAP_FIXED_) vm::mark(addr, len, true);
+  // 非 MAP_FIXED 路径经 vm::allocate 预占（x86_64 账本保护为 PROT_NONE），
+  // host map_file 建立真实映射后必须同步真实保护/共享状态到账本；否则
+  // mach_vm_remap_new 等读取账本会误把源映射当成 PROT_NONE。
+  vm::mark(addr, len, true);
   memobj::bump_maps_gen(addr, addr + len);
   // Fresh private anonymous memory is what mach_vm_region asks of next (Metal's no-copy buffers
   // over pages just mapped): the note answers it without reading the host's map again.
@@ -3467,6 +3470,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
       Sys r = host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+#if defined(__x86_64__)
+      // 同步新的真实保护到 x86_64 稀疏账本；否则 map_info/make_shareable/share_at
+      // 会继续读取旧的保护。
+      if (r.err == 0) vm::mark(addr, len, true);
+#endif
       memobj::bump_maps_gen();
       return r;
     }
