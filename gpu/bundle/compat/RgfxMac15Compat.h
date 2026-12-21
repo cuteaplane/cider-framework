@@ -14,6 +14,7 @@
 typedef NSUInteger MTLStages;
 typedef NSInteger MTLBufferSparseTier;
 typedef NSInteger MTLTextureSparseTier;
+typedef NSInteger MTLTensorPlaneType;
 typedef NSInteger MTL4CounterHeapType;
 typedef NSInteger MTL4BlendState;
 typedef NSInteger MTL4IndirectCommandBufferSupportState;
@@ -25,7 +26,11 @@ typedef NSInteger MTLForwardProgressUsage;
 enum {
   MTLBufferSparseTierNone = 0,
   MTLTextureSparseTierNone = 0,
+  MTLTensorErrorInternalError = 1,
 };
+
+// macOS 15 的 Metal.framework 不导出 MTLTensorDomain；定义成常量字符串避免产生外部未解析符号。
+#define MTLTensorDomain @"MTLTensorErrorDomain"
 
 @protocol MTLTensor;
 @protocol MTLTextureViewPool;
@@ -82,6 +87,7 @@ enum {
 
 @class MTLTensorDescriptor;
 @class MTLTensorExtents;
+@class MTLTensorBufferAttachments;
 @class MTLResourceViewPoolDescriptor;
 @class MTLLogicalToPhysicalColorAttachmentMap;
 @class MTL4ArgumentTableDescriptor;

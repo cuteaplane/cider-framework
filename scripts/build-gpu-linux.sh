@@ -70,6 +70,7 @@ if [[ -n "${CIDER_MACOS_SDK:-}" ]]; then
   KEXT_INC="$RVG/guest/kext/src"
   OBJ_CORE="$OUT/bundle-obj/core"
   OBJ_SHELL="$OUT/bundle-obj/shell"
+  rm -rf "$OBJ_CORE" "$OBJ_SHELL"
   mkdir -p "$OBJ_CORE" "$OBJ_SHELL"
 
   CORE_FILES=(
@@ -80,15 +81,26 @@ if [[ -n "${CIDER_MACOS_SDK:-}" ]]; then
     RgfxVideoDriver RgfxVideoH264 RgfxVideoH265
   )
   JOBS="${JOBS:-$(nproc)}"
-  running=0
+  pids=()
+  wait_all() {
+    local fail=0 p
+    for p in "$@"; do
+      wait "$p" || fail=1
+    done
+    if ((fail)); then
+      echo "error: bundle object compilation failed" >&2
+      exit 1
+    fi
+  }
   for name in "${CORE_FILES[@]}"; do
     "$CXX" -target x86_64-apple-macos15.0 -isysroot "$CIDER_MACOS_SDK" \
       -I"$BUNDLE_SRC/src" -I"$WIRE_INC" -I"$KEXT_INC" -I"$COMPAT_DIR" \
       -std=c++20 -O2 -Wno-deprecated-declarations -Wno-availability \
       -c "$BUNDLE_SRC/src/$name.cpp" -o "$OBJ_CORE/$name.o" &
-    running=$((running + 1)); [[ "$running" -lt "$JOBS" ]] || { wait; running=0; }
+    pids+=("$!")
+    if ((${#pids[@]} >= JOBS)); then wait_all "${pids[@]}"; pids=(); fi
   done
-  wait; running=0
+  if ((${#pids[@]})); then wait_all "${pids[@]}"; pids=(); fi
 
   for src in "$BUNDLE_SRC"/src/*.mm; do
     name="$(basename "${src%.*}")"
@@ -99,9 +111,10 @@ if [[ -n "${CIDER_MACOS_SDK:-}" ]]; then
       -Wno-deprecated-declarations -Wno-availability -Wno-protocol \
       -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis \
       -c "$src" -o "$OBJ_SHELL/$name.o" &
-    running=$((running + 1)); [[ "$running" -lt "$JOBS" ]] || { wait; running=0; }
+    pids+=("$!")
+    if ((${#pids[@]} >= JOBS)); then wait_all "${pids[@]}"; pids=(); fi
   done
-  wait
+  if ((${#pids[@]})); then wait_all "${pids[@]}"; pids=(); fi
 
   BUNDLE_OUT="$OUT/reims-graphics.bundle"
   rm -rf "$BUNDLE_OUT"

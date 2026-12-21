@@ -852,6 +852,7 @@ void add_virtual_services() {
                   {"IOAccelRevision", num32(2)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")},
+                  {"IOGLBundleName", str("AppleMetalOpenGLRenderer")},
                   {"IOGLESBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESDefaultUseMetal", flag(true)},
