@@ -695,6 +695,23 @@ void test_shm_zero_copy_protocol() {
   CHECK(dst_1to1 == src_xrgb);
 }
 
+void test_no_pictures_opt_in_encoding() {
+  const auto exclude = cider::panel::encode_no_pictures_opt_in(true);
+  CHECK_EQ(exclude.size(), cider::panel::kInputRecordBytes);
+  CHECK_EQ(cider::panel::load_le32(exclude.data()), cider::panel::kMagicNoPicturesOptIn);
+  CHECK_EQ(cider::panel::load_le32(exclude.data()), 0x504e4449u);
+  CHECK_EQ(cider::panel::load_le32(exclude.data() + 4), 1u);
+  CHECK_EQ(cider::panel::load_le32(exclude.data() + 8), 0u);
+  CHECK_EQ(cider::panel::load_le32(exclude.data() + 12), 0u);
+  CHECK_EQ(cider::panel::load_le32(exclude.data() + 16), 0u);
+
+  const auto include_all = cider::panel::encode_no_pictures_opt_in(false);
+  CHECK_EQ(include_all.size(), cider::panel::kInputRecordBytes);
+  CHECK_EQ(cider::panel::load_le32(include_all.data()), cider::panel::kMagicNoPicturesOptIn);
+  CHECK_EQ(cider::panel::load_le32(include_all.data() + 4), 0u);
+  CHECK_EQ(cider::panel::load_le32(include_all.data() + 8), 0u);
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -721,6 +738,7 @@ int main() {
       {"wheel_directions", test_wheel_directions},
       {"input_write_queue_backpressure", test_input_write_queue_backpressure},
       {"shm_zero_copy_protocol", test_shm_zero_copy_protocol},
+      {"no_pictures_opt_in_encoding", test_no_pictures_opt_in_encoding},
   };
 
   int failed_tests = 0;

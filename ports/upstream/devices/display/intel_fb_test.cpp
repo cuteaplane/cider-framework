@@ -8,6 +8,7 @@
 // 0xa0000002 and 0xa0000004.  The expected bytes/fields are asserted directly.
 
 #include "intel_display.h"
+#include "scanout_detector.h"
 
 #include <cstdio>
 #include <cstring>
@@ -377,6 +378,80 @@ void test_gpu_wrangler() {
         "unknown wrangler selector is refused");
 }
 
+void test_scanout_detector() {
+  constexpr uint32_t w = kIntelDisplayWidth;
+  constexpr uint32_t h = kIntelDisplayHeight;
+  constexpr uint64_t stride = static_cast<uint64_t>(w) * 4u;
+  std::vector<uint8_t> fb(static_cast<size_t>(stride) * h, 0);
+  for (size_t i = 0; i < fb.size(); i += 64) fb[i] = static_cast<uint8_t>((i / 64) & 0xFFu);
+
+  ScanoutDetector det;
+  const auto first = det.check(fb.data(), w, h, stride);
+  check(first.changed && first.full_scan, "detector baseline reports initial frame change");
+  check(det.next_delay_us() == ScanoutDetector::kActiveIntervalUs,
+        "detector starts at 60 Hz active cadence");
+
+  // 连续无变化：逐步退避到 30/15/10/5 Hz，且不得误报变化。
+  bool saw_30 = false, saw_15 = false, saw_10 = false, saw_5 = false;
+  bool any_false_change = false;
+  uint32_t full_scans = 0;
+  uint32_t sparse_checks = 0;
+  for (int i = 0; i < 60; ++i) {
+    const auto res = det.check(fb.data(), w, h, stride);
+    if (res.changed) any_false_change = true;
+    if (res.full_scan) ++full_scans;
+    else ++sparse_checks;
+    const uint64_t d = det.next_delay_us();
+    if (d == ScanoutDetector::kBackoff30HzUs) saw_30 = true;
+    if (d == ScanoutDetector::kBackoff15HzUs) saw_15 = true;
+    if (d == ScanoutDetector::kBackoff10HzUs) saw_10 = true;
+    if (d == ScanoutDetector::kBackoff5HzUs) saw_5 = true;
+  }
+  check(!any_false_change, "unchanged frame never reports spurious changes");
+  check(saw_30 && saw_15 && saw_10 && saw_5,
+        "idle frame backs off progressively through 30/15/10/5 Hz");
+  check(sparse_checks > 0 && full_scans > 0 && full_scans < 30,
+        "idle backoff mixes sparse checks with periodic full-scan fallback");
+
+  // 退避期间大区域更新应通过稀疏采样立即命中，并回落至 60 Hz 活跃态。
+  for (size_t y = 300; y < 500; ++y)
+    std::memset(fb.data() + y * stride + 400, 0x5A, 512);
+  const auto big = det.check(fb.data(), w, h, stride);
+  check(big.changed && big.full_scan, "large update detected during 5 Hz backoff");
+  check(det.next_delay_us() == ScanoutDetector::kActiveIntervalUs,
+        "change resets backoff immediately to 60 Hz active cadence");
+
+  // 先静止退避到 5 Hz。
+  for (int i = 0; i < 60; ++i) det.check(fb.data(), w, h, stride);
+  check(det.next_delay_us() == ScanoutDetector::kBackoff5HzUs, "detector reaches 5 Hz deep idle");
+
+  // 极小 2x2 像素变化：稀疏点未必命中，但必须在兜底全扫周期内（<=400ms）检出。
+  const size_t target_y = 898;
+  fb[target_y * stride + 0] ^= 0xA5;
+  fb[target_y * stride + 4] ^= 0x5A;
+  uint64_t elapsed_us = 0;
+  bool tiny_detected = false;
+  for (int i = 0; i < 4; ++i) {
+    const uint64_t step_us = det.next_delay_us();
+    const auto res = det.check(fb.data(), w, h, stride);
+    if (res.changed) {
+      tiny_detected = true;
+      break;
+    }
+    elapsed_us += step_us;
+  }
+  check(tiny_detected && elapsed_us <= 450000ULL,
+        "small 2x2 pixel change detected by fallback full scan within 400 ms");
+  check(det.next_delay_us() == ScanoutDetector::kActiveIntervalUs,
+        "small update also resets backoff to active cadence");
+
+  // VRAM 不可用期间也应逐步退避，避免 60 Hz 空唤醒。
+  ScanoutDetector idle_unavail;
+  for (int i = 0; i < 40; ++i) idle_unavail.note_unavailable();
+  check(idle_unavail.next_delay_us() == ScanoutDetector::kBackoff5HzUs,
+        "unavailable VRAM also backs off to 5 Hz");
+}
+
 }  // namespace
 
 int main() {
@@ -388,6 +463,7 @@ int main() {
   test_bgrx_vram();
   test_edid();
   test_gpu_wrangler();
+  test_scanout_detector();
   std::printf("intel_fb_test: checks=%d failures=%d\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

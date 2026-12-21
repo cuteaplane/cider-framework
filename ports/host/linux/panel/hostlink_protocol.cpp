@@ -679,6 +679,13 @@ std::array<uint8_t, kInputRecordBytes> encode_shm_opt_in(bool enable) noexcept {
   return record;
 }
 
+std::array<uint8_t, kInputRecordBytes> encode_no_pictures_opt_in(bool exclude_host_shown) noexcept {
+  std::array<uint8_t, kInputRecordBytes> record{};
+  store_le32(record.data(), kMagicNoPicturesOptIn);
+  store_le32(record.data() + 4, exclude_host_shown ? 1u : 0u);
+  return record;
+}
+
 // ---------------------------------------------------------------------------
 // InputEncoder
 // ---------------------------------------------------------------------------

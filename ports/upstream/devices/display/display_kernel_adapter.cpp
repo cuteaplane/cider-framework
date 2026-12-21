@@ -15,6 +15,8 @@
 #include "display_kernel_adapter.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -32,6 +34,7 @@
 #include "ipc.h"
 #include "gpu.h"
 #include "mig.h"
+#include "scanout_detector.h"
 #include "vm.h"
 
 namespace dd = cider::devices::display;
@@ -53,31 +56,47 @@ bool g_inited = false;
 bool g_scanout_set = false;
 
 // Pacer that tells the panel link the frame buffer changed. The guest writes
-// pixels straight into the managed VRAM with no notification, so (as the Intel
-// reference bring-up does) a host thread asks hostlink to look at the frame
-// buffer once per kMaxFps period. hostlink::changed() itself de-duplicates an
-// unchanged picture, so a frame is sent only when the pixels really differ.
-// Independently reimplemented from ref-apfelkern kernel/iokit.cpp fb_ready()
-// (GPL-3.0) using only the public hostlink API; the thread is joined on
-// shutdown (no hang, no leak).
-std::atomic<bool> g_watch_run{false};
+// pixels straight into the managed VRAM with no notification, so a host thread
+// samples the frame buffer for changes and notifies hostlink only when pixels
+// actually differ. Static/idle periods back off progressively (60 -> 30 -> 15
+// -> 10 -> 5 Hz with low-bandwidth sparse sampling plus periodic full-scan
+// fallback) so idle desktops avoid 60 Hz full-frame scans and kSurfaceLock RPC.
+std::mutex g_watch_mu;
+std::condition_variable g_watch_cv;
+bool g_watch_run = false;
 pthread_t g_watch_thread{};
 bool g_watch_started = false;
 
 void* scanout_watch(void*) {
-  const timespec step = {0, 1000000000L / idroid::hostlink::kMaxFps};
-  while (g_watch_run.load(std::memory_order_relaxed)) {
-    nanosleep(&step, nullptr);
-    idroid::hostlink::changed();
+  dd::ScanoutDetector detector;
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lk(g_watch_mu);
+      const auto delay =
+          std::chrono::microseconds(static_cast<int64_t>(detector.next_delay_us()));
+      if (g_watch_cv.wait_for(lk, delay, [] { return !g_watch_run; })) break;
+    }
+    bool changed = false;
+    {
+      std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
+      dd::FbPicture pic;
+      if (dd::fb_lock(g_fb, &pic)) {
+        changed = detector.check(pic.pixels, pic.width, pic.height, pic.bytes_per_row).changed;
+      } else {
+        detector.note_unavailable();
+      }
+    }
+    if (changed) idroid::hostlink::changed();
   }
   return nullptr;
 }
 
 void start_scanout_watch() {
+  std::lock_guard<std::mutex> lk(g_watch_mu);
   if (g_watch_started) return;
-  g_watch_run.store(true);
+  g_watch_run = true;
   if (pthread_create(&g_watch_thread, nullptr, scanout_watch, nullptr) != 0) {
-    g_watch_run.store(false);
+    g_watch_run = false;
     return;
   }
   pthread_setname_np(g_watch_thread, "scanout-watch");
@@ -85,9 +104,14 @@ void start_scanout_watch() {
 }
 
 void stop_scanout_watch() {
-  if (!g_watch_started) return;
-  g_watch_run.store(false);
+  {
+    std::lock_guard<std::mutex> lk(g_watch_mu);
+    if (!g_watch_started) return;
+    g_watch_run = false;
+  }
+  g_watch_cv.notify_all();
   pthread_join(g_watch_thread, nullptr);
+  std::lock_guard<std::mutex> lk(g_watch_mu);
   g_watch_started = false;
 }
 
@@ -203,9 +227,34 @@ bool io_parent(uint64_t node, uint64_t* parent) {
   return ok;
 }
 
-// A live connection's registry node via the original 2817, releasing the
-// service send right on every path.
-bool conn_node(uint64_t index, uint64_t* node) {
+// Connection classification cache and discovery throttling: avoid repeating
+// 2800/2801 registry probes and 256-node scans on every hot-path external method.
+enum class ConnKind : uint8_t { kUnknown = 0, kOther = 1, kFb = 2, kWr = 3 };
+
+struct ConnCacheEntry {
+  uint64_t index = ~0ull;
+  uint64_t tag = 0;
+  ConnKind kind = ConnKind::kUnknown;
+};
+constexpr size_t kConnCacheSize = 64;
+ConnCacheEntry g_conn_cache[kConnCacheSize];
+constexpr uint64_t kDiscoverRetryIntervalMs = 2000;
+uint64_t g_last_fb_discover_ms = 0;
+uint64_t g_last_accel_discover_ms = 0;
+
+ConnCacheEntry* conn_cache_slot(uint64_t index) {
+  return &g_conn_cache[(index ^ (index >> 6)) % kConnCacheSize];
+}
+
+uint64_t mono_ms() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+// A live connection's (generation << 32 | node) via the original 2817,
+// releasing the service send right on every path.
+bool conn_tag(uint64_t index, uint64_t* tag) {
   ReplySpec o;
   Request rq{};
   rq.id = 2817;
@@ -217,7 +266,7 @@ bool conn_node(uint64_t index, uint64_t* node) {
   const Kobj k = idroid::ipc::kobject_of(svc, &nd);
   idroid::ipc::port_deallocate(svc);
   if (k != Kobj::kIoObject || nd == ~0ull) return false;
-  *node = nd;
+  *tag = nd;
   return true;
 }
 
@@ -241,10 +290,11 @@ void record_ids(uint64_t fb_node) {
 }
 
 bool ensure_fb_locked(uint64_t fb_node) {
-  if (g_fb.vram_addr == 0 &&
+  const bool had_vram = g_fb.vram_addr != 0;
+  if (!had_vram &&
       dd::fb_ensure(g_fb, dd::kIntelDisplayWidth, dd::kIntelDisplayHeight) != dd::kIOReturnSuccess)
     return false;
-  if (g_fb.vram_addr) {
+  if (!had_vram && g_fb.vram_addr) {
     idroid::gpu::set_surface_backing(
         g_fb.vram_addr, g_fb.width * dd::kIntelDisplayBytesPerPixel, g_fb.width, g_fb.height);
   }
@@ -256,6 +306,9 @@ bool ensure_fb_locked(uint64_t fb_node) {
 // the framebuffer in the registry so the card table carries real Registry IDs.
 void discover_fb_locked() {
   if (g_wr.fb_registry_id) return;
+  const uint64_t now = mono_ms();
+  if (g_last_fb_discover_ms && now - g_last_fb_discover_ms < kDiscoverRetryIntervalMs) return;
+  g_last_fb_discover_ms = now;
   for (uint64_t i = 0; i < 256; ++i) {
     std::string cls;
     if (!io_class(i, &cls)) continue;
@@ -270,6 +323,9 @@ void discover_fb_locked() {
 // 填入 GPUWrangler 卡记录，供 CoreDisplay 解析并打开 IOAccelSurface 连接。
 void discover_accel_locked() {
   if (g_wr.accel_registry_id) return;
+  const uint64_t now = mono_ms();
+  if (g_last_accel_discover_ms && now - g_last_accel_discover_ms < kDiscoverRetryIntervalMs) return;
+  g_last_accel_discover_ms = now;
   for (uint64_t i = 0; i < 256; ++i) {
     std::string cls;
     if (!io_class(i, &cls)) continue;
@@ -315,24 +371,22 @@ struct Reader {
     }
     return v;
   }
-  std::vector<uint64_t> scalars() {
+  void read_scalars(std::vector<uint64_t>& out) {
+    out.clear();
     const uint32_t n = u32();
-    std::vector<uint64_t> v;
-    if (bad || !need(static_cast<size_t>(n) * 8)) return v;
-    v.resize(n);
-    if (n) std::memcpy(v.data(), p, static_cast<size_t>(n) * 8);
+    if (bad || !need(static_cast<size_t>(n) * 8)) return;
+    out.resize(n);
+    if (n) std::memcpy(out.data(), p, static_cast<size_t>(n) * 8);
     p += static_cast<size_t>(n) * 8;
-    return v;
   }
-  std::vector<uint8_t> inband() {
+  void read_inband(std::vector<uint8_t>& out) {
+    out.clear();
     const uint32_t n = u32();
-    std::vector<uint8_t> v;
-    if (bad) return v;
+    if (bad) return;
     const uint32_t padded = (n + 3) & ~3u;
-    if (!need(padded)) return v;
-    v.assign(p, p + n);
+    if (!need(padded)) return;
+    out.assign(p, p + n);
     p += padded;
-    return v;
   }
 };
 
@@ -343,8 +397,10 @@ bool serve_method_locked(bool is_fb, const Request& rq, ReplySpec& out) {
     for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
   }
   const uint32_t selector = rd.u32();
-  const std::vector<uint64_t> scalars = rd.scalars();
-  std::vector<uint8_t> inband = rd.inband();
+  thread_local std::vector<uint64_t> scalars;
+  thread_local std::vector<uint8_t> inband;
+  rd.read_scalars(scalars);
+  rd.read_inband(inband);
   const uint64_t ool_in = rd.u64();
   const uint64_t ool_in_size = rd.u64();
   const uint32_t inband_out = rd.u32();
@@ -446,13 +502,26 @@ bool serve_2863_locked(uint64_t node, const Request& rq, ReplySpec& out) {
 bool serve_impl(Kobj kind, const Request& rq, ReplySpec& out) {
   if (kind != Kobj::kIoConnect) return false;
   if (rq.id != 2863 && rq.id != 2865 && rq.id != 2866) return false;
-  uint64_t node = 0;
-  if (!conn_node(rq.kobj_data, &node)) return false;
-  std::string cls;
-  if (!io_class(node, &cls)) return false;
-  const bool is_fb = (cls == "IONDRVFramebuffer") || io_conforms(node, "IOFramebuffer");
-  const bool is_wr = (cls == "AppleGPUWrangler");
-  if (!is_fb && !is_wr) return false;
+  uint64_t tag = 0;
+  if (!conn_tag(rq.kobj_data, &tag)) return false;
+  const uint64_t node = tag;
+  ConnCacheEntry* entry = conn_cache_slot(rq.kobj_data);
+  ConnKind ckind = ConnKind::kUnknown;
+  if (entry->index == rq.kobj_data && entry->tag == tag) {
+    ckind = entry->kind;
+    if (ckind == ConnKind::kOther) return false;
+  } else {
+    std::string cls;
+    if (!io_class(node, &cls)) return false;
+    const bool is_fb = (cls == "IONDRVFramebuffer") || io_conforms(node, "IOFramebuffer");
+    const bool is_wr = (cls == "AppleGPUWrangler");
+    ckind = is_fb ? ConnKind::kFb : (is_wr ? ConnKind::kWr : ConnKind::kOther);
+    entry->index = rq.kobj_data;
+    entry->tag = tag;
+    entry->kind = ckind;
+    if (ckind == ConnKind::kOther) return false;
+  }
+  const bool is_fb = (ckind == ConnKind::kFb);
   if (is_fb) {
     if (!ensure_fb_locked(node)) {
       out.ret = dd::kIOReturnNoMemory;
@@ -526,6 +595,9 @@ void cider_display_mig_shutdown() {
   g_wr.fb_registry_id = 0;
   g_wr.card_registry_id = 0;
   g_wr.accel_registry_id = 0;
+  g_last_fb_discover_ms = 0;
+  g_last_accel_discover_ms = 0;
+  for (auto& entry : g_conn_cache) entry = {};
   idroid::gpu::set_surface_backing(0, 0, 0, 0);
 }
 

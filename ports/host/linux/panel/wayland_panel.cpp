@@ -62,8 +62,8 @@ uint64_t now_ms() {
 struct Options {
   std::string socket_path;
   std::string title = "Cider Panel";
-  int width = 1280;
-  int height = 720;
+  int width = 1440;
+  int height = 900;
   int buffer_count = 3;
   uint32_t max_width = 4096;
   uint32_t max_height = 2160;
@@ -77,8 +77,8 @@ void usage(const char* program) {
                "\n"
                "  --socket PATH          panel Unix stream socket (required)\n"
                "  --panel-socket PATH    alias for --socket\n"
-               "  --width N              initial client width (default 1280)\n"
-               "  --height N             initial client height (default 720)\n"
+               "  --width N              initial client width (default 1440)\n"
+               "  --height N             initial client height (default 900)\n"
                "  --buffers N            wl_shm slots, 2..3 (default 3)\n"
                "  --max-width N          reject IDFB wider than N (default 4096)\n"
                "  --max-height N         reject IDFB taller than N (default 2160)\n"
@@ -1015,7 +1015,11 @@ class PanelWindow {
     shm_ring_.destroy();
     shm_have_frame_ = false;
     clear_pending_shm_fds();
-    // 主动向 Unix socket 服务端协商开启三缓冲 memfd 零拷贝 + 脏区通知。
+    // 主动声明不接收 GPU host 直出的画面（'IDNP' 1），避免硬件直出时 hostlink
+    // 每帧回头扫描同一 surface 诱发 kSurfaceLock / SURFACE_DOWNLOAD；同时协商
+    // 三缓冲 memfd 零拷贝 + 脏区通知（'IDHS' 1）。
+    const auto np_opt = cider::panel::encode_no_pictures_opt_in(true);
+    send_input(np_opt.data(), np_opt.size());
     const auto shm_opt = cider::panel::encode_shm_opt_in(true);
     send_input(shm_opt.data(), shm_opt.size());
     std::fprintf(stderr, "panel: connected to %s\n", options_.socket_path.c_str());
@@ -1225,8 +1229,8 @@ class PanelWindow {
   bool blocked_ = false;
   bool pointer_inside_ = false;
   bool screen_on_ = true;
-  int window_width_ = 1280;
-  int window_height_ = 720;
+  int window_width_ = 1440;
+  int window_height_ = 900;
   int pending_width_ = 0;
   int pending_height_ = 0;
   int panel_fd_ = -1;

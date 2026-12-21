@@ -51,6 +51,9 @@ inline constexpr uint32_t kMagicShmOptIn = 0x53484449u;       // 'IDHS'
 inline constexpr uint32_t kMagicShmInit = 0x4d534449u;        // 'IDSM'
 inline constexpr uint32_t kMagicShmFrame = 0x46534449u;       // 'IDSF'
 
+// 画面过滤协商（'IDNP'）：word1=1 表示不接收 GPU host 直出的画面；word1=0 表示接收全部帧。
+inline constexpr uint32_t kMagicNoPicturesOptIn = 0x504e4449u; // 'IDNP'
+
 inline constexpr uint16_t kHidPageGenericDesktop = 0x01;
 inline constexpr uint16_t kHidPageKeyboard = 0x07;
 inline constexpr uint16_t kHidPageConsumer = 0x0C;
@@ -331,6 +334,9 @@ bool render_xrgb_letterbox_xrgb(const uint8_t* src, uint32_t src_width, uint32_t
 
 // Encodes the 20-byte 'IDHS' client->server shared-memory opt-in record.
 std::array<uint8_t, kInputRecordBytes> encode_shm_opt_in(bool enable) noexcept;
+
+// 编码 20 字节 'IDNP' 客户端->服务端画面过滤协商记录（word1=1 过滤 host 直出帧）。
+std::array<uint8_t, kInputRecordBytes> encode_no_pictures_opt_in(bool exclude_host_shown) noexcept;
 
 // Client-side input state machine.  It owns the XKB modifier state, de-dupes
 // repeated presses/releases, and releases every held key/button when focus is
