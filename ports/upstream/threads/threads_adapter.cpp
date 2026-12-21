@@ -973,6 +973,20 @@ void kill_others() {
          timeout_ms);
   else
     ILOG(kTrap, "execve: retired %llu old worker thread(s)", (unsigned long long)stopped);
+  // 重置旧镜像的 workqueue 状态，同时保持 g_wq_draining=true，直到新镜像调用
+  // bsdthread_register() -> threads::registered() 恢复接收请求。
+  {
+    Hold h(g_wq_lock);
+    g_idle = nullptr;
+    g_nworkers = 0;
+    g_constrained = 0;
+    g_active_constrained.store(0, std::memory_order_relaxed);
+    g_npending = 0;
+    g_kevent_requested[0].store(false);
+    g_kevent_requested[1].store(false);
+    g_manager_busy.store(false);
+  }
+  g_active_workers.store(0, std::memory_order_release);
 }
 
 void kevent_request(bool manager) {
@@ -992,7 +1006,10 @@ void kevent_request(bool manager) {
   batch.flush();
 }
 
-void registered() {}
+void registered() {
+  Hold h(g_wq_lock);
+  g_wq_draining.store(false, std::memory_order_release);
+}
 
 void qos_nice_set_self(qos_nice::SetSelfAction act) { (void)act; }
 
@@ -1137,7 +1154,12 @@ trap::Sys bsdthread_terminate(trap::Ctx&, const uint64_t* a) {
         t_worker->blocked = false;
         need_wake = true;
       }
+      // 正常退出时归还 g_nworkers 名额，避免长跑会话累计创建达到 kMaxThreads(512) 后
+      // 即使活跃线程很少、无空闲 worker 时新请求永久排队。
+      if (g_nworkers > 0) --g_nworkers;
+      if (g_npending > 0) need_wake = true;
     }
+    delete t_worker;
     t_constrained_worker = false;
     if (need_wake) wake_pending_after_block();
     g_active_workers.fetch_sub(1, std::memory_order_acq_rel);
