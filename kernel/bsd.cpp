@@ -3123,7 +3123,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // xattr skipping, default_owner, and volume_dev (instead of three readlinks).
       char hp_buf[path::kMax];
       const char* hp = nullptr;
-      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) ||
+          S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) {
         char proc[64];
         path::format_proc_self_fd(proc, sizeof proc, fd);
         ssize_t n = readlink(proc, hp_buf, sizeof hp_buf - 1);
@@ -3149,7 +3150,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       // A symbolic link opened with O_SYMLINK is on its volume too: lstat says so, and
       // copyfile refuses a link whose fstat and lstat differ ("changed behind our feet").
-      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+      // Character/block devices under /dev (e.g. PTY slaves /dev/pts/N -> /dev/ttysNNN)
+      // must also report devfs's fsid here so fstat(0).st_dev matches stat("/dev/ttysNNN").st_dev
+      // for ttyname(3) and login(1).
+      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) ||
+          S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) {
         if (hp) stat_volume(hp, gp<d::stat64_>(a[1]));
         else if (int32_t dev = volume_dev(fd); dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
       }
