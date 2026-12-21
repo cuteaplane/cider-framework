@@ -973,8 +973,11 @@ void kill_others() {
          timeout_ms);
   else
     ILOG(kTrap, "execve: retired %llu old worker thread(s)", (unsigned long long)stopped);
-  // 重置旧镜像的 workqueue 状态，同时保持 g_wq_draining=true，直到新镜像调用
-  // bsdthread_register() -> threads::registered() 恢复接收请求。
+  // 重置旧镜像的 workqueue 状态与主线程 guest TSD/%gs，同时保持 g_wq_draining=true，
+  // 直到新镜像调用 bsdthread_register() -> threads::registered() 恢复接收请求。
+  // 注意：必须在 kill_others() 内清除 g_pending_exec 并重置 %gs，避免 posix_spawn(SETEXEC)
+  // 未调用 reset_after_fork() 时将 g_pending_exec=true 泄漏给后续 fork() 子进程，
+  // 导致子进程误清 %gs 且跳过 SUD rearm_after_fork_child()。
   {
     Hold h(g_wq_lock);
     g_idle = nullptr;
@@ -987,6 +990,12 @@ void kill_others() {
     g_manager_busy.store(false);
   }
   g_active_workers.store(0, std::memory_order_release);
+  threads_retired_reset();
+  g_pending_exec = false;
+  if (ThreadHost* th = current_thread()) {
+    th->tsd = 0;
+    (void)cider::arch::x86_64::tsd::write_gs_base(0);
+  }
 }
 
 void kevent_request(bool manager) {
