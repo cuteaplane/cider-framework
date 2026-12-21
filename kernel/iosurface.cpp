@@ -42,7 +42,11 @@ constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 
 constexpr int kMaxSurfaces = 4096;
-constexpr uint64_t kStatePage = vm::kPage;  // the shared state before the pixels
+// 固定 16 KiB state 页并让 surface RAM 中的每个分配按 16 KiB 对齐，与 reims-vgpu
+// surface block 的 guest page 粒度一致（x86_64 下 vm::kPage 为 4 KiB，若直接沿用
+// 会导致 ram_offset/length 不满足 16 KiB 对齐，从而使 kRgfxAccelMethodSurfaceBlock 被拒）。
+constexpr uint64_t kStatePage = 0x4000;  // the shared state before the pixels
+constexpr uint64_t kSurfaceRamGranule = 0x4000;  // surface RAM allocation granularity
 constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestamps, ...)
 
 // State every client reads through the pointer at reply + 8 (offsets from
@@ -685,7 +689,8 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   for (auto& l : g_local)
     if (l.id == id) { l.refs++; *out = l; return true; }
   char f[path::kMax + 64];
-  uint64_t len = kStatePage + alloc_size;
+  const uint64_t alloc_len = in_ram ? align(alloc_size, kSurfaceRamGranule) : alloc_size;
+  uint64_t len = kStatePage + alloc_len;
   int fd = -1;
   uint64_t ram_size = 0;
   if (in_ram) {
@@ -1387,7 +1392,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
-      const uint64_t ram_len = kStatePage + p.alloc_size;
+      const uint64_t ram_len = kStatePage + align(p.alloc_size, kSurfaceRamGranule);
       bool polling = false;
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size, &polling);
       if (in_ram && pending_retirement()) retire_surfaces(ram_fd, polling);

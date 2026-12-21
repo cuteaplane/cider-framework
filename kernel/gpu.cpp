@@ -1459,8 +1459,9 @@ int32_t open(uint32_t type) {
     g_opens++;
     return 0;
   }
-  // IOAccelSurface 用户客户端：type 0（普通）或 0x20（主显示/选项）。
-  if (type == 0 || type == 0x20) return 0;
+  // 与上游 RgfxAccelerator 一致：不提供 Intel type 0 旧 IOAccelSurface 客户端
+  // （避免 WindowServer 停留在 CPU 写 VRAM 路径），仅保留 GL surface（type 0x20）。
+  if (type == 0x20) return 0;
   if ((type & 0xffff) == kIOGPUDeviceClient || (type & 0xffff) == 5) return 0;
   return kIOReturnUnsupported;
 }
@@ -1472,7 +1473,7 @@ void bind_connection(uint64_t conn, uint32_t type) {
     st.conn = conn;
     return;
   }
-  if (type != 0 && type != 0x20) return;
+  if (type != 0x20) return;
   std::lock_guard<std::mutex> hold(g_accel_lock);
   AccelSurfaceState& st = g_accel_surfaces[conn];
   st.bound = true;
@@ -1507,7 +1508,7 @@ void close(uint32_t type, uint64_t conn) {
     for (uint64_t key : keys) ipc::io_interest_cancel(key);
     return;
   }
-  if (type == 0 || type == 0x20) {
+  if (type == 0x20) {
     std::lock_guard<std::mutex> hold(g_accel_lock);
     g_accel_surfaces.erase(conn);
     return;
@@ -1622,7 +1623,7 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                                async_wake_port, async_ref_count, async_refs);
   }
 
-  if (type == 0 || type == 0x20) {
+  if (type == 0x20) {
     // IOAccelSurface 用户客户端方法分发（intel IOGraphicsFamily ABI）。
     return io_accel_method(conn, type, selector, in, struct_in, struct_out_max, out, struct_out);
   }

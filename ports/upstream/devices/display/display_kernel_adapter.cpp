@@ -321,7 +321,7 @@ void discover_fb_locked() {
   for (uint64_t i = 0; i < 256; ++i) {
     std::string cls;
     if (!io_class(i, &cls)) continue;
-    if (cls == "IONDRVFramebuffer" || cls == "IOFramebuffer") {
+    if (cls == "IONDRVFramebuffer" || cls == "IOFramebuffer" || io_conforms(i, "IOFramebuffer")) {
       record_ids(i);
       if (g_wr.fb_registry_id) return;
     }

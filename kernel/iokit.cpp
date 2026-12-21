@@ -920,6 +920,12 @@ void add_virtual_services() {
     }
     g_nodes[fb_node].props.dict.push_back({"IOAccelTypes", str(accel_path.c_str())});
     g_nodes[fb_node].props.dict.push_back({"IOAccelIndex", num32(0)});
+    // CoreDisplay 通过 IOObjectCopyClass / IOObjectGetClass 读取 framebuffer 类名识别 GPU
+    // 厂商；匹配不到已知厂商（AMD/Intel/NVDA）时会关闭 WindowServer 的事务型加速显示模型。
+    // 按 x86_64 reims-vgpu kext 的做法发布 IOClassNameOverride 与 dependent 属性。
+    set_prop(g_nodes[fb_node].props, "IOClassNameOverride", str("ReimsGraphicsAMD"));
+    set_prop(g_nodes[fb_node].props, "IOFBDependentID", num64(g_nodes[fb_node].id));
+    set_prop(g_nodes[fb_node].props, "IOFBDependentIndex", num32(0));
   }
 
   // AppleGraphicsDeviceControl（AGDC/RgfxDeviceControl）：与 framebuffer 和加速器挂在同一
@@ -5293,7 +5299,7 @@ int32_t method(const Node& dc, uint32_t conn_type, uint32_t selector,
         const uint8_t* in = reinterpret_cast<const uint8_t*>(inband.data());
         const uint32_t disp = rd32(in);
         const uint32_t req = rd32(in + 4);
-        if (!req || (req & (req - 1))) return kIOReturnUnsupported;
+        if (!req || (req & (req - 1)) || !(req & 0xffbfu)) return kIOReturnUnsupported;
         if (disp != 0) return kIOReturnError;
         out.assign(0x196c, 0);
         memcpy(out.data(), in, 8);  // 保留前两个头 word
@@ -5530,6 +5536,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (kind == Kobj::kIoIterator) { out.cstr("IOUserIterator", 15); return true; }
       if (kind == Kobj::kIoConnect) { out.cstr("IOUserClient", 13); return true; }
       if (!need_node()) return true;
+      // XNU is_io_object_get_class 优先返回节点属性 IOClassNameOverride（字符串），
+      // 没有时才回退到真实类名；CoreDisplay 依赖它判断显示 GPU 厂商。
+      if (const Value* ov = g_nodes[node].props.get("IOClassNameOverride");
+          ov && ov->t == Value::kString && !ov->s.empty()) {
+        out.cstr(ov->s.c_str(), ov->s.size() + 1);
+        return true;
+      }
       const std::string& c = g_nodes[node].cls;
       out.cstr(c.c_str(), c.size() + 1);
       return true;
@@ -6152,7 +6165,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool gpu_client = conn && conn->type != kHidFastPathClientType &&
                               g_nodes[conn->node].socket.empty() && conforms(g_nodes[conn->node], gpu::kServiceClass);
       const bool gpu_call = (event_port || (gpu_client && (conn->type == gpu::kBundleClient ||
-                                                         conn->type == 0 || conn->type == 0x20 ||
+                                                         conn->type == 0x20 ||
                                                          conn->type == gpu::kDisplayPipeClient))) &&
                              !log_on(Log::kTrap);
       if (!event_port && !conn) {
