@@ -303,8 +303,9 @@ bool ensure_fb_locked(uint64_t fb_node) {
   if (idroid::hostlink::g_refresh_hz > 0) {
     g_fb.refresh_hz = static_cast<uint32_t>(idroid::hostlink::g_refresh_hz);
   }
-  if (!had_vram &&
-      dd::fb_ensure(g_fb, dd::kIntelDisplayWidth, dd::kIntelDisplayHeight) != dd::kIOReturnSuccess)
+  const uint32_t fb_w = idroid::iokit::g_panel_width ? idroid::iokit::g_panel_width : dd::kIntelDisplayWidth;
+  const uint32_t fb_h = idroid::iokit::g_panel_height ? idroid::iokit::g_panel_height : dd::kIntelDisplayHeight;
+  if (!had_vram && dd::fb_ensure(g_fb, fb_w, fb_h) != dd::kIOReturnSuccess)
     return false;
   if (!had_vram && g_fb.vram_addr) {
     idroid::gpu::set_surface_backing(

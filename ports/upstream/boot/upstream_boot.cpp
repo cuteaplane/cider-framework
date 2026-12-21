@@ -547,6 +547,10 @@ bool apply_device_links(const cider::runner::CliOptions& options, std::string& e
   if (options.has_refresh_hz && options.refresh_hz > 0) {
     idroid::hostlink::g_refresh_hz = options.refresh_hz;
   }
+  if (options.has_panel_size && options.panel_width > 0 && options.panel_height > 0) {
+    idroid::iokit::g_panel_width = options.panel_width;
+    idroid::iokit::g_panel_height = options.panel_height;
+  }
   if (!options.has_panel_socket && !options.has_audio_socket) return true;
   if (!options.has_session_dir || options.session_dir.empty()) {
     error = "--panel-socket/--audio-socket require --session-dir";

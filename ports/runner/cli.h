@@ -63,6 +63,9 @@ struct CliOptions {
   std::string log;  // --log categories (trap,missing,...,frames)
   bool has_refresh_hz = false;
   int refresh_hz = 0;  // --refresh HZ：面板与 DisplayPipe 刷新率
+  bool has_panel_size = false;
+  uint32_t panel_width = 0;
+  uint32_t panel_height = 0;  // --panel WxH：面板与 IOFramebuffer 分辨率
 };
 
 const char* usage_text() noexcept;

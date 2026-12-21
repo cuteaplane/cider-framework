@@ -156,6 +156,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   std::string gpu_socket_arg;
   bool has_refresh = false;
   std::string refresh_arg;
+  bool has_panel = false;
+  std::string panel_arg;
   std::vector<std::string> positional;
 
   struct ValueOption {
@@ -171,6 +173,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       {"--gpu", &gpu_socket_arg, &has_gpu_socket},
       {"--log", &log_arg, &has_log},
       {"--refresh", &refresh_arg, &has_refresh},
+      {"--panel", &panel_arg, &has_panel},
   };
 
   for (int i = 1; i < argc; ++i) {
@@ -421,6 +424,23 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     refresh_hz = static_cast<int>(val);
   }
 
+  uint32_t panel_width = 0;
+  uint32_t panel_height = 0;
+  if (has_panel) {
+    unsigned pw = 0, ph = 0;
+    char trailing = '\0';
+    if (std::sscanf(panel_arg.c_str(), "%ux%u%c", &pw, &ph, &trailing) != 2 ||
+        pw < 320 || pw > 7680 || ph < 200 || ph > 4320) {
+      std::fprintf(stderr, "cider: invalid --panel value: %s (expected WxH, e.g. 2880x1800)\n",
+                   panel_arg.c_str());
+      print_usage(stderr);
+      exit_code = kExitUsage;
+      return false;
+    }
+    panel_width = pw;
+    panel_height = ph;
+  }
+
   out = CliOptions{};
   out.load_only = load_only;
   out.has_root = has_root;
@@ -442,6 +462,9 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.log = std::move(log_arg);
   out.has_refresh_hz = has_refresh;
   out.refresh_hz = refresh_hz;
+  out.has_panel_size = has_panel;
+  out.panel_width = panel_width;
+  out.panel_height = panel_height;
   exit_code = kExitOk;
   return true;
 }

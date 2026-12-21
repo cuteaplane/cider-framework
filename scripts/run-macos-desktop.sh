@@ -750,7 +750,7 @@ if [[ -n "$REFRESH_HZ" ]]; then
   refresh_args=(--refresh "$REFRESH_HZ")
 fi
 
-cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" "${refresh_args[@]}" "${gpu_args[@]}" --dyld -- /sbin/launchd)
+cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --panel "${WIDTH}x${HEIGHT}" "${refresh_args[@]}" "${gpu_args[@]}" --dyld -- /sbin/launchd)
 rc=0
 if [[ -n "$TIMEOUT" ]]; then
   timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?
