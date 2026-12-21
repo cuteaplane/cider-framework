@@ -23,7 +23,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 FR="${CIDER_FULLROOT:-/tmp/mnt/fullroot}"
 CIDER="${CIDER_BIN:-/tmp/cider-ports-build/upstream/cider}"
-PANEL="${CIDER_PANEL_BIN:-/tmp/cider-m3-ws/build/host/linux/panel/cider-panel-wayland}"
+PANEL="${CIDER_PANEL_BIN:-/tmp/cider-ports-build/host/linux/panel/cider-panel-wayland}"
 STAGE_DIR="${CIDER_STAGE_DIR:-/tmp/cider-m3-ws/stage}"
 IDROID_SEED_DIR="${CIDER_IDROID_SEED:-/tmp/cider-m2-launchd/m2daemons/cider-5421086fa5dcecb8/root/System/Library/Caches/idroid}"
 REGISTRY_BIN="${CIDER_REGISTRY_BIN:-/tmp/cider-m3-ws/registry-wake.bin}"

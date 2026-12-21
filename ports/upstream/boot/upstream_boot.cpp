@@ -899,6 +899,13 @@ int boot_main(const cider::runner::CliOptions& options) {
   // re-exec retry variable so it can never be observed by the guest.
   unsetenv("CIDER_INTERNAL_REEXEC_TRIES");
 
+  // 真实 Darwin/XNU 下 PID 1 (launchd) 默认 umask 为 0022。
+  // 宿主机启动脚本可能为保护临时目录设置更严格的 umask（如 0077），
+  // 需在移交 launchd 前复位为 0022，避免守护进程（如 sysextd）新建目录权限变成 0700 触发自检失败。
+  if (options.boot_mode == cider::runner::BootMode::kLaunchd) {
+    ::umask(0022);
+  }
+
   // 8. Enter the upstream exec_image path (disk dyld + shared cache + stack).
   std::vector<const char*> argv;
   argv.push_back(program.c_str());
