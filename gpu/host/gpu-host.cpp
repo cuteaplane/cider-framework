@@ -524,6 +524,28 @@ class Host {
     if (surfaces_in_place_) block_worker_ = std::thread([this] { release_loop(); });
     if (shared_pipelines_ && (taken_ & RGFX_FEATURE_PIPELINE_ANSWERS))
       seed_shared_pipelines();
+#ifndef __ANDROID__
+    if (display_out_ && display_out_->width() > 0 && display_out_->height() > 0) {
+      // Linux 原生窗口模式：reims-vgpu-window 仅在 guest_mode 非空时派发 pointer 回调，
+      // 而在 reims-vgpu 中 guest_mode 由 SET_SCANOUT 设置。启动时设置一次匹配分辨率的
+      // scanout 即可激活鼠标/点击输入，后续 PRESENT_SURFACE 到达后会自动接管画面呈现。
+      RgfxSetScanout scanout = {};
+      scanout.header.type = RGFX_CMD_SET_SCANOUT;
+      scanout.display = 0;
+      scanout.width = display_out_->width();
+      scanout.height = display_out_->height();
+      scanout.stride = display_out_->width() * RGFX_SCANOUT_BYTES_PER_PIXEL;
+      scanout.offset = RGFX_ALLOCATIONS_OFFSET;
+      std::vector<uint8_t> reply;
+      post(bytes_of(scanout), RGFX_EVT_COMPLETE, &reply);
+      if (status_of(reply) != RGFX_STATUS_OK) {
+        say("the display: SET_SCANOUT %ux%u failed (%u)", scanout.width, scanout.height,
+            status_of(reply));
+      } else {
+        say("the display: guest mode armed via SET_SCANOUT %ux%u", scanout.width, scanout.height);
+      }
+    }
+#endif
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
     // A context's units hold twice the device's largest buffer.
