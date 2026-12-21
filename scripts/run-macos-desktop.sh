@@ -531,6 +531,32 @@ if not os.path.exists(p):
     plistlib.dump(user, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
     os.chmod(p, 0o600)
 
+# 将预置账户 darwin 加入 admin 组（gid 80），并清理原盘真实用户的残留成员项，
+# 使 %admin ALL=(ALL) ALL 的 sudo / 管理员授权正常生效。
+admin_p = os.path.join(root, 'private/var/db/dslocal/nodes/Default/groups/admin.plist')
+if os.path.exists(admin_p):
+    with open(admin_p, 'rb') as f:
+        admin = plistlib.load(f)
+    root_guid = 'FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000'
+    valid_users = {'root', 'darwin'}
+    valid_guids = {root_guid, user_guid}
+    users_list = [u for u in admin.get('users', []) if u in valid_users]
+    for u in ('root', 'darwin'):
+        if u not in users_list:
+            users_list.append(u)
+    members_list = [g for g in admin.get('groupmembers', []) if g in valid_guids]
+    for g in (root_guid, user_guid):
+        if g not in members_list:
+            members_list.append(g)
+    if admin.get('users') != users_list or admin.get('groupmembers') != members_list:
+        admin['users'] = users_list
+        admin['groupmembers'] = members_list
+        tmp_p = admin_p + '.tmp'
+        with open(tmp_p, 'wb') as f:
+            plistlib.dump(admin, f, fmt=plistlib.FMT_BINARY)
+        os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, admin_p)
+
 # 为预置账户的 generateduid 补齐默认登录壁纸（不覆盖已有文件）：
 # SecurityAgent/LoginUIKit 加载登录界面时会读取 /var/db/Wallpapers/<GUID>/Wallpaper.png，
 # 缺失会导致 NSCocoaErrorDomain (4864) 并卡在黑屏不发出 securityAgentUIShown。
