@@ -2839,7 +2839,11 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);
-  const int dst_prot = prot_inout ? req_cur : mi.prot;
+  // mach_vm_remap_new 的 inout cur/max 是要求源映射满足的保护下限（已在
+  // validate_remap_range_and_prot 中逐段校验），不是目标保护上限。目标映射继承源
+  // 实际保护，与 XNU vm_map_remap 一致；否则传入 cur=0/max=0（例如未初始化的栈槽）
+  // 会把新映射错误地降级为 PROT_NONE。
+  const int dst_prot = mi.prot;
   uint64_t addr = *addr_io;
   const bool whole = start + len <= mi.hi;
   const bool overlap = !(flags & 1) && (flags & 0x4000) &&
@@ -2853,7 +2857,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     if (kr) return kr;
     *addr_io = addr + off_in_page;
     *cur = dst_prot;
-    *max = prot_inout ? req_max : 7;
+    *max = 7;
     return 0;
   }
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
@@ -2861,13 +2865,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   bool done = false;
   const bool shared = !copy && share_range(start, len, addr, &mi);
   if (shared) {
-    if (prot_inout) {
-      if (mprotect(reinterpret_cast<void*>(addr), len, dst_prot) != 0) {
-        vm::release(addr, len);
-        return 2;  // KERN_PROTECTION_FAILURE
-      }
-      bump_maps_gen(addr, addr + len);
-    }
+    // share_at 已按各源分段保护建立共享映射并同步账本，不能再用统一的 dst_prot 覆盖。
     done = true;
   } else if (whole && mi.path[0] == '/' && !(copy && mi.shared)) {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
@@ -2912,8 +2910,9 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
+  // inout 输出为源实际当前/最大保护（XNU vm_map_remap 语义），而非输入要求值。
   *cur = dst_prot;
-  *max = prot_inout ? req_max : 7;
+  *max = 7;
   ILOG(kVm, "remap %#llx+%#llx -> %#llx (%s)", (unsigned long long)src, (unsigned long long)size,
        (unsigned long long)*addr_io, shared ? "the same pages" : done ? mi.path : "copy");
   return 0;
@@ -3067,7 +3066,8 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;
   int prot = logical_prot(start, mi.prot);
-  int dst_prot = prot_inout ? req_cur : prot;
+  // 与本地 remap 一致：inout cur/max 只作源保护校验下限，目标继承源保护。
+  const int dst_prot = prot;
   // Promote source range to a shared/copy memobj backing entry, then publish into target_task.
   uint64_t msz = len;
   uint32_t perm = static_cast<uint32_t>(prot & 7) | (copy ? 0x200000u /*VM_COPY*/ : 0u);
@@ -3088,7 +3088,7 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
   if (kr) return kr;
   *addr_io = addr + off_in_page;
   *cur = dst_prot;
-  *max = prot_inout ? req_max : 7;
+  *max = 7;
   return 0;
 }
 

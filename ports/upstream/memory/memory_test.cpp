@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -539,6 +540,93 @@ void test_remote_snapshot_after_fork() {
   reset();
 }
 
+void test_shared_remap_growth() {
+  using namespace idroid::vm;
+  reset();
+  const uint64_t sizes[4] = {0x10000, 0x40000, 0x100000, 0x400000};
+  uint64_t tables[4] = {};
+  uint64_t tsizes[4] = {};
+  int ntables = 0;
+  uint64_t table = 0;
+  CHECK(map_anon(&table, sizes[0], 0, 1, PROT_READ | PROT_WRITE) == 0 && table != 0);
+  if (table == 0) return;
+  tables[ntables] = table;
+  tsizes[ntables] = sizes[0];
+  ++ntables;
+  for (uint64_t off = 0; off < sizes[0]; off += kPage)
+    *reinterpret_cast<volatile uint64_t*>(table + off) = 0xA1B2C3D400000000ull + off;
+
+  for (int round = 0; round < 3; ++round) {
+    const uint64_t old_addr = table;
+    const uint64_t old_size = sizes[round];
+    const uint64_t new_size = sizes[round + 1];
+
+    // 模拟 AttributeGraph grow_region：mmap 4 倍新表，再用 share_at 将旧表各共享段
+    // 映射进 [0, old_size)，尾部 [old_size, new_size) 保持原匿名 RW。
+    uint64_t next = 0;
+    CHECK(map_anon(&next, new_size, 0, 1, PROT_READ | PROT_WRITE) == 0 && next != 0);
+    if (next == 0) return;
+    *reinterpret_cast<volatile uint8_t*>(next + old_size + 0x18) = 0xA5;
+
+    uint64_t off = 0;
+    while (off < old_size) {
+      const auto snap = idroid::vm::detail::guest_memory().snapshot();
+      uint64_t seg_end = off;
+      int prot = PROT_READ | PROT_WRITE;
+      bool shared = false;
+      bool found = false;
+      for (const auto& view : snap) {
+        if (view.region.range.start <= old_addr + off &&
+            view.region.range.end > old_addr + off &&
+            view.region.state == cider::api::RegionState::mapped) {
+          seg_end = std::min(old_size, view.region.range.end - old_addr);
+          prot = static_cast<int>(view.region.protection) & 7;
+          shared = view.meta.shared;
+          found = true;
+          break;
+        }
+      }
+      CHECK(found);
+      if (!found || seg_end <= off) break;
+      const uint64_t n = seg_end - off;
+      if (!shared) {
+        CHECK(make_shareable(old_addr + off, n, prot));
+      }
+      CHECK(share_at(old_addr + off, n, next + off));
+      off = seg_end;
+    }
+    CHECK(off == old_size);
+
+    // 扩容后校验旧/新表前段共享（双向写透）与尾部新扩容区可读写。
+    volatile uint8_t* oldp = reinterpret_cast<volatile uint8_t*>(old_addr);
+    volatile uint8_t* newp = reinterpret_cast<volatile uint8_t*>(next);
+    newp[0x100] = static_cast<uint8_t>(0x10 + round);
+    CHECK(oldp[0x100] == static_cast<uint8_t>(0x10 + round));
+    oldp[0x200] = static_cast<uint8_t>(0x20 + round);
+    CHECK(newp[0x200] == static_cast<uint8_t>(0x20 + round));
+    CHECK(newp[old_size + 0x18] == 0xA5);
+    newp[new_size - 1] = 0x5C;
+    CHECK(newp[new_size - 1] == 0x5C);
+
+    if (round == 0) {
+      // 夹杂 mprotect / madvise：对已共享段改保护、恢复，再 DONTNEED。
+      CHECK(protect(next + 0x1000, kPage, PROT_READ) == 0);
+      CHECK(protect(next + 0x1000, kPage, PROT_READ | PROT_WRITE) == 0);
+      CHECK(::madvise(reinterpret_cast<void*>(next + 0x2000), kPage,
+                      MADV_DONTNEED) == 0);
+    }
+    table = next;
+    tables[ntables] = table;
+    tsizes[ntables] = new_size;
+    ++ntables;
+  }
+
+  for (int i = 0; i < ntables; ++i) {
+    release(tables[i], tsizes[i]);
+  }
+  reset();
+}
+
 void test_map_and_visit_queries() {
   using namespace idroid::vm;
   reset();
@@ -582,6 +670,7 @@ int main() {
   test_write_code_and_managed_hooks();
   test_mark_and_reset_keeping();
   test_remote_snapshot_after_fork();
+  test_shared_remap_growth();
   test_map_and_visit_queries();
   std::printf("k3 memory test: checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

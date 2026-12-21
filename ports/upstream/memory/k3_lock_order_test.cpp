@@ -14,6 +14,8 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -183,6 +185,166 @@ extern "C" void idroid_k3_lock_test_hook(int event, const void* addr) {
   }
 }
 
+namespace {
+
+sigjmp_buf g_ag_jmp;
+volatile sig_atomic_t g_ag_armed = 0;
+
+void ag_segv_handler(int) {
+  if (g_ag_armed) {
+    g_ag_armed = 0;
+    siglongjmp(g_ag_jmp, 1);
+  }
+  _exit(99);
+}
+
+// 在 SIGSEGV 保护下运行；若崩溃返回 false，否则返回 fn() 的结果。
+template <typename Fn>
+bool ag_access_ok(Fn&& fn) {
+  if (sigsetjmp(g_ag_jmp, 1) == 0) {
+    g_ag_armed = 1;
+    const bool ok = fn();
+    g_ag_armed = 0;
+    return ok;
+  }
+  return false;
+}
+
+// 在 SIGSEGV 保护下运行，期望写入触发故障；返回是否真的触发了 SIGSEGV。
+template <typename Fn>
+bool ag_store_faults(Fn&& fn) {
+  if (sigsetjmp(g_ag_jmp, 1) == 0) {
+    g_ag_armed = 1;
+    fn();
+    g_ag_armed = 0;
+    return false;
+  }
+  return true;
+}
+
+struct AgTable {
+  uint64_t addr;
+  uint64_t size;
+};
+
+// 模拟 AttributeGraph::data::table::grow_region：
+//   new_addr = mmap(NULL, old_size * 4, RW)
+//   mach_vm_remap_new(self, &new_addr, old_size, 0, VM_FLAGS_OVERWRITE,
+//                     self, old_addr, copy=false, &cur, &max, VM_INHERIT_NONE)
+bool ag_grow(AgTable* t, int cur_in, int max_in) {
+  const uint64_t old_size = t->size;
+  const uint64_t new_size = old_size * 4;
+  const uint64_t old_addr = t->addr;
+  uint64_t new_addr = 0;
+  if (vm::map_anon(&new_addr, new_size, 0, 1 /*VM_FLAGS_ANYWHERE*/,
+                   PROT_READ | PROT_WRITE) != 0) {
+    return false;
+  }
+  // 新表末尾扩出的区域写入新项（AttributeGraph 在扩容后写入新槽位）。
+  *reinterpret_cast<volatile uint8_t*>(new_addr + old_size + 0x18) = 0xA5;
+  int cur = cur_in;
+  int max = max_in;
+  uint64_t out = new_addr;
+  const int kr = memobj::remap(&out, old_size, 0, 0x4000 /*VM_FLAGS_OVERWRITE*/,
+                               old_addr, /*copy=*/false, &cur, &max,
+                               /*prot_inout=*/true);
+  if (kr != 0 || out != new_addr || cur != (PROT_READ | PROT_WRITE) || max != 7) {
+    vm::release(new_addr, new_size);
+    return false;
+  }
+  t->addr = out;
+  t->size = new_size;
+  return true;
+}
+
+void test_ag_remap_growth() {
+  struct sigaction sa {};
+  struct sigaction old_sa {};
+  sa.sa_handler = ag_segv_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_NODEFER;
+  require(sigaction(SIGSEGV, &sa, &old_sa) == 0, "install AG SIGSEGV handler");
+
+  // A. 精确 AttributeGraph 场景：1MiB -> 4MiB，未初始化的 inout 栈槽为 0,0。
+  {
+    vm::reset();
+    AgTable t{0, 0x100000};
+    require(vm::map_anon(&t.addr, t.size, 0, 1, PROT_READ | PROT_WRITE) == 0,
+            "AG 1M map_anon");
+    for (uint64_t off = 0; off < t.size; off += vm::kPage)
+      *reinterpret_cast<volatile uint64_t*>(t.addr + off) = 0x1000 + off;
+    *reinterpret_cast<volatile uint32_t*>(t.addr + t.size - 0x200) = 0xDEADBEEFu;
+    const uint64_t old_addr = t.addr;
+    require(ag_grow(&t, 0, 0), "AG 1M->4M remap_new(cur=0,max=0)");
+    require(ag_access_ok([&] {
+      return *reinterpret_cast<volatile uint32_t*>(t.addr + 0x100000 - 0x200) == 0xDEADBEEFu;
+    }), "AG 1M->4M new table front readable");
+    require(ag_access_ok([&] {
+      *reinterpret_cast<volatile uint8_t*>(t.addr + 0x1000) = 0x5A;
+      if (*reinterpret_cast<volatile uint8_t*>(old_addr + 0x1000) != 0x5A) return false;
+      *reinterpret_cast<volatile uint8_t*>(old_addr + 0x2000) = 0x3C;
+      return *reinterpret_cast<volatile uint8_t*>(t.addr + 0x2000) == 0x3C;
+    }), "AG 1M->4M old/new addresses share pages");
+    require(ag_access_ok([&] {
+      if (*reinterpret_cast<volatile uint8_t*>(t.addr + 0x100000 + 0x18) != 0xA5) return false;
+      *reinterpret_cast<volatile uint8_t*>(t.addr + 4 * 0x100000 - 8) = 0x42;
+      return *reinterpret_cast<volatile uint8_t*>(t.addr + 4 * 0x100000 - 8) == 0x42;
+    }), "AG 1M->4M grown tail writable");
+    vm::release(t.addr, t.size);
+    vm::release(old_addr, 0x100000);
+  }
+
+  // B. 连续 64K -> 256K -> 1M -> 4M，夹杂 mprotect / madvise。
+  {
+    vm::reset();
+    AgTable t{0, 0x10000};
+    require(vm::map_anon(&t.addr, t.size, 0, 1, PROT_READ | PROT_WRITE) == 0,
+            "AG multi-round initial map");
+    *reinterpret_cast<volatile uint8_t*>(t.addr) = 0x77;
+    AgTable history[3];
+    int hist_n = 0;
+    for (int round = 0; round < 3; ++round) {
+      history[hist_n++] = t;
+      const uint64_t old_addr = t.addr;
+      const uint64_t old_size = t.size;
+      if (round == 1) {
+        require(vm::protect(old_addr + 0x1000, vm::kPage, PROT_READ) == 0,
+                "AG interim mprotect RO");
+        require(ag_store_faults([&] {
+          *reinterpret_cast<volatile uint8_t*>(old_addr + 0x1000) = 0x99;
+        }), "AG interim RO page rejects store");
+        require(vm::protect(old_addr + 0x1000, vm::kPage,
+                            PROT_READ | PROT_WRITE) == 0,
+                "AG interim mprotect RW restore");
+        (void)::madvise(reinterpret_cast<void*>(old_addr + 0x2000), vm::kPage,
+                        MADV_DONTNEED);
+      }
+      require(ag_grow(&t, 0, 0), "AG multi-round grow cur=max=0");
+      require(ag_access_ok([&] {
+        if (*reinterpret_cast<volatile uint8_t*>(t.addr) != 0x77) return false;
+        *reinterpret_cast<volatile uint8_t*>(t.addr + 0x100) =
+            static_cast<uint8_t>(0x10 + round);
+        if (*reinterpret_cast<volatile uint8_t*>(old_addr + 0x100) !=
+            static_cast<uint8_t>(0x10 + round)) return false;
+        *reinterpret_cast<volatile uint8_t*>(old_addr + 0x200) =
+            static_cast<uint8_t>(0x30 + round);
+        if (*reinterpret_cast<volatile uint8_t*>(t.addr + 0x200) !=
+            static_cast<uint8_t>(0x30 + round)) return false;
+        *reinterpret_cast<volatile uint8_t*>(t.addr + old_size + 0x18) = 0x5C;
+        if (*reinterpret_cast<volatile uint8_t*>(t.addr + old_size + 0x18) != 0x5C) return false;
+        *reinterpret_cast<volatile uint8_t*>(t.addr + t.size - 1) = 0x42;
+        return *reinterpret_cast<volatile uint8_t*>(t.addr + t.size - 1) == 0x42;
+      }), "AG multi-round shared reads/writes and tail");
+    }
+    for (int i = 0; i < hist_n; ++i) vm::release(history[i].addr, history[i].size);
+    vm::release(t.addr, t.size);
+  }
+
+  sigaction(SIGSEGV, &old_sa, nullptr);
+}
+
+}  // namespace
+
 int main() {
   const char* base = std::getenv("TMPDIR");
   if (base == nullptr || *base == '\0') base = "/tmp";
@@ -256,6 +418,12 @@ int main() {
   vm::release(seed, sz);
   vm::release(b, sz);
   vm::release(src, sz);
+
+  // 8. mach_vm_remap_new(VM_FLAGS_OVERWRITE, copy=false) 回归：
+  //    模拟 AttributeGraph table::grow_region（1M→4M 与 64K→256K→1M→4M），
+  //    未初始化的 inout cur=max=0 只作源保护校验下限，新表前段必须继承源 RW
+  //    并与旧表共享页面。
+  test_ag_remap_growth();
 
   cleanup_dir(dir);
   std::puts("PASS");

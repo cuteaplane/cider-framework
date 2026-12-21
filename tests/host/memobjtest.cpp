@@ -2615,7 +2615,9 @@ int main() {
     ipc::port_deallocate(port);
   }
 
-  // mach_vm_remap_new (prot_inout = true): shared/copy permission checks and destination clamping.
+  // mach_vm_remap_new (prot_inout = true): inout cur/max are source protection
+  // requirements (validated against the source); target mappings inherit the
+  // source's actual current/max protection, matching XNU vm_map_remap.
   {
     const uint64_t rw_src = 0x400800000ull, ro_src = 0x400810000ull, none_src = 0x400820000ull;
     uint64_t dst_shared = 0x400840000ull, dst_copy = 0x400850000ull, dst_fail = 0x400860000ull;
@@ -2637,15 +2639,16 @@ int main() {
     auto* rw_bytes = reinterpret_cast<volatile uint8_t*>(rw_src);
     rw_bytes[123] = 0x42;
 
-    // 1. Shared remap (copy=false) of RW page clamped to cur=RO, max=RO; unaligned offset preserved.
+    // 1. Shared remap (copy=false) of RW page asking cur=RO, max=RO (source RW satisfies RO);
+    //    target inherits the source RW protection. Unaligned offset preserved.
     int cur = PROT_READ, max = PROT_READ;
     uint64_t out = dst_shared;
     check(memobj::remap(&out, 64, 0, 0, rw_src + 123, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 0 &&
-              out == dst_shared + 123 && cur == PROT_READ && max == PROT_READ,
-          "remap_new: shared RO remap of RW page succeeds with clamped cur/max and data offset");
+              out == dst_shared + 123 && cur == (PROT_READ | PROT_WRITE) && max == 7,
+          "remap_new: shared remap inherits RW source protection and returns source cur/max");
     memobj::Region rreg{};
-    check(memobj::region(dst_shared, &rreg) && rreg.prot == PROT_READ,
-          "remap_new: shared destination region has PROT_READ");
+    check(memobj::region(dst_shared, &rreg) && rreg.prot == (PROT_READ | PROT_WRITE),
+          "remap_new: shared destination region has source PROT_READ|PROT_WRITE");
     rw_bytes[123] = 0x99;
     check(*reinterpret_cast<volatile uint8_t*>(out) == 0x99,
           "remap_new: shared destination sees writes to source");
@@ -2658,14 +2661,15 @@ int main() {
     check(memobj::remap(&out, vm::kPage, 0, 0, ro_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 2,
           "remap_new: shared RW request on RO source returns KERN_PROTECTION_FAILURE");
 
-    // 3. Copy remap (copy=true) of RW source with cur=RO, max=RW succeeds and stays isolated.
+    // 3. Copy remap (copy=true) of RW source asking cur=RO, max=RW succeeds; the copy
+    //    inherits source RW protection and stays isolated from later source writes.
     cur = PROT_READ;
     max = PROT_READ | PROT_WRITE;
     out = dst_copy;
     check(memobj::remap(&out, vm::kPage, 0, 0, rw_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 0 &&
-              out == dst_copy && cur == PROT_READ && max == (PROT_READ | PROT_WRITE) &&
+              out == dst_copy && cur == (PROT_READ | PROT_WRITE) && max == 7 &&
               *reinterpret_cast<volatile uint8_t*>(dst_copy + 123) == 0x99,
-          "remap_new: copy RO/RW remap snapshots source bytes");
+          "remap_new: copy remap inherits source RW protection and snapshots bytes");
     rw_bytes[123] = 0xAA;
     check(*reinterpret_cast<volatile uint8_t*>(dst_copy + 123) == 0x99,
           "remap_new: copy destination is isolated from later source writes");
@@ -2710,9 +2714,9 @@ int main() {
     out = dst_shared;
     int pnone = -1;
     check(memobj::remap(&out, vm::kPage, 0, 0, none_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 0 &&
-              cur == PROT_NONE && max == PROT_NONE &&
+              cur == PROT_NONE && max == 7 &&
               maps_prot(dst_shared, &pnone) && pnone == PROT_NONE && !vm::is_free(dst_shared, vm::kPage),
-          "remap_new: allocated PROT_NONE page with cur=PROT_NONE succeeds as PROT_NONE");
+          "remap_new: allocated PROT_NONE page inherits PROT_NONE with max=7");
     vm::release(dst_shared, vm::kPage);
     cur = PROT_READ;
     max = PROT_READ;
@@ -2720,7 +2724,8 @@ int main() {
     check(memobj::remap(&out, vm::kPage, 0, 0, none_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 2,
           "remap_new: shared RO remap of allocated PROT_NONE page returns KERN_PROTECTION_FAILURE");
 
-    // 7. Multi-segment shared remap (RO + RW) clamped to RO makes later segments read-only too.
+    // 7. Multi-segment shared remap (RO + RW) asking cur=RO, max=RO keeps each segment's
+    //    source protection (RO stays RO, RW stays RW) and exposes source max=7.
     const uint64_t mix_src = 0x400880000ull, mix_dst = 0x400890000ull;
     uint64_t mp0 = mix_src, mp1 = mix_src + vm::kPage;
     check(memobj::map_entry(sh_eid, &mp0, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ) == 0 &&
@@ -2731,24 +2736,16 @@ int main() {
     max = PROT_READ;
     out = mix_dst;
     check(memobj::remap(&out, 2 * vm::kPage, 0, 0, mix_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 0 &&
-              cur == PROT_READ && max == PROT_READ,
-          "remap_new: multi-segment RO+RW shared remap with cur=RO succeeds");
+              cur == PROT_READ && max == 7,
+          "remap_new: multi-segment shared remap with cur=RO succeeds and reports source common cur/max");
     memobj::Region mr0{}, mr1{};
-    rw_bytes[77] = 0x5E;
     check(memobj::region(mix_dst, &mr0) && mr0.prot == PROT_READ &&
-              memobj::region(mix_dst + vm::kPage, &mr1) && mr1.prot == PROT_READ &&
+              memobj::region(mix_dst + vm::kPage, &mr1) && mr1.prot == (PROT_READ | PROT_WRITE),
+          "remap_new: multi-segment remap preserves per-segment source protection");
+    *reinterpret_cast<volatile uint8_t*>(mix_dst + vm::kPage + 77) = 0x5E;
+    check(rw_bytes[77] == 0x5E &&
               *reinterpret_cast<const volatile uint8_t*>(mix_dst + vm::kPage + 77) == 0x5E,
-          "remap_new: both segments of shared RO remap are read-only and share backing");
-    g_jmp_armed = 1;
-    bool mix_write_faulted = false;
-    if (sigsetjmp(g_jmp, 1) == 0) {
-      *reinterpret_cast<volatile uint8_t*>(mix_dst + vm::kPage + 77) = 0x11;
-    } else {
-      mix_write_faulted = true;
-    }
-    g_jmp_armed = 0;
-    check(mix_write_faulted && rw_bytes[77] == 0x5E,
-          "remap_new: second segment of shared RO remap rejects writes with SIGSEGV");
+          "remap_new: RW segment of shared remap remains writable and shared");
     vm::release(mix_dst, 2 * vm::kPage);
     vm::release(mix_src, 2 * vm::kPage);
 
@@ -2764,9 +2761,9 @@ int main() {
     out = ov_src;
     check(memobj::remap(&out, vm::kPage, 0, 0x4000 /*VM_FLAGS_OVERWRITE*/, ov_src, /*copy=*/true,
                         &cur, &max, /*prot_inout=*/true) == 0 &&
-              out == ov_src && cur == PROT_READ &&
+              out == ov_src && cur == (PROT_READ | PROT_WRITE) && max == 7 &&
               *reinterpret_cast<const volatile uint8_t*>(ov_src + 123) == 0x5A,
-          "remap_new: overlapping shared copy=true overwrite preserves original bytes");
+          "remap_new: overlapping shared copy=true overwrite preserves original bytes and source RW protection");
     rw_bytes[123] = 0xC3;
     check(*reinterpret_cast<const volatile uint8_t*>(ov_src + 123) == 0x5A,
           "remap_new: overlapping shared copy=true overwrite stays isolated from peer writes");
@@ -2788,34 +2785,26 @@ int main() {
           "remap: legacy overlapping shared copy=true overwrite stays isolated");
     vm::release(ov_src, vm::kPage);
 
-    // 9. Remote remap with explicit PROT_NONE and PROT_READ realizes with exact protection.
+    // 9. Remote remap with cur=max=PROT_NONE / cur=max=PROT_READ on RW source: the inout
+    //    inputs only require protection present on the source, so realized remote mappings
+    //    inherit RW and share the source backing entry.
     uint64_t rem_none = 0;
     cur = PROT_NONE;
     max = PROT_NONE;
+    rw_bytes[123] = 0x7E;
     check(memobj::remap_remote(1, &rem_none, vm::kPage, 0, 1 /*ANYWHERE*/, rw_src, /*copy=*/false,
                                &cur, &max, /*prot_inout=*/true) == 0 &&
-              cur == PROT_NONE && max == PROT_NONE,
-          "remap_new: remote remap with explicit PROT_NONE succeeds");
-    g_jmp_armed = 1;
-    bool rem_none_faulted1 = false;
-    if (sigsetjmp(g_jmp, 1) == 0) {
-      (void)*reinterpret_cast<const volatile uint8_t*>(rem_none);
-    } else {
-      rem_none_faulted1 = true;
-    }
-    g_jmp_armed = 0;
-    g_jmp_armed = 1;
-    bool rem_none_faulted2 = false;
-    if (sigsetjmp(g_jmp, 1) == 0) {
-      (void)*reinterpret_cast<const volatile uint8_t*>(rem_none);
-    } else {
-      rem_none_faulted2 = true;
-    }
-    g_jmp_armed = 0;
+              cur == (PROT_READ | PROT_WRITE) && max == 7,
+          "remap_new: remote remap with cur=max=PROT_NONE inherits source RW");
+    check(memobj::on_remote_fault(rem_none), "remap_new: remote RW mapping realizes on fault");
+    check(*reinterpret_cast<const volatile uint8_t*>(rem_none + 123) == 0x7E,
+          "remap_new: realized remote mapping sees live shared bytes");
+    *reinterpret_cast<volatile uint8_t*>(rem_none + 123) = 0x66;
+    check(rw_bytes[123] == 0x66,
+          "remap_new: remote RW mapping shares writes with source");
     int rnone_prot = -1;
-    check(rem_none_faulted1 && rem_none_faulted2 && maps_prot(rem_none, &rnone_prot) &&
-              rnone_prot == PROT_NONE && !vm::is_free(rem_none, vm::kPage),
-          "remap_new: remote PROT_NONE realizes as PROT_NONE and faults on access");
+    check(maps_prot(rem_none, &rnone_prot) && rnone_prot == (PROT_READ | PROT_WRITE),
+          "remap_new: remote mapping inherits source PROT_READ|PROT_WRITE");
     vm::release(rem_none, vm::kPage);
 
     uint64_t rem_ro = 0;
@@ -2823,20 +2812,15 @@ int main() {
     max = PROT_READ;
     check(memobj::remap_remote(1, &rem_ro, vm::kPage, 0, 1 /*ANYWHERE*/, rw_src, /*copy=*/false,
                                &cur, &max, /*prot_inout=*/true) == 0 &&
-              cur == PROT_READ && max == PROT_READ &&
-              *reinterpret_cast<const volatile uint8_t*>(rem_ro + 123) == 0x7E,
-          "remap_new: remote PROT_READ realizes readable mapping with live shared bytes");
-    g_jmp_armed = 1;
-    bool rem_ro_write_faulted = false;
-    if (sigsetjmp(g_jmp, 1) == 0) {
-      *reinterpret_cast<volatile uint8_t*>(rem_ro + 123) = 0x22;
-    } else {
-      rem_ro_write_faulted = true;
-    }
-    g_jmp_armed = 0;
-    check(rem_ro_write_faulted && memobj::region(rem_ro, &rreg) && rreg.prot == PROT_READ &&
-              rw_bytes[123] == 0x7E,
-          "remap_new: remote PROT_READ rejects writes with SIGSEGV");
+              cur == (PROT_READ | PROT_WRITE) && max == 7 &&
+              *reinterpret_cast<const volatile uint8_t*>(rem_ro + 123) == 0x66,
+          "remap_new: remote PROT_READ requirement on RW source realizes RW mapping with live bytes");
+    *reinterpret_cast<volatile uint8_t*>(rem_ro + 123) = 0x22;
+    int rro_prot = -1;
+    check(rw_bytes[123] == 0x22 && memobj::region(rem_ro, &rreg) &&
+              rreg.prot == (PROT_READ | PROT_WRITE) &&
+              maps_prot(rem_ro, &rro_prot) && rro_prot == (PROT_READ | PROT_WRITE),
+          "remap_new: remote mapping inherits source RW and shares writes");
     vm::release(rem_ro, vm::kPage);
 
     ipc::port_deallocate(sh_port);
