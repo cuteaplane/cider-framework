@@ -259,24 +259,34 @@ bool region_info_visit(void* raw, const vm::GuestMapRecord& rec) {
   auto* ctx = static_cast<RegionInfoCtx*>(raw);
   const uint64_t lo = rec.lo;
   const uint64_t hi = rec.hi;
-  const uint64_t off = rec.offset;
+  uint64_t off = rec.offset;
   if (hi <= vm::kGuestLo || lo >= vm::guest_hi()) return true;
   if (ctx->flavor != 23 && hi <= ctx->want) return true;
   if (rec.prot == 0) return true;  // PROT_NONE
-  char fpath[512] = {};
+  char name[512] = {};
   if (rec.path[0] == '/') {
-    size_t len = strnlen(rec.path, sizeof fpath - 1);
-    if (len >= sizeof fpath) len = sizeof fpath - 1;
-    memcpy(fpath, rec.path, len);
-    fpath[len] = 0;
+    size_t len = strnlen(rec.path, sizeof name - 1);
+    if (len >= sizeof name) len = sizeof name - 1;
+    memcpy(name, rec.path, len);
+    name[len] = 0;
   }
-  if (!fpath[0] && (ctx->flavor == 22 || ctx->flavor == 23)) return true;
+  const char* fpath = loader::cache_region_path(name, lo, hi, off);
+  if (!fpath[0] && (ctx->flavor == 22 || ctx->flavor == 23 || ctx->flavor == 31)) return true;
   struct stat st{};
   bool have_stat = fpath[0] && stat(fpath, &st) == 0;
   if (ctx->flavor == 23) {
     if (!have_stat) return true;
     int32_t dev = volume_dev(fpath);
     if (dev < 0 || static_cast<uint64_t>(static_cast<uint32_t>(dev)) != ctx->want) return true;
+  }
+  if (ctx->flavor == 31) {
+    uint64_t sz = hi - lo;
+    uint8_t* b = ctx->b;
+    memcpy(b + 0, &lo, 8);
+    memcpy(b + 8, &sz, 8);
+    host_to_guest_path(fpath, reinterpret_cast<char*>(b + 16), 1024);
+    ctx->found = true;
+    return false;
   }
   uint32_t prot = static_cast<uint32_t>(rec.prot) & 7u;
   uint32_t max_prot = 7, inh = 1;
@@ -294,7 +304,7 @@ bool region_info_visit(void* raw, const vm::GuestMapRecord& rec) {
   memcpy(b + 88, &sz, 8);          // pri_size
   if (fpath[0]) {
     if (have_stat) {
-      fill_vinfo_stat(b + 96, st);
+      fill_vinfo_stat(b + 96, st, fpath);
       int vtype = vnode_type_of(st.st_mode);
       memcpy(b + 96 + 136, &vtype, 4);
     }
@@ -527,6 +537,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           if (vm::guest_maps_for_host_pid(hp, region_info_visit, &ctx) < 0)
             return Sys::fail(d::EINVAL_);
           if (!ctx.found) return Sys::fail(d::EINVAL_);
+          if (flavor == 31) return copy_out(buf, cap, b, 16 + 1024);
           return copy_out(buf, cap, b, sizeof b);
 #else
           char mpath[64];

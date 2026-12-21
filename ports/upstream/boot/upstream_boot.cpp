@@ -90,6 +90,22 @@ extern char g_exe_path[1024];
 namespace cider::upstream {
 namespace {
 
+// 将 --log 逗号分隔的日志分类名解析为 idroid::g_log_mask 位掩码。
+uint32_t parse_log_categories(const char* s) {
+  using idroid::Log;
+  uint32_t m = 0;
+  struct { const char* n; Log l; } kNames[] = {
+      {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
+      {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
+      {"frames", Log::kFrames}};
+  char buf[256];
+  std::snprintf(buf, sizeof buf, "%s", s ? s : "");
+  for (char* tok = std::strtok(buf, ","); tok; tok = std::strtok(nullptr, ","))
+    for (auto& n : kNames)
+      if (std::strcmp(tok, n.n) == 0) m |= static_cast<uint32_t>(n.l);
+  return m;
+}
+
 std::string dir_name(const std::string& path) {
   const std::size_t slash = path.find_last_of('/');
   if (slash == std::string::npos) return ".";
@@ -732,7 +748,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   rlimit files{};
   const bool have_limits = idroid::fileport::raise_open_files(was, files);
   idroid::log_init();
-  if (!options.log.empty()) idroid::g_log_mask |= idroid::parse_log(options.log.c_str());
+  if (!options.log.empty()) idroid::g_log_mask |= parse_log_categories(options.log.c_str());
   if (!have_limits) {
     idroid::logf("cider: cannot read open-file limit");
   }

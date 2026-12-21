@@ -30,9 +30,9 @@
     {
       "name": "log.cpp",
       "path": "kernel/log.cpp",
-      "classification": "patched",
-      "owner": "cider",
-      "patch_reason": "Cider x86_64/macOS 15 适配或通用语义修复。",
+      "classification": "direct",
+      "owner": "none",
+      "patch_reason": null,
       "verification_focus": "普通宿主上下文中输出，信号入口只记定长事件。",
       "upstream_blob_sha1": "4cc0f19da68d2f5afde0fbbbdcec6e4a469836f9"
     },
@@ -264,9 +264,9 @@
     {
       "name": "gpu.cpp",
       "path": "kernel/gpu.cpp",
-      "classification": "direct",
-      "owner": "none",
-      "patch_reason": null,
+      "classification": "patched",
+      "owner": "cider",
+      "patch_reason": "补齐 Intel IOGraphics IOAccelSurface 用户客户端（type 0/0x20）及默认 VRAM backing。",
       "verification_focus": "先覆盖无显示设备和 CPU 路径。",
       "upstream_blob_sha1": "a353bab27657cb00954bb40786f88f471d37ebb6"
     },

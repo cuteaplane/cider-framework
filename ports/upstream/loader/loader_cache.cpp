@@ -945,6 +945,10 @@ CacheDiagnostics cache_diagnostics() {
 
 const char* mapped_cache_guest_path() { return g_cache_guest_file; }
 
+// x86_64 共享缓存直接文件映射（不使用 ARM64 的 /memfd:ikernel-tsd 重写副本），
+// 因此 VMA 路径本身即为原始文件路径，直接透传即可。
+const char* cache_region_path(const char* name, uint64_t, uint64_t, uint64_t&) { return name; }
+
 // ARM-only hooks: no-ops on x86_64.
 void patch_pacga(uint64_t, uint32_t) {}
 bool is_pacga_branch(uint64_t, uint32_t) { return false; }

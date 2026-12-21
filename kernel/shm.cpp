@@ -174,11 +174,7 @@ inline uint64_t ticks() {
 #endif
 }
 inline uint64_t tick_rate() {
-#if defined(__x86_64__)
-  return commpage::frequency();
-#else
   return commpage::host_frequency();
-#endif
 }
 
 // Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";

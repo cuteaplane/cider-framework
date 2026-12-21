@@ -917,9 +917,6 @@ struct MapInfo {
   char path[path::kMax];
 };
 
-thread_local char g_maps_chunk[64 << 10];
-thread_local char g_maps_line[1024];
-
 // Streams guest mappings from the first one intersecting or following addr.
 template <typename Visit>
 void visit_maps(uint64_t addr, Visit visit, bool need_name = true) {
@@ -931,8 +928,6 @@ void visit_maps(uint64_t addr, Visit visit, bool need_name = true) {
     auto* c = static_cast<Ctx*>(raw);
     return (*c->visit)(rec.lo, rec.hi, rec.offset, rec.prot, rec.shared, rec.path);
   }, &ctx);
-  (void)g_maps_chunk;
-  (void)g_maps_line;
   (void)need_name;
 #else
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
