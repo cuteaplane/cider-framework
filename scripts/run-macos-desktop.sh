@@ -10,7 +10,8 @@
 #      /private/var/db/dslocal、/private/var/db/mds）使用独立隔离空目录覆盖，绝不暴露宿主机原盘凭据；
 #   3. 启动三缓冲 memfd 零拷贝 Wayland 面板（cider-panel-wayland）并运行原版 /sbin/launchd；
 #   4. 默认通过 bwrap --unshare-net 保持离线网络隔离；传入 --net 或设置 CIDER_NET=1 时共享宿主机
-#      网络命名空间并将宿主机 DNS 同步到容器与 guest 的 /etc/resolv.conf（便于使用 curl/git/brew 等）。
+#      网络命名空间，同步宿主机 DNS 到容器 /etc/resolv.conf，并通过 /usr/libexec/idroid-dns 与
+#      configd/mDNSResponder 建立 guest 联网 DNS 桥（发布 en0 service 与 127.0.0.1:53 解析）。
 #      说明：普通用户 ICMP ping 依赖宿主机 net.ipv4.ping_group_range 允许当前用户 gid；本脚本不会提权
 #      或修改宿主机 sysctl，仅在检测到未放开时输出提示。
 
@@ -27,6 +28,7 @@ PANEL="${CIDER_PANEL_BIN:-/tmp/cider-ports-build/host/linux/panel/cider-panel-wa
 STAGE_DIR="${CIDER_STAGE_DIR:-/tmp/cider-m3-ws/stage}"
 IDROID_SEED_DIR="${CIDER_IDROID_SEED:-/tmp/cider-m2-launchd/m2daemons/cider-5421086fa5dcecb8/root/System/Library/Caches/idroid}"
 REGISTRY_BIN="${CIDER_REGISTRY_BIN:-/tmp/cider-m3-ws/registry-wake.bin}"
+IDROID_DNS_BIN="${CIDER_IDROID_DNS_BIN:-$REPO_ROOT/build/guest-dns/idroid-dns-x86_64}"
 WIDTH="${CIDER_WIDTH:-1440}"
 HEIGHT="${CIDER_HEIGHT:-900}"
 TITLE="${CIDER_TITLE:-Cider macOS Desktop}"
@@ -67,7 +69,7 @@ while (($#)); do
       echo "--fresh 清除该目录内由本脚本管理的持久状态。"
       echo "--gpu   启用桌面 Linux Vulkan 1.4 硬件 GPU 加速（等价于 CIDER_GPU=1）。"
       echo "--gpu-direct 启用 GPU 加速并由 gpu-host 直接打开 Wayland/Vulkan 窗口（不启动 cider-panel-wayland；等价于 CIDER_GPU=1 CIDER_GPU_DIRECT=1）。"
-      echo "--net   启用宿主机网络共享并同步 /etc/resolv.conf（等价于 CIDER_NET=1；默认保持离线隔离）。"
+      echo "--net   启用宿主机网络共享、通告 DNS 同步及 idroid-dns 联网 DNS 桥（等价于 CIDER_NET=1；默认保持离线隔离）。"
       echo "        提示：普通用户 ICMP ping 需宿主机 net.ipv4.ping_group_range 包含当前用户 gid。"
       exit 0
       ;;
@@ -88,6 +90,15 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
   [[ -x "$GPU_HOST" ]] || { echo "ERROR: 找不到可执行 gpu-host: $GPU_HOST" >&2; exit 2; }
   [[ -f "$GPU_BUNDLE/Contents/MacOS/reims-graphics" ]] || {
     echo "ERROR: 找不到 x86_64 reims-graphics.bundle: $GPU_BUNDLE" >&2
+    exit 2
+  }
+fi
+if [[ "$ENABLE_NET" == "1" && ! -x "$IDROID_DNS_BIN" ]]; then
+  if [[ -x "$SCRIPT_DIR/build-idroid-dns-x86_64.sh" ]]; then
+    "$SCRIPT_DIR/build-idroid-dns-x86_64.sh" -o "$IDROID_DNS_BIN"
+  fi
+  [[ -x "$IDROID_DNS_BIN" ]] || {
+    echo "ERROR: --net 模式需要可执行的 x86_64 idroid-dns 二进制: $IDROID_DNS_BIN（请设置 CIDER_IDROID_DNS_BIN 或手动运行 scripts/build-idroid-dns-x86_64.sh）" >&2
     exit 2
   }
 fi
@@ -138,6 +149,7 @@ echo "session=$S"
 echo "state=$STATE_DIR"
 if [[ "$ENABLE_NET" == "1" ]]; then
   echo "net=host"
+  echo "dns_bridge=idroid-dns"
   # 提示：普通用户 ICMP ping 依赖宿主机 net.ipv4.ping_group_range 覆盖当前用户 gid；
   # 本脚本绝不提权，也不修改宿主机 sysctl，仅在检测到未放开时给出提示。
   if [[ -r /proc/sys/net/ipv4/ping_group_range ]]; then
@@ -181,7 +193,7 @@ trap cleanup EXIT
 python3 - "$O" <<'PY'
 import os, re, shutil, stat, sys
 root = sys.argv[1]
-targets = [f'{layer}.work' for layer in ('private', 'Library', 'sys-caches', 'sys-xpc')]
+targets = [f'{layer}.work' for layer in ('private', 'Library', 'sys-caches', 'sys-xpc', 'usr-libexec', 'ld')]
 targets += ['private.upper/tmp', 'private.upper/var/run']
 with open('/proc/self/mountinfo', encoding='utf-8') as mounts:
     mountpoints = [re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), line.split()[4]) for line in mounts]
@@ -223,6 +235,16 @@ for layer in private Library sys-caches sys-xpc sys-preboot; do
   [[ ! -L "$O/$layer.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/$layer.upper" >&2; exit 2; }
   mkdir -p "$O/$layer.upper" "$O/$layer.work"
 done
+if [[ "$ENABLE_NET" == "1" ]]; then
+  # --net 模式：为 /usr/libexec（注入 idroid-dns）与 LaunchDaemons（覆盖 plist）准备独立 overlay 层。
+  for layer in usr-libexec ld; do
+    [[ ! -L "$O/$layer.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/$layer.upper" >&2; exit 2; }
+    mkdir -p "$O/$layer.upper" "$O/$layer.work"
+    chmod 0755 "$O/$layer.upper"
+  done
+  cp -f "$IDROID_DNS_BIN" "$O/usr-libexec.upper/idroid-dns"
+  chmod 0755 "$O/usr-libexec.upper/idroid-dns"
+fi
 
 # 隐私与运行时隔离目录（覆盖在 overlay 之上，绝不透传原盘用户数据与密钥）
 mkdir -p \
@@ -261,7 +283,10 @@ for kind in ('users', 'groups'):
             shutil.copy2(f, target)
 PY
 
-# 预置 Cider 身份与 IORegistry 镜像（如提供）
+# 预置 Cider 身份与 IORegistry 镜像（如提供）；若旧种子路径不存在，自动回退到 registry 同级的持久化 idroid-seed。
+if [[ -z "${CIDER_IDROID_SEED:-}" && ! -d "$IDROID_SEED_DIR" && -d "$(dirname "$REGISTRY_BIN")/idroid-seed" ]]; then
+  IDROID_SEED_DIR="$(dirname "$REGISTRY_BIN")/idroid-seed"
+fi
 if [[ -d "$IDROID_SEED_DIR" ]]; then
   mkdir -p "$O/sys-caches.upper/idroid"
   cp -an "$IDROID_SEED_DIR/." "$O/sys-caches.upper/idroid/" 2>/dev/null || true
@@ -269,15 +294,20 @@ fi
 if [[ -f "$REGISTRY_BIN" ]]; then
   mkdir -p "$O/sys-caches.upper/idroid"
   cp -f "$REGISTRY_BIN" "$O/sys-caches.upper/idroid/registry.bin"
+  for seed_file in identity registry.version; do
+    if [[ ! -f "$O/sys-caches.upper/idroid/$seed_file" && -f "$(dirname "$REGISTRY_BIN")/$seed_file" ]]; then
+      cp -f "$(dirname "$REGISTRY_BIN")/$seed_file" "$O/sys-caches.upper/idroid/$seed_file"
+    fi
+  done
 fi
 
-# 裁剪缺失可执行文件的 launchd.plist 任务（避免无意义的持续 spawn 失败）
+# 裁剪缺失可执行文件的 launchd.plist 任务（避免无意义的持续 spawn 失败）；--net 时注册 idroid-dns 联网 DNS 桥。
 if [[ -f "$FR/System/Library/xpc/launchd.plist" ]]; then
   cp -f "$FR/System/Library/xpc/launchd.plist" "$O/sys-xpc.upper/launchd.plist"
   chmod 0644 "$O/sys-xpc.upper/launchd.plist"
-  python3 - "$O/sys-xpc.upper/launchd.plist" "$FR" <<'PY'
+  python3 - "$O/sys-xpc.upper/launchd.plist" "$FR" "$ENABLE_NET" "$O/ld.upper" <<'PY'
 import os, plistlib, sys
-p, fr = sys.argv[1], sys.argv[2]
+p, fr, net_enabled, ld_upper = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 d = plistlib.load(open(p, 'rb'))
 removed = 0
 for sect in ('LaunchDaemons', 'LaunchAgents'):
@@ -287,7 +317,38 @@ for sect in ('LaunchDaemons', 'LaunchAgents'):
         if isinstance(prog, str) and prog.startswith('/') and not os.path.exists(fr + prog):
             del jobs[label]
             removed += 1
+if net_enabled == '1':
+    # 与 tools/fwprep/macos.go ensureMacGuestJobs 保持一致：
+    # 将 com.apple.dnssd.service 从 mDNSResponder 转交给 dev.idroid.dns（/usr/libexec/idroid-dns）。
+    lds = d.setdefault('LaunchDaemons', {})
+    dnssd = 'com.apple.dnssd.service'
+    mdns_key = '/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist'
+    mdns = lds.get(mdns_key)
+    os.makedirs(ld_upper, exist_ok=True)
+    os.chmod(ld_upper, 0o755)
+    if isinstance(mdns, dict):
+        ms = mdns.get('MachServices')
+        if isinstance(ms, dict):
+            ms.pop(dnssd, None)
+        mdns_out = os.path.join(ld_upper, 'com.apple.mDNSResponder.plist')
+        with open(mdns_out, 'wb') as f:
+            plistlib.dump(mdns, f, fmt=plistlib.FMT_XML)
+        os.chmod(mdns_out, 0o644)
+    dns_job = {
+        'Label': 'dev.idroid.dns',
+        'ProgramArguments': ['/usr/libexec/idroid-dns'],
+        'UserName': 'root',
+        'MachServices': {dnssd: True},
+        'RunAtLoad': True,
+        'KeepAlive': True,
+    }
+    lds['/System/Library/LaunchDaemons/dev.idroid.dns.plist'] = dns_job
+    dns_out = os.path.join(ld_upper, 'dev.idroid.dns.plist')
+    with open(dns_out, 'wb') as f:
+        plistlib.dump(dns_job, f, fmt=plistlib.FMT_XML)
+    os.chmod(dns_out, 0o644)
 plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+os.chmod(p, 0o644)
 print(f"pruned missing-program launchd jobs: {removed}")
 PY
 fi
@@ -384,6 +445,15 @@ for p in System usr bin sbin Library Applications opt cores Volumes private; do
   mkdir -p "$R/$p"
   wrap+=(--ro-bind "$FR/$p" "$R/$p")
 done
+if [[ "$ENABLE_NET" == "1" ]]; then
+  # --net 模式：通过 overlay 注入 /usr/libexec/idroid-dns 并覆盖 LaunchDaemons 中的 DNS 相关 plist。
+  wrap+=(
+    --overlay-src "$FR/usr/libexec"
+    --overlay "$O/usr-libexec.upper" "$O/usr-libexec.work" "$R/usr/libexec"
+    --overlay-src "$FR/System/Library/LaunchDaemons"
+    --overlay "$O/ld.upper" "$O/ld.work" "$R/System/Library/LaunchDaemons"
+  )
+fi
 
 # 统一可写 Darwin Data 叠加层（替代原先 20+ 条零散手写 --bind）
 wrap+=(

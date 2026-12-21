@@ -7,8 +7,9 @@
 #   1. 检查 APFS 块设备（默认 /dev/nvme0n1p5，可通过 CIDER_APFS_DEV 或 --dev 覆盖）；
 #   2. 检查或按需编译 apfsroot，并将只读合并根挂载到 /tmp/mnt/fullroot；
 #   3. 检查并配置 /tmp/cider-ports-build（CMake + Ninja + Clang），按需编译 cider；
-#   4. 按需生成 /tmp/cider-m3-ws/registry-wake.bin（经 fwprep prepare-session 生成 Intel IOKit registry）；
-#   5. 复用仓库持久构建中已有的 Wayland 面板，并输出清晰的下一步启动命令。
+#   4. 按需生成 /tmp/cider-m3-ws/registry-wake.bin 及持久化 idroid 种子（identity/registry.bin/registry.version）；
+#   5. 按需交叉编译 x86_64 idroid-dns 联网 DNS 桥（供 --net 模式使用）；
+#   6. 复用仓库持久构建中已有的 Wayland 面板，并输出清晰的下一步启动命令。
 #
 # 设计约束：只读使用原盘、不修改宿主机 sysctl、不提权执行；已挂载或已存在时自动跳过。
 
@@ -25,6 +26,8 @@ APFS_FLAGS="${CIDER_APFS_FLAGS:--fullroot -hide-sep-shim}"
 BUILD_DIR="${CIDER_PORTS_BUILD_DIR:-/tmp/cider-ports-build}"
 WORK_DIR="${CIDER_WORK_DIR:-/tmp/cider-m3-ws}"
 REGISTRY_BIN="${CIDER_REGISTRY_BIN:-$WORK_DIR/registry-wake.bin}"
+IDROID_SEED_DIR="${CIDER_IDROID_SEED:-$WORK_DIR/idroid-seed}"
+IDROID_DNS_BIN="${CIDER_IDROID_DNS_BIN:-$REPO_ROOT/build/guest-dns/idroid-dns-x86_64}"
 PANEL_BIN="${CIDER_PANEL_BIN:-$WORK_DIR/build/host/linux/panel/cider-panel-wayland}"
 BUILD_TYPE="${CIDER_BUILD_TYPE:-RelWithDebInfo}"
 CC_BIN="${CIDER_C_COMPILER:-clang}"
@@ -32,6 +35,7 @@ CXX_BIN="${CIDER_CXX_COMPILER:-clang++}"
 BUILD_TARGET="${CIDER_BUILD_TARGET:-cider}"
 DO_BUILD="${CIDER_RESTORE_BUILD:-1}"
 DO_REGISTRY="${CIDER_RESTORE_REGISTRY:-1}"
+DO_DNS_BRIDGE="${CIDER_RESTORE_DNS_BRIDGE:-1}"
 FORCE_BUILD="${CIDER_FORCE_BUILD:-0}"
 DRY_RUN=0
 TMP_SESS=""
@@ -70,10 +74,13 @@ usage() {
   CIDER_PORTS_BUILD_DIR    CMake 构建目录（默认: /tmp/cider-ports-build）
   CIDER_WORK_DIR           工作目录（默认: /tmp/cider-m3-ws）
   CIDER_REGISTRY_BIN       IOKit registry 输出路径（默认: /tmp/cider-m3-ws/registry-wake.bin）
+  CIDER_IDROID_SEED        idroid 种子目录（默认: $WORK_DIR/idroid-seed，含 identity/registry.bin/registry.version）
+  CIDER_IDROID_DNS_BIN     x86_64 idroid-dns 输出路径（默认: <repo>/build/guest-dns/idroid-dns-x86_64）
   CIDER_BUILD_TARGET       CMake 编译目标（默认: cider；all 表示全部）
   CIDER_RESTORE_BUILD      1/0 是否按需编译 cider（默认: 1）
-  CIDER_RESTORE_REGISTRY   1/0 是否按需生成 registry-wake.bin（默认: 1）
-  CIDER_FORCE_BUILD        1 强制重新编译 cider（默认: 0，存在即跳过）
+  CIDER_RESTORE_REGISTRY   1/0 是否按需生成 registry-wake.bin 与 idroid 种子（默认: 1）
+  CIDER_RESTORE_DNS_BRIDGE 1/0 是否按需编译 x86_64 idroid-dns 联网 DNS 桥（默认: 1）
+  CIDER_FORCE_BUILD        1 强制重新编译 cider / idroid-dns（默认: 0，存在即跳过）
 EOF
 }
 
@@ -191,7 +198,7 @@ find_existing_panel() {
 # ---------------------------------------------------------------------------
 # 步骤 1：检查 APFS 块设备
 # ---------------------------------------------------------------------------
-log_step "步骤 1/5：检查 APFS 块设备"
+log_step "步骤 1/6：检查 APFS 块设备"
 if [[ ! -e "$APFS_DEV" ]]; then
   log_err "找不到 APFS 块设备: $APFS_DEV（可通过 CIDER_APFS_DEV=/dev/sdX 或 --dev 覆盖）"
   exit 1
@@ -205,7 +212,7 @@ log_done "APFS 块设备可用: $APFS_DEV"
 # ---------------------------------------------------------------------------
 # 步骤 2：按需准备并挂载 apfsroot 到 /tmp/mnt/fullroot
 # ---------------------------------------------------------------------------
-log_step "步骤 2/5：检查并挂载 apfsroot -> $FULLROOT"
+log_step "步骤 2/6：检查并挂载 apfsroot -> $FULLROOT"
 APFS_BIN=""
 APFS_PID_STATUS="未挂载"
 if is_mounted "$FULLROOT" && is_fullroot_ready "$FULLROOT"; then
@@ -292,7 +299,7 @@ fi
 # ---------------------------------------------------------------------------
 # 步骤 3：检查并配置 /tmp/cider-ports-build（CMake + Ninja + Clang）
 # ---------------------------------------------------------------------------
-log_step "步骤 3/5：检查并配置 ports 构建目录 ($BUILD_DIR)"
+log_step "步骤 3/6：检查并配置 ports 构建目录 ($BUILD_DIR)"
 for tool in cmake ninja; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     log_err "缺少构建工具: $tool（请安装 cmake 与 ninja-build）"
@@ -375,77 +382,135 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 步骤 4：按需生成 /tmp/cider-m3-ws/registry-wake.bin
+# 步骤 4：按需生成 /tmp/cider-m3-ws/registry-wake.bin 与持久化 idroid 种子
 # ---------------------------------------------------------------------------
-log_step "步骤 4/5：检查 IOKit registry 镜像 ($REGISTRY_BIN)"
+log_step "步骤 4/6：检查 IOKit registry 镜像 ($REGISTRY_BIN) 与 idroid 种子 ($IDROID_SEED_DIR)"
 if [[ "$DO_REGISTRY" != "1" ]]; then
   log_skip "已禁用 registry 生成（--no-registry / CIDER_RESTORE_REGISTRY=0）"
-elif [[ -s "$REGISTRY_BIN" ]]; then
-  reg_size="$(stat -c%s "$REGISTRY_BIN" 2>/dev/null || wc -c <"$REGISTRY_BIN")"
-  log_skip "registry 镜像已存在: $REGISTRY_BIN (${reg_size} 字节)"
-elif [[ "$DRY_RUN" == "1" ]]; then
-  echo "[dry-run] 将经 fwprep prepare-session 生成 $REGISTRY_BIN"
 else
-  if ! is_fullroot_ready "$FULLROOT"; then
-    log_err "fullroot 未就绪，无法生成 registry: $FULLROOT"
-    exit 1
+  need_registry=0
+  need_seed=0
+  if [[ ! -s "$REGISTRY_BIN" ]]; then
+    need_registry=1
   fi
+  for seed_file in identity registry.bin registry.version; do
+    if [[ ! -s "$IDROID_SEED_DIR/$seed_file" ]]; then
+      need_seed=1
+      break
+    fi
+  done
 
-  fwprep_bin=""
-  if ! fwprep_bin="$(find_fwprep_bin)"; then
-    if ! command -v go >/dev/null 2>&1; then
-      log_err "未找到 fwprep 且未检测到 Go 工具链，无法生成 registry-wake.bin"
+  if [[ "$need_registry" == "0" && "$need_seed" == "0" ]]; then
+    reg_size="$(stat -c%s "$REGISTRY_BIN" 2>/dev/null || wc -c <"$REGISTRY_BIN")"
+    log_skip "registry 镜像与 idroid 种子已存在: $REGISTRY_BIN (${reg_size} 字节), $IDROID_SEED_DIR"
+  elif [[ "$DRY_RUN" == "1" ]]; then
+    echo "[dry-run] 将经 fwprep prepare-session 生成 $REGISTRY_BIN 与 $IDROID_SEED_DIR/{identity,registry.bin,registry.version}"
+  else
+    if ! is_fullroot_ready "$FULLROOT"; then
+      log_err "fullroot 未就绪，无法生成 registry: $FULLROOT"
       exit 1
     fi
-    if [[ ! -x "$REPO_ROOT/tools/fwprep/with-apfs.sh" ]]; then
-      log_err "缺少前缀编译脚本: $REPO_ROOT/tools/fwprep/with-apfs.sh"
+
+    fwprep_bin=""
+    if ! fwprep_bin="$(find_fwprep_bin)"; then
+      if ! command -v go >/dev/null 2>&1; then
+        log_err "未找到 fwprep 且未检测到 Go 工具链，无法生成 registry-wake.bin"
+        exit 1
+      fi
+      if [[ ! -x "$REPO_ROOT/tools/fwprep/with-apfs.sh" ]]; then
+        log_err "缺少前缀编译脚本: $REPO_ROOT/tools/fwprep/with-apfs.sh"
+        exit 1
+      fi
+      fwprep_bin="$REPO_ROOT/build/host/fwprep"
+      mkdir -p "$(dirname "$fwprep_bin")"
+      (cd "$REPO_ROOT/tools/fwprep" && ./with-apfs.sh build -o "$fwprep_bin" .)
+      chmod +x "$fwprep_bin"
+      log_done "fwprep 编译完成: $fwprep_bin"
+    fi
+
+    # 构造最小临时私有 session 目录，仅符号链接指向只读原盘的版本与内核信息，
+    # 由 fwprep prepare-session 产出与正式会话一致的 Intel registry.bin 与 identity/registry.version（不写原盘）。
+    TMP_SESS="$(mktemp -d "${TMPDIR:-/tmp}/cider-restore-sess-XXXXXX")"
+    chmod 0700 "$TMP_SESS"
+    mkdir -p \
+      "$TMP_SESS/root/System/Library/CoreServices" \
+      "$TMP_SESS/root/System/Library/Kernels"
+    if [[ -f "$FULLROOT/System/Library/CoreServices/SystemVersion.plist" ]]; then
+      ln -s "$FULLROOT/System/Library/CoreServices/SystemVersion.plist" \
+        "$TMP_SESS/root/System/Library/CoreServices/SystemVersion.plist"
+    fi
+    if [[ -f "$FULLROOT/System/Library/Kernels/kernel" ]]; then
+      ln -s "$FULLROOT/System/Library/Kernels/kernel" \
+        "$TMP_SESS/root/System/Library/Kernels/kernel"
+    fi
+
+    "$fwprep_bin" prepare-session -root "$FULLROOT" -session-dir "$TMP_SESS" >/dev/null
+    idroid_src="$TMP_SESS/root/System/Library/Caches/idroid"
+    reg_src="$idroid_src/registry.bin"
+    if [[ ! -s "$reg_src" ]]; then
+      log_err "fwprep prepare-session 未产出有效的 registry.bin"
       exit 1
     fi
-    fwprep_bin="$REPO_ROOT/build/host/fwprep"
-    mkdir -p "$(dirname "$fwprep_bin")"
-    (cd "$REPO_ROOT/tools/fwprep" && ./with-apfs.sh build -o "$fwprep_bin" .)
-    chmod +x "$fwprep_bin"
-    log_done "fwprep 编译完成: $fwprep_bin"
-  fi
 
-  # 构造最小临时私有 session 目录，仅符号链接指向只读原盘的版本与内核信息，
-  # 由 fwprep prepare-session 产出与正式会话一致的 Intel registry.bin（不写原盘）。
-  TMP_SESS="$(mktemp -d "${TMPDIR:-/tmp}/cider-restore-sess-XXXXXX")"
-  chmod 0700 "$TMP_SESS"
-  mkdir -p \
-    "$TMP_SESS/root/System/Library/CoreServices" \
-    "$TMP_SESS/root/System/Library/Kernels"
-  if [[ -f "$FULLROOT/System/Library/CoreServices/SystemVersion.plist" ]]; then
-    ln -s "$FULLROOT/System/Library/CoreServices/SystemVersion.plist" \
-      "$TMP_SESS/root/System/Library/CoreServices/SystemVersion.plist"
-  fi
-  if [[ -f "$FULLROOT/System/Library/Kernels/kernel" ]]; then
-    ln -s "$FULLROOT/System/Library/Kernels/kernel" \
-      "$TMP_SESS/root/System/Library/Kernels/kernel"
-  fi
+    if [[ "$need_registry" == "1" ]]; then
+      mkdir -p "$(dirname "$REGISTRY_BIN")"
+      cp -f "$reg_src" "$REGISTRY_BIN.tmp.$$"
+      chmod 0644 "$REGISTRY_BIN.tmp.$$"
+      mv -f "$REGISTRY_BIN.tmp.$$" "$REGISTRY_BIN"
+      reg_size="$(stat -c%s "$REGISTRY_BIN" 2>/dev/null || wc -c <"$REGISTRY_BIN")"
+      log_done "已生成 IOKit registry: $REGISTRY_BIN (${reg_size} 字节)"
+    else
+      reg_size="$(stat -c%s "$REGISTRY_BIN" 2>/dev/null || wc -c <"$REGISTRY_BIN")"
+      log_skip "registry 镜像已存在: $REGISTRY_BIN (${reg_size} 字节)"
+    fi
 
-  "$fwprep_bin" prepare-session -root "$FULLROOT" -session-dir "$TMP_SESS" >/dev/null
-  reg_src="$TMP_SESS/root/System/Library/Caches/idroid/registry.bin"
-  if [[ ! -s "$reg_src" ]]; then
-    log_err "fwprep prepare-session 未产出有效的 registry.bin"
-    exit 1
+    mkdir -p "$IDROID_SEED_DIR"
+    for seed_file in identity registry.bin registry.version; do
+      if [[ -s "$idroid_src/$seed_file" ]]; then
+        cp -f "$idroid_src/$seed_file" "$IDROID_SEED_DIR/$seed_file.tmp.$$"
+        chmod 0644 "$IDROID_SEED_DIR/$seed_file.tmp.$$"
+        mv -f "$IDROID_SEED_DIR/$seed_file.tmp.$$" "$IDROID_SEED_DIR/$seed_file"
+      fi
+    done
+    if [[ -s "$IDROID_SEED_DIR/identity" ]]; then
+      log_done "已持久化 idroid 种子: $IDROID_SEED_DIR (identity/registry.bin/registry.version)"
+    else
+      log_warn "idroid 种子缺少 identity 文件: $IDROID_SEED_DIR"
+    fi
+
+    rm -rf -- "$TMP_SESS"
+    TMP_SESS=""
   fi
-
-  mkdir -p "$(dirname "$REGISTRY_BIN")"
-  cp -f "$reg_src" "$REGISTRY_BIN.tmp.$$"
-  chmod 0644 "$REGISTRY_BIN.tmp.$$"
-  mv -f "$REGISTRY_BIN.tmp.$$" "$REGISTRY_BIN"
-  reg_size="$(stat -c%s "$REGISTRY_BIN" 2>/dev/null || wc -c <"$REGISTRY_BIN")"
-  log_done "已生成 IOKit registry: $REGISTRY_BIN (${reg_size} 字节)"
-
-  rm -rf -- "$TMP_SESS"
-  TMP_SESS=""
 fi
 
 # ---------------------------------------------------------------------------
-# 步骤 5：检查可选 Wayland 面板与运行时工具
+# 步骤 5：按需编译 x86_64 idroid-dns 联网 DNS 桥
 # ---------------------------------------------------------------------------
-log_step "步骤 5/5：检查 Wayland 面板与运行时依赖"
+log_step "步骤 5/6：检查 x86_64 idroid-dns 联网 DNS 桥 ($IDROID_DNS_BIN)"
+dns_bridge_status="未找到"
+if [[ "$DO_DNS_BRIDGE" != "1" ]]; then
+  log_skip "已禁用 DNS 桥构建（CIDER_RESTORE_DNS_BRIDGE=0）"
+elif [[ -x "$IDROID_DNS_BIN" && "$FORCE_BUILD" != "1" ]]; then
+  log_skip "x86_64 idroid-dns 已存在: $IDROID_DNS_BIN"
+  dns_bridge_status="已就绪"
+elif [[ "$DRY_RUN" == "1" ]]; then
+  echo "[dry-run] 将编译 x86_64 idroid-dns: $SCRIPT_DIR/build-idroid-dns-x86_64.sh --force -o $IDROID_DNS_BIN"
+  dns_bridge_status="dry-run"
+elif [[ -x "$SCRIPT_DIR/build-idroid-dns-x86_64.sh" ]]; then
+  if "$SCRIPT_DIR/build-idroid-dns-x86_64.sh" --force -o "$IDROID_DNS_BIN"; then
+    log_done "x86_64 idroid-dns 编译完成: $IDROID_DNS_BIN"
+    dns_bridge_status="已就绪"
+  else
+    log_warn "x86_64 idroid-dns 编译失败；默认离线模式不受影响，--net 模式将自动按需重试或报错"
+  fi
+else
+  log_warn "缺少编译脚本: $SCRIPT_DIR/build-idroid-dns-x86_64.sh"
+fi
+
+# ---------------------------------------------------------------------------
+# 步骤 6：检查可选 Wayland 面板与运行时工具
+# ---------------------------------------------------------------------------
+log_step "步骤 6/6：检查 Wayland 面板与运行时依赖"
 panel_status="未找到"
 if [[ -x "$PANEL_BIN" ]]; then
   log_skip "Wayland 面板已存在: $PANEL_BIN"
@@ -494,6 +559,12 @@ if [[ -s "$REGISTRY_BIN" ]]; then
 else
   echo "  registry 镜像: $REGISTRY_BIN (缺失)"
 fi
+if [[ -s "$IDROID_SEED_DIR/identity" ]]; then
+  echo "  idroid 种子:   $IDROID_SEED_DIR (已就绪)"
+else
+  echo "  idroid 种子:   $IDROID_SEED_DIR (缺失)"
+fi
+echo "  联网 DNS 桥:   $IDROID_DNS_BIN ($dns_bridge_status)"
 echo "  Wayland 面板:  $PANEL_BIN ($panel_status)"
 if [[ -r /proc/sys/net/ipv4/ping_group_range ]]; then
   echo "  ICMP ping 范围: $(cat /proc/sys/net/ipv4/ping_group_range 2>/dev/null || echo unknown)"
