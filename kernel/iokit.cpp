@@ -5134,10 +5134,18 @@ std::vector<uint8_t> make_edid() {
   for (int i = 38; i < 54; i += 2) e[i] = e[i + 1] = 1;
   const uint32_t width = g_panel_width ? g_panel_width : 1440;
   const uint32_t height = g_panel_height ? g_panel_height : 900;
+  const uint32_t refresh_hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 60u;
   const uint16_t h_active = static_cast<uint16_t>(width);
   const uint16_t v_active = static_cast<uint16_t>(height);
   const uint16_t h_blank = 464, v_blank = 34;
-  const uint16_t clk10k = static_cast<uint16_t>(106500000 / 10000);
+  // 按目标分辨率与刷新率计算 CVT 像素时钟（单位 10kHz），1440x900@60Hz 保持 106.5 MHz；
+  // 避免 120Hz 或 3K 分辨率下 EDID 仍写死 106.5 MHz 导致 CoreDisplay 误判为 15–60Hz。
+  uint64_t pixel_clock_hz = 106500000ull;
+  if (width != 1440u || height != 900u || refresh_hz != 60u) {
+    pixel_clock_hz = static_cast<uint64_t>(width + h_blank) * (height + v_blank) * refresh_hz;
+  }
+  const uint64_t clk10k_raw = pixel_clock_hz / 10000ull;
+  const uint16_t clk10k = static_cast<uint16_t>(clk10k_raw > 65535ull ? 65535ull : clk10k_raw);
   uint8_t* d = e.data() + 54;
   memcpy(d, &clk10k, 2);
   d[2] = static_cast<uint8_t>(h_active & 0xff);

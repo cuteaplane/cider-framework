@@ -70,6 +70,10 @@ inline constexpr uint32_t kFbCursorMaxSide = 256;
 inline constexpr std::size_t kFbCursorScreenBoundsOffset = 48;  // {minx, maxx, miny, maxy}: int16 x4
 inline constexpr std::size_t kFbCursorVersionOffset = 56;
 inline constexpr std::size_t kFbCursorStructSizeOffset = 60;
+// StdFBShmem_t 中的 VBL 时间戳与周期字段（IOFramebufferShared.h）：
+// vblTime（+64, 8B AbsoluteTime）与 vblDelta（+72, 8B AbsoluteTime）。
+inline constexpr std::size_t kFbCursorVblTimeOffset = 64;
+inline constexpr std::size_t kFbCursorVblDeltaOffset = 72;
 
 // IOPixelInformation is at least 172 bytes.
 inline constexpr uint32_t kFbPixelInformationMinBytes = 172;

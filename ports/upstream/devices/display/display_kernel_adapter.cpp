@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 
+#include "commpage.h"
 #include "hostlink.h"
 #include "intel_display.h"
 #include "iokit.h"
@@ -72,12 +73,39 @@ void scanout_unlock();
 
 void* scanout_watch(void*) {
   dd::ScanoutDetector detector;
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point next_vbl = Clock::now();
   for (;;) {
+    const uint64_t hz = idroid::hostlink::g_refresh_hz > 0
+                            ? static_cast<uint64_t>(idroid::hostlink::g_refresh_hz)
+                            : static_cast<uint64_t>(dd::kIntelDisplayRefreshHz);
+    const uint64_t vbl_delta = idroid::commpage::kFrequency / hz;
+    const auto vbl_period = std::chrono::nanoseconds(1000000000ull / hz);
+    const bool display_pipe_active = !idroid::hostlink::is_scanout(scanout_lock);
     {
       std::unique_lock<std::mutex> lk(g_watch_mu);
-      const auto delay =
-          std::chrono::microseconds(static_cast<int64_t>(detector.next_delay_us()));
-      if (g_watch_cv.wait_for(lk, delay, [] { return !g_watch_run; })) break;
+      if (display_pipe_active) {
+        // DisplayPipe 接管后无需扫描软 VRAM，但按目标刷新率持续推进 StdFBShmem_t 的
+        // vblTime / vblDelta，使 WindowServer / CoreDisplay 始终看到活的硬件 VBL 时钟。
+        next_vbl += vbl_period;
+        const auto now = Clock::now();
+        if (next_vbl <= now) next_vbl = now + vbl_period;
+        if (g_watch_cv.wait_until(lk, next_vbl, [] { return !g_watch_run; })) break;
+      } else {
+        const auto delay =
+            std::chrono::microseconds(static_cast<int64_t>(detector.next_delay_us()));
+        if (g_watch_cv.wait_for(lk, delay, [] { return !g_watch_run; })) break;
+      }
+    }
+    // 更新 StdFBShmem_t::vblTime (+64) 与 vblDelta (+72)。
+    {
+      std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
+      if (g_fb.cursor_addr && g_fb.cursor_bytes >= dd::kFbCursorVblDeltaOffset + 8) {
+        auto* header = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(g_fb.cursor_addr));
+        const uint64_t now_abs = idroid::commpage::absolute_time();
+        std::memcpy(header + dd::kFbCursorVblTimeOffset, &now_abs, sizeof(now_abs));
+        std::memcpy(header + dd::kFbCursorVblDeltaOffset, &vbl_delta, sizeof(vbl_delta));
+      }
     }
     // 一旦 DisplayPipe (IOSurface) 接管了 hostlink scanout，软件 VRAM watcher
     // 必须停止触发 hostlink::changed()，避免双源抢刷导致画面撕裂与重影。
