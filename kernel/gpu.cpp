@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <initializer_list>
 #include <map>
 #include <mutex>
@@ -943,13 +944,46 @@ struct PipeConnState {
   std::vector<PipeVblRequest> vbl_requests;
 };
 
+constexpr size_t kPipeMaxPendingSubmits = 2;
+
+struct PipeSubmitJob {
+  uint64_t conn = 0;
+  uint32_t id = 0;
+  uint32_t surface = 0;
+  uint32_t swap_id = 0;
+  bool needs_present = false;
+  bool notify = false;
+  PipeAsyncRef txn_wake{};
+  uint32_t completion_words = 0;
+  uint64_t cookie = 0;
+};
+
+struct PipePerfStats {
+  uint64_t window_start_ns = 0;
+  uint64_t last_submit_ns = 0;
+  uint64_t submits = 0;
+  uint64_t interval_sum_ns = 0;
+  uint64_t interval_count = 0;
+  uint64_t backpressure_ns = 0;
+  uint64_t backpressure_waits = 0;
+  uint64_t presents = 0;
+  uint64_t present_sum_ns = 0;
+  uint64_t present_max_ns = 0;
+};
+
 std::mutex g_pipe_lock;
-std::mutex g_pipe_submit_lock;
 std::condition_variable g_pipe_cv;
+std::condition_variable g_pipe_present_cv;
 std::map<uint64_t, PipeConnState> g_pipes;
+std::deque<PipeSubmitJob> g_pipe_submit_queue;
+size_t g_pipe_present_inflight = 0;
+PipePerfStats g_pipe_perf;
 std::atomic<bool> g_pipe_thread_started{false};
+std::atomic<bool> g_pipe_present_thread_started{false};
 std::atomic<PipePresenter> g_pipe_presenter{nullptr};
 std::atomic<uint32_t> g_pipe_swap_counter{0};
+// 记录最近一次宿主机直出呈现完成时的 steady_clock 纳秒时间戳，用于微调软 VBL 相位。
+std::atomic<int64_t> g_pipe_last_present_ns{0};
 
 uint32_t rd_le32(const std::string& s, size_t off) {
   uint32_t v = 0;
@@ -1018,11 +1052,11 @@ bool pipe_has_vbl_locked() {
 
 void* pipe_vbl_loop(void*) {
   using Clock = std::chrono::steady_clock;
-  const uint64_t hz_val = (hostlink::g_refresh_hz > 0) ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60ull;
-  const auto period = std::chrono::nanoseconds(1000000000ull / hz_val);
   Clock::time_point next_tick{};  // 保留 VBL 相位锚点，空闲期间不重置
   for (;;) {
     if (thread_ending()) return nullptr;
+    const uint64_t hz_val = (hostlink::g_refresh_hz > 0) ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60ull;
+    const auto period = std::chrono::nanoseconds(1000000000ull / hz_val);
     std::vector<PipeVblRequest> due;
     {
       std::unique_lock<std::mutex> lock(g_pipe_lock);
@@ -1055,6 +1089,24 @@ void* pipe_vbl_loop(void*) {
           // 按相位锚点推进到下一个严格未来的拍，避免唤醒/延迟造成累积漂移
           const auto missed = (tick > next_tick) ? ((tick - next_tick) / period) : 0;
           next_tick += period * (missed + 1);
+          // 利用宿主机真实呈现完成时间戳做小阻尼相位微调，使软 VBL 平滑贴合 Wayland/Vulkan VSync。
+          const int64_t last_present_ns = g_pipe_last_present_ns.load(std::memory_order_acquire);
+          if (last_present_ns > 0) {
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tick.time_since_epoch()).count();
+            const int64_t period_ns = period.count();
+            if (now_ns >= last_present_ns && (now_ns - last_present_ns) <= period_ns * 2) {
+              const int64_t next_ns =
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(next_tick.time_since_epoch()).count();
+              int64_t phase_err = (last_present_ns - next_ns) % period_ns;
+              if (phase_err > period_ns / 2) phase_err -= period_ns;
+              if (phase_err < -period_ns / 2) phase_err += period_ns;
+              const int64_t max_step = period_ns / 16;
+              int64_t adjust = phase_err / 8;
+              if (adjust > max_step) adjust = max_step;
+              if (adjust < -max_step) adjust = -max_step;
+              if (adjust != 0) next_tick += std::chrono::nanoseconds(adjust);
+            }
+          }
           break;
         }
       }
@@ -1076,6 +1128,100 @@ void* pipe_vbl_loop(void*) {
       ipc::io_interest_cancel(r.wake.wake_key);
     }
   }
+}
+
+void pipe_perf_maybe_log_locked(uint64_t now_ns) {
+  if (!log_on(Log::kFrames)) return;
+  if (!g_pipe_perf.window_start_ns) {
+    g_pipe_perf.window_start_ns = now_ns;
+    return;
+  }
+  const uint64_t elapsed_ns = now_ns - g_pipe_perf.window_start_ns;
+  if (elapsed_ns < 1000000000ull || g_pipe_perf.submits == 0) return;
+  const double avg_interval_ms =
+      g_pipe_perf.interval_count ? (static_cast<double>(g_pipe_perf.interval_sum_ns) / 1e6 / g_pipe_perf.interval_count) : 0.0;
+  const double avg_present_ms =
+      g_pipe_perf.presents ? (static_cast<double>(g_pipe_perf.present_sum_ns) / 1e6 / g_pipe_perf.presents) : 0.0;
+  logf("DisplayPipe: %llu submits in %.0f ms (avg interval %.2f ms, backpressure %llu/%.2f ms, async present %llu avg %.2f ms max %.2f ms)",
+       (unsigned long long)g_pipe_perf.submits, static_cast<double>(elapsed_ns) / 1e6, avg_interval_ms,
+       (unsigned long long)g_pipe_perf.backpressure_waits, static_cast<double>(g_pipe_perf.backpressure_ns) / 1e6,
+       (unsigned long long)g_pipe_perf.presents, avg_present_ms, static_cast<double>(g_pipe_perf.present_max_ns) / 1e6);
+  g_pipe_perf = {};
+  g_pipe_perf.window_start_ns = now_ns;
+}
+
+void* pipe_present_loop(void*) {
+  using Clock = std::chrono::steady_clock;
+  for (;;) {
+    PipeSubmitJob job{};
+    {
+      std::unique_lock<std::mutex> lock(g_pipe_lock);
+      g_pipe_present_cv.wait(lock, [] { return thread_ending() || !g_pipe_submit_queue.empty(); });
+      if (thread_ending()) return nullptr;
+      job = g_pipe_submit_queue.front();
+      g_pipe_submit_queue.pop_front();
+      ++g_pipe_present_inflight;
+    }
+
+    // 后台串行调用 presenter，不持有 g_pipe_lock，允许 WindowServer 并发准备下一帧。
+    PipePresentStatus status = PipePresentStatus::kSkipped;
+    uint64_t present_dur_ns = 0;
+    if (job.needs_present) {
+      PipePresenter presenter = g_pipe_presenter.load(std::memory_order_acquire);
+      if (presenter) {
+        const auto t0 = Clock::now();
+        status = presenter(job.surface, job.swap_id, 0);
+        const auto t1 = Clock::now();
+        present_dur_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        if (status == PipePresentStatus::kHostPresented) {
+          g_pipe_last_present_ns.store(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count(),
+              std::memory_order_release);
+        }
+      }
+    }
+
+    bool should_notify = false;
+    {
+      std::lock_guard<std::mutex> hold(g_pipe_lock);
+      if (g_pipe_present_inflight > 0) --g_pipe_present_inflight;
+      if (job.needs_present && log_on(Log::kFrames)) {
+        ++g_pipe_perf.presents;
+        g_pipe_perf.present_sum_ns += present_dur_ns;
+        if (present_dur_ns > g_pipe_perf.present_max_ns) g_pipe_perf.present_max_ns = present_dur_ns;
+      }
+      auto it = g_pipes.find(job.conn);
+      if (it != g_pipes.end()) {
+        if (job.id > it->second.completed) it->second.completed = job.id;
+        should_notify = job.notify;
+      }
+      g_pipe_cv.notify_all();
+      g_pipe_present_cv.notify_all();
+    }
+
+    if (should_notify) {
+      uint64_t words[kPipeCompletionWordsMax] = {};
+      words[0] = job.cookie;
+      words[1] = static_cast<uint64_t>(job.id) << 32;
+      words[3] = commpage::absolute_time();
+      if (job.completion_words > 8) words[8] = 1;
+      send_pipe_async_reply(job.txn_wake, 0, words, job.completion_words);
+    }
+  }
+}
+
+bool ensure_pipe_present_thread() {
+  if (g_pipe_present_thread_started.load(std::memory_order_acquire)) return true;
+  bool expected = false;
+  if (!g_pipe_present_thread_started.compare_exchange_strong(expected, true)) return true;
+  pthread_t thread;
+  if (create_host_thread(&thread, nullptr, pipe_present_loop, nullptr) != 0) {
+    g_pipe_present_thread_started.store(false, std::memory_order_release);
+    return false;
+  }
+  pthread_setname_np(thread, "pipe-present");
+  pthread_detach(thread);
+  return true;
 }
 
 bool ensure_pipe_vbl_thread() {
@@ -1102,7 +1248,9 @@ void close_all_pipes() {
       for (const auto& r : st.vbl_requests) if (r.wake.wake_key) keys.push_back(r.wake.wake_key);
     }
     g_pipes.clear();
+    g_pipe_submit_queue.clear();
     g_pipe_cv.notify_all();
+    g_pipe_present_cv.notify_all();
   }
   for (uint64_t key : keys) ipc::io_interest_cancel(key);
 }
@@ -1220,16 +1368,30 @@ int32_t display_pipe_method(uint64_t conn, uint32_t selector, std::span<const ui
     case 8: {  // sSubmit
       if (struct_in.size() != kPipeTransactionBytes && struct_in.size() != kPipeTransactionBytesShort)
         return kIOReturnBadArgument;
-      std::lock_guard<std::mutex> submit_hold(g_pipe_submit_lock);
       const uint32_t id = rd_le32(struct_in, 0x10);
       const uint32_t plane_type = rd_le32(struct_in, 0x18);
       const uint32_t surface = rd_le32(struct_in, 0x20);
       const uint64_t cookie = rd_le64(struct_in, 0x100);
-      bool notify = false;
-      PipeAsyncRef txn_wake{};
-      uint32_t completion_words = 0;
+      const bool needs_present = (plane_type == 1 && surface != 0);
+      if (needs_present && !g_pipe_presenter.load(std::memory_order_acquire))
+        return kIOReturnNotAttached;
+      if (!ensure_pipe_present_thread()) return kIOReturnNoResources;
+
+      PipeSubmitJob job{};
+      job.conn = conn;
+      job.id = id;
+      job.surface = surface;
+      job.needs_present = needs_present;
+      job.cookie = cookie;
+      if (needs_present) {
+        uint32_t swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (swap_id == 0) swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+        job.swap_id = swap_id;
+      }
+
       {
-        std::lock_guard<std::mutex> hold(g_pipe_lock);
+        using Clock = std::chrono::steady_clock;
+        std::unique_lock<std::mutex> lock(g_pipe_lock);
         auto it = g_pipes.find(conn);
         if (it == g_pipes.end() || !it->second.associated) return kIOReturnNotAttached;
         PipeConnState& st = it->second;
@@ -1240,33 +1402,42 @@ int32_t display_pipe_method(uint64_t conn, uint32_t selector, std::span<const ui
         }
         if (st.begun == id) st.begun = 0;
         if (cookie != 0 && st.registered && st.completion_words > 0) {
-          notify = true;
-          txn_wake = st.txn_wake;
-          completion_words = st.completion_words;
+          job.notify = true;
+          job.txn_wake = st.txn_wake;
+          job.completion_words = st.completion_words;
         }
+
+        // 与上游 Transactions::hasRoom() 对齐：允许最多 2 帧在途（排队 + 正在呈现），
+        // 仅满 2 帧时对提交方施加有限背压，解除 CPU/GPU 串行阻塞。
+        if (g_pipe_submit_queue.size() + g_pipe_present_inflight >= kPipeMaxPendingSubmits) {
+          const auto wait_t0 = log_on(Log::kFrames) ? Clock::now() : Clock::time_point{};
+          g_pipe_present_cv.wait(lock, [&] {
+            return thread_ending() || g_pipes.find(conn) == g_pipes.end() ||
+                   (g_pipe_submit_queue.size() + g_pipe_present_inflight < kPipeMaxPendingSubmits);
+          });
+          if (log_on(Log::kFrames)) {
+            const auto wait_dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wait_t0).count();
+            ++g_pipe_perf.backpressure_waits;
+            g_pipe_perf.backpressure_ns += static_cast<uint64_t>(wait_dt);
+          }
+          if (thread_ending() || g_pipes.find(conn) == g_pipes.end()) return kIOReturnNotAttached;
+        }
+
+        if (log_on(Log::kFrames)) {
+          const uint64_t now_ns = static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+          if (g_pipe_perf.last_submit_ns && now_ns > g_pipe_perf.last_submit_ns) {
+            g_pipe_perf.interval_sum_ns += (now_ns - g_pipe_perf.last_submit_ns);
+            ++g_pipe_perf.interval_count;
+          }
+          g_pipe_perf.last_submit_ns = now_ns;
+          ++g_pipe_perf.submits;
+          pipe_perf_maybe_log_locked(now_ns);
+        }
+
+        g_pipe_submit_queue.push_back(job);
       }
-      if (plane_type == 1 && surface != 0) {
-        PipePresenter presenter = g_pipe_presenter.load(std::memory_order_acquire);
-        if (!presenter) return kIOReturnNotAttached;
-        uint32_t swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (swap_id == 0) swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (presenter(surface, swap_id, 0) == PipePresentStatus::kFailed) return kIOReturnBadArgument;
-      }
-      {
-        std::lock_guard<std::mutex> hold(g_pipe_lock);
-        auto it = g_pipes.find(conn);
-        if (it == g_pipes.end()) return kIOReturnNotAttached;
-        if (id > it->second.completed) it->second.completed = id;
-      }
-      g_pipe_cv.notify_all();
-      if (notify) {
-        uint64_t words[kPipeCompletionWordsMax] = {};
-        words[0] = cookie;
-        words[1] = static_cast<uint64_t>(id) << 32;
-        words[3] = commpage::absolute_time();
-        if (completion_words > 8) words[8] = 1;
-        send_pipe_async_reply(txn_wake, 0, words, completion_words);
-      }
+      g_pipe_present_cv.notify_one();
       return 0;
     }
     case 9: {  // sWait
@@ -1503,7 +1674,13 @@ void close(uint32_t type, uint64_t conn) {
           if (r.wake.wake_key) keys.push_back(r.wake.wake_key);
         g_pipes.erase(it);
       }
+      // 清理队列中属于已关闭连接的待呈现任务，避免释放后继续调用 presenter 或悬挂回调。
+      g_pipe_submit_queue.erase(
+          std::remove_if(g_pipe_submit_queue.begin(), g_pipe_submit_queue.end(),
+                         [conn](const PipeSubmitJob& job) { return job.conn == conn; }),
+          g_pipe_submit_queue.end());
       g_pipe_cv.notify_all();
+      g_pipe_present_cv.notify_all();
     }
     for (uint64_t key : keys) ipc::io_interest_cancel(key);
     return;
@@ -1574,11 +1751,16 @@ void reset_after_fork() {
   new (&g_plain_lock) std::mutex();
   new (&g_accel_lock) std::mutex();
   new (&g_pipe_lock) std::mutex();
-  new (&g_pipe_submit_lock) std::mutex();
   new (&g_pipe_cv) std::condition_variable();
+  new (&g_pipe_present_cv) std::condition_variable();
   g_accel_surfaces.clear();
   g_pipes.clear();  // 不清父进程的 IPC notifier key，子进程仅丢弃本地映射
+  g_pipe_submit_queue.clear();
+  g_pipe_present_inflight = 0;
+  g_pipe_perf = {};
   g_pipe_thread_started.store(false, std::memory_order_relaxed);
+  g_pipe_present_thread_started.store(false, std::memory_order_relaxed);
+  g_pipe_last_present_ns.store(0, std::memory_order_relaxed);
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
   // Exec can also reach here without before_fork. Drop low slots before

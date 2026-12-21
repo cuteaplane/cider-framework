@@ -300,6 +300,9 @@ void record_ids(uint64_t fb_node) {
 
 bool ensure_fb_locked(uint64_t fb_node) {
   const bool had_vram = g_fb.vram_addr != 0;
+  if (idroid::hostlink::g_refresh_hz > 0) {
+    g_fb.refresh_hz = static_cast<uint32_t>(idroid::hostlink::g_refresh_hz);
+  }
   if (!had_vram &&
       dd::fb_ensure(g_fb, dd::kIntelDisplayWidth, dd::kIntelDisplayHeight) != dd::kIOReturnSuccess)
     return false;

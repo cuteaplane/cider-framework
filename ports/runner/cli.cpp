@@ -154,6 +154,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   std::string audio_socket_arg;
   bool has_gpu_socket = false;
   std::string gpu_socket_arg;
+  bool has_refresh = false;
+  std::string refresh_arg;
   std::vector<std::string> positional;
 
   struct ValueOption {
@@ -168,6 +170,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       {"--audio-socket", &audio_socket_arg, &has_audio_socket},
       {"--gpu", &gpu_socket_arg, &has_gpu_socket},
       {"--log", &log_arg, &has_log},
+      {"--refresh", &refresh_arg, &has_refresh},
   };
 
   for (int i = 1; i < argc; ++i) {
@@ -404,6 +407,20 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     }
   }
 
+  int refresh_hz = 0;
+  if (has_refresh) {
+    char* end = nullptr;
+    const long val = std::strtol(refresh_arg.c_str(), &end, 10);
+    if (end == refresh_arg.c_str() || *end != '\0' || val < 15 || val > 240) {
+      std::fprintf(stderr, "cider: invalid --refresh value: %s (expected 15..240)\n",
+                   refresh_arg.c_str());
+      print_usage(stderr);
+      exit_code = kExitUsage;
+      return false;
+    }
+    refresh_hz = static_cast<int>(val);
+  }
+
   out = CliOptions{};
   out.load_only = load_only;
   out.has_root = has_root;
@@ -423,6 +440,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.gpu_socket = std::move(gpu_socket_arg);
   out.has_log = has_log;
   out.log = std::move(log_arg);
+  out.has_refresh_hz = has_refresh;
+  out.refresh_hz = refresh_hz;
   exit_code = kExitOk;
   return true;
 }

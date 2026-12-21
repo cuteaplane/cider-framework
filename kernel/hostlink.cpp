@@ -124,12 +124,16 @@ pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
+// 订阅宿主直出画面的软面板客户端数量（未发 'IDNP' 1 的连接），用于在 --gpu-direct 模式下跳过冗余唤醒。
+std::atomic<uint32_t> g_host_shown_clients{0};
 pthread_mutex_t g_scanout_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 struct ScanoutCallbacks {
   bool (*lock)(Picture*) = nullptr;
   void (*unlock)() = nullptr;
 };
 ScanoutCallbacks g_scanout_cbs{};
+std::atomic<bool (*)(Picture*)> g_scanout_lock_fast{nullptr};
+std::atomic<void (*)()> g_scanout_unlock_fast{nullptr};
 
 ScanoutCallbacks load_scanout_cbs() {
   pthread_mutex_lock(&g_scanout_cb_lock);
@@ -396,7 +400,15 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[1], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
-      client->host_shown = w[0] == 0;
+      const bool next_host_shown = (w[0] == 0);
+      if (client->host_shown != next_host_shown) {
+        client->host_shown = next_host_shown;
+        if (next_host_shown) {
+          g_host_shown_clients.fetch_add(1, std::memory_order_release);
+        } else {
+          g_host_shown_clients.fetch_sub(1, std::memory_order_release);
+        }
+      }
       pthread_mutex_unlock(&g_lock);
       continue;
     } else if (magic == kCursorOptInMagic) {
@@ -759,6 +771,7 @@ void* serve_client(void* arg) {
   delete launch;
   const int fd = client.fd;
   pthread_mutex_lock(&g_lock);
+  g_host_shown_clients.fetch_add(1, std::memory_order_release);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
   auto changed_pad = [&]() {
@@ -773,6 +786,12 @@ void* serve_client(void* arg) {
   const int err = create_host_thread(&reader, nullptr, touch_main, &client);
   if (err != 0) {
     // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
+    pthread_mutex_lock(&g_lock);
+    if (client.host_shown) {
+      client.host_shown = false;
+      g_host_shown_clients.fetch_sub(1, std::memory_order_release);
+    }
+    pthread_mutex_unlock(&g_lock);
     logf("ikernel: panel link: cannot start input reader: errno %d", err);
     close(fd);
     return nullptr;
@@ -990,6 +1009,12 @@ void* serve_client(void* arg) {
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  pthread_mutex_lock(&g_lock);
+  if (client.host_shown) {
+    client.host_shown = false;
+    g_host_shown_clients.fetch_sub(1, std::memory_order_release);
+  }
+  pthread_mutex_unlock(&g_lock);
   close(fd);
   return nullptr;
 }
@@ -2420,22 +2445,29 @@ bool sensor_interval_of(Sensor sensor, uint32_t* out_us) {
 }
 
 void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
+  // 热路径快速跳过：当扫描输出回调未变化时避免每帧加锁。
+  if (g_scanout_lock_fast.load(std::memory_order_acquire) == lock &&
+      g_scanout_unlock_fast.load(std::memory_order_acquire) == unlock) {
+    return;
+  }
   pthread_mutex_lock(&g_scanout_cb_lock);
   g_scanout_cbs.lock = lock;
   g_scanout_cbs.unlock = unlock;
+  g_scanout_lock_fast.store(lock, std::memory_order_release);
+  g_scanout_unlock_fast.store(unlock, std::memory_order_release);
   pthread_mutex_unlock(&g_scanout_cb_lock);
 }
 
 bool is_scanout(bool (*lock)(Picture*)) {
-  pthread_mutex_lock(&g_scanout_cb_lock);
-  const bool match = (g_scanout_cbs.lock == lock);
-  pthread_mutex_unlock(&g_scanout_cb_lock);
-  return match;
+  return g_scanout_lock_fast.load(std::memory_order_acquire) == lock;
 }
 
 void changed(bool shown_by_host) {
   if (!served()) return;
   start();
+  // --gpu-direct 模式下唯一 panel.sock 客户端通常发了 'IDNP' 1（仅输入桥），
+  // 无软面板客户端时跳过每帧加锁与条件变量广播。
+  if (shown_by_host && g_host_shown_clients.load(std::memory_order_acquire) == 0) return;
   pthread_mutex_lock(&g_lock);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;

@@ -212,7 +212,8 @@ int32_t fb_method(FbState& fb, uint32_t selector, const std::vector<uint64_t>& s
       if (!need_bytes(kFbDisplayModeInformationBytes)) return reply.ret;
       put_u32(reply.bytes, 0, fb.width);
       put_u32(reply.bytes, 4, fb.height);
-      put_u32(reply.bytes, 8, static_cast<uint32_t>(kIntelDisplayRefreshHz) << 16);
+      const uint32_t refresh_hz = fb.refresh_hz ? fb.refresh_hz : kIntelDisplayRefreshHz;
+      put_u32(reply.bytes, 8, refresh_hz << 16);
       put_u32(reply.bytes, 12, 0);  // maxDepth: 0 (not asked by the observed caller)
       put_u32(reply.bytes, 16, 0x7);  // flags: valid | safe | default
       put_u32(reply.bytes, 20, 0);

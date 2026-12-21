@@ -452,6 +452,31 @@ void test_scanout_detector() {
         "unavailable VRAM also backs off to 5 Hz");
 }
 
+void test_dynamic_refresh_rate() {
+  FbState fb;
+  fb.refresh_hz = 120;
+  check(fb_ensure(fb, kIntelDisplayWidth, kIntelDisplayHeight) == kIOReturnSuccess,
+        "fb_ensure succeeds with custom refresh_hz");
+  FbReply reply;
+  check(fb_method(fb, 5, {static_cast<uint64_t>(kFbModeId)}, {}, kFbDisplayModeInformationBytes, 0, reply) ==
+            kIOReturnSuccess,
+        "mode info succeeds with custom refresh_hz");
+  uint32_t hz_fixed = 0;
+  std::memcpy(&hz_fixed, reply.bytes.data() + 8, sizeof(hz_fixed));
+  check(hz_fixed == (120u << 16), "IODisplayModeInformation reflects FbState::refresh_hz (120 Hz)");
+
+  check(intel_pixel_clock_for_refresh(kIntelDisplayWidth, kIntelDisplayHeight, 60) == kIntelDisplayPixelClockHz,
+        "60 Hz pixel clock matches default 106.5 MHz");
+  const uint32_t clk120 = intel_pixel_clock_for_refresh(kIntelDisplayWidth, kIntelDisplayHeight, 120);
+  check(clk120 == (kIntelDisplayWidth + 464u) * (kIntelDisplayHeight + 34u) * 120u,
+        "120 Hz CVT pixel clock scales with refresh rate");
+  const std::vector<uint8_t> edid120 = make_intel_edid(kIntelDisplayWidth, kIntelDisplayHeight, clk120);
+  uint8_t sum = 0;
+  for (uint8_t b : edid120) sum = static_cast<uint8_t>(sum + b);
+  check(edid120.size() == 128 && sum == 0, "120 Hz EDID is 128 bytes with valid checksum");
+  fb_release(fb);
+}
+
 }  // namespace
 
 int main() {
@@ -464,6 +489,7 @@ int main() {
   test_edid();
   test_gpu_wrangler();
   test_scanout_detector();
+  test_dynamic_refresh_rate();
   std::printf("intel_fb_test: checks=%d failures=%d\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

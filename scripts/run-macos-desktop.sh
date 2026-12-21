@@ -44,6 +44,8 @@ ENABLE_NET="${CIDER_NET:-0}"
 GPU_HOST="${CIDER_GPU_HOST:-/tmp/cider-m3-ws/gpu-linux/bin/gpu-host}"
 GPU_BUNDLE="${CIDER_GPU_BUNDLE:-/tmp/cider-m3-ws/gpu-linux/reims-graphics.bundle}"
 GPU_SURFACE_RAM="${CIDER_GPU_SURFACE_RAM:-512}"
+GPU_VERBOSE="${CIDER_GPU_VERBOSE:-0}"
+REFRESH_HZ="${CIDER_REFRESH_HZ:-}"
 STATE_DIR="${CIDER_STATE_DIR:-$STAGE_DIR/state}"
 FRESH=0
 
@@ -59,12 +61,22 @@ while (($#)); do
       [[ -n "$STATE_DIR" ]] || { echo "ERROR: --state-dir 需要目录参数" >&2; exit 2; }
       shift
       ;;
+    --refresh-hz)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --refresh-hz 需要刷新率数值参数" >&2; exit 2; }
+      REFRESH_HZ="$2"
+      shift 2
+      ;;
+    --refresh-hz=*)
+      REFRESH_HZ="${1#*=}"
+      [[ -n "$REFRESH_HZ" ]] || { echo "ERROR: --refresh-hz 需要刷新率数值参数" >&2; exit 2; }
+      shift
+      ;;
     --fresh) FRESH=1; shift ;;
     --gpu) ENABLE_GPU=1; shift ;;
     --gpu-direct) ENABLE_GPU=1; ENABLE_GPU_DIRECT=1; shift ;;
     --net) ENABLE_NET=1; shift ;;
     -h|--help)
-      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--gpu-direct] [--net]"
+      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--gpu-direct] [--refresh-hz HZ] [--net]"
       echo "状态目录默认由 CIDER_STATE_DIR 指定，否则为 CIDER_STAGE_DIR/state。"
       echo "--fresh 清除该目录内由本脚本管理的持久状态。"
       echo "--gpu   启用桌面 Linux Vulkan 1.4 硬件 GPU 加速（等价于 CIDER_GPU=1）。"
@@ -709,7 +721,10 @@ fi
 
 gpu_args=()
 if [[ "$ENABLE_GPU" == "1" ]]; then
-  gpu_host_args=(-v --guest-arch x86_64 --surface-ram "$GPU_SURFACE_RAM")
+  gpu_host_args=(--guest-arch x86_64 --surface-ram "$GPU_SURFACE_RAM")
+  if [[ "$GPU_VERBOSE" == "1" ]]; then
+    gpu_host_args=(-v "${gpu_host_args[@]}")
+  fi
   if [[ "$ENABLE_GPU_DIRECT" == "1" ]]; then
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
@@ -730,7 +745,12 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
   gpu_args=(--gpu "$S/sockets/gpu.sock")
 fi
 
-cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" "${gpu_args[@]}" --dyld -- /sbin/launchd)
+refresh_args=()
+if [[ -n "$REFRESH_HZ" ]]; then
+  refresh_args=(--refresh "$REFRESH_HZ")
+fi
+
+cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" "${refresh_args[@]}" "${gpu_args[@]}" --dyld -- /sbin/launchd)
 rc=0
 if [[ -n "$TIMEOUT" ]]; then
   timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?

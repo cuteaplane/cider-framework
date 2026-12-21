@@ -95,6 +95,14 @@ inline constexpr uint32_t kGpuWranglerCardsBytes =
     kGpuWranglerFirstRecordOffset + kGpuWranglerCardRecordSize * kGpuWranglerCardCount;  // 0x23bc
 static_assert(kGpuWranglerCardsBytes == 0x23bc, "AppleGPUWrangler card table is 0x23bc bytes");
 
+// 根据目标分辨率与刷新率计算 CVT 像素时钟（Hz）；默认 1440x900@60Hz 对应 106.5 MHz。
+inline constexpr uint32_t intel_pixel_clock_for_refresh(uint32_t width, uint32_t height, uint32_t refresh_hz) {
+  const uint32_t hz = refresh_hz ? refresh_hz : kIntelDisplayRefreshHz;
+  if (width == kIntelDisplayWidth && height == kIntelDisplayHeight && hz == kIntelDisplayRefreshHz)
+    return kIntelDisplayPixelClockHz;
+  return static_cast<uint32_t>(static_cast<uint64_t>(width + 464u) * (height + 34u) * hz);
+}
+
 // Builds the 128-byte EDID 1.4 block of the built-in display: Display P3
 // primaries, one CVT detailed timing, the display name and a correct checksum.
 std::vector<uint8_t> make_intel_edid(uint32_t width = kIntelDisplayWidth,
@@ -138,6 +146,7 @@ struct FbState {
   FbBounds virtual_bounds{};
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t refresh_hz = kIntelDisplayRefreshHz;
   uint64_t vram_addr = 0;
   uint64_t vram_bytes = 0;
   uint64_t cursor_addr = 0;

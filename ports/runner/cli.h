@@ -61,6 +61,8 @@ struct CliOptions {
   std::string gpu_socket;
   bool has_log = false;
   std::string log;  // --log categories (trap,missing,...,frames)
+  bool has_refresh_hz = false;
+  int refresh_hz = 0;  // --refresh HZ：面板与 DisplayPipe 刷新率
 };
 
 const char* usage_text() noexcept;
