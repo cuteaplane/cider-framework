@@ -84,6 +84,9 @@
 
 #include "reims_graphics_wire.h"
 #include "reims_vgpu.h"
+#ifndef __ANDROID__
+#include "gpu_host_linux_compat.h"
+#endif
 
 #include "RgfxContextSlots.hpp"
 #include "RgfxDeferredAnswers.hpp"
@@ -455,6 +458,8 @@ class Host {
       window.mode_height = static_cast<uint16_t>(display->height());
 #ifdef __ANDROID__
       rvg_android_set_native_window(display->window());
+#else
+      window.callbacks = display->callbacks();
 #endif
       config.window = &window;
     }
@@ -3999,6 +4004,14 @@ class Host {
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
+#ifndef __ANDROID__
+      // 桌面 Linux 原生直出路径没有 Android 的 kPresentCopied ('IDCP') 提前通知；
+      // 设备在刷新/展示应答 RGFX_STATUS_OK 时完成呈现，唤醒 present() 避免空等 present_wait_ms。
+      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+        pending->second = CopyState::kDrawn;
+        copy_changed_.notify_all();
+      }
+#endif
     } else {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
@@ -4299,7 +4312,11 @@ int main(int argc, char** argv) {
   const char* relay = nullptr;
   const char* driver = nullptr;
   bool adapt = false;
+#ifdef __ANDROID__
   uint32_t mode_width = 1170, mode_height = 2532;
+#else
+  uint32_t mode_width = 1440, mode_height = 900;
+#endif
   uint64_t surface_ram_mib = 1024;
 #ifdef __ANDROID__
   RvgGuestArch guest_arch = RVG_GUEST_ARCH_ARM64;
@@ -4307,11 +4324,48 @@ int main(int argc, char** argv) {
   RvgGuestArch guest_arch = RVG_GUEST_ARCH_X86_64;
 #endif
   int present_wait_ms = 0;
+  auto print_usage = []() {
+    fprintf(stderr,
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display SPEC [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
+            "                [--driver DIR] [--adapt] [--present-wait-ms MS] [--window] SOCKET\n"
+            "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
+            "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
+            "                   every surface is copied)\n"
+            "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
+            "                   long, its encoders, each render pass's first colour, load, store and draws\n"
+            "  --trace-pipelines  log pipeline object IDs and shader names at creation for device-loss reports\n"
+            "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
+            "                   it sets, with the draws made with it, its scissors and its fragment\n"
+            "                   textures; every texture with the low bits of its object\n"
+            "  --trace-frames   display request stages in monotonic ns, including failed copies\n"
+            "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
+            "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
+            "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
+            "  --no-guest-work-hint  use the host's work duration for both frame hint sessions\n"
+            "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
+            "                   device's own, by libidroid_vulkan.so beside this program\n"
+            "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
+            "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
+            "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
+            "  --display SPEC   Android: RELAY command for the display link's relay;\n"
+            "                   Linux: direct[:PANEL_SOCK] opens a native Wayland/Vulkan window and\n"
+            "                   bridges window input over PANEL_SOCK (sends 'IDNP' 1 on connect)\n"
+            "  --window         Linux alias for --display direct (native window, no panel input socket)\n");
+  };
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
+    } else if (!strcmp(argv[arg], "--help") || !strcmp(argv[arg], "-h")) {
+      print_usage();
+      return 0;
     } else if (!strcmp(argv[arg], "--display") && arg + 1 < argc) {
       relay = argv[++arg];
+#ifndef __ANDROID__
+    } else if (!strcmp(argv[arg], "--window")) {
+      relay = "direct";
+#endif
     } else if (!strcmp(argv[arg], "--mode") && arg + 1 < argc &&
                sscanf(argv[arg + 1], "%ux%u", &mode_width, &mode_height) == 2) {
       arg++;
@@ -4366,32 +4420,7 @@ int main(int argc, char** argv) {
     }
   }
   if (argc - arg != 1) {
-    fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
-            "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
-            "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
-            "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
-            "                   every surface is copied)\n"
-            "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
-            "                   long, its encoders, each render pass's first colour, load, store and draws\n"
-            "  --trace-pipelines  log pipeline object IDs and shader names at creation for device-loss reports\n"
-            "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
-            "                   it sets, with the draws made with it, its scissors and its fragment\n"
-            "                   textures; every texture with the low bits of its object\n"
-            "  --trace-frames   display request stages in monotonic ns, including failed copies\n"
-            "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
-            "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
-            "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
-            "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
-            "  --no-guest-work-hint  use the host's work duration for both frame hint sessions\n"
-            "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
-            "                   device's own, by libidroid_vulkan.so beside this program\n"
-            "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
-            "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
-            "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
-            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n");
+    print_usage();
     return 2;
   }
   if (present_wait_ms <= 0) {

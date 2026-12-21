@@ -662,11 +662,33 @@ class DisplayOut {
   int panvk_polling_ = 0;
 };
 
-#else  // !__ANDROID__: 桌面 Linux 占位实现（支持 headless / 离屏 Metal->Vulkan 服务模式）
+#else  // !__ANDROID__: 桌面 Linux 原生 Wayland/Vulkan WSI 直出与 hostlink 输入桥接
 
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include <reims_vgpu.h>
 
 #include "display_link.h"
 #include "gpu_link.h"
@@ -674,34 +696,460 @@ class DisplayOut {
 class DisplayOut {
  public:
   using Shown = idroid::gpulink::Shown;
-  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
-  bool start(uint32_t width, uint32_t height, const std::string& relay) {
-    (void)relay;
+  // hostlink 20 字节小端记录魔数（与 ports/host/linux/panel/hostlink_protocol.cpp 及 kernel/hostlink.cpp 一致）
+  static constexpr uint32_t kMagicNoPictures = 0x504e4449u;  // 'IDNP'
+  static constexpr uint32_t kMagicPointer = 0x54504449u;     // 'IDPT'
+  static constexpr uint32_t kMagicWheel = 0x52434449u;       // 'IDCR'
+  static constexpr uint32_t kMagicKey = 0x594b4449u;         // 'IDKY'
+  static constexpr uint16_t kHidPageKeyboard = 0x07u;
+  static constexpr size_t kInputRecordBytes = 20;
+
+  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+  ~DisplayOut() { stop_input_thread(); }
+
+  DisplayOut(const DisplayOut&) = delete;
+  DisplayOut& operator=(const DisplayOut&) = delete;
+
+  // 解析 `direct` 或 `direct:<panel_sock>` 规格并构造原生窗口输入回调。
+  bool start(uint32_t width, uint32_t height, const std::string& spec) {
     width_ = width;
     height_ = height;
-    if (say_) say_("the display: --display relay is Android-only; use headless mode on Linux");
-    return false;
+
+    bool direct = false;
+    std::string panel_sock;
+    if (spec == "direct") {
+      direct = true;
+    } else if (spec.rfind("direct:", 0) == 0) {
+      direct = true;
+      panel_sock = spec.substr(7);
+    }
+    if (!direct) {
+      if (say_)
+        say_("the display: --display %s is Android-only; use --display direct[:PANEL_SOCK] or --window on Linux",
+             spec.c_str());
+      return false;
+    }
+
+    if (input_thread_.joinable()) stop_input_thread();
+    panel_sock_ = std::move(panel_sock);
+    callbacks_ = {};
+    callbacks_.struct_size = sizeof(callbacks_);
+    callbacks_.ctx = this;
+    callbacks_.destroy = nullptr;
+    callbacks_.pointer = &linux_pointer_cb;
+    callbacks_.wheel = &linux_wheel_cb;
+    callbacks_.key = &linux_key_cb;
+    callbacks_.close = &linux_close_cb;
+    callbacks_.scroll = &linux_scroll_cb;
+    stopping_.store(false, std::memory_order_release);
+    direct_active_.store(true, std::memory_order_release);
+
+    if (!panel_sock_.empty()) {
+      if (start_input_thread()) {
+        if (say_) {
+          say_("the display: native direct window %ux%u, panel input socket %s", width, height,
+               panel_sock_.c_str());
+        }
+      } else if (say_) {
+        say_("the display: native direct window %ux%u (panel input bridge unavailable)", width, height);
+      }
+    } else if (say_) {
+      say_("the display: native direct window %ux%u (no panel input socket)", width, height);
+    }
+    return true;
   }
+
+  const RvgWindowCallbacks* callbacks() const { return &callbacks_; }
 
   void* window() const { return nullptr; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
-  int64_t display_period_ns() const { return 0; }
-  bool showing() const { return false; }
-  bool wait_until_showing(std::chrono::milliseconds) { return false; }
-  void note_presented(uint32_t /*swap*/, uint64_t /*not_before_ns*/ = 0) {}
-  void forget_presented(uint32_t /*swap*/) {}
-  void note_drawn(uint32_t /*swap*/) {}
-  int take_shown(Shown* /*out*/, int /*max*/, uint64_t /*timeout_ms*/, unsigned /*feedback*/) {
-    return 0;
+  int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
+  bool showing() const { return direct_active_.load(std::memory_order_acquire); }
+  bool wait_until_showing(std::chrono::milliseconds) const { return showing(); }
+
+  void note_presented(uint32_t /*swap*/, uint64_t /*not_before_ns*/ = 0) {
+    hidden_.store(false, std::memory_order_relaxed);
   }
-  void hide() {}
+  void forget_presented(uint32_t /*swap*/) {}
+  void note_drawn(uint32_t swap) {
+    if (!swap) return;
+    {
+      std::lock_guard<std::mutex> hold(shown_mu_);
+      shown_.push_back(Shown{swap, static_cast<uint64_t>(mono_ns()), 0, 0, 0});
+      if (shown_.size() > kShownKept) shown_.pop_front();
+    }
+    shown_cv_.notify_all();
+  }
+  int take_shown(Shown* out, int max, uint64_t timeout_ms, unsigned feedback) {
+    (void)feedback;
+    std::unique_lock<std::mutex> hold(shown_mu_);
+    shown_cv_.wait_for(hold, std::chrono::milliseconds(timeout_ms),
+                       [&] { return !shown_.empty() || stopping_.load(std::memory_order_acquire); });
+    int n = 0;
+    for (; n < max && !shown_.empty(); ++n) {
+      out[n] = shown_.front();
+      shown_.pop_front();
+    }
+    return n;
+  }
+  void hide() { hidden_.store(true, std::memory_order_relaxed); }
 
  private:
+  static constexpr size_t kMaxQueuedInputs = 1024;
+  static constexpr size_t kMaxOutBytes = 64 * 1024;
+  static constexpr size_t kShownKept = 64;
+
+  static int64_t mono_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  }
+
+  static void store_le32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+    p[2] = static_cast<uint8_t>(v >> 16);
+    p[3] = static_cast<uint8_t>(v >> 24);
+  }
+
+  static void store_le_f32(uint8_t* p, float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    store_le32(p, bits);
+  }
+
+  static std::array<uint8_t, kInputRecordBytes> make_no_pictures_opt_in() {
+    std::array<uint8_t, kInputRecordBytes> rec{};
+    store_le32(rec.data(), kMagicNoPictures);
+    store_le32(rec.data() + 4, 1u);  // 'IDNP' 1：不接收 host 直出画面
+    return rec;
+  }
+
+  static std::array<uint8_t, kInputRecordBytes> make_pointer_record(uint32_t buttons, float x, float y) {
+    std::array<uint8_t, kInputRecordBytes> rec{};
+    store_le32(rec.data(), kMagicPointer);
+    store_le32(rec.data() + 4, buttons);
+    store_le32(rec.data() + 8, 1u);  // flags bit0=1: 绝对坐标 [0,1]
+    store_le_f32(rec.data() + 12, x);
+    store_le_f32(rec.data() + 16, y);
+    return rec;
+  }
+
+  static std::array<uint8_t, kInputRecordBytes> make_wheel_record(float dy, float dx) {
+    std::array<uint8_t, kInputRecordBytes> rec{};
+    store_le32(rec.data(), kMagicWheel);
+    store_le_f32(rec.data() + 4, dy);
+    store_le_f32(rec.data() + 8, dx);
+    return rec;
+  }
+
+  static std::array<uint8_t, kInputRecordBytes> make_key_record(uint16_t usage, bool down) {
+    std::array<uint8_t, kInputRecordBytes> rec{};
+    store_le32(rec.data(), kMagicKey);
+    store_le32(rec.data() + 4, kHidPageKeyboard);
+    store_le32(rec.data() + 8, usage);
+    store_le32(rec.data() + 12, down ? 1u : 0u);
+    return rec;
+  }
+
+  // 非阻塞入队 20 字节记录，并通过 eventfd 唤醒输入桥接线程；绝不阻塞 UI 线程。
+  void enqueue_input(const std::array<uint8_t, kInputRecordBytes>& rec) {
+    if (panel_sock_.empty() || stopping_.load(std::memory_order_acquire)) return;
+    {
+      std::lock_guard<std::mutex> hold(input_mu_);
+      if (input_count_ == kMaxQueuedInputs) {
+        input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
+        --input_count_;
+      }
+      input_ring_[(input_begin_ + input_count_) % kMaxQueuedInputs] = rec;
+      ++input_count_;
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+      const uint64_t one = 1;
+      (void)!write(fd, &one, sizeof(one));
+    }
+  }
+
+  void drain_input_ring(std::vector<uint8_t>& out) {
+    std::lock_guard<std::mutex> hold(input_mu_);
+    while (input_count_ > 0 && out.size() < kMaxOutBytes) {
+      const auto& rec = input_ring_[input_begin_];
+      out.insert(out.end(), rec.begin(), rec.end());
+      input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
+      --input_count_;
+    }
+  }
+
+  static void linux_pointer_cb(void* ctx, uint16_t x, uint16_t y, uint16_t width, uint16_t height,
+                               uint32_t buttons) {
+    auto* self = static_cast<DisplayOut*>(ctx);
+    if (!self || self->panel_sock_.empty() || width == 0 || height == 0) return;
+    const float fx = std::clamp(static_cast<float>(x) / static_cast<float>(width), 0.0f, 1.0f);
+    const float fy = std::clamp(static_cast<float>(y) / static_cast<float>(height), 0.0f, 1.0f);
+    self->enqueue_input(make_pointer_record(buttons, fx, fy));
+  }
+
+  static void linux_wheel_cb(void* ctx, int32_t dy, int32_t dx) {
+    auto* self = static_cast<DisplayOut*>(ctx);
+    if (!self || self->panel_sock_.empty() || (dy == 0 && dx == 0)) return;
+    self->enqueue_input(make_wheel_record(static_cast<float>(dy), static_cast<float>(dx)));
+  }
+
+  static void linux_scroll_cb(void* ctx, const RvgWindowScroll* scroll) {
+    auto* self = static_cast<DisplayOut*>(ctx);
+    if (!self || self->panel_sock_.empty() || !scroll) return;
+    float dy = static_cast<float>(scroll->notches_dy);
+    float dx = static_cast<float>(scroll->notches_dx);
+    if (dy == 0.0f && dx == 0.0f && (scroll->dy != 0 || scroll->dx != 0)) {
+      // RvgWindowScroll::dy/dx 为 1/256 host point；Linux 每行 10 points 折算 1 个滚轮档位。
+      constexpr float kFixedPerNotch = 256.0f * 10.0f;
+      dy = static_cast<float>(scroll->dy) / kFixedPerNotch;
+      dx = static_cast<float>(scroll->dx) / kFixedPerNotch;
+    }
+    if (dy == 0.0f && dx == 0.0f) return;
+    self->enqueue_input(make_wheel_record(dy, dx));
+  }
+
+  static void linux_key_cb(void* ctx, uint16_t usage, bool down) {
+    auto* self = static_cast<DisplayOut*>(ctx);
+    if (!self || self->panel_sock_.empty()) return;
+    self->enqueue_input(make_key_record(usage, down));
+  }
+
+  static void linux_close_cb(void* ctx) {
+    auto* self = static_cast<DisplayOut*>(ctx);
+    if (self && self->say_) self->say_("the display: window closed, requesting shutdown");
+    raise(SIGTERM);
+    // gpu-host 在 exit_on_sigterm() 中阻塞 SIGTERM 并由 sigwait 线程接收进程级信号；
+    // 线程定向的 raise(SIGTERM) 无法唤醒 sigwait，追加进程级投递以保证优雅 quiesce。
+    kill(getpid(), SIGTERM);
+  }
+
+  bool start_input_thread() {
+    const int wfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (wfd < 0) {
+      if (say_) say_("the display: eventfd failed (%s)", strerror(errno));
+      return false;
+    }
+    wake_fd_.store(wfd, std::memory_order_release);
+    input_thread_ = std::thread([this] { input_loop(); });
+    return true;
+  }
+
+  void stop_input_thread() {
+    stopping_.store(true, std::memory_order_release);
+    shown_cv_.notify_all();
+    const int wfd = wake_fd_.load(std::memory_order_acquire);
+    if (wfd >= 0) {
+      const uint64_t one = 1;
+      (void)!write(wfd, &one, sizeof(one));
+    }
+    if (input_thread_.joinable()) input_thread_.join();
+    wake_fd_.store(-1, std::memory_order_release);
+    if (wfd >= 0) close(wfd);
+  }
+
+  int connect_panel_socket() {
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (panel_sock_.size() >= sizeof(addr.sun_path)) return -1;
+    std::memcpy(addr.sun_path, panel_sock_.c_str(), panel_sock_.size() + 1);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc != 0 && errno == EINPROGRESS) {
+      pollfd pfd{fd, POLLOUT, 0};
+      const int pr = poll(&pfd, 1, 100);
+      if (pr > 0) {
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) rc = 0;
+      }
+    }
+    if (rc != 0) {
+      close(fd);
+      return -1;
+    }
+    return fd;
+  }
+
+  static bool flush_out(int fd, std::vector<uint8_t>& out, size_t& off) {
+    while (off < out.size()) {
+      const ssize_t n = send(fd, out.data() + off, out.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n > 0) {
+        off += static_cast<size_t>(n);
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return true;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool drain_panel_incoming(int fd, std::vector<uint8_t>& buf) {
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)];
+    for (;;) {
+      iovec iov{buf.data(), buf.size()};
+      msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = cbuf;
+      msg.msg_controllen = sizeof(cbuf);
+      const ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+      if (n > 0) {
+        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+          if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+            const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < count; ++i) {
+              int rfd = -1;
+              std::memcpy(&rfd, CMSG_DATA(c) + i * sizeof(int), sizeof(rfd));
+              if (rfd >= 0) close(rfd);
+            }
+          }
+        }
+        continue;
+      }
+      if (n == 0) return false;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+      if (errno == EINTR) continue;
+      return false;
+    }
+  }
+
+  void input_loop() {
+    pthread_setname_np(pthread_self(), "display-input");
+    int fd = -1;
+    std::vector<uint8_t> out;
+    size_t out_off = 0;
+    std::vector<uint8_t> discard(64 * 1024);
+    auto next_retry = std::chrono::steady_clock::now();
+    bool warned_wait = false;
+
+    auto disconnect = [&](const char* why) {
+      if (fd >= 0) {
+        close(fd);
+        fd = -1;
+        if (say_) say_("the display: panel input disconnected (%s); reconnecting", why);
+      }
+      out.clear();
+      out_off = 0;
+      next_retry = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    };
+
+    auto try_connect = [&]() {
+      if (fd >= 0) return;
+      const int new_fd = connect_panel_socket();
+      if (new_fd < 0) {
+        if (!warned_wait) {
+          warned_wait = true;
+          if (say_) say_("the display: waiting for panel socket %s", panel_sock_.c_str());
+        }
+        next_retry = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        return;
+      }
+      fd = new_fd;
+      warned_wait = false;
+      out.clear();
+      out_off = 0;
+      const auto np = make_no_pictures_opt_in();
+      out.insert(out.end(), np.begin(), np.end());
+      drain_input_ring(out);
+      if (say_) say_("the display: connected to panel input socket %s", panel_sock_.c_str());
+    };
+
+    while (!stopping_.load(std::memory_order_acquire)) {
+      if (fd < 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_retry) try_connect();
+        if (fd < 0) {
+          const int wfd = wake_fd_.load(std::memory_order_acquire);
+          const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(next_retry - now).count();
+          const int wait_ms = static_cast<int>(std::clamp<int64_t>(rem, 1, 100));
+          pollfd pfd{wfd, POLLIN, 0};
+          if (wfd < 0 || poll(&pfd, 1, wait_ms) > 0) {
+            if (wfd >= 0 && (pfd.revents & POLLIN)) {
+              uint64_t drained = 0;
+              (void)!read(wfd, &drained, sizeof(drained));
+            }
+          }
+          continue;
+        }
+      }
+
+      drain_input_ring(out);
+      short events = POLLIN;
+      if (out_off < out.size()) events |= POLLOUT;
+      pollfd pfds[2] = {
+          {wake_fd_.load(std::memory_order_acquire), POLLIN, 0},
+          {fd, events, 0},
+      };
+      const int pr = poll(pfds, 2, -1);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        disconnect(strerror(errno));
+        continue;
+      }
+      if (pfds[0].revents & POLLIN) {
+        uint64_t drained = 0;
+        (void)!read(pfds[0].fd, &drained, sizeof(drained));
+        drain_input_ring(out);
+        if (out_off < out.size() && !flush_out(fd, out, out_off)) {
+          disconnect("send failed");
+          continue;
+        }
+        if (out_off >= out.size()) {
+          out.clear();
+          out_off = 0;
+        }
+      }
+      if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        disconnect("peer closed");
+        continue;
+      }
+      if (pfds[1].revents & POLLIN) {
+        if (!drain_panel_incoming(fd, discard)) {
+          disconnect("peer closed");
+          continue;
+        }
+      }
+      if (out_off < out.size() && (pfds[1].revents & POLLOUT)) {
+        if (!flush_out(fd, out, out_off)) {
+          disconnect("send failed");
+          continue;
+        }
+      }
+      if (out_off >= out.size()) {
+        out.clear();
+        out_off = 0;
+      }
+    }
+    if (fd >= 0) close(fd);
+  }
+
   void (*say_)(const char* fmt, ...) = nullptr;
   uint32_t width_ = 0;
   uint32_t height_ = 0;
+  std::string panel_sock_;
+  RvgWindowCallbacks callbacks_{};
+  std::atomic<bool> direct_active_{false};
+  std::atomic<bool> hidden_{false};
+  std::atomic<int64_t> display_period_ns_{0};
+
+  std::mutex shown_mu_;
+  std::condition_variable shown_cv_;
+  std::deque<Shown> shown_;
+
+  std::atomic<bool> stopping_{false};
+  std::atomic<int> wake_fd_{-1};
+  std::thread input_thread_;
+  std::mutex input_mu_;
+  std::array<std::array<uint8_t, kInputRecordBytes>, kMaxQueuedInputs> input_ring_{};
+  size_t input_begin_ = 0;
+  size_t input_count_ = 0;
 };
 
 #endif  // __ANDROID__

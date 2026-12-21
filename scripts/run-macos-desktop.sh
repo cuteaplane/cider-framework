@@ -34,6 +34,10 @@ TIMEOUT="${CIDER_TIMEOUT:-}"
 HEADLESS="${CIDER_HEADLESS:-0}"
 KEEP_SESSION="${CIDER_KEEP_SESSION:-0}"
 ENABLE_GPU="${CIDER_GPU:-0}"
+ENABLE_GPU_DIRECT="${CIDER_GPU_DIRECT:-0}"
+if [[ "$ENABLE_GPU_DIRECT" == "1" ]]; then
+  ENABLE_GPU=1
+fi
 ENABLE_NET="${CIDER_NET:-0}"
 GPU_HOST="${CIDER_GPU_HOST:-/tmp/cider-m3-ws/gpu-linux/bin/gpu-host}"
 GPU_BUNDLE="${CIDER_GPU_BUNDLE:-/tmp/cider-m3-ws/gpu-linux/reims-graphics.bundle}"
@@ -55,12 +59,14 @@ while (($#)); do
       ;;
     --fresh) FRESH=1; shift ;;
     --gpu) ENABLE_GPU=1; shift ;;
+    --gpu-direct) ENABLE_GPU=1; ENABLE_GPU_DIRECT=1; shift ;;
     --net) ENABLE_NET=1; shift ;;
     -h|--help)
-      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--net]"
+      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--gpu-direct] [--net]"
       echo "状态目录默认由 CIDER_STATE_DIR 指定，否则为 CIDER_STAGE_DIR/state。"
       echo "--fresh 清除该目录内由本脚本管理的持久状态。"
       echo "--gpu   启用桌面 Linux Vulkan 1.4 硬件 GPU 加速（等价于 CIDER_GPU=1）。"
+      echo "--gpu-direct 启用 GPU 加速并由 gpu-host 直接打开 Wayland/Vulkan 窗口（不启动 cider-panel-wayland；等价于 CIDER_GPU=1 CIDER_GPU_DIRECT=1）。"
       echo "--net   启用宿主机网络共享并同步 /etc/resolv.conf（等价于 CIDER_NET=1；默认保持离线隔离）。"
       echo "        提示：普通用户 ICMP ping 需宿主机 net.ipv4.ping_group_range 包含当前用户 gid。"
       exit 0
@@ -74,7 +80,7 @@ done
   exit 2
 }
 [[ -x "$CIDER" ]] || { echo "ERROR: 找不到可执行 cider 二进制: $CIDER" >&2; exit 2; }
-if [[ "$HEADLESS" != "1" && ! -x "$PANEL" ]]; then
+if [[ "$HEADLESS" != "1" && "$ENABLE_GPU_DIRECT" != "1" && ! -x "$PANEL" ]]; then
   echo "ERROR: 找不到可执行 Wayland 面板: $PANEL" >&2
   exit 2
 fi
@@ -568,7 +574,7 @@ if not os.path.exists(sa_path):
     os.chmod(sa_path, 0o666)
 PY
 
-if [[ "$HEADLESS" != "1" ]]; then
+if [[ "$HEADLESS" != "1" && "$ENABLE_GPU_DIRECT" != "1" ]]; then
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
   export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
   "$PANEL" \
@@ -582,7 +588,13 @@ fi
 
 gpu_args=()
 if [[ "$ENABLE_GPU" == "1" ]]; then
-  "$GPU_HOST" -v --guest-arch x86_64 --surface-ram "$GPU_SURFACE_RAM" \
+  gpu_host_args=(-v --guest-arch x86_64 --surface-ram "$GPU_SURFACE_RAM")
+  if [[ "$ENABLE_GPU_DIRECT" == "1" ]]; then
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+    gpu_host_args+=(--mode "${WIDTH}x${HEIGHT}" --display "direct:$S/sockets/panel.sock")
+  fi
+  "$GPU_HOST" "${gpu_host_args[@]}" \
     "$S/sockets/gpu.sock" >"$L/gpu-host.log" 2>&1 &
   gpu_pid=$!
   for _ in $(seq 1 50); do
