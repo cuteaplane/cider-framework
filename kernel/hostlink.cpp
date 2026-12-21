@@ -124,8 +124,19 @@ pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
-std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
-std::atomic<void (*)()> g_scanout_unlock{nullptr};
+pthread_mutex_t g_scanout_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+struct ScanoutCallbacks {
+  bool (*lock)(Picture*) = nullptr;
+  void (*unlock)() = nullptr;
+};
+ScanoutCallbacks g_scanout_cbs{};
+
+ScanoutCallbacks load_scanout_cbs() {
+  pthread_mutex_lock(&g_scanout_cb_lock);
+  const ScanoutCallbacks cbs = g_scanout_cbs;
+  pthread_mutex_unlock(&g_scanout_cb_lock);
+  return cbs;
+}
 bool g_power = true;
 uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position (this process)
 // Guest set_properties runs in children. The framebuffer-owning guest often serves the
@@ -452,8 +463,9 @@ uint64_t now_ms() { return now_us() / 1000ULL; }
 
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
 uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
-  auto lock = g_scanout_lock.load();
-  auto unlock = g_scanout_unlock.load();
+  const ScanoutCallbacks cbs = load_scanout_cbs();
+  auto lock = cbs.lock;
+  auto unlock = cbs.unlock;
   Picture p;
   if (!lock || !unlock || !lock(&p)) return 0;
   out->resize(static_cast<size_t>(p.width) * p.height * 4);
@@ -616,8 +628,9 @@ struct ShmRing {
   bool scan_and_present(uint32_t* out_slot, uint32_t* out_dx, uint32_t* out_dy,
                         uint32_t* out_dw, uint32_t* out_dh, bool* out_init) {
     *out_init = false;
-    auto lock = g_scanout_lock.load();
-    auto unlock = g_scanout_unlock.load();
+    const ScanoutCallbacks cbs = load_scanout_cbs();
+    auto lock = cbs.lock;
+    auto unlock = cbs.unlock;
     Picture p;
     if (!lock || !unlock || !lock(&p)) return false;
 
@@ -2407,8 +2420,17 @@ bool sensor_interval_of(Sensor sensor, uint32_t* out_us) {
 }
 
 void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
-  g_scanout_lock.store(lock);
-  g_scanout_unlock.store(unlock);
+  pthread_mutex_lock(&g_scanout_cb_lock);
+  g_scanout_cbs.lock = lock;
+  g_scanout_cbs.unlock = unlock;
+  pthread_mutex_unlock(&g_scanout_cb_lock);
+}
+
+bool is_scanout(bool (*lock)(Picture*)) {
+  pthread_mutex_lock(&g_scanout_cb_lock);
+  const bool match = (g_scanout_cbs.lock == lock);
+  pthread_mutex_unlock(&g_scanout_cb_lock);
+  return match;
 }
 
 void changed(bool shown_by_host) {

@@ -307,6 +307,8 @@ struct ScanPacer {
   }
 };
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+// 查询当前注册的 scanout 读锁回调是否为指定函数（用于让退居二线的软件 watcher 停止抢刷）。
+bool is_scanout(bool (*lock)(Picture*));
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
 void changed(bool shown_by_host = false);

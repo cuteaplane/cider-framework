@@ -435,8 +435,8 @@ class PanelWindow {
   }
   static void pointer_enter(void* data, wl_pointer* pointer, uint32_t serial, wl_surface* surface,
                             wl_fixed_t sx, wl_fixed_t sy) {
-    (void)pointer;
-    (void)serial;
+    // 隐藏宿主机 Wayland 鼠标光标，避免与 guest macOS 渲染的光标叠成双光标。
+    wl_pointer_set_cursor(pointer, serial, nullptr, 0, 0);
     static_cast<PanelWindow*>(data)->handle_pointer_enter(surface, sx, sy);
   }
   static void pointer_leave(void* data, wl_pointer* pointer, uint32_t serial, wl_surface* surface) {

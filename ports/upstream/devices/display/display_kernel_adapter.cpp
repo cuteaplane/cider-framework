@@ -67,6 +67,9 @@ bool g_watch_run = false;
 pthread_t g_watch_thread{};
 bool g_watch_started = false;
 
+bool scanout_lock(idroid::hostlink::Picture* p);
+void scanout_unlock();
+
 void* scanout_watch(void*) {
   dd::ScanoutDetector detector;
   for (;;) {
@@ -75,6 +78,12 @@ void* scanout_watch(void*) {
       const auto delay =
           std::chrono::microseconds(static_cast<int64_t>(detector.next_delay_us()));
       if (g_watch_cv.wait_for(lk, delay, [] { return !g_watch_run; })) break;
+    }
+    // 一旦 DisplayPipe (IOSurface) 接管了 hostlink scanout，软件 VRAM watcher
+    // 必须停止触发 hostlink::changed()，避免双源抢刷导致画面撕裂与重影。
+    if (!idroid::hostlink::is_scanout(scanout_lock)) {
+      detector.note_unavailable();
+      continue;
     }
     bool changed = false;
     {
