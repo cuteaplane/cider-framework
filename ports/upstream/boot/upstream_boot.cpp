@@ -54,6 +54,7 @@
 #pragma GCC diagnostic pop
 #endif
 #include "darwin.h"
+#include "device_id.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "host/linux/sud/selector.h"
@@ -67,7 +68,10 @@
 #include "memobj.h"
 #include "path.h"
 #include "proc.h"
+#include "sandbox.h"
 #include "sensors.h"
+#include "sysv_sem.h"
+#include "tcp_endpoints.h"
 #include "session/path_safety.h"
 #include "shm.h"
 #include "signals.h"
@@ -792,8 +796,11 @@ int boot_main(const cider::runner::CliOptions& options) {
   clear_shm_dir();
 
   // 4. CPU topology, shared arena, shared locks/caches and soft devices.
+  idroid::device_id::init();
   idroid::cpu_topo::init();
   idroid::shm::init();
+  idroid::sandbox::init();
+  idroid::hostlink::init();
   // 必须在 shm::init() 之后、iokit::init() 之前连接 gpu-host：
   // gpu::use_host() 依赖共享内存分配 GonePorts，且 iokit::init() 根据 gpu::present() 发布 RgfxAccelerator。
   if (options.has_gpu_socket && !options.gpu_socket.empty()) {
@@ -820,7 +827,9 @@ int boot_main(const cider::runner::CliOptions& options) {
   const int32_t first_pid = cider::runner::first_guest_pid(options.boot_mode);
   idroid::ipc::init(first_pid);
   idroid::proc::init_first(first_pid);
+  idroid::sysv_sem::init();
   idroid::fileport::init();
+  if (idroid::darwin::g_macos_ssv) idroid::tcp_endpoints::init();
   idroid::memobj::init();
   idroid::iosurface::init();
   idroid::iokit::init_input();
