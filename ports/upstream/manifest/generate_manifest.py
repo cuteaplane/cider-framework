@@ -4,10 +4,9 @@
 
 The manifest locks the read-only upstream iDroid commit/tree and records the
 classification, owner, patch rationale and upstream git blob SHA-1 for every
-kernel compilation unit in the 46-file upstream list. 34 files are compiled in
-place (23 direct + 11 patched after the bsd_fs.cpp correctness patch; 25/34
-byte-identical to upstream, >= the 24 minimum); 12 are excluded/replaced by
-Cider platform components.
+kernel compilation unit in the 53-file upstream list. 41 files are compiled in
+place (27 direct + 14 patched; 27/41 byte-identical to upstream); 12 are
+excluded/replaced by Cider platform components.
 
 Usage:
   python3 ports/upstream/manifest/generate_manifest.py            # write
@@ -24,15 +23,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-UPSTREAM_COMMIT = "10075dd9d0260b9cb114ad88dde5fe994d5ba7f2"
-UPSTREAM_KERNEL_TREE = "b32114763c178c6cf1845c4406af26b83a6e6abe"
-DOWNSTREAM_BASELINE_COMMIT = "10075dd9d0260b9cb114ad88dde5fe994d5ba7f2"
+UPSTREAM_COMMIT = "d10d0d8f85891c18aad847f340c556b81d1fc6ad"
+UPSTREAM_KERNEL_TREE = "b33cc1fbf3821db938ead40dacbbed274f876ee2"
+DOWNSTREAM_BASELINE_COMMIT = "d10d0d8f85891c18aad847f340c556b81d1fc6ad"
 DOWNSTREAM_SNAPSHOT_COMMIT = "75491525b617ca40a1ff440f566c4c82caae4199"
 
-# Metadata transcribed from section 2 of upstream_kernel_reuse_plan.md.
 # Keep source order identical to the upstream CMakeLists.txt unit order.
 SOURCES = [
-    # --- 24 direct (直) files: must remain byte-identical to upstream ---
     {
         "name": "log.cpp",
         "classification": "direct",
@@ -42,10 +39,17 @@ SOURCES = [
     },
     {
         "name": "darwin.cpp",
+        "classification": "patched",
+        "owner": "cider",
+        "patch_reason": "is_macos_sealed_guest_path 放行已建模为可写卷的 /System/Volumes/Preboot。",
+        "verification_focus": "复用 errno、标志和结构转换，核验 x86_64 LP64 布局。",
+    },
+    {
+        "name": "diskimage.cpp",
         "classification": "direct",
         "owner": "none",
         "patch_reason": None,
-        "verification_focus": "复用 errno、标志和结构转换，核验 x86_64 LP64 布局。",
+        "verification_focus": "与上游同步直编，验证链接与单测回归。",
     },
     {
         "name": "cred.cpp",
@@ -62,13 +66,26 @@ SOURCES = [
         "verification_focus": "配置唯一客体根，测试绝对链接、相对链接和越根拒绝。",
     },
     {
+        "name": "device_id.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "与上游同步直编，验证链接与单测回归。",
+    },
+    {
+        "name": "rlimit.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "与上游同步直编，验证链接与单测回归。",
+    },
+    {
         "name": "identity.cpp",
         "classification": "direct",
         "owner": "none",
         "patch_reason": None,
         "verification_focus": "保留设备资料和 macOS 模式识别，Intel CPU 身份集中到 B3。",
     },
-    # --- 10 patched (补) files: local neutral platform seams only ---
     {
         "name": "bsd.cpp",
         "classification": "patched",
@@ -115,8 +132,15 @@ SOURCES = [
         "name": "bsd_fs.cpp",
         "classification": "patched",
         "owner": "K8",
-        "patch_reason": "do_getattrlist: honour FSOPT_ATTR_CMN_EXTENDED by reading the forkattr field as CMNEXT and packing ATTR_CMNEXT_NOFIRMLINKPATH/RELPATH as attrreference paths (fseventsd crash). Correctness patch; direct 24->23, unchanged 26->25 (>=24 policy holds).",
-        "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV；NOFIRMLINKPATH 路径属性、混合属性顺序、相对偏移、短缓冲与无宿主路径泄漏。",
+        "patch_reason": "do_getattrlist 支持 FSOPT_ATTR_CMN_EXTENDED（ATTR_CMNEXT_NOFIRMLINKPATH/RELPATH/EXT_FLAGS），并补齐 /dev 节点 devfs fsid。",
+        "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV；NOFIRMLINKPATH/EXT_FLAGS 路径属性与无宿主路径泄漏。",
+    },
+    {
+        "name": "sysv_sem.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "与上游同步直编，验证链接与单测回归。",
     },
     {
         "name": "bsd_net.cpp",
@@ -169,17 +193,17 @@ SOURCES = [
     },
     {
         "name": "ipc.cpp",
-        "classification": "direct",
-        "owner": "none",
-        "patch_reason": None,
+        "classification": "patched",
+        "owner": "cider",
+        "patch_reason": "Cider x86_64/macOS 15 适配或通用语义修复。",
         "verification_focus": "唯一端口和消息队列，保留 MIG 转发、权利转移和超时。",
     },
     {
         "name": "iosurface.cpp",
         "classification": "patched",
         "owner": "K7",
-        "patch_reason": "共享 surface 映射经 A4 预留校验，保留对象和引用管理。",
-        "verification_focus": "保留 IOKit/GPU/IOSurface 服务，先覆盖无显示设备和 CPU 路径。",
+        "patch_reason": "固定 16 KiB state 页并按 16 KiB 对齐 surface RAM 分配，匹配 x86_64 下 reims-vgpu surface block 粒度。",
+        "verification_focus": "保留 IOKit/GPU/IOSurface 服务与零拷贝 surface RAM 分配对齐。",
     },
     {
         "name": "scaler.cpp",
@@ -192,8 +216,8 @@ SOURCES = [
         "name": "gpu.cpp",
         "classification": "patched",
         "owner": "K7",
-        "patch_reason": "区分私有保留区和客体映射，固定替换要求所有权证明。保留 GPU 协议。",
-        "verification_focus": "先覆盖无显示设备和 CPU 路径。",
+        "patch_reason": "实现 RgfxAccelerator type 4 DisplayPipe 呈现闭环、动态 VRAM 探测及 GL surface (type 0x20) 适配。",
+        "verification_focus": "验证 DisplayPipe 事务提交、VBL 60Hz 相位与 gpu-host 零拷贝呈现。",
     },
     {
         "name": "shm.cpp",
@@ -201,6 +225,13 @@ SOURCES = [
         "owner": "K4",
         "patch_reason": "cntvct_el0/yield 在 x86_64 下切换为 commpage::absolute_time()/pause；保留共享锁、futex 和退出协调。",
         "verification_focus": "共享锁超时与时钟频率成对替换。",
+    },
+    {
+        "name": "sandbox.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "与上游同步直编，验证链接与单测回归。",
     },
     {
         "name": "sem.cpp",
@@ -225,10 +256,10 @@ SOURCES = [
     },
     {
         "name": "iokit.cpp",
-        "classification": "direct",
-        "owner": "none",
-        "patch_reason": None,
-        "verification_focus": "先验真实 Registry 服务，ARM 设备树片段及未接入外设不能作为 Intel 硬件能力宣称。",
+        "classification": "patched",
+        "owner": "cider",
+        "patch_reason": "x86_64 HID/AGDC/IOClassNameOverride/ReimsGraphics 虚拟显示与加速器适配。",
+        "verification_focus": "先验真实 Registry 服务、AGDC/DisplayPipe 与精准 16.16 HID 指针事件。",
     },
     {
         "name": "battery.cpp",
@@ -236,6 +267,20 @@ SOURCES = [
         "owner": "none",
         "patch_reason": None,
         "verification_focus": "保留状态和通知，宿主无数据时不启用采集。",
+    },
+    {
+        "name": "bluetooth.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "与上游同步直编，验证链接与单测回归。",
+    },
+    {
+        "name": "bluetooth_audio.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "与上游同步直编，验证链接与单测回归。",
     },
     {
         "name": "sensors.cpp",
@@ -386,14 +431,13 @@ def build_manifest(repo: Path, upstream: Path) -> dict:
     subject = run_git(source, "log", "-1", "--format=%s", UPSTREAM_COMMIT).strip()
     blobs = upstream_blobs(source)
 
-    if len(SOURCES) != 34:
-        raise RuntimeError(f"expected 34 compiled sources, got {len(SOURCES)}")
+    if len(SOURCES) != 41:
+        raise RuntimeError(f"expected 41 compiled sources, got {len(SOURCES)}")
     direct = [s for s in SOURCES if s["classification"] == "direct"]
     patched = [s for s in SOURCES if s["classification"] == "patched"]
-    if len(direct) != 23 or len(patched) != 11:
+    if len(direct) != 27 or len(patched) != 14:
         raise RuntimeError(
-            f"expected 23 direct + 11 patched (bsd_fs.cpp correctness patch), "
-            f"got {len(direct)} + {len(patched)}"
+            f"expected 27 direct + 14 patched, got {len(direct)} + {len(patched)}"
         )
     if len(EXCLUDED) != 12:
         raise RuntimeError(f"expected 12 excluded sources, got {len(EXCLUDED)}")
@@ -459,7 +503,7 @@ def build_manifest(repo: Path, upstream: Path) -> dict:
         "policy": {
             "compile_in_place": True,
             "no_ports_copies": True,
-            "min_byte_identical_cpp": 24,
+            "min_byte_identical_cpp": 27,
             "direct_byte_identical_required": True,
             "toolchains": ["gcc-15.2.0", "clang-21.1.8"],
         },

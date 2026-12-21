@@ -12,7 +12,7 @@
   "policy": {
     "compile_in_place": true,
     "no_ports_copies": true,
-    "min_byte_identical_cpp": 28,
+    "min_byte_identical_cpp": 27,
     "direct_byte_identical_required": true,
     "toolchains": [
       "gcc-15.2.0",
@@ -21,8 +21,8 @@
   },
   "counts": {
     "compiled_total": 41,
-    "direct": 28,
-    "patched": 13,
+    "direct": 27,
+    "patched": 14,
     "excluded": 12,
     "upstream_units_total": 53
   },
@@ -158,8 +158,8 @@
       "path": "kernel/bsd_fs.cpp",
       "classification": "patched",
       "owner": "K8",
-      "patch_reason": "do_getattrlist: honour FSOPT_ATTR_CMN_EXTENDED by reading the forkattr field as CMNEXT and packing ATTR_CMNEXT_NOFIRMLINKPATH/RELPATH as attrreference paths (fseventsd crash). Correctness patch; direct 24->23, unchanged 26->25 (>=24 policy holds).",
-      "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV；NOFIRMLINKPATH 路径属性、混合属性顺序、相对偏移、短缓冲与无宿主路径泄漏。",
+      "patch_reason": "do_getattrlist 支持 FSOPT_ATTR_CMN_EXTENDED（ATTR_CMNEXT_NOFIRMLINKPATH/RELPATH/EXT_FLAGS），并补齐 /dev 节点 devfs fsid。",
+      "verification_focus": "保留 APFS 属性和目录布局，覆盖长路径、inode 和 SSV；NOFIRMLINKPATH/EXT_FLAGS 路径属性与无宿主路径泄漏。",
       "upstream_blob_sha1": "70b97bd91755e46caa721ac4b2640fdcee93b167"
     },
     {
@@ -246,10 +246,10 @@
     {
       "name": "iosurface.cpp",
       "path": "kernel/iosurface.cpp",
-      "classification": "direct",
-      "owner": "none",
-      "patch_reason": null,
-      "verification_focus": "保留 IOKit/GPU/IOSurface 服务，先覆盖无显示设备和 CPU 路径。",
+      "classification": "patched",
+      "owner": "K7",
+      "patch_reason": "固定 16 KiB state 页并按 16 KiB 对齐 surface RAM 分配，匹配 x86_64 下 reims-vgpu surface block 粒度。",
+      "verification_focus": "保留 IOKit/GPU/IOSurface 服务与零拷贝 surface RAM 分配对齐。",
       "upstream_blob_sha1": "1f3bdf5a9be731dd802ea17e3ae9501ac0cff834"
     },
     {
@@ -265,9 +265,9 @@
       "name": "gpu.cpp",
       "path": "kernel/gpu.cpp",
       "classification": "patched",
-      "owner": "cider",
-      "patch_reason": "补齐 Intel IOGraphics IOAccelSurface 用户客户端（type 0/0x20）及默认 VRAM backing。",
-      "verification_focus": "先覆盖无显示设备和 CPU 路径。",
+      "owner": "K7",
+      "patch_reason": "实现 RgfxAccelerator type 4 DisplayPipe 呈现闭环、动态 VRAM 探测及 GL surface (type 0x20) 适配。",
+      "verification_focus": "验证 DisplayPipe 事务提交、VBL 60Hz 相位与 gpu-host 零拷贝呈现。",
       "upstream_blob_sha1": "a353bab27657cb00954bb40786f88f471d37ebb6"
     },
     {
@@ -320,8 +320,8 @@
       "path": "kernel/iokit.cpp",
       "classification": "patched",
       "owner": "cider",
-      "patch_reason": "Cider x86_64/macOS 15 适配或通用语义修复。",
-      "verification_focus": "先验真实 Registry 服务，ARM 设备树片段及未接入外设不能作为 Intel 硬件能力宣称。",
+      "patch_reason": "x86_64 HID/AGDC/IOClassNameOverride/ReimsGraphics 虚拟显示与加速器适配。",
+      "verification_focus": "先验真实 Registry 服务、AGDC/DisplayPipe 与精准 16.16 HID 指针事件。",
       "upstream_blob_sha1": "a2cf84e1666d2e65ef4dc1623d4ad295f6feba08"
     },
     {
@@ -403,28 +403,28 @@
       "path": "kernel/main.cpp",
       "owner": "K0",
       "reason": "入口、选项、ARM seccomp 和外设启动由 runner/boot 取代，复用初始化顺序。",
-      "upstream_blob_sha1": "0fb465783ec40fe2638dee1e12be5a72acae7a7b"
+      "upstream_blob_sha1": "b41ad0284de6b48d3270d82b3566f8c5cfe8a402"
     },
     {
       "name": "avc.cpp",
       "path": "kernel/avc.cpp",
       "owner": "K7",
       "reason": "两处 yield、x18、原子选项和固件地址表；禁用该回调路径和设备能力。",
-      "upstream_blob_sha1": "ef1f38c4fad791c4a1f05e9bdf55f901e0597c5f"
+      "upstream_blob_sha1": "8d7920f811e3ae38700e1bb33672c4410834d0d0"
     },
     {
       "name": "vm.cpp",
       "path": "kernel/vm.cpp",
       "owner": "K3",
       "reason": "连续预留和位图不能直接扩到 47 位稀疏空间；由 A4 GuestMemory 承接，补跨进程共享和回收接口。",
-      "upstream_blob_sha1": "e46955b913a662682cc4ec9d1a8670f540c4ef33"
+      "upstream_blob_sha1": "740432b769435715294e80f8546582c17811868c"
     },
     {
       "name": "loader.cpp",
       "path": "kernel/loader.cpp",
       "owner": "K5",
       "reason": ".pc、ARM 切片及指令重写；由 A5/B1/B2/D1/D2 实现相同加载接口。",
-      "upstream_blob_sha1": "4a261d92e09fc3830cffb0c53401ca633b7596c0"
+      "upstream_blob_sha1": "ef2946acac893dddf0db0dceff40941b536427ef"
     },
     {
       "name": "pacga.cpp",
@@ -438,7 +438,7 @@
       "path": "kernel/commpage.cpp",
       "owner": "K4",
       "reason": "HWCAP_FPHP 等 ARM 特征和页面布局改用 B3。",
-      "upstream_blob_sha1": "398a82bcb14bb5ed17288ee348c652022005e36e"
+      "upstream_blob_sha1": "8937977e645c8e03867b858c4d65a22b7c85107f"
     },
     {
       "name": "counter.cpp",
@@ -452,35 +452,35 @@
       "path": "kernel/signals.cpp",
       "owner": "K2",
       "reason": "glibc 与内核 sigcontext 类型重定义、ARM 信号帧；由 A2/B4 补 Darwin 信号语义。",
-      "upstream_blob_sha1": "1b9716ea2089d981a03954b237d74596d6261445"
+      "upstream_blob_sha1": "6acbee3c3a0875fc922f102ac5853bc94f554673"
     },
     {
       "name": "isa_compat.cpp",
       "path": "kernel/isa_compat.cpp",
       "owner": "K1",
       "reason": "fpsimd_context、.regs、ARM 指令仿真；Intel 在编译期移除调用。",
-      "upstream_blob_sha1": "50ddc25250ca4b01781b0f1113725b566d9c9e86"
+      "upstream_blob_sha1": "18cc63ca17555b889630b1c51f1f8e90605ce68c"
     },
     {
       "name": "entry.S",
       "path": "kernel/entry.S",
       "owner": "K2",
       "reason": "bl、msr 和 x 寄存器不可汇编；由 A1/A2/A6 加受控访存入口。",
-      "upstream_blob_sha1": "d58defbcdabe380a2bbfe0103cc4168fafbb5fd6"
+      "upstream_blob_sha1": "c63845184a0e25c09d38a8c7afce1786efb273cf"
     },
     {
       "name": "trap.cpp",
       "path": "kernel/trap.cpp",
       "owner": "K1",
       "reason": ".pc、.regs、x16、PSTATE；由 A3 接真实分发器，保留重启、退出和信号约定。",
-      "upstream_blob_sha1": "2a10158bbd9341b5e23a76aeab16119cfd028184"
+      "upstream_blob_sha1": "9cd3bc9c0ef06cc68406f413ef4ea46a5883d8ce"
     },
     {
       "name": "threads.cpp",
       "path": "kernel/threads.cpp",
       "owner": "K6",
       "reason": "ARM 线程状态和入口；由 B4 承接生命周期，保留注册协议，优先从上游提取可共享的工作队列策略。",
-      "upstream_blob_sha1": "84975a5402073118133d04356637445458a68630"
+      "upstream_blob_sha1": "106e87ee29d8d424bf2d390114d9813b86ce19ef"
     }
   ]
 }

@@ -17,8 +17,9 @@
 ---
 
 > [!NOTE]
-> **当前处于 `alpha 0.1` 架构收敛与桌面优化阶段。**
-> 已在 `x86_64` Linux 宿主上通过原版 Intel macOS 15.8.3 (`24H241`) 完整根文件系统与统一非特权 `overlayfs` 可写数据层（[`scripts/run-macos-desktop.sh`](scripts/run-macos-desktop.sh)），在 ~25 秒内实时点亮 `1440×900` 图形登录界面并登录拉起原版 **`Dock`、`Finder`、`SystemUIServer`、`WindowManager`、`ControlCenter`** 完整桌面。通过三缓冲 `memfd` (`SCM_RIGHTS`) 零拷贝直通 Wayland `wl_shm` + 脏矩形增量刷新，面板 CPU 已降至 `0.2%–0.6%`（`~5.4 MB` 内存）；x86_64 32 字节 16.16 定点 `IOHIDPointerEventData` 与连续按钮子事件 ABI 已修复，支持精准鼠标定位与右键菜单交互。当前正推进 Phase B 通用 Darwin 底层收敛（消除残留守护进程崩溃与首次登录 `UserAccountUpdater` 阻塞）。
+> **当前处于 `alpha 0.1` 硬件 GPU 加速与架构收敛阶段。**
+> 已在 `x86_64` Linux 宿主上通过原版 Intel macOS 15.8.3 (`24H241`) 完整根文件系统与统一非特权 `overlayfs` 可写数据层（[`scripts/run-macos-desktop.sh`](scripts/run-macos-desktop.sh)），在 ~21 秒内点亮 `1440×900` 原版图形登录界面（热态二次登录 ~12 秒进入完整桌面），拉起原版 **`WindowServer`、`Dock`、`Finder`、`SystemUIServer`、`WindowManager`、`ControlCenter`** 等完整桌面组件。
+> 现已全线打通 **Metal 3 → Vulkan 硬件 GPU 加速**（`reims-vgpu` + `gpu-host` + 原生 x86_64 `reims-graphics.bundle`）：`WindowServer` 已切入 Metal 硬件合成器 + `DisplayPipe` 事务提交，“关于本机”动态上报真实显存（`ReimsGraphics 384 MB`），并支持 **`--gpu-direct`** Linux 原生 Vulkan WSI 零拷贝窗口直出（含鼠标、滚轮、键盘完整输入桥接）。当前核心桌面与硬件直出闭环已达预期，后续聚焦帧率深度优化与通用 Darwin 语义收敛。
 
 ## 项目概述
 
@@ -69,7 +70,7 @@ Cider 直接编译仓库根目录 `kernel/` 下的上游 `ikernel` 源码，并�
 | 项目 | 当前实现与限制条件 |
 |---|---|
 | **直接编译** | 默认目标 `cider` 直接编译仓库根目录 `kernel/` 下的 **41 个**上游 `ikernel` 核心 `.cpp` 文件（上游基线 `tiann/iDroid@d10d0d8f`），禁止向 `ports/` 复制实现文件 |
-| **字节级一致性** | **29/41** 个 `.cpp` 与上游 `tiann/iDroid@d10d0d8f` 逐字节一致（`direct`）；其余 **12 个**为 `patched`（`log.cpp`、`bsd.cpp`、`bsd_sysctl.cpp`、`bsd_proc.cpp`、`bsd_fs.cpp`、`mig.cpp`、`ipc.cpp`、`shm.cpp`、`proc.cpp`、`memobj.cpp`、`iokit.cpp`、`hostlink.cpp`），承载 `x86_64` 适配与通用 Darwin 语义修复 |
+| **字节级一致性** | **27/41** 个 `.cpp` 与上游 `tiann/iDroid@d10d0d8f` 逐字节一致（`direct`，含已收敛回上游的 `log.cpp`）；其余 **14 个**为 `patched`（`darwin.cpp`、`bsd.cpp`、`bsd_sysctl.cpp`、`bsd_proc.cpp`、`bsd_fs.cpp`、`mig.cpp`、`ipc.cpp`、`iosurface.cpp`、`gpu.cpp`、`shm.cpp`、`proc.cpp`、`memobj.cpp`、`iokit.cpp`、`hostlink.cpp`），承载 `x86_64` 适配、Metal/DisplayPipe 硬件加速与通用 Darwin 语义修复 |
 | **排除与替换** | 12 个 ARM64 / Android 专属单元（`entry.S`、`pacga.cpp`、`isa_compat.cpp`、`avc.cpp`、`commpage.cpp`、`counter.cpp`、`vm.cpp`、`loader.cpp`、`signals.cpp`、`threads.cpp`、`trap.cpp`、`main.cpp`）由 `ports/` 的 `x86_64`/Linux 模块实现 |
 | **旧桥隔离** | 默认构建不链接早期对照用的自写桥（`ports/bridge/{minimal,darwin}`）；仅在显式传入 `-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时构建 `cider-legacy` 对照目标 |
 | **溯源校验** | `ports/upstream/manifest/upstream_manifest.json` 记录上游 SHA 与逐文件 blob 哈希，可通过脚本在 CI 与本地核验 |
@@ -101,15 +102,19 @@ Cider 直接编译仓库根目录 `kernel/` 下的上游 `ikernel` 源码，并�
   - **DSMOS 受保护页兼容（`ports/dsmos`）**：支持解密原版 `loginwindow` 等受保护 Mach-O 页，原版登录流程可完整运行。
   - **`DATA_CONST` 重定位基线跨进程共享（`ports/upstream/loader/loader_cache.cpp`）** 与 **跨进程 `SharedTable` 死锁恢复（`ports/upstream/memory/memory_vm.cpp`）**：首次完整 slide 后将可写段封存为只读 `memfd` 基线（移至 `fileport::kPrivate` 高 fd 区），后续 `exec` 直接 `MAP_PRIVATE` 复用，全量服务运行实现 **0 jetsam**；子进程崩溃时自动原子接管遗留共享锁。
   - **三缓冲 `memfd` 零拷贝显示与精准 x86_64 HID 输入（`kernel/hostlink.cpp`、`kernel/iokit.cpp`、`ports/host/linux/panel/`）**：实现 `IONDRVFramebuffer` 204 字节完整模式描述、独立 `g_scanout_mu` 锁隔离、跨 Unix socket (`SCM_RIGHTS`) 的三缓冲 `XRGB8888` `memfd` 零拷贝直通 Wayland `wl_shm` + SSE2 逐行脏矩形 `wl_surface_damage_buffer`（面板 CPU 从 `35.9%` 降至 `0.2%–0.6%`，内存 `~5.4 MB`，`WindowServer` CPU `54.4% → ~23%`）；修复 macOS 15 x86_64 32 字节 16.16 定点 `IOHIDPointerEventData` 与连续按钮子事件 ABI，实现像素级精准指针定位与右键菜单交互。
-  - **实测成果**：原版 `launchd` ~25 秒点亮 `1440×900` 登录界面，认证登录后成功拉起原版 **`Dock`、`Finder`、`SystemUIServer`、`WindowManager`、`talagentd`、`ControlCenter`** 完整桌面并支持键鼠与右键菜单交互（全程 **0 jetsam**，`securityd` / `System.keychain` / `login.keychain-db` 完整运行）。
+  - **Metal 3 → Vulkan 硬件 GPU 加速与 `--gpu-direct` 直出（Phase 3 核心突破）**：
+    - 通过 [`scripts/build-gpu-linux.sh`](scripts/build-gpu-linux.sh) 构建 Linux `gpu-host` 与 x86_64 原生 `reims-graphics.bundle`（配合 `gpu/bundle/compat/RgfxMac15Compat.h` 稳定 Metal 3 路径）；
+    - 在 `kernel/iokit.cpp`、`kernel/gpu.cpp`、`kernel/iosurface.cpp` 实现 `RgfxDeviceControl` (AGDC)、`RgfxAccelerator type 4` (`DisplayPipe`) 事务呈现闭环、`IOClassNameOverride = "ReimsGraphicsAMD"`、16 KiB `surface RAM` 对齐与动态 `VRAM,totalMB` 上报；
+    - 在 `gpu/host/display_out.hpp` 与 `gpu/host/gpu-host.cpp` 实现 Linux `--gpu-direct` 原生 Vulkan WSI 窗口直出（零 CPU readback、`SET_SCANOUT` 激活 `guest_mode`、完整 `IDPT`/`IDCR`/`IDKY` 键鼠桥接）；
+    - **实测成果**：`WindowServer` 及十余个系统应用全部运行于 Metal/Vulkan 硬件管线，60s 达成 2500+ Vulkan render passes、`0 shadow copies`、`0 plane copies`、原生窗口自动弹出且键鼠精准跟随；原版 `launchd` 启动 ~21s 亮屏、热态二次登录 ~12s 进完整桌面，全程 **0 jetsam**。
 
 ### 后续路线图
 
 | 阶段 | 计划内容 | 状态 |
 |---|---|---|
 | **Phase 1B 扩展** | 支持更多 Intel CLI 工具（如 `ls`、受控本地网络/`curl`）、ABI 差分回归与目标系统 profile 适配 | 已完成基础闭环 |
-| **Phase 2 桌面与收敛** | `launchd` 完整图形桌面（`WindowServer` / `loginwindow` / `Dock` / `Finder`）、三缓冲 `memfd` 零拷贝面板、统一 `overlayfs` 环境层与通用 Darwin 底层语义收敛（`filecoordinationd`/DA、x86_64 异常展开、首次登录顺滑化与 PipeWire 音频） | 完整桌面已点亮并可键鼠交互，正推进 Phase B 底层收敛 |
-| **Phase 3 图形加速** | `x86_64` Metal guest bundle 适配、`reims-vgpu` / `metal2vulkan` 驱动的 Vulkan 硬件加速与延迟优化 | 规划中 |
+| **Phase 2 桌面与收敛** | `launchd` 完整图形桌面（`WindowServer` / `loginwindow` / `Dock` / `Finder`）、三缓冲 `memfd` 零拷贝面板、统一 `overlayfs` 环境层与通用 Darwin 底层语义收敛（`umask`、信号投递、AMFI、宿主联网 `--net` 与 PipeWire 音频） | 完整桌面已稳定运行（热态 12s 登录、0 jetsam） |
+| **Phase 3 图形加速** | `x86_64` Metal 3 guest bundle、`reims-vgpu` Vulkan 硬件加速、`WindowServer` Metal 合成器 + `DisplayPipe` 与 Linux `--gpu-direct` 原生直出 | 核心闭环已打通，持续推进帧率与延迟优化 |
 | **Phase 4 可引导系统** | 类 Brunch 可引导 Linux Base（UEFI + DRM/KMS 合成器 + 只读/可写分层本地装配工具 `cider-image`） | 规划中 |
 
 ## 环境要求
@@ -138,7 +143,7 @@ ctest --test-dir build/ports --output-on-failure
 ### 2. 上游源码一致性和 G2/G6 审计
 
 ```bash
-# 校验 ports/upstream/manifest/upstream_manifest.json 与锁定上游 80d3073e 的逐文件 blob 哈希
+# 校验 ports/upstream/manifest/upstream_manifest.json 与锁定上游 d10d0d8f 的逐文件 blob 哈希
 python3 ports/upstream/manifest/generate_manifest.py --check
 
 # 使用 GCC 15 和 Clang 21 在仓库外干净目录执行完整 G2 审计与测试
