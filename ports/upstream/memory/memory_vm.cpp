@@ -336,6 +336,27 @@ SharedTable* g_shared = nullptr;
 std::atomic_flag g_shared_init_lock = ATOMIC_FLAG_INIT;
 int32_t g_fork_pid = 0;
 
+// 检查宿主机 PID 是否已死亡（包括尚未被 waitpid 回收的 Z/X 僵尸进程）。
+// Linux 上 kill(pid, 0) 对僵尸进程仍返回 0，若仅依赖 ESRCH，当持锁进程被 SIGKILL
+// 变为僵尸且 launchd 自身也在等锁收尸时会永久死锁。
+bool host_pid_dead(pid_t pid) {
+  if (pid <= 0) return true;
+  if (::kill(pid, 0) != 0 && errno == ESRCH) return true;
+  char path_buf[64];
+  std::snprintf(path_buf, sizeof path_buf, "/proc/%d/stat", static_cast<int>(pid));
+  const int fd = ::open(path_buf, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return errno == ENOENT || errno == ESRCH;
+  char buf[256];
+  const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+  ::close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  const char* rparen = std::strrchr(buf, ')');
+  if (!rparen || rparen[1] != ' ' || rparen[2] == '\0') return false;
+  const char state = rparen[2];
+  return state == 'Z' || state == 'X' || state == 'x';
+}
+
 void shared_lock(SharedTable* table) {
   const uint32_t me = static_cast<uint32_t>(getpid());
   const uint32_t my_tag = me ? me : 1u;
@@ -350,7 +371,7 @@ void shared_lock(SharedTable* table) {
       spins = 0;
       const uint32_t owner = __atomic_load_n(&table->lock, __ATOMIC_RELAXED);
       if (owner != 0 && owner != my_tag &&
-          ::kill(static_cast<pid_t>(owner), 0) != 0 && errno == ESRCH) {
+          host_pid_dead(static_cast<pid_t>(owner))) {
         uint32_t stale = owner;
         if (__atomic_compare_exchange_n(&table->lock, &stale, my_tag, false,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
