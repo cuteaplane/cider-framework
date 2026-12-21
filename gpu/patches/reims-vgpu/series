@@ -64,3 +64,4 @@ test-model-single-sample-2D-render-attachments-in-th.patch
 linux-wayland-and-mac15-sdk-compat.patch
 
 linux-present-copied-notice.patch
+linux-window-title-fps-counter.patch

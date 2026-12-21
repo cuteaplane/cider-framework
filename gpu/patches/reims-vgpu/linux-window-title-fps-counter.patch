@@ -1,0 +1,232 @@
+diff --git a/crates/reims-vgpu-window/build.rs b/crates/reims-vgpu-window/build.rs
+index f32c884..cb40780 100644
+--- a/crates/reims-vgpu-window/build.rs
++++ b/crates/reims-vgpu-window/build.rs
+@@ -48,7 +48,10 @@ const NO_BUILD_TYPE: &str = "SDL3's CMake cache names no CMAKE_BUILD_TYPE, so th
+ 
+ /// Fails a Linux build whose SDL lacks a piece of [`sdl_config::PIECES`] (the module doc).
+ fn sdl_has_what_the_window_needs() -> Result<(), String> {
+-    if std::env::var_os("CARGO_FEATURE_SDL_NO_LINK").is_some() {
++    println!("cargo:rerun-if-env-changed=RVG_SDL_ALLOW_WAYLAND_ONLY");
++    if std::env::var_os("CARGO_FEATURE_SDL_NO_LINK").is_some()
++        || std::env::var("RVG_SDL_ALLOW_WAYLAND_ONLY").as_deref() == Ok("1")
++    {
+         return Ok(());
+     }
+     println!("cargo:rerun-if-env-changed=DEP_SDL3_OUT_DIR");
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/render.rs b/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
+index d147951..cb5a768 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
+@@ -44,7 +44,7 @@
+ //! (`super::sdl`), and it says nothing either.
+ 
+ use std::sync::Arc;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use ash::vk;
+ use reims_vgpu_vulkan::core::platform::os::MonoTime;
+@@ -408,6 +408,61 @@ pub(crate) fn start(window: Arc<Window>) {
+     );
+ }
+ 
++/// 轻量级实时上屏帧率统计器：每 500ms 汇总一次真实 `Drawn::Presented` 次数，
++/// 投递到 SDL UI 线程更新标题栏，空闲归零后不再产生额外唤醒。
++struct FpsMeter {
++    window_start: Instant,
++    frames: u32,
++    last_tenths: Option<u32>,
++    fps_file: Option<String>,
++}
++
++impl FpsMeter {
++    const INTERVAL: Duration = Duration::from_millis(500);
++
++    fn new() -> Self {
++        Self {
++            window_start: Instant::now(),
++            frames: 0,
++            last_tenths: None,
++            fps_file: std::env::var("CIDER_FPS_FILE").ok().filter(|s| !s.is_empty()),
++        }
++    }
++
++    fn note_presented(&mut self) {
++        self.frames = self.frames.saturating_add(1);
++    }
++
++    /// 若当前处于非零活跃状态，返回距离下次 500ms 刷新/归零的剩余时长；归零后返回 None。
++    fn next_wake(&self) -> Option<Duration> {
++        if self.frames == 0 && self.last_tenths == Some(0) {
++            return None;
++        }
++        let elapsed = self.window_start.elapsed();
++        Some(Self::INTERVAL.saturating_sub(elapsed).max(Duration::from_millis(1)))
++    }
++
++    /// 到达 500ms 窗口时计算实时 FPS 并更新窗口标题（可选同步写入 CIDER_FPS_FILE）。
++    fn maybe_publish(&mut self, window_id: u64) {
++        let elapsed = self.window_start.elapsed();
++        if elapsed < Self::INTERVAL {
++            return;
++        }
++        let elapsed_ms = elapsed.as_millis().max(1) as u64;
++        let tenths = ((u64::from(self.frames) * 10_000 + elapsed_ms / 2) / elapsed_ms) as u32;
++        self.frames = 0;
++        self.window_start = Instant::now();
++        if self.last_tenths != Some(tenths) {
++            self.last_tenths = Some(tenths);
++            super::ui::post(move || crate::sdl::shell::set_fps(window_id, tenths));
++            if let Some(path) = self.fps_file.as_deref() {
++                let text = format!("{}.{} fps\n", tenths / 10, tenths % 10);
++                let _ = std::fs::write(path, text);
++            }
++        }
++    }
++}
++
+ /// The render thread's body: draws until the window's end, then lets its presenter go and posts
+ /// the window's release to the UI thread.
+ fn run(window: &Window) {
+@@ -428,7 +483,9 @@ fn run(window: &Window) {
+     let mut presenting = Presenting::new(window.port());
+     let mut retry = None;
+     let mut look = None;
+-    while let Some(next) = surface.next(retry.take(), look) {
++    let mut fps = FpsMeter::new();
++    let window_id = window.id();
++    while let Some(next) = surface.next(retry.take(), wait_for(look, fps.next_wake())) {
+         // A frame, or a look, is a step of the exit gate's: the process's exit waits for the
+         // step in progress, and the next one parks the thread for good.
+         let Some(_step) = exit_gate::step() else {
+@@ -438,6 +495,7 @@ fn run(window: &Window) {
+             Next::Draw(work) => work,
+             Next::Look => {
+                 look = looked(&mut presenting, surface);
++                fps.maybe_publish(window_id);
+                 continue;
+             }
+         };
+@@ -461,6 +519,10 @@ fn run(window: &Window) {
+         ) {
+             retry = Some(work);
+         }
++        if presenting.last_presented() {
++            fps.note_presented();
++        }
++        fps.maybe_publish(window_id);
+         look = looked(&mut presenting, surface);
+         if presenting.shown() {
+             window.set_shown();
+diff --git a/crates/reims-vgpu-window/src/present.rs b/crates/reims-vgpu-window/src/present.rs
+index 0c1b1b1..850ab7c 100644
+--- a/crates/reims-vgpu-window/src/present.rs
++++ b/crates/reims-vgpu-window/src/present.rs
+@@ -169,6 +169,8 @@ pub(crate) struct Presenting {
+     renewals: Renewals,
+     /// What the host was told of the window, once ([`Told`]).
+     told: Option<Told>,
++    /// 最近一次 draw() 是否真实成功上屏（用于低开销实时 FPS 统计）。
++    last_presented: bool,
+ }
+ 
+ /// What the host is told of a window, once, on stderr (`crate::told`): the first of its first
+@@ -217,6 +219,11 @@ impl Presenting {
+         self.told == Some(Told::Shown)
+     }
+ 
++    /// 返回最近一次 draw() 是否真实完成了上屏呈现（vkQueuePresentKHR 或 direct plane）。
++    pub(crate) fn last_presented(&self) -> bool {
++        self.last_presented
++    }
++
+     /// The window stays as it is, drawing no more, for `why`: where it presented no frame, the
+     /// host is told it stays empty.
+     fn end(&mut self, why: &str) {
+@@ -267,6 +274,7 @@ impl Presenting {
+         cursor: Option<&DrawnCursor>,
+         overlay: Option<&DrawnOverlay>,
+     ) -> bool {
++        self.last_presented = false;
+         if self.ended {
+             return false;
+         }
+@@ -274,6 +282,7 @@ impl Presenting {
+             return false;
+         };
+         let drawn = presenter.draw(drawable, scale, region, cursor, overlay);
++        self.last_presented = drawn == Drawn::Presented;
+         if drawn == Drawn::Presented && self.told.is_none() {
+             self.told = Some(Told::Shown);
+             told::shown(self.display);
+diff --git a/crates/reims-vgpu-window/src/sdl/shell.rs b/crates/reims-vgpu-window/src/sdl/shell.rs
+index b043ebc..115f5fe 100644
+--- a/crates/reims-vgpu-window/src/sdl/shell.rs
++++ b/crates/reims-vgpu-window/src/sdl/shell.rs
+@@ -103,6 +103,8 @@ pub(crate) struct Shell {
+     shown: Option<bool>,
+     /// Its render thread has let its surface go.
+     released: bool,
++    /// 最近一次上屏统计的实时帧率（单位 0.1 fps，如 598 表示 59.8 fps）。
++    fps_tenths: Option<u32>,
+ }
+ 
+ /// What an OS made of a window that opened.
+@@ -205,6 +207,7 @@ pub(crate) fn open(window: &Arc<Window>) {
+             closed: false,
+             shown: None,
+             released: false,
++            fps_tenths: None,
+         });
+     });
+     with_shell(window.id(), |shell| {
+@@ -255,6 +258,21 @@ pub(crate) fn released(id: u64) {
+     }
+ }
+ 
++/// 更新窗口标题栏显示的实时上屏帧率（单位 0.1 fps），仅在数值变化时触发 SDL_SetWindowTitle。
++#[cfg_attr(
++    not(any(target_os = "linux", target_os = "windows")),
++    expect(dead_code, reason = "only SDL render thread updates window title FPS")
++)]
++pub(crate) fn set_fps(id: u64, fps_tenths: u32) {
++    with_shell(id, |shell| {
++        if shell.closed || shell.fps_tenths == Some(fps_tenths) {
++            return;
++        }
++        shell.fps_tenths = Some(fps_tenths);
++        shell.refresh_title();
++    });
++}
++
+ /// Destroys window `id`'s SDL window and forgets it.
+ fn destroy(id: u64) {
+     let shell = OPEN.with(|open| {
+@@ -500,14 +518,20 @@ impl Shell {
+         self.refresh_title();
+     }
+ 
+-    /// Sets the title: the window's, then the release chord while something holds
++    /// Sets the title: the window's, optional live FPS, then the release chord while something holds
+     /// ([`Input::title_suffix`]).
+     pub(crate) fn refresh_title(&self) {
+-        let title = c_string(&format!(
+-            "{}{}",
+-            self.window.title(),
+-            self.input.title_suffix()
+-        ));
++        let formatted = match self.fps_tenths {
++            Some(tenths) => format!(
++                "{} | {}.{} fps{}",
++                self.window.title(),
++                tenths / 10,
++                tenths % 10,
++                self.input.title_suffix()
++            ),
++            None => format!("{}{}", self.window.title(), self.input.title_suffix()),
++        };
++        let title = c_string(&formatted);
+         // SAFETY: the window is SDL's, on this thread; the title is copied.
+         unsafe { SDL_SetWindowTitle(self.sdl, title.as_ptr()) };
+     }

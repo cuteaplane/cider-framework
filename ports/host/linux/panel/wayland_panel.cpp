@@ -232,6 +232,17 @@ class PanelWindow {
             ? static_cast<int>(deadline - current) : 0);
       }
 
+      // 实时标题栏 FPS 计数器：有非零活跃帧率时每 500ms 刷新一次以便空闲归零。
+      {
+        const uint64_t current = now_ms();
+        maybe_update_fps_title(current);
+        if (fps_frames_ > 0 || last_title_fps_tenths_ > 0) {
+          const uint64_t deadline = fps_window_start_ms_ + 500;
+          const int rem = deadline > current ? static_cast<int>(deadline - current) : 1;
+          timeout_ms = std::min(timeout_ms, std::max(rem, 1));
+        }
+      }
+
       pollfd fds[2]{};
       fds[0].fd = wl_display_get_fd(display_);
       fds[0].events = POLLIN;
@@ -287,10 +298,32 @@ class PanelWindow {
   }
 
  private:
+  // 每 500ms 按真实上屏提交次数更新 Wayland 标题栏实时 FPS（空闲归零为 0.0 fps）。
+  void maybe_update_fps_title(uint64_t now) {
+    if (fps_window_start_ms_ == 0) {
+      fps_window_start_ms_ = now;
+      return;
+    }
+    const uint64_t elapsed = now >= fps_window_start_ms_ ? (now - fps_window_start_ms_) : 0;
+    if (elapsed < 500) return;
+    const int tenths = static_cast<int>((static_cast<uint64_t>(fps_frames_) * 10000ULL + elapsed / 2) / elapsed);
+    fps_frames_ = 0;
+    fps_window_start_ms_ = now;
+    if (tenths != last_title_fps_tenths_ && toplevel_ != nullptr) {
+      last_title_fps_tenths_ = tenths;
+      char suffix[32];
+      std::snprintf(suffix, sizeof(suffix), " | %d.%d fps", tenths / 10, tenths % 10);
+      const std::string title = options_.title + suffix;
+      xdg_toplevel_set_title(toplevel_, title.c_str());
+    }
+  }
+
   // 统计实际提交到 surface 的 damage，不读取或复制像素。
   void record_present(uint32_t width, uint32_t height, uint32_t full_width, uint32_t full_height) {
-    if (!stats_enabled_) return;
     const uint64_t now = now_ms();
+    ++fps_frames_;
+    maybe_update_fps_title(now);
+    if (!stats_enabled_) return;
     if (stats_last_frame_ms_ != 0) {
       const uint64_t interval = now - stats_last_frame_ms_;
       stats_interval_sum_ms_ += interval;
@@ -1191,6 +1224,9 @@ class PanelWindow {
   static constexpr wl_callback_listener s_frame_listener = {frame_done};
 
   bool stats_enabled_ = false;
+  uint64_t fps_window_start_ms_ = 0;
+  uint32_t fps_frames_ = 0;
+  int last_title_fps_tenths_ = -1;
   uint64_t stats_start_ms_ = 0;
   uint64_t stats_last_frame_ms_ = 0;
   uint64_t stats_frames_ = 0;
