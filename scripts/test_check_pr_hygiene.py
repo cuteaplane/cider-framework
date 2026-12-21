@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -46,6 +47,17 @@ def make_patch(
 
 
 class PrHygieneTest(unittest.TestCase):
+    def test_unquote_git_path_decodes_octal_utf8(self):
+        spec = importlib.util.spec_from_file_location("check_pr_hygiene", CHECKER)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        self.assertEqual(module.unquote_git_path('"b/src/\\303\\251.txt"'), "b/src/é.txt")
+        self.assertEqual(module.unquote_git_path('"b/plain name.txt"'), "b/plain name.txt")
+        self.assertEqual(module.unquote_git_path('"b/one\\\\two.txt"'), "b/one\\two.txt")
+        bad = module.unquote_git_path('"b/\\377.txt"')
+        self.assertEqual(bad.encode("utf-8", "surrogateescape"), b"b/\xff.txt")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -288,6 +300,22 @@ class PrHygieneTest(unittest.TestCase):
                 self.write(path, content)
                 self.commit(f"bad spdx {path}", signoff=True)
                 self.assert_fails("--base", self.base, contains=expected_err)
+
+    def test_spdx_header_removed_from_an_existing_file_fails(self):
+        self.write("kernel/headed.cpp", "// SPDX-License-Identifier: GPL-3.0-or-later\nint x;\n")
+        self.commit("add a file with its header", signoff=True)
+        self.base = self.git("rev-parse", "HEAD").strip()
+        self.write("kernel/headed.cpp", "int x;\nint y;\n")
+        self.commit("drop the header", signoff=True)
+        self.assert_fails("--base", self.base, contains="SPDX-License-Identifier header was removed")
+
+    def test_a_modified_file_that_keeps_its_header_is_fine(self):
+        self.write("kernel/headed.cpp", "// SPDX-License-Identifier: GPL-3.0-or-later\nint x;\n")
+        self.commit("add a file with its header", signoff=True)
+        self.base = self.git("rev-parse", "HEAD").strip()
+        self.write("kernel/headed.cpp", "// SPDX-License-Identifier: GPL-3.0-or-later\nint x;\nint y;\n")
+        self.commit("keep the header and add a line", signoff=True)
+        self.assert_ok("--base", self.base)
 
     def test_spdx_renamed_legacy_file_not_flagged(self):
         self.git("mv", "kernel/legacy.cpp", "kernel/legacy_renamed.cpp")

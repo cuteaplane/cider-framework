@@ -34,7 +34,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
+| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Mesa's Turnip or PanVK through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md), [docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -92,25 +92,52 @@ an app may run a file, and without their debug information: 11 MB more in the pa
 and the Metal bundle among the assets. Opening the app starts the host as a process of
 the app, puts the bundle into the root, and boots iOS with the options
 `scripts/boot-gpu.sh` gives it (`app/src/.../Gpu.java`). No adb, no other user, nothing
-outside the app's sandbox; the frames reach the app's window through the same relay,
-which here only connects.
+outside the app's sandbox. By default the relay forwards the packets and fences in both
+directions. To try a single hop on a normal app boot, put two lines in gpu-host.args:
+`--env` and `IDROID_DISPLAY_DIRECT=1`. Look for `the display: direct app link` in the
+host log. The host connects only to the app process that launched it, not another
+listener with the same UID. While that parent is alive, setup failures retry the direct
+connection rather than switching transports. A surviving guest uses the usual relay
+after an app restart, as do development boots. The display protocol and Vulkan driver
+selection are unchanged.
+Remove both lines and restart the GPU host to return to the relay. No app data reset is needed.
 
-Where the device's own driver is below the floor and the package carries Turnip
-(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
-hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
-is started again with `--driver` on the package's library directory, and Turnip draws:
-the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with (and an optional
-third line, `adapt` or `small`, when the winning attempt used a reduced mode after a
-capability refusal), tried first at the next boot while the package and the system are the
-same (an update of either tries the device's own driver at the normal floor first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
-bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
-with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
-built into it).
+Each app launch of a GPU host uses a fresh abstract socket. The host's readiness line
+and ikernel's `--gpu` argument carry the same name. A setup check also gets its own
+socket. A host left running by a development boot can keep its address without
+blocking the next app boot. This isolates the GPU command channel. The app still
+presents one guest at a time.
 
-Where the host does not start (no GPU the library takes, a package built without
-`build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
-system installed by an earlier version is not booted but opens the guide there. Drawn on the
+Where the package carries bundled Mesa drivers (`scripts/build-gpu.sh driver`: Turnip for the
+Adreno 6xx and 7xx and PanVK for ARM Mali's kbase, with libadrenotools' hooks and
+`libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), Settings offers
+**GPU Driver**: Auto, a bundled driver, or the system driver. On a first boot or after the
+package, system or driver mode changes, Auto tries the device's own driver first; a usable system driver
+keeps drawing, and a bundled driver is the fallback. A chosen bundled driver is tried first.
+Turnip is preferred on the SoCs that need it (the Adreno 740's case,
+[docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)), and in Auto PanVK is
+considered only on Mali's kbase
+([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)). The host is started with `--driver`
+on the package's library directory. `files/gpu-driver` keeps which driver the last host took
+a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
+a reduced mode after a capability refusal), tried first at the next boot while the package,
+the system and the selected driver mode are the same (changing any of them ignores the
+remembered winner and restores the selected mode's normal attempt order at the normal floor).
+The `driver` part builds Turnip from the pinned Mesa and PanVK from the
+pinned JimVulkan/mali-panvk tree. It needs Meson, Python's mako, packaging and pyyaml, flex,
+bison, glslangValidator and CMake; PanVK additionally needs Linux, Ninja, pkg-config, clang,
+LLVM, libclc and the SPIR-V LLVM translator of one major version, and SPIRV-Tools 2024.1 or
+newer. `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere, with
+`TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
+built into it); `PANVK=FILE` takes a `libvulkan_panfrost.so` with `PANVK_NOTICES=FILE`;
+`PANVK=none` leaves PanVK out (Turnip and the shim only), for hosts without PanVK's Linux
+toolchain ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
+
+If the host fails to start, the guide checks the GPU again without a display.
+A successful check lets the user retry the boot. If every driver attempt reports
+missing capabilities the guide reports an unsupported GPU. A timeout, socket error
+or other inconclusive check offers a retry. Missing GPU binaries have their own message.
+Without a working GPU, the guide stops at this step unless CPU rendering is chosen. Drawn on the
 CPU iOS is slow, and where a device got that without asking, it read as a bug of iDroid's.
 The GPU step offers CPU rendering to who asks for it, behind a dialog that says what to
 expect and can be confirmed only after a few seconds; Settings turns it off again. With it
@@ -144,12 +171,18 @@ scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
 scripts/build-gpu.sh lib bundle host shim
 ```
 
-For a phone, setup and boot try each driver at the normal floor first (unless
-`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the app retries the system driver with
-`M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
-The CPU compositor needs the same standard-gamut PNG snapshots in this mode
-as in services-only mode.
+For a phone or iPad, setup and boot try each driver at the normal floor first (unless
+`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package,
+system build and driver mode). If none qualifies, the system driver next tries `M2V_SMALL_FLOOR=1`
+without `--adapt`: native Vulkan 1.3+ drivers that only lack `shaderOutputLayer` or
+1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify for full GPU composition
+(capped at 60 Hz). When PanVK precedes the system driver in the attempt order (explicit
+PanVK, or a remembered PanVK winner), PanVK's `M2V_SMALL_FLOOR=1` attempt is promoted
+ahead of the system small floor and, on phones, ahead of the `--adapt` fallback, so such a
+choice reaches its full-GPU attempt (such as on ARM Mali-G78). A system driver that fails
+the unadapted small floor falls through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`,
+which keeps `backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the
+same standard-gamut PNG snapshots in adapted mode as in services-only mode.
 
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation
@@ -160,7 +193,7 @@ compute workgroup. A version number alone cannot establish compatibility.
 ## The development boot
 
 ```sh
-scripts/gpu-sources.sh          # work/src/reims-vgpu, work/src/metal2vulkan
+scripts/gpu-sources.sh          # work/src: the pinned GPU sources
 scripts/build-gpu.sh            # build/gpu: dist (the library), bundle, host
 scripts/build.sh                # ikernel
 scripts/build-apk.sh            # the app (its package carries the display's relay)
@@ -181,6 +214,11 @@ none of this: the tests and the measurements below take the app's (`IDROID_TARGE
 What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation's
 precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
 render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+
+On iPhone and iPad, GPU composition uses `CA_VIBRANT_CLAMP_LIMIT=1` to keep
+vibrancy within the range of the 8-bit framebuffer. Core Animation applies
+the limit before blending the highlight over a pressed button. Clipping only
+at the final store can turn both the Back arrow and its background white.
 
 ## Display timing
 
@@ -304,6 +342,15 @@ scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 2 0 1 1 0 0 1 0 1 0
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 8 0 1 1 0 0 0 0 1 0 1 0 1 0 1   # SMALL: load colour 0 under a tight scissor
 ```
 
+Run `scripts/test-gpu.sh /usr/local/bin/metalroute` for the Maps route case (#3709).
+The first draw reads a pair of bytes as floats and varies blue by sample. The second
+reads the colour attachment and swaps red and green. Check all 32 × 32 pixels at
+one and four samples. The resolved BGRA bytes should be 0/37/211/255 and
+96/37/211/255 respectively (blue within one). On PowerVR DXT 26.1@6967606 the
+four-sample fetch used to fail pipeline creation and leave 96/211/37/255. Only
+that driver build uses the feedback loop in place of multisample tile reads.
+Where scaled vertex formats are missing the vertex shader reads the bytes itself.
+
 `SMALL` draws into 1/8 of each cell on both axes. With `READ0` and `NOSEED`, the first
 round clears the stored output and subsequent rounds load it, with no full-frame seed draw.
 Check every pixel, including those outside the scissor. For GPU timings compare the
@@ -394,7 +441,31 @@ stall by itself: the process's completion thread sleeps in that call (`4/0x107`)
 command buffer completes, so it takes about a second of every second at any frame rate.
 `--no-frame-hint` runs the host with no performance hint session
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
-long: compare the two on a phone whose governor holds its CPUs slow.
+long: compare the two on a phone whose governor holds its CPUs slow. iOS's own frame threads are
+under the hint too, in a second session (`the frame hint: a session of iOS's N threads`): ikernel
+names the thread that gives the compositor's swaps and the main thread of each process spawned as
+an app (`kFrameThread`).
+
+An app's main thread can spend most of a refresh preparing a frame that the
+host then copies quickly. The guest session reports the larger of the host's
+duration and the CPU time of the busiest participating app main thread
+between reports. This measures work over an interval. It cannot attribute
+that work to an individual picture. The compositor and SpringBoard do not
+take part in this measurement.
+
+The host checks at most one other candidate per report, rotating through
+the session. Two readings of an app's `/proc/<tid>/schedstat` counter
+between half a second and two seconds apart must show at least 12.5% of
+one CPU in use for that app to qualify. The selected thread is measured
+on each report. Missing or reset counters, long gaps and refresh changes
+leave the host's duration in use.
+
+To compare, pass `--no-guest-work-hint` to the GPU host. This keeps both
+sessions and targets and restores the host's duration for both. The
+`guest work:` log line, when sampled, counts measurements, how many
+exceeded the host's duration, mean CPU time and report errors. Check
+presentation intervals and power use at the same refresh rate. Android
+chooses how to respond to the hints, which can increase power consumption.
 
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
@@ -431,6 +502,78 @@ on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurf
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
 one per line, which replaces the host's `-v` for that boot.
 
+## Frame timing
+
+For an opt-in trial on Android 13+, pass `--adaptive-phase` to ikernel. The app
+looks up the Android FrameTimeline matching the swap's target and marks the
+transaction with its vsync ID if its deadline is still ahead. It keeps the
+existing desired presentation time. Feedback goes back only for an identified
+swap. The spare time is the earlier of the Android deadline and actual latch
+less the later of transaction preparation and acquire-fence readiness. A late
+presentation cannot report positive spare time.
+
+`kernel/frame_phase.h` estimates the lead needed by recent slow frames and
+reserves headroom for their variation. It moves the guest beat gradually.
+The measured latch lead still drives the refresh selection in `FramePace`.
+Missing deadlines, mismatched refresh rates and old peers provide no samples.
+After a window without usable samples the original measured phase applies.
+Fixed lead and disabled pacing take precedence. Compare the same gesture with
+and without this option, measuring input lag and long frames separately.
+
+A frame's way from Core Animation's beat to the glass crosses two compositors, and takes
+about one refresh at 60 Hz: backboardd's render thread, the host's translation, the GPU
+(10 ms and more for a screen of blurs on a phone's GPU), the draw into the display's image,
+and SurfaceFlinger. Three things keep the frames one to a refresh on that way:
+
+- **The beat is the screen's.** The app reports when each frame reached the glass
+  (`kernel/display_link.h`, 'IDPT': the present fence's time, and the lead SurfaceFlinger
+  took the frame by). ikernel answers IOMobileFramebuffer's frame info with those times
+  less the lead (`kernel/iokit.cpp`, `frame_info_tell`), and Core Animation keeps its beat
+  by them, so a beat falls where SurfaceFlinger takes a frame and not somewhere in the
+  refresh. `--glass-lead US` moves that phase for experiments.
+- **Each picture is kept to its refresh** (`kernel/frame_pace.h`). Left to itself, a way
+  of about one refresh puts one picture just before SurfaceFlinger takes them and the next
+  just after: two in one refresh, the first never seen, and none in the next. Each swap says
+  which refresh it is for (its requested presentation time); the host sends that time ahead
+  of the frame ('IDTM') and the app gives it to SurfaceFlinger as the transaction's desired
+  present time, so a picture that is early waits for its refresh. The cap remains two
+  sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz, none at 50 Hz
+  or slower). `ikernel --no-frame-pace` shows every picture as soon as it can be.
+- **A frame's transaction is its buffer and nothing else** (`app/jni/display.c`): the
+  layer's place, order and visibility and the cursor's go to SurfaceFlinger only when they
+  change. That is the kind of transaction SurfaceFlinger takes while the frame's GPU work
+  is still going, leaving the display to wait for its fence, so a frame has until the
+  display's deadline rather than the compositor's wake-up some milliseconds before it.
+
+With pacing enabled, even without `--adaptive-phase`, the host timestamps each
+identified image just before sendmsg. The app reports the time from readiness
+to presentation ('IDSL'). Readiness is the later of transaction preparation
+and the acquire fence signal. The presentation wait cancels when the host
+subtracts this interval from send-to-presentation time. After four valid
+samples, FramePace estimates delivery cost using the lower 90th percentile
+of the last 32 samples. An old host's reply can help estimate recovery but
+never contributes to this distribution. `--log frames` prints the individual
+measurement in `frame phase:` and the rolling budget in `frame pace:`.
+
+Three missed or predicted late frames in the last six feedback records at
+the current depth add one refresh. To remove one refresh during motion,
+16 consecutive frames must have enough time to reach the earlier latch with
+at least 1/12 refresh to spare. When Android deadline data is available,
+the same margin must hold there too. A pause of four refreshes lets four
+such frames suffice. A gap of 120 refreshes or a change of guest period
+resets the estimate and depth. Only frames issued at the current depth
+contribute to these decisions.
+
+Each side says what it does, so an ikernel, a host and an app of different builds still show
+frames. The app says in 'IDSH' whether it tells glass times and keeps frames to their times. A
+host from before the swap's id and time refuses a swap that carries them, and is asked again
+without them (`kernel/gpu_link.h`, `ask_swap`); the swaps it shows are reported to iOS with no
+time, as the panel link's are, so the beat runs as it did before. And the host gives a frame
+its swap's time, and tells the screen's time of it, only where it knows whose the image is
+(`gpu/host/swap_images.hpp`): one that more than one present may have made (a present's wait
+gave up, or the image was queued after the next present was posted) goes to the screen with no
+time, and the earliest swap it may be of is reported with none, in its frame's turn.
+
 ## Finding out what happens
 
 - `adb shell kill -USR1 $(adb shell cat /data/local/tmp/idroid-gpu/host.pid)`: the host's
@@ -438,6 +581,17 @@ one per line, which replaces the host's `-v` for that boot.
   `host.log`. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
   ended the host once). The app's host: `adb shell run-as dev.idroid.panel sh -c 'kill
   -USR1 $(pidof libgpuhost.so)'`, into `files/gpu-host.log`.
+  The surface poll counters track batches, IDs checked and deferred checks (including
+  retries). With a host advertising `kSurfacePolling`, the kernel keeps the pages of
+  a released IOSurface until the host confirms the last GPU block is gone. A later
+  allocation or release retries busy IDs, so a Metal deallocator on the same thread
+  can run. Pending ranges stay in the shared table through the host reply and
+  page clear. A surviving process can retry after a poller dies. If a submitted
+  registration loses its reply, the kernel also requires `kSurfaceClientGone`
+  confirmation for that client before trusting absence. Older hosts use the
+  blocking `kSurfaceGone` request only on the final release of that GPU surface.
+  A timeout or an interrupted registration leaves the range reserved on those
+  hosts, without retrying a blocking wait on later allocations.
 - `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
   ([docs/development.md](../docs/development.md)); the app's, as the app's user, into
   `files/ikernel.log`.
@@ -485,6 +639,9 @@ the copy-form reference from about 73,662 differing pixels to zero.
   enables `VK_EXT_rasterization_order_attachment_access` where available. With this
   feature, iDroid skips per-draw barriers after the first load-to-read barrier.
 - Always order the load before the first in-place read with a `BY_REGION` barrier.
+  On ARM's proprietary Mali driver every pipeline of an ordered own-inputs subpass takes the
+  rasterization-order flag, so no later read needs a barrier after a draw that reads nothing
+  ([in-place attachment reads](../docs/gpu/in-place-attachment-reads.md)).
 - On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
   that also affects `VK_KHR_dynamic_rendering_local_read`.
@@ -500,8 +657,15 @@ compatible store ops (`VK_ATTACHMENT_STORE_OP_DONT_CARE` on uninterrupted end,
 or `VK_ATTACHMENT_STORE_OP_STORE` on interruption) after the draws. A barrier,
 feedback layout move, or copy that interrupts rendering flushes with the
 original stores before the next load. The initial zero clear, subpass ordering
-and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, stand-in or copy-out resolves,
-`StoreAndMultisampleResolve` and layered rendering keep their stores. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
+and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, source attachment stand-ins or YCbCr targets,
+`StoreAndMultisampleResolve` and layered rendering keep their stores (`MultisampleResolve` passes with stand-in or copy-out resolves still discard the `Memoryless` multisample source while keeping the resolved image's store). Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
+
+When the decoder can bound every draw by the union of its scissors, both
+dynamic rendering and render pass objects can clip a scratch colour clear to
+that area. This requires a final discard of the scratch colours, a load for
+every retained colour, one sample, and no resolve, depth or stencil attachment.
+The area expands to tile boundaries. A visible clear, late store change or
+interruption keeps full coverage of the clear.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
@@ -579,13 +743,27 @@ coverage with instanced strips that read it in place: drawn whole, their instanc
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
 The restart is left out where the draw before, in the same rendering instance,
-was itself such a split draw: the in-pass barrier orders it as it orders the
-split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
-the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
-line in the GPU host's log counts them.
-An eligible draw with nothing to split, such as a strip of one instance, restarts
-only after an ordinary draw in the same rendering instance: on the Adreno 750 the
+was itself a split draw that fetched all the colours this one fetches.
+The in-pass barrier orders the first piece just as it orders later pieces.
+The `reims-vgpu: passes over` line in the GPU host's log counts skipped
+restarts.
+
+After the first split, a 4 × 8 grid tracks the union of the scissors of
+intervening ordinary colour draws. A later split can skip the restart when
+it shares no grid cell with those draws. Their cells stay marked across
+disjoint splits. A possible overlap or an untracked draw requires a restart.
+The new split must also fetch only colours the preceding split fetched.
+Each piece still has its original in-pass barrier.
+
+An eligible fetch recorded whole, such as a single triangle, still restarts
+after an ordinary draw, even across a disjoint split. On the Adreno 750 the
 in-pass barrier alone does not always show it what that draw wrote.
+
+Both split and whole draws restart when they begin fetching another colour.
+For example, Core Animation fetches colour 0 to populate colour 1, then
+fetches both. On Adreno 750, the in-pass barrier alone can leave the first
+read of colour 1 stale, hiding the Back arrow in Settings.
+
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
 but it can still restart the render pass after an ordinary draw if it meets the
@@ -648,9 +826,12 @@ watch event semaphores or the device cannot export a fence for that submission.
   boot of a new Data volume with the GPU, and a device whose GPU the library refuses,
   have not been run.
 - `cameracaptured` gets no GPU, Core Animation's precompiled pipelines and compressed
-  images are off, SwiftUI's RenderBox draws on the CPU (`scripts/boot-gpu.sh` says why:
-  an Adreno shader compiler crash, and shaders that read the attachment they draw into;
-  RenderBox has not yet been re-tested with the in-place read fixes above).
+  images are off. The Android app enables SwiftUI's RenderBox on the GPU (`RB_DISABLE_GPU=0`)
+  by default on full-floor system Vulkan drivers with full compositor acceleration (verified
+  clean on Galaxy S25 / Adreno 830 with the system driver; Turnip SAFE on Adreno 830 still
+  exhibits rendering corruption and excessive render-pass restarts, so bundled Mesa drivers
+  and small-floor/adapter modes keep `RB_DISABLE_GPU=1`). The development boot script
+  (`scripts/boot-gpu.sh`) keeps `RB_DISABLE_GPU=1` by default.
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
   threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
   downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
@@ -737,7 +918,8 @@ or the GNU LGPL version 3 or later, at the user's choice. The patches here are c
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
 links its library.
 
-Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass are Billy Laws',
-under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
-them, and `scripts/build-apk.sh` adds their licenses to the package's notices
+Turnip is Mesa's, under the MIT license; PanVK is JimVulkan/mali-panvk's fork of Mesa under the
+MIT license, with AOSP gralloc headers under Apache-2.0; libadrenotools and its linkernsbypass
+are Billy Laws', under the BSD 2-clause license. None is in this repository: `scripts/gpu-sources.sh`
+fetches them, and `scripts/build-apk.sh` adds their licenses to the package's notices
 (`build/gpu/driver/LICENSES.txt`).

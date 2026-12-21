@@ -1206,9 +1206,37 @@ uint64_t mapped_bytes() {
   return g_mem.owned_bytes();
 }
 
-uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
+bool page_free_unlocked(uint64_t addr) {
+  if (!in_guest(addr)) return true;
+  const uint64_t page = round_down(addr);
+  return !ledger_region_overlaps(page, page + kPage);
+}
+
+bool fault_is_protection(int si_code, uint64_t addr) {
+  return si_code > 0 && in_guest(addr) && !page_free_unlocked(addr);
+}
+
+bool claim_if_free(uint64_t addr, uint64_t len) {
+  if (len == 0 || (addr & (kPage - 1)) != 0) return false;
+  if (len > std::numeric_limits<uint64_t>::max() - (kPage - 1)) return false;
+  const uint64_t rlen = round_up(len);
+  if (rlen == 0 || !range_in_guest(addr, rlen)) return false;
   ApiGuard guard;
-  const uint64_t addr = allocate_internal(len, hint, align);
+  if (ledger_region_overlaps(addr, addr + rlen)) return false;
+  if (host_range_has_mapping(addr, addr + rlen)) return false;
+  cider::api::VmError error{};
+  const cider::api::VmStatus st = g_mem.upsert_ledger_range(
+      {addr, addr + rlen}, cider::api::RegionState::mapped,
+      to_api_prot(0), kAllProt, nullptr, 0, false, error);
+  if (st != cider::api::VmStatus::ok) return false;
+  sync_shared_current();
+  return true;
+}
+
+uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align, bool heap) {
+  ApiGuard guard;
+  const uint64_t eff_hint = heap ? kHeapRangeLo : hint;
+  const uint64_t addr = allocate_internal(len, eff_hint, align);
   if (addr != 0) {
     sync_shared_current();
   }
@@ -1242,6 +1270,75 @@ int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
   if (kr == kKernSuccess) {
     sync_shared_current();
   }
+  return kr;
+}
+
+int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags,
+               int prot, void* staged) {
+  if (!addr || !staged || len == 0 || (len & (kPage - 1)) != 0) {
+    return kKernInvalidArgument;
+  }
+  const bool anywhere = (flags & 0x1u) != 0;
+  const bool overwrite = (flags & 0x4000u) != 0;
+  uint64_t align = kPage;
+  if (mask != 0) {
+    uint64_t m = mask + 1;
+    if (m != 0 && (m & (m - 1)) == 0 && m > align) align = m;
+  }
+  uint64_t target = 0;
+  {
+    ApiGuard guard;
+    if (anywhere) {
+      const uint64_t hint = (*addr >= kGuestLo && *addr < guest_hi()) ? *addr : kAllocHint;
+      target = allocate_internal(len, hint, align);
+      if (target == 0) return kKernNoSpace;
+    } else {
+      target = *addr;
+      if ((target & (kPage - 1)) != 0 || (target & mask) != 0 ||
+          !range_in_guest(target, len)) {
+        return kKernInvalidAddress;
+      }
+      if (!overwrite) {
+        if (ledger_region_overlaps(target, target + len) ||
+            host_range_has_mapping(target, target + len)) {
+          return kKernNoSpace;
+        }
+      } else {
+        notify_on_unmap(target, len);
+        note_ro_cache_write(target, len);
+      }
+    }
+  }
+  void* moved = host_move_at(target, reinterpret_cast<uint64_t>(staged), len, prot);
+  if (moved == MAP_FAILED) {
+    if (anywhere) release(target, len);
+    return kKernNoSpace;
+  }
+  *addr = target;
+  return kKernSuccess;
+}
+
+int map_prepared(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags,
+                 int prot, PrepareMapping prepare, void* context) {
+  if (!addr || !prepare || len == 0 || (len & (kPage - 1)) != 0) {
+    return kKernInvalidArgument;
+  }
+  const bool anywhere = (flags & 0x1u) != 0;
+  const bool overwrite = (flags & 0x4000u) != 0;
+  if (!anywhere) {
+    if ((*addr & (kPage - 1)) != 0 || (*addr & mask) != 0 ||
+        !range_in_guest(*addr, len)) {
+      return kKernInvalidAddress;
+    }
+    if (!overwrite && !is_free(*addr, len)) {
+      return kKernNoSpace;
+    }
+  }
+  void* staged = nullptr;
+  int kr = prepare(context, &staged);
+  if (kr != 0) return kr;
+  kr = map_staged(addr, len, mask, flags, prot, staged);
+  if (kr != 0) ::munmap(staged, static_cast<size_t>(len));
   return kr;
 }
 
@@ -1284,7 +1381,10 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
   return write_code_internal(addr, bytes, n, cache_kept);
 }
 
-bool make_shareable(uint64_t addr, uint64_t len, int prot) {
+void share_before_fork() { g_share_mutex.lock(); }
+void share_after_fork() { g_share_mutex.unlock(); }
+
+bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd) {
   if (len == 0 || (addr & (kPage - 1)) != 0 || (len & (kPage - 1)) != 0 ||
       !range_in_guest(addr, len) || (prot & ~7) != 0) {
     return false;
@@ -1307,12 +1407,14 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   note_ro_cache_write(addr, len);
 
   std::lock_guard<std::mutex> share_lock(g_share_mutex);
-  const int fd = static_cast<int>(
-      ::syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
+  const bool owns_fd = backing_fd < 0;
+  const int fd = owns_fd
+      ? static_cast<int>(::syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/))
+      : backing_fd;
   if (fd < 0) {
     return false;
   }
-  if (::ftruncate(fd, static_cast<off_t>(len)) != 0) {
+  if (owns_fd && ::ftruncate(fd, static_cast<off_t>(len)) != 0) {
     ::close(fd);
     return false;
   }
@@ -1321,7 +1423,7 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   if (::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)),
                  static_cast<size_t>(len), PROT_READ) != 0) {
     hold_end(false);
-    ::close(fd);
+    if (owns_fd) ::close(fd);
     return false;
   }
   bool copied = true;
@@ -1359,7 +1461,7 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
     sync_shared_current();
   }
   hold_end(ok);
-  ::close(fd);
+  if (owns_fd) ::close(fd);
   return ok;
 }
 

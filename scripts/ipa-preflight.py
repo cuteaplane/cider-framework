@@ -16,6 +16,7 @@ import zlib
 # (mach_header_64, load_command and encryption_info_command[_64]).
 ARM64 = 0x0100000C
 MH_MAGIC_64 = 0xFEEDFACF
+MH_EXECUTE = 2
 FAT_MAGIC = 0xCAFEBABE
 LC_ENCRYPTION_INFO = 0x21
 LC_ENCRYPTION_INFO_64 = 0x2C
@@ -91,7 +92,9 @@ def check_slice(stream, offset, size):
     if struct.unpack("<II", header) != (MH_MAGIC_64, ARM64):
         fail("the executable has no 64-bit ARM code", 4)
     header = read_at(stream, offset + 8, 24, end)
-    _, _, count, command_bytes = struct.unpack_from("<4I", header)
+    _, filetype, count, command_bytes = struct.unpack_from("<4I", header)
+    if filetype != MH_EXECUTE:
+        fail("invalid Mach-O file type for the app executable (expected MH_EXECUTE)")
     offset += 32
     if command_bytes > end - offset or count > command_bytes // 8:
         fail("invalid Mach-O load command table")
@@ -169,7 +172,18 @@ def payload(archive):
 def extract(archive, members, root, out):
     # Start in a fresh directory. Install leaf links last, so even a
     # case-insensitive host never follows one while creating regular files.
-    os.mkdir(os.path.join(out, "Payload"))
+    if not os.path.isdir(out):
+        try:
+            os.stat(out)
+        except FileNotFoundError:
+            fail("output directory does not exist: " + out)
+        except OSError as error:
+            fail("cannot read the output directory: " + (error.strerror or str(error)))
+        fail("output path is not a directory: " + out)
+    staged = os.path.join(out, "Payload")
+    if os.path.lexists(staged):
+        fail("output directory already holds Payload: " + out)
+    os.mkdir(staged)
     links = []
     for name, info in members.items():
         dest = os.path.join(out, name)
@@ -221,13 +235,19 @@ def preflight(archive, out=None):
     print(f"preflight: {bundle} {version} [arm64] minos={minimum} cryptid=0", file=sys.stderr)
 
 
+USAGE = "usage: ipa-preflight.py IPA [--extract DIR]"
+
 if __name__ == "__main__":
+    args = sys.argv[1:]
+    out = None
+    if len(args) == 3 and args[1] == "--extract":
+        out = args[2]
+    elif len(args) != 1:
+        print(USAGE, file=sys.stderr)
+        sys.exit(1)
     try:
-        with zipfile.ZipFile(sys.argv[1]) as archive:
-            if len(sys.argv) == 4 and sys.argv[2] == "--extract":
-                preflight(archive, sys.argv[3])
-            else:
-                preflight(archive)
+        with zipfile.ZipFile(args[0]) as archive:
+            preflight(archive, out)
     except (OSError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile,
             plistlib.InvalidFileException, xml.parsers.expat.ExpatError, struct.error, zlib.error, OverflowError) as error:
         fail(f"cannot read IPA: {error}")

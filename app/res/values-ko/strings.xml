@@ -49,10 +49,16 @@
     <string name="phantom_off">해제됨</string>
     <string name="phantom_adb_confirmed">ADB로 해제됨(알려 주신 대로)</string>
     <string name="phantom_on">제한 확인 필요</string>
-    <string name="phantom_adb_verify">이미 ADB를 사용하셨나요? 아래 명령어로 제한을 확인하세요. max_phantom_processes=2147483647이 표시되면 경고가 남아 있어도 아래의 “%1$s” 버튼을 탭하세요. 그렇지 않으면 안내에 따라 제한을 해제하세요.</string>
+    <string name="phantom_adb_verify">이미 ADB를 사용하셨나요? 아래 명령어로 제한을 확인하세요. max_phantom_processes=2147483647이 표시되면 경고가 남아 있어도 “%1$s” 버튼을 탭하세요.</string>
     <string name="phantom_not_needed">이 Android 버전에는 이런 제한이 없습니다.</string>
-    <string name="phantom_how_settings">개발자 옵션에서 <b>자식 프로세스 제한 비활성화</b>를 켠 뒤 돌아오세요.</string>
-    <string name="phantom_how_devoptions">개발자 옵션이 숨겨져 있습니다. <b>휴대전화 정보</b>를 열고 <b>빌드 번호</b>(일부 기기는 OS 버전)를 일곱 번 탭한 뒤 돌아오세요.</string>
+    <string name="phantom_steps">컴퓨터 없이 Android 설정의 두 단계로 제한을 해제할 수 있습니다. 첫 번째 단계만으로는 충분하지 않습니다.</string>
+    <string name="phantom_step1">2단계 중 1단계: 개발자 옵션 표시</string>
+    <string name="phantom_step2">2단계 중 2단계: 스위치 켜기</string>
+    <string name="phantom_step_next">지금 진행</string>
+    <string name="phantom_step_done">완료</string>
+    <string name="phantom_other_way">해당 스위치가 없거나 컴퓨터에서 이미 완료하셨나요?</string>
+    <string name="phantom_how_settings">아래 버튼을 탭하세요. 목록 훨씬 아래쪽에 있는 <b>하위 프로세스 제한 사용 중지</b>를 켠 뒤 여기로 돌아오세요.</string>
+    <string name="phantom_how_devoptions">아래 버튼을 탭하세요. <b>휴대전화 정보</b>에서 <b>빌드 번호</b>(보통 맨 아래에 있으며, Samsung 기기는 소프트웨어 정보 아래, 일부 기기는 OS 버전)를 찾아 일곱 번 탭하세요. Android에서 PIN을 물어볼 수 있습니다. 그런 다음 2단계를 위해 여기로 돌아오세요.</string>
     <string name="phantom_how_adb">이 Android 버전에서는 컴퓨터에서 ADB(USB 디버깅 켜짐)로만 제한을 풀 수 있습니다. 다음을 실행하세요:</string>
     <string name="phantom_how_adb_fallback">휴대전화에 이런 스위치가 없다면 컴퓨터에서 ADB로 제한을 푸세요:</string>
     <string name="phantom_open_devoptions">개발자 옵션 열기</string>
@@ -120,6 +126,8 @@
 
     <!-- Settings, about, licenses, updates (upstream 0.2+). -->
     <string name="settings_title">설정</string>
+    <string name="settings_search_hint">설정 검색</string>
+    <string name="settings_search_empty">검색 결과가 없습니다</string>
     <string name="settings_version">버전 %1$s</string>
     <string name="settings_update">업데이트 확인</string>
     <string name="settings_feedback">문제 신고</string>
@@ -187,7 +195,7 @@
     <string name="install_corrupt_local">로컬 IPSW가 무결성 검사에 실패했습니다. 새 IPSW를 선택하거나 펌웨어를 내려받으세요.</string>
 
     <!-- The notice about a slow device, and macOS's first start. -->
-    <string name="first_boot_body_mac">macOS를 처음 시작하면 LoginWindow로 부팅하고 데스크톱 세션을 만듭니다. <b>약 1분</b> 걸립니다. 이후 시작은 더 빠릅니다.\n\n• LoginWindow에서 계정 <b>darwin</b>, 초기 암호 <b>darwin</b>으로 로그인하세요.\n• 오른쪽 아래의 떠 있는 <b>⌨</b> 버튼을 탭하면 Android 키보드와 Mac 보조 키 막대가 열립니다.\n• 화면은 상대 좌표 트랙패드처럼 동작합니다. 한 손가락으로 포인터를 움직이고, 탭하여 클릭하고, 0.5초 동안 가만히 누른 뒤 밀어서 제목 막대로 창을 옮기며, 두 손가락으로 오른쪽 클릭이나 스크롤을 합니다.\n• iDroid를 열어 두고 화면을 켜 두세요. 프로세서를 많이 사용하므로 충전기에 연결하는 것이 좋습니다.</string>
+    <string name="first_boot_body_mac">macOS를 처음 시작하면 LoginWindow로 부팅하고 데스크톱 세션을 만듭니다. <b>약 1분</b> 걸립니다. 이후 시작은 더 빠릅니다.\n\n• LoginWindow에서 계정 <b>darwin</b>, 초기 암호 <b>darwin</b>으로 로그인하세요.\n• 기본적으로 화면을 직접 터치해 조작합니다. 화면 상단 중앙의 작은 손잡이를 아래로 당기거나 탭해 Mac 제어 막대를 열면 직접 터치와 <b>트랙패드</b> 모드 간에 전환할 수 있습니다. 트랙패드에서는 한 손가락으로 포인터를 움직이고, 탭하여 클릭하거나 0.5초간 누른 뒤 움직여 드래그합니다. 두 손가락으로 탭하면 오른쪽 클릭, 밀면 스크롤이 됩니다.\n• 상단 막대나 오른쪽 아래의 떠 있는 <b>⌨</b> 버튼으로 Android 키보드와 Mac 보조 키를 열 수 있습니다. 떠 있는 버튼은 설정에서 숨길 수 있습니다.\n• iDroid를 열어 두고 화면을 켜 두세요. 프로세서를 많이 사용하므로 충전기에 연결하는 것이 좋습니다.</string>
 
     <!-- IPA files and iDroid Assistant. -->
     <string name="ipa_pick">IPA 설치</string>
@@ -220,6 +228,11 @@
     <string name="settings_beta">베타 빌드</string>
     <string name="settings_beta_detail">코드가 바뀔 때마다 만들어지는 최신 빌드도 안내받기</string>
     <string name="settings_beta_note">베타 빌드는 테스트 없이 게시됩니다. 이 옵션을 꺼도 다음 릴리스까지는 설치된 베타가 그대로 유지됩니다. Android는 새 버전 위에 이전 버전을 설치하지 않습니다.</string>
+    <string name="settings_appearance">화면 모양</string>
+    <string name="settings_theme">테마</string>
+    <string name="theme_system">시스템 설정 따르기</string>
+    <string name="theme_light">라이트 모드</string>
+    <string name="theme_dark">다크 모드</string>
     <string name="settings_device">기기</string>
     <string name="settings_device_current">지금 실행 중</string>
     <string name="settings_device_switch">%1$s(으)로 전환할까요?</string>
@@ -232,6 +245,7 @@
     <string name="location_denied">허용 안 됨. 지도에서 내 위치를 사용하려면 여기를 탭한 후 권한 → 위치에서 iDroid 사용 중에만 허용하세요.</string>
     <string name="settings_camera">iPhone 카메라</string>
     <string name="settings_camera_detail">카메라가 필요 없으면 꺼서 메모리와 GPU 사용량을 줄이세요. iOS를 다음에 시작할 때 적용됩니다.</string>
+    <string name="bluetooth_permission_off">iOS에서 Bluetooth 기기를 찾으려면 Android의 iDroid 앱 권한에서 ‘근처 기기’를 허용한 다음 iOS에서 Bluetooth를 다시 켜세요.</string>
     <string name="camera_permission_off">Android의 iDroid 앱 설정에서 카메라 권한을 허용하세요.</string>
     <string name="camera_wide">초광각 우선 사용</string>
     <string name="camera_wide_detail">다음에 iPhone 후면 카메라를 열 때 가장 넓은 화각을 사용합니다. iOS 확대 표시에는 변화가 없습니다.</string>
@@ -240,11 +254,6 @@
     <string name="stop_on_remove">최근 앱에서 지우면 iOS 종료</string>
     <string name="stop_on_remove_detail">Android 최근 앱에서 iPhone을 지우면 세션이 종료되고 저장하지 않은 내용이 사라질 수 있습니다. 홈으로 이동하면 계속 실행됩니다.</string>
     <string name="settings_pip_off">Android에서 홈으로 갈 때 %1$s 화면을 백그라운드로 보내기</string>
-    <string name="settings_island">상단 컷아웃</string>
-    <string name="settings_island_off">끔</string>
-    <string name="settings_island_island">다이내믹 아일랜드</string>
-    <string name="settings_island_notch">노치</string>
-    <string name="settings_island_note">시각적 효과만: 패널 위에 노치 또는 Dynamic Island를 그립니다. 게스트의 안전 영역과 아일랜드 상호작용은 변경되지 않습니다.</string>
     <string name="settings_watch_charger">충전기에 올려 둔 시계</string>
     <string name="settings_watch_charger_on">이 휴대전화와 함께 충전하며, 가만히 두면 침대 머리맡 모드를 표시합니다</string>
     <string name="settings_watch_charger_off">손목에 착용한 상태로, 자체 배터리로 작동</string>
@@ -319,6 +328,7 @@
     <string name="settings_gpu_driver_auto">자동</string>
     <string name="settings_gpu_driver_system">시스템</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_mac_keyboard_button">떠 있는 키보드 버튼</string>
     <string name="settings_mac_keyboard_button_detail">오른쪽 아래 모서리에 ⌨ 버튼을 표시합니다. 상단 막대에서도 키보드를 계속 열 수 있습니다.</string>
     <string name="settings_shutdown_all">모든 인스턴스 끄기</string>

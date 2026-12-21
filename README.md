@@ -68,8 +68,8 @@ Cider 直接编译仓库根目录 `kernel/` 下的上游 `ikernel` 源码，并�
 
 | 项目 | 当前实现与限制条件 |
 |---|---|
-| **直接编译** | 默认目标 `cider` 直接编译仓库根目录 `kernel/` 下的 **34 个**上游 `ikernel` 核心 `.cpp` 文件，禁止向 `ports/` 复制实现文件 |
-| **字节级一致性** | **25/34** 个 `.cpp` 与上游 `tiann/iDroid` 逐字节一致（23 个直用文件未修改；`bsd_fs.cpp` 因 `getattrlist` 扩展属性正确性补丁计入 patched，其余仅含必要的最小平台适配补丁；仍满足 ≥24 的清单下限） |
+| **直接编译** | 默认目标 `cider` 直接编译仓库根目录 `kernel/` 下的 **41 个**上游 `ikernel` 核心 `.cpp` 文件（上游基线 `tiann/iDroid@d10d0d8f`），禁止向 `ports/` 复制实现文件 |
+| **字节级一致性** | **29/41** 个 `.cpp` 与上游 `tiann/iDroid@d10d0d8f` 逐字节一致（`direct`）；其余 **12 个**为 `patched`（`log.cpp`、`bsd.cpp`、`bsd_sysctl.cpp`、`bsd_proc.cpp`、`bsd_fs.cpp`、`mig.cpp`、`ipc.cpp`、`shm.cpp`、`proc.cpp`、`memobj.cpp`、`iokit.cpp`、`hostlink.cpp`），承载 `x86_64` 适配与通用 Darwin 语义修复 |
 | **排除与替换** | 12 个 ARM64 / Android 专属单元（`entry.S`、`pacga.cpp`、`isa_compat.cpp`、`avc.cpp`、`commpage.cpp`、`counter.cpp`、`vm.cpp`、`loader.cpp`、`signals.cpp`、`threads.cpp`、`trap.cpp`、`main.cpp`）由 `ports/` 的 `x86_64`/Linux 模块实现 |
 | **旧桥隔离** | 默认构建不链接早期对照用的自写桥（`ports/bridge/{minimal,darwin}`）；仅在显式传入 `-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时构建 `cider-legacy` 对照目标 |
 | **溯源校验** | `ports/upstream/manifest/upstream_manifest.json` 记录上游 SHA 与逐文件 blob 哈希，可通过脚本在 CI 与本地核验 |
@@ -81,7 +81,7 @@ Cider 直接编译仓库根目录 `kernel/` 下的上游 `ikernel` 源码，并�
 以下检查均在 **Linux `x86_64`** 宿主上使用 **GCC 15.2.0** 与 **Clang 21.1.8** 双工具链干净构建并运行通过：
 
 - **上游内核构建与符号审计（G2）**：
-  - `cider_upstream_kernel_objs` 34 个单元编译通过；
+  - `cider_upstream_kernel_objs` 41 个单元编译通过；
   - 最终 ELF 包含 `idroid::trap::{bsd,mach}`、`idroid::ipc::mach_msg`、`idroid::mig::serve`、`idroid::iokit::serve`、`idroid::kevent::kqueue_create` 强定义，未解析 `idroid::` 符号为 **0**，链接的旧桥对象为 **0**；
   - `ports` 默认核心组件与契约单元测试 **13/13 PASS**（旧自写桥 B5/D1/D3/D4/Phase1B 对照测试仅在 `-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时启用）。
 - **上游服务链测试（G3）**：
@@ -171,7 +171,7 @@ ports/upstream/tests/run_g3.sh both
 
 ```text
 cider-framework/
-├── kernel/                   # 复用自 tiann/iDroid 的 ikernel 内核源码与生成表（直接编译 34 个单元）
+├── kernel/                   # 复用自 tiann/iDroid 的 ikernel 内核源码与生成表（直接编译 41 个单元）
 ├── ports/                    # Cider Framework x86_64 Linux 移植与上游适配层
 │   ├── api/                  # 版本化跨层接口（exec / trap / vm / image / cpu）
 │   ├── arch/x86_64/          # x86_64 入口汇编、寄存器编解码、TSD(%gs)、Commpage、Mach-O 与 DSC 解析

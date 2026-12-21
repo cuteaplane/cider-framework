@@ -14,6 +14,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/log.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
@@ -43,6 +44,8 @@ ipc::ReadyHook ready;
 uint64_t token;
 void (*on_peek)();
 bool message;
+uint64_t receiver_key = 1;
+bool lose_receive_on_install;
 
 void check(bool ok, const char* what) {
   if (!ok) {
@@ -93,10 +96,10 @@ void ownership(uint32_t owner, bool overlap, bool expected) {
   static uint64_t id = 10;
   ++id;
   uint64_t state = owner;
-  // Insert the port last so the scan visits it before NOTE_WL_THREAD_REQUEST.
+  // Insert the port first so the FIFO active scan visits it before NOTE_WL_THREAD_REQUEST.
   Event changes[] = {
-      {id, -17, 1, 0x400, 0, 1, 0, 0, {0, reinterpret_cast<uint64_t>(&state), 0, 0}},
-      {id + 100, -8, 1, 0x400, 0, 0, 0, 0, {}}};
+      {id + 100, -8, 1, 0x400, 0, 0, 0, 0, {}},
+      {id, -17, 1, 0x400, 0, 1, 0, 0, {0, reinterpret_cast<uint64_t>(&state), 0, 0}}};
   Batch result{};
   on_peek = overlap ? interleave : nullptr;
   int n = serve(id, kSelf, changes, 2, result);
@@ -145,8 +148,8 @@ void workq() {
   check(drain(false) == 0 && !on_peek, "arrival while busy");
   check(kevent::workq_pending(false), "rescan after lookup");
   message = true;
-  check(drain(false) == 2 && events[0].id == 52 && events[1].id == 51,
-        "deliver unrelated work and the pending port");
+  check(drain(false) == 2 && events[0].id == 51 && events[1].id == 52,
+        "deliver pending port and unrelated work");
   message = false;
   check(drain(false) == 0, "clear level readiness");
   check(!kevent::workq_pending(false), "queue drained");
@@ -160,11 +163,11 @@ void workq() {
 // A full batch (128) of ports that are found empty delivers nothing; the event behind it,
 // whose wakeup is spent, is still delivered by the same collection.
 void batch() {
-  Event user{200, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
-  kevent::workq_apply(reinterpret_cast<uint64_t>(&user), 1);  // head-inserted: last scanned
   Event ports[130]{};
   for (unsigned i = 0; i < 130; ++i) ports[i] = {300 + i, -8, 1, 0x400, 0, 0, 0, 0, {}};
   kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  Event user{200, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(&user), 1);  // tail-inserted: last scanned
   Event events[16]{};
   uint64_t left;
   int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, nullptr);
@@ -173,6 +176,69 @@ void batch() {
   kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
   check(!kevent::workq_pending(false), "batch drained");
 }
+// A rejected install must report an error and leave the slot free for a later add.
+void rejected_install() {
+  Batch result{};
+  Event watch{702, -8, 1, 0x400, 0, 0, 0, 0, {}};
+  lose_receive_on_install = true;
+  check(serve(702, kSelf, &watch, 1, result) == 1 && !lose_receive_on_install &&
+            (result.events[0].flags & 0x4000) && result.events[0].data == 2,
+        "lost receive right reports EV_ERROR and ENOENT");
+  watch.flags = 4;
+  check(serve(702, kSelf, &watch, 1, result, true) == 1 &&
+            (result.events[0].flags & 0x4000) && result.events[0].data == 2,
+        "failed add leaves no watch to enable");
+  watch.flags = 1;
+  message = true;
+  check(serve(702, kSelf, &watch, 1, result, true) == 1 &&
+            !(result.events[0].flags & 0x4000) && result.events[0].id == 702,
+        "fresh add after receive right returns observes the queued message");
+  watch.flags = 2;
+  message = false;
+  check(serve(702, kSelf, &watch, 1, result, true) == 0, "withdraw retried watch");
+}
+
+// The same numeric name can now belong to another receiver. A retained
+// knote must neither report it ready nor consume its queued message.
+void reused_receiver(bool consume) {
+  Batch result{};
+  Event watch{700 + static_cast<uint64_t>(consume), -8, 1, 0x400, 0,
+              consume ? static_cast<uint32_t>(0x2) : 0u, 0, 0, {}};
+  check(serve(700 + consume, kSelf, &watch, 1, result) == 0, "register original receiver");
+  const uint64_t original = receiver_key;
+  ++receiver_key;
+  message = true;
+  ready(token);  // a previously posted activation of the old registration
+  check(serve(700 + consume, kSelf, nullptr, 0, result, true) == 0,
+        consume ? "old knote cannot receive from a replacement" : "old knote cannot peek at a replacement");
+  check(message, "replacement's message stays queued");
+  watch.flags = 4;  // EV_ENABLE must use the captured identity too.
+  check(serve(700 + consume, kSelf, &watch, 1, result, true) == 0,
+        "re-enable cannot redirect a retained watch");
+  const uint64_t stale = token;
+  watch.flags = 5;  // EV_ADD | EV_ENABLE, now requesting readiness from the new receiver.
+  watch.fflags = 0;
+  watch.udata = 17;
+  check(serve(700 + consume, kSelf, &watch, 1, result, true) == 1 &&
+            result.events[0].udata == 17 && token != stale,
+        "explicit re-add binds the queued replacement with a new cookie");
+  const uint64_t fresh = token;
+  message = false;
+  check(serve(700 + consume, kSelf, nullptr, 0, result, true) == 0, "drain replacement readiness");
+  message = true;
+  ready(stale);
+  check(serve(700 + consume, kSelf, nullptr, 0, result, true) == 0, "delayed old hook stays retired");
+  ready(fresh);
+  check(serve(700 + consume, kSelf, nullptr, 0, result, true) == 1, "new hook reports later arrival");
+  message = false;
+  check(serve(700 + consume, kSelf, &watch, 1, result, true) == 0 && token == fresh,
+        "same-receiver re-add keeps its cookie");
+  watch.flags = 2;
+  check(serve(700 + consume, kSelf, &watch, 1, result, true) == 0, "withdraw replacement watch");
+  receiver_key = original;
+  message = false;
+}
+
 // Darwin struct kevent64_s, for kevent64 (369) on an ordinary queue.
 struct Event64 {
   uint64_t id;
@@ -206,11 +272,10 @@ void rearmed() {
   auto q = kevent::kqueue_create(), observer = kevent::kqueue_create();
   check(!q.err && !observer.err && !socketpair(AF_UNIX, SOCK_STREAM, 0, g_sv), "rearmed setup");
   g_observer = observer.v0;
-  Event64 port{400, -8, 1, 0, 0, 0, {}};  // EVFILT_MACHPORT, EV_ADD: active, found empty
   Event64 level{static_cast<uint64_t>(g_sv[0]), -1, 1, 0, 0, 0, {}};  // EVFILT_READ: scanned first
+  Event64 port{400, -8, 1, 0, 0, 0, {}};  // EVFILT_MACHPORT, EV_ADD: active after level, found empty
   Event64 once{static_cast<uint64_t>(g_sv[0]), -1, 0x11, 0, 0, 0, {}};  // EV_ADD | EV_ONESHOT
   Event64 out{};
-  kevent64(q.v0, &port, nullptr, 0);
   kevent64(q.v0, &level, nullptr, 0);
   // The observer shares the descriptor's epoll registration: once it reports, so is the
   // queue's read watch active.
@@ -218,6 +283,7 @@ void rearmed() {
   check(write(g_sv[1], "x", 1) == 1 && kevent64(g_observer, nullptr, &out, 5) == 1, "read watch active");
   char buf[8];
   check(read(g_sv[0], buf, sizeof buf) == 1, "drained");
+  kevent64(q.v0, &port, nullptr, 0);
   on_peek = [] {
     Event64 again{static_cast<uint64_t>(g_sv[0]), -1, 0x11, 0, 0, 0, {}}, seen{};
     kevent64(g_observer, &again, nullptr, 0);
@@ -238,6 +304,8 @@ void rearmed() {
 }  // namespace
 
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
 }
@@ -253,11 +321,19 @@ namespace proc {
 std::atomic<uint32_t>* events_word() { return nullptr; }  // no process watcher
 bool poll_children() { return false; }
 int32_t self_pid() { return 1; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
+// The process watcher's batched reads and EVFILT_PROC subscriptions (it never runs here).
+bool watch_proc(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
+void unwatch_proc(int32_t) {}
+void event_states(EventState*, int) {}
+void signal_posts_all(int32_t, uint32_t (&out)[32]) {
+  for (auto& n : out) n = 0;
+}
 }
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
@@ -276,21 +352,33 @@ static void post(ReadyHook hook, uint64_t cookie) {
   token = cookie;
   ready(token);
 }
-void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie) { post(hook, cookie); }
+uint64_t ready_hook_key(uint32_t) { return receiver_key; }
+uint64_t set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie) {
+  if (lose_receive_on_install) {
+    lose_receive_on_install = false;
+    return 0;
+  }
+  post(hook, cookie);
+  return receiver_key;
+}
 void clear_ready_hook(uint32_t) {}
 // Also exercise this test when stacked with Maple #22's registration cookies.
 void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>*) {
   post(hook, cookie);
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-bool peek(uint32_t, uint32_t*, uint32_t*) {
+bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t key) {
   if (auto run = on_peek) {
     on_peek = nullptr;
     run();
   }
-  return message;
+  return message && (!key || key == receiver_key);
 }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool* more,
+                      uint64_t key) {
+  if (more) *more = false;
+  if (key && key != receiver_key) return MACH_RCV_INVALID_NAME;
+  if (!message) return MACH_RCV_TIMED_OUT;
   std::abort();
 }
 }  // namespace ipc
@@ -305,6 +393,9 @@ int main() {
   workq();
   batch();
   rearmed();
+  rejected_install();
+  reused_receiver(false);
+  reused_receiver(true);
   if (failures) return 1;
   puts("kevent: workloop ownership, workqueue rescan, batches and rearmed descriptors passed");
 }

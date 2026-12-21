@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "threads.h"
+#include "workqueue_pending.h"
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -34,13 +36,46 @@ int g_max_active_constrained_override = 0;
 int g_fail_worker_create_count = 0;
 
 namespace {
-int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
-bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
-thread_local int t_nice = INT_MIN;  // the delta this thread has (INT_MIN: not set here)
+int g_base_nice = 0, g_min_nice = 0;  // startup niceness and RLIMIT_NICE floor
+bool g_nice_usable = false;
+thread_local int32_t t_nice = INT32_MIN;  // fallback cache when running without ThreadHost
+thread_local uint32_t t_qos_state = 0;
 
-void set_nice_delta(int delta) {
-  if (!g_nice_usable || delta == t_nice) return;
-  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_base_nice + delta) == 0) t_nice = delta;
+int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
+
+void apply_nice_tid(int32_t tid, int32_t* cached, int delta) {
+  if (!g_nice_usable) return;
+  const int target = qos_nice::target_nice(g_base_nice, g_min_nice, delta);
+  const int eff = target - g_base_nice;
+  if (cached && __atomic_load_n(cached, __ATOMIC_RELAXED) == eff) return;
+  const int saved = errno;
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), target) == 0) {
+    if (cached) __atomic_store_n(cached, eff, __ATOMIC_RELAXED);
+  } else if ((errno == EACCES || errno == EPERM) && target < g_base_nice &&
+             (!cached || __atomic_load_n(cached, __ATOMIC_RELAXED) != 0) &&
+             setpriority(PRIO_PROCESS, static_cast<id_t>(tid), qos_nice::clamp_nice(g_base_nice)) == 0) {
+    // Best-effort under restricted RLIMIT_NICE/LSM: restore to base nice so a demoted thread never sticks.
+    if (cached) __atomic_store_n(cached, 0, __ATOMIC_RELAXED);
+  }
+  errno = saved;
+}
+
+template <typename Fn>
+void update_thread_nice(ThreadHost* th, int32_t tid, Fn&& mutate) {
+  if (!th) {
+    t_qos_state = mutate(t_qos_state);
+    apply_nice_tid(tid, &t_nice, qos_nice::effective_nice_delta(t_qos_state));
+    return;
+  }
+  while (__atomic_exchange_n(&th->nice_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
+  th->qos_policy_state = mutate(th->qos_policy_state);
+  apply_nice_tid(tid, &th->nice_delta, qos_nice::effective_nice_delta(th->qos_policy_state));
+  __atomic_store_n(&th->nice_lock, 0, __ATOMIC_RELEASE);
+}
+
+void qos_nice_reset_worker(uint32_t qos) {
+  update_thread_nice(self_thread(), self_tid(),
+                     [qos](uint32_t) { return qos_nice::pack_state(qos, false, false); });
 }
 }  // namespace
 
@@ -51,24 +86,45 @@ void qos_nice_init() {
   // Going back up to the base takes RLIMIT_NICE (Android's init gives every process 40).
   struct rlimit rl = {};
   if (getrlimit(RLIMIT_NICE, &rl) != 0) return;
-  const bool back = rl.rlim_cur == RLIM_INFINITY || 20 - static_cast<long>(rl.rlim_cur) <= base;
+  const int min_nice = (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= 40) ? -20
+                       : rl.rlim_cur > 0 ? 20 - static_cast<int>(rl.rlim_cur) : 20;
   g_base_nice = base;
-  g_nice_usable = g_qos_nice && back;
-  if (g_qos_nice && !back)
+  g_min_nice = min_nice;
+  g_nice_usable = g_qos_nice && min_nice <= base;
+  if (g_qos_nice && min_nice > base)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
 }
 
-// Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
-// on, which nothing here does, so a screen thread waiting on background work still gets it
-// done at a third of a processor's share under full load, not a tenth.
-constexpr int kNiceBackground = 6, kNiceUtility = 2;
-
-void qos_nice_apply(uint32_t qos) {
-  set_nice_delta(qos == 1 || qos == 2 ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
+void qos_nice_reset_self() {
+  t_nice = INT32_MIN;
+  t_qos_state = 0;
+  ThreadHost* th = self_thread();
+  if (th) { th->qos_policy_state = 0; th->nice_delta = INT32_MIN; th->nice_lock = 0; }
+  apply_nice_tid(self_tid(), th ? &th->nice_delta : &t_nice, 0);
 }
 
-void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
+void qos_nice_set_self(qos_nice::SetSelfAction act) {
+  update_thread_nice(self_thread(), self_tid(),
+                     [act](uint32_t st) { return qos_nice::apply_set_self_state(st, act); });
+}
+void qos_nice_apply(uint32_t qos) {
+  update_thread_nice(self_thread(), self_tid(),
+                     [qos](uint32_t st) { return qos_nice::apply_policy_state(st, {0, qos_nice::PolicyOp::kSetQos, qos}); });
+}
+void qos_nice_background(bool bg) {
+  update_thread_nice(self_thread(), self_tid(), [bg](uint32_t st) {
+    return qos_nice::apply_policy_state(st, {0, qos_nice::PolicyOp::kSetBackground, bg ? 1u : 0u});
+  });
+}
+
+bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act) {
+  return thread_with_port(port, [](ThreadHost* th, void* ctx) {
+    const auto a = *static_cast<const qos_nice::PolicyAction*>(ctx);
+    update_thread_nice(th, th == self_thread() ? self_tid() : th->host_tid,
+                       [a](uint32_t st) { return qos_nice::apply_policy_state(st, a); });
+  }, &act);
+}
 
 namespace {
 
@@ -85,24 +141,33 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  uint32_t initial_qos = 0;   // PTHREAD_START_QOSCLASS (0: reset to process base nice)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
+  bool whole_state = false;   // thread_create_running: starts at state, not regs
+  GuestState state{};
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
+// A workqueue creator can return before the new thread enters the live table.
+std::atomic<int> g_starting_workers{0};
+
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
+  if (s.worker) --g_starting_workers;
   guest_signals_set_mask(th, s.sigmask);
-  th->thread_port_key = s.port_key;
+  th->pthread_made = !s.whole_state;
+  // Reset any creator-inherited niceness (-4/-6/+6) before publishing the thread port so a
+  // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
+  // workqueue worker sets niceness as it takes its work.
+  if (!s.worker) qos_nice_apply(s.initial_qos);
+  __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
-  // A thread made by a background worker has its niceness: a plain thread starts at the
-  // process's own (a worker's is set as it takes its work).
-  if (!s.worker) qos_nice_apply(0);
   if (s.worker) {
     t_worker = s.worker;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
@@ -115,6 +180,14 @@ void* host_thread_main(void* arg) {
     }
     (void)first;
   }
+  if (s.whole_state) {
+    // No pthread: no TSD to publish the port in. x18 is the guest's TSD base here, which XNU
+    // leaves 0 for a thread thread_create_running makes.
+    s.state.x[18] = 0;
+    th->tsd = 0;
+    if (s.ready) sem_post(s.ready);
+    idroid_enter_guest_state(&s.state.x[0]);
+  }
   th->tsd = s.regs.x18;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
@@ -123,10 +196,12 @@ void* host_thread_main(void* arg) {
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
   // once (as every thread did before), rather than wait for ever.
   const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  if (hold) __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
+    end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  }
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -135,13 +210,6 @@ void* host_thread_main(void* arg) {
 constexpr uint64_t kWqStackSize = 512 * 1024;
 constexpr uint64_t kPthreadTOffset = 12 * 1024;
 
-struct Request {
-  uint32_t upcall_flags;  // priority and overcommit bits; KEVENT for event delivery
-  uint64_t wl_id = 0;     // WORKLOOP: the workloop to serve
-};
-constexpr uint32_t kFlagWorkloop = 0x00400000;  // WQ_FLAG_THREAD_WORKLOOP
-constexpr uint32_t kFlagKevent = 0x00080000;
-constexpr uint32_t kFlagManager = 0x00100000;  // WQ_FLAG_THREAD_EVENT_MANAGER
 constexpr uint64_t kKeventListLen = 16, kKevSize = 72, kKeventDataSize = 32 * 1024;
 std::atomic<bool> g_kevent_requested[2];  // [0] normal, [1] manager
 std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
@@ -182,6 +250,7 @@ struct WakeBatch {
 };
 
 Lock g_wq_lock;
+bool g_exec_draining = false;  // under g_wq_lock, through the new image's bsdthread_register
 Worker* g_idle = nullptr;
 constexpr int kMaxWorkers = 4096;
 int g_nworkers = 0;
@@ -195,9 +264,8 @@ constexpr int kMaxConstrained = 64;
 constexpr int kMaxThreads = 512;  // WORKQUEUE_MAXTHREADS
 int g_constrained = 0;
 std::atomic<int> g_active_constrained{0};
-constexpr int kMaxPending = 1024;
-Request g_pending[kMaxPending];
-int g_npending = 0;
+constinit PendingRequests g_pending{};
+constinit EventOverflow<kevent::kMaxKqs> g_event_overflow{};
 std::atomic<int> g_npending_atomic{0};
 
 int max_active_constrained() {
@@ -208,19 +276,29 @@ int max_active_constrained() {
   return cap;
 }
 
-bool is_constrained(const Request& rq) {
-  return !(rq.upcall_flags & (0x00010000 /*OVERCOMMIT*/ | kFlagKevent | kFlagWorkloop | kFlagManager));
+// Under g_wq_lock. BlockingGuard also needs to see deferred event work.
+void publish_pending() {
+  g_npending_atomic.store(g_pending.size() + g_event_overflow.size(), std::memory_order_seq_cst);
 }
 
-uint32_t upcall_from_priority(uint64_t pp) {
-  uint32_t qos_bits = static_cast<uint32_t>((pp >> 8) & 0x3fff);
-  uint32_t qos = qos_bits ? static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1 : 4;  // default
-  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (qos & 0xfff);
-  if (pp & 0x80000000ull) f |= 0x00010000;  // OVERCOMMIT
+bool take_pending(Request& rq) {
+  if (!g_pending.size() && !g_event_overflow.size()) return false;
+  const bool allow = g_constrained < kMaxConstrained &&
+                     g_active_constrained.load(std::memory_order_seq_cst) < max_active_constrained();
+  const bool found = g_event_overflow.pop(g_pending, allow, rq, g_kevent_requested);
+  // A stale event reservation can be consumed even if no request is returned.
+  publish_pending();
+  return found;
+}
+
+Request request_from_priority(uint64_t pp) {
+  const auto q = qos_nice::decode_workq_request_qos(pp);
+  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (q.upcall_qos & 0xfff);
+  if (pp & qos_nice::kPrioOvercommitFlag) f |= kFlagOvercommit;
   // The cooperative pool (Swift concurrency): the worker must come up marked as such,
   // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
-  if (pp & 0x08000000ull) f |= 0x01000000;  // _PTHREAD_PRIORITY_COOPERATIVE_FLAG -> WQ_FLAG_THREAD_COOPERATIVE
-  return f;
+  if (pp & qos_nice::kPrioCooperativeFlag) f |= 0x01000000;  // COOPERATIVE
+  return Request{.upcall_flags = f, .wl_id = 0, .sched_qos = q.sched_qos};
 }
 
 // Registers for entering _pthread_wqthread on a worker's stack. For a KEVENT upcall the
@@ -296,9 +374,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   r.x[4] = flags | 0x00200000 /*TSD_BASE_SET*/ | (reuse ? 0x00020000 /*REUSE*/ : 0);
   r.x18 = self + g_reg.tsd_offset;
   *out = r;
-  // (On the worker's own thread: its start, or its return for more work.) The manager
-  // thread carries no QoS: the process's own niceness.
-  qos_nice_apply((flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0);
+  // On the worker's own thread (fresh start or reuse): drop any previous item's RT/BG
+  // policy and apply the request's effective scheduling QoS (the manager carries none).
+  qos_nice_reset_worker((flags & 0x00004000 /*PRIO_QOS*/) ? w.req.sched_qos : 0);
   return true;
 }
 
@@ -320,18 +398,18 @@ Worker* new_worker() {
 // Called with g_wq_lock held: hands the request to an idle worker (queued into `batch` to
 // wake after unlock) or starts a new worker thread.
 void start_worker(const Request& rq, WakeBatch* batch) {
-  const bool constrained = is_constrained(rq);
+  if (g_exec_draining) return;
+  const bool constrained = rq.constrained();
   const int max_act = max_active_constrained();
   if (constrained && (g_constrained >= kMaxConstrained ||
                       g_active_constrained.load(std::memory_order_seq_cst) >= max_act)) {
-    if (g_npending < kMaxPending) {
-      g_pending[g_npending++] = rq;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
+    if (g_pending.push(rq)) {
+      publish_pending();
       // Dekker re-check against BlockingGuard's lock-free decrement of g_active_constrained.
       if (g_constrained < kMaxConstrained &&
           g_active_constrained.load(std::memory_order_seq_cst) < max_act) {
-        --g_npending;
-        g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
+        g_pending.undo_constrained_push();
+        publish_pending();
       } else {
         return;
       }
@@ -341,10 +419,10 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     }
   }
   if (!g_idle && g_nworkers >= kMaxThreads) {
-    if (g_npending < kMaxPending) {
-      g_pending[g_npending++] = rq;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
-    }
+    if (g_event_overflow.push(g_pending, rq))
+      publish_pending();
+    else if (rq.upcall_flags & kFlagKevent)
+      logf("ikernel: workqueue: unexpected duplicate event reservation");
     return;
   }
   if (constrained) {
@@ -385,7 +463,9 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     --g_fail_worker_create_count;
     create_err = EAGAIN;
   } else {
+    ++g_starting_workers;
     create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    if (create_err) --g_starting_workers;
   }
   if (create_err != 0) {
     delete s;
@@ -424,7 +504,7 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
         w->port_key = ipc::kobject_key(cur, mig::Kobj::kThread);
       }
     }
-    th->thread_port_key = w->port_key;
+    __atomic_store_n(&th->thread_port_key, w->port_key, __ATOMIC_RELEASE);
     __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
   }
   if (old_port != cur) {
@@ -445,17 +525,9 @@ void park_until_request(Worker* w) {
       w->constrained = false;
       w->blocked = false;
     }
-    const int max_act = max_active_constrained();
     // A waiting request this thread may run: take it instead of parking.
-    for (int i = 0; i < g_npending; ++i) {
-      bool c = is_constrained(g_pending[i]);
-      if (c && (g_constrained >= kMaxConstrained ||
-                g_active_constrained.load(std::memory_order_seq_cst) >= max_act))
-        continue;
-      w->req = g_pending[i];
-      for (int k = i + 1; k < g_npending; ++k) g_pending[k - 1] = g_pending[k];
-      --g_npending;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
+    if (take_pending(w->req)) {
+      const bool c = w->req.constrained();
       if (c) {
         ++g_constrained;
         g_active_constrained.fetch_add(1, std::memory_order_seq_cst);
@@ -469,8 +541,10 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (!w->wake.load(std::memory_order_acquire))
+  while (!w->wake.load(std::memory_order_acquire)) {
+    end_if_terminating();
     futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  }
   t_constrained_worker = w->constrained;
 }
 
@@ -479,23 +553,12 @@ void wake_pending_after_block() {
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
-    const int max_act = max_active_constrained();
     if (!g_idle && g_nworkers >= kMaxThreads) {
       errno = saved_errno;
       return;
     }
-    for (int i = 0; i < g_npending; ++i) {
-      bool c = is_constrained(g_pending[i]);
-      if (c && (g_constrained >= kMaxConstrained ||
-                g_active_constrained.load(std::memory_order_seq_cst) >= max_act))
-        continue;
-      Request rq = g_pending[i];
-      for (int k = i + 1; k < g_npending; ++k) g_pending[k - 1] = g_pending[k];
-      --g_npending;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
-      start_worker(rq, &batch);
-      break;
-    }
+    Request rq;
+    if (take_pending(rq)) start_worker(rq, &batch);
   }
   batch.flush();
   errno = saved_errno;
@@ -590,14 +653,15 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
   // being served when a thread collects it).
-  uint32_t q = 4;
-  uint32_t qos_bits = static_cast<uint32_t>((static_cast<uint32_t>(qos) >> 8) & 0x3fff);
-  if (qos_bits) q = static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1;
-  ILOG(kTrap, "  workq: workloop %#llx request qos %u", (unsigned long long)id, q);
+  const auto q = qos_nice::decode_workq_request_qos(static_cast<uint32_t>(qos));
+  ILOG(kTrap, "  workq: workloop %#llx request qos %u (sched %u)",
+       (unsigned long long)id, q.upcall_qos, q.sched_qos);
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
-    Request rq{0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop, id};
+    Request rq{.upcall_flags = 0x00040000 | 0x00004000 | q.upcall_qos | kFlagKevent | kFlagWorkloop,
+               .wl_id = id,
+               .sched_qos = q.sched_qos};
     start_worker(rq, &batch);
   }
   batch.flush();
@@ -610,51 +674,87 @@ int worker_count() {
   return g_nworkers;
 }
 
-void reset_after_fork() {
+static void reset_workers() {
   t_worker = nullptr;
   t_constrained_worker = false;
-  // The child's one thread may be a background worker's copy: the process's own niceness.
-  t_nice = INT_MIN;
-  qos_nice_apply(0);
-  new (&g_wq_lock) Lock();
+  // The child's one thread may inherit elevated or background niceness: reset to base.
+  qos_nice_reset_self();
+  g_starting_workers.store(0);
   g_idle = nullptr;
   g_nworkers = 0;
   g_constrained = 0;
   g_active_constrained.store(0, std::memory_order_relaxed);
-  g_npending = 0;
+  g_pending.clear();
+  g_event_overflow.clear();
   g_npending_atomic.store(0, std::memory_order_relaxed);
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
+}
+
+void reset_after_fork() {
+  new (&g_wq_lock) Lock();
+  g_exec_draining = false;
+  reset_workers();
   threads_retired_reset();
 }
 
+void registered() {
+  Hold h(g_wq_lock);
+  g_exec_draining = false;
+}
+
 void kill_others() {
-  ILOG(kMissing, "execve: other threads of the old image are not stopped");
+  {
+    // Host kevent helpers survive exec. Synchronize with any creation in
+    // progress and keep their worker requests out until registration.
+    Hold h(g_wq_lock);
+    g_exec_draining = true;
+  }
+  for (int tries = 0; tries < 2000; ++tries) {
+    if (stop_exec_siblings() && !g_starting_workers.load() && stop_exec_siblings()) {
+      Hold h(g_wq_lock);
+      reset_workers();
+      return;
+    }
+    usleep(2000);
+  }
+  // Past the point of no return: some threads may have already exited.
+  fatal("exec: threads of the old image did not exit");
 }
 
 void kevent_request(bool manager) {
   if (manager && g_manager_busy.load()) return;  // the busy manager collects on return
-  bool expected = false;
-  if (!g_kevent_requested[manager].compare_exchange_strong(expected, true)) return;
-  ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
+  if (g_kevent_requested[manager].load()) return;
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
+    // Publish the reservation and enqueue together: a returning worker
+    // must not spend a new reservation on an old slot mid-enqueue.
+    if (g_exec_draining || g_kevent_requested[manager].exchange(true)) return;
+    ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
     // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
-    start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
-                                 : (0x00040000 | 0x00004000 | 4 | kFlagKevent)},
-                 &batch);
+    Request rq{};
+    if (manager) {
+      rq.upcall_flags = 0x00040000 | kFlagKevent | kFlagManager;
+    } else {
+      rq.upcall_flags = 0x00040000 | 0x00004000 | qos_nice::kQosDefault | kFlagKevent;
+      rq.sched_qos = qos_nice::kQosDefault;
+    }
+    start_worker(rq, &batch);
   }
   batch.flush();
 }
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
+namespace {
+int start(Start* s) {
   sem_t ready;
-  if (sem_init(&ready, 0, 0)) return errno;
-  auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  if (sem_init(&ready, 0, 0)) {
+    int err = errno;
+    delete s;
+    return err;
+  }
   s->ready = &ready;
-  s->suspended = suspended;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -675,12 +775,31 @@ int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
   sem_destroy(&ready);
   return err;
 }
+}  // namespace
+
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_qos) {
+  auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s->initial_qos = initial_qos;
+  s->suspended = suspended;
+  return start(s);
+}
+
+int spawn_state(const GuestState& st, uint32_t port) {
+  auto* s = new Start{GuestRegs{}, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s->whole_state = true;
+  s->state = st;
+  return start(s);
+}
 
 // bsdthread_create(func, func_arg, stack, pthread, flags)
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
   const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
+  const uint32_t init_qos = (!(flags & qos_nice::kPthreadStartSetSched) &&
+                             (flags & qos_nice::kPthreadStartQosClass))
+                                ? qos_nice::decode_pthread_priority(flags & qos_nice::kPthreadStartQosMask).qos
+                                : 0u;
   flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
@@ -696,7 +815,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
-  if (int err = spawn(r, port, suspended)) {
+  if (int err = spawn(r, port, suspended, init_qos)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
     return trap::Sys::fail(darwin::err(err));
@@ -717,7 +836,10 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
     // a zombie in /proc while its threads run on. Park it instead.
-    while (true) pause();
+    while (true) {
+      end_if_terminating();
+      pause();
+    }
   }
   if (t_worker && t_worker->constrained) {
     {
@@ -743,7 +865,7 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
     case 0x020:  // WQOPS_QUEUE_REQTHREADS(n = a[2], priority = a[3])
     case 0x030: {
       int n = static_cast<int>(a[2]);
-      Request rq{upcall_from_priority(a[3])};
+      Request rq = request_from_priority(a[3]);
       WakeBatch batch;
       {
         Hold h(g_wq_lock);

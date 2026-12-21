@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace idroid::trap::codesign_parse {
 
@@ -88,6 +89,7 @@ struct ParsedSig {
   uint64_t slice_offset;
   uint64_t superblob_file_off;  // file offset of CS_SuperBlob (for on-demand CS_OPS_BLOB)
   uint64_t cd_file_off;         // file offset of chosen SHA-256 CodeDirectory (for on-demand CDHash)
+  uint32_t cd_flags;
   uint8_t cdhash[20];
   bool has_cdhash;
   uint32_t cd_off;     // byte offset of chosen SHA-256 CodeDirectory within superblob
@@ -239,6 +241,44 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
   *dst_len = len;
 }
 
+// Extracts the preferred SHA-256 CDHash (first 20 bytes) from a Mach-O LC_CODE_SIGNATURE
+// SuperBlob at `sig_file_offset` of `sig_size` bytes in `fd`. Returns true if found.
+inline bool parse_cdhash_at(int fd, uint64_t sig_file_offset, uint32_t sig_size,
+                            uint8_t cdhash_out[20]) {
+  if (!cdhash_out || sig_size < 12 || sig_size > kMaxSigBytes) return false;
+  uint8_t* blob = static_cast<uint8_t*>(malloc(sig_size));
+  if (!blob) return false;
+  bool has_cdhash = false;
+  if (pread(fd, blob, sig_size, static_cast<off_t>(sig_file_offset)) ==
+          static_cast<ssize_t>(sig_size) &&
+      be32(blob) == 0xfade0cc0) {
+    uint32_t count = be32(blob + 8);
+    const uint32_t max_count = (sig_size - 12) / 8;
+    if (count > max_count) count = max_count;
+    bool best_sha256 = false;
+    for (uint32_t k = 0; k < count; ++k) {
+      const uint32_t type = be32(blob + 12 + k * 8);
+      const uint32_t boff = be32(blob + 16 + k * 8);
+      if (boff > sig_size || sig_size - boff < 8) continue;
+      const uint8_t* b = blob + boff;
+      const uint32_t magic = be32(b), blen = be32(b + 4);
+      if (blen < 8 || blen > sig_size - boff) continue;
+      if (magic == 0xfade0c02 && (type == 0 || (type >= 0x1000 && type < 0x1005))) {
+        const uint8_t htype = blen > 37 ? b[37] : 0;
+        if (htype == 2 && (!has_cdhash || !best_sha256)) {
+          uint8_t digest[32];
+          sha256(b, blen, digest);
+          memcpy(cdhash_out, digest, 20);
+          has_cdhash = true;
+          best_sha256 = true;
+        }
+      }
+    }
+  }
+  free(blob);
+  return has_cdhash;
+}
+
 // Reads the signature of a (thin or fat) Mach-O from `fd`, selecting the same
 // slice the loader executes: x86_64h/x86_64 on Intel, arm64e/arm64 on ARM.
 // When eager_cdhash is false, SHA-256 hashing of the CodeDirectory is deferred
@@ -350,6 +390,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
                 if (type == 0) {
                   if (blen >= 24) {
                     uint32_t version = be32(b + 8), ioff = be32(b + 20);
+                    s->cd_flags = be32(b + 12);
                     if (ioff < blen) copy_bounded_cstr(s->ident, sizeof s->ident, b + ioff, blen - ioff);
                     if (version >= 0x20200 && blen >= 52) {
                       uint32_t toff = be32(b + 48);
@@ -389,6 +430,67 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
   }
   free(cmds);
   return ok;
+}
+
+// CS_OPS_STATUS flag bits and CS_OPS_VALIDATION_CATEGORY values (XNU osfmk/kern/cs_blobs.h).
+// CS_DYLD_PLATFORM (0x02000000, now CS_NO_UNTRUSTED_HELPERS) stays in kCsBaseFlags because
+// iDroid maps the platform /usr/lib/dyld for third-party applications too.
+inline constexpr uint32_t kCsBaseFlags =
+    0x1u |        // CS_VALID
+    0x100u |      // CS_HARD
+    0x200u |      // CS_KILL
+    0x800u |      // CS_RESTRICT
+    0x1000u |     // CS_ENFORCEMENT
+    0x2000u |     // CS_REQUIRE_LV
+    0x4000u |     // CS_ENTITLEMENTS_VALIDATED
+    0x2000000u |  // CS_DYLD_PLATFORM / CS_NO_UNTRUSTED_HELPERS
+    0x20000000u;  // CS_SIGNED
+inline constexpr uint32_t kCsPlatformBinary = 0x4000000u;  // CS_PLATFORM_BINARY
+inline constexpr uint32_t kCsAdhocFlag = 0x2u;
+
+// XNU osfmk/kern/cs_blobs.h CS_VALIDATION_CATEGORY_* ABI values:
+//   1 = PLATFORM, 2 = TESTFLIGHT, 3 = DEVELOPMENT, 4 = APP_STORE, 5 = ENTERPRISE.
+inline constexpr uint32_t kValidationCategoryPlatform = 1u;
+inline constexpr uint32_t kValidationCategoryDevelopment = 3u;
+inline constexpr uint32_t kValidationCategoryAppStore = 4u;
+
+// True for immutable OS/firmware locations (excluding /System/Volumes/Data, where user
+// apps and data live on macOS).
+inline bool is_system_binary_path(const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/') return false;
+  auto has_dir = [&](const char* dir, size_t len) {
+    return strncmp(guest_path, dir, len) == 0 && (guest_path[len] == '/' || guest_path[len] == '\0');
+  };
+  if (has_dir("/System", 7)) return !has_dir("/System/Volumes/Data", 20);
+  if (has_dir("/usr", 4)) return !has_dir("/usr/local", 10);
+  return has_dir("/bin", 4) || has_dir("/sbin", 5);
+}
+
+// A missing Team ID alone cannot distinguish a migrated system app from a
+// repackaged third-party app. In iOS bundle containers also check the signing
+// identifier. A false CS_PLATFORM_BINARY changes Foundation's archive decoding.
+inline bool is_platform_binary(const char* guest_path, const ParsedSig& sig) {
+  if (is_system_binary_path(guest_path)) return true;
+  if (sig.team[0]) return false;
+  const std::string_view path(guest_path ? guest_path : "");
+  if (path.starts_with("/private/var/containers/Bundle/Application/") ||
+      path.starts_with("/var/containers/Bundle/Application/"))
+    return std::string_view(sig.ident).starts_with("com.apple.");
+  return true;
+}
+
+inline uint32_t status_flags_for(const char* guest_path, const ParsedSig& sig) {
+  return is_platform_binary(guest_path, sig) ? (kCsBaseFlags | kCsPlatformBinary) : kCsBaseFlags;
+}
+
+// Non-ad-hoc third-party binaries fall back to App Store (4) as an
+// approximation: without CMS certificate verification, a Team ID alone cannot distinguish
+// App Store, Developer ID, and Enterprise signatures.
+inline uint32_t validation_category_for(const char* guest_path, const ParsedSig& sig) {
+  if (is_platform_binary(guest_path, sig)) return kValidationCategoryPlatform;
+  if (strcmp(sig.team, "IDROIDAPPS") == 0 || (sig.cd_flags & kCsAdhocFlag) != 0)
+    return kValidationCategoryDevelopment;
+  return kValidationCategoryAppStore;
 }
 
 }  // namespace idroid::trap::codesign_parse

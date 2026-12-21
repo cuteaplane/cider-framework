@@ -17,8 +17,11 @@ set(CIDER_UPSTREAM_MANIFEST_JSON
 set(CIDER_KERNEL_SOURCES
   log.cpp
   darwin.cpp
+  diskimage.cpp
   cred.cpp
   path.cpp
+  device_id.cpp
+  rlimit.cpp
   identity.cpp
   bsd.cpp
   bsd_aio.cpp
@@ -27,6 +30,7 @@ set(CIDER_KERNEL_SOURCES
   bsd_sysctl.cpp
   bsd_proc.cpp
   bsd_fs.cpp
+  sysv_sem.cpp
   bsd_net.cpp
   bsd_if.cpp
   bsd_misc.cpp
@@ -39,11 +43,14 @@ set(CIDER_KERNEL_SOURCES
   scaler.cpp
   gpu.cpp
   shm.cpp
+  sandbox.cpp
   sem.cpp
   proc.cpp
   memobj.cpp
   iokit.cpp
   battery.cpp
+  bluetooth.cpp
+  bluetooth_audio.cpp
   sensors.cpp
   torch.cpp
   wifi.cpp
@@ -71,9 +78,10 @@ string(JSON _manifest_sources_len ERROR_VARIABLE _manifest_err
 if(_manifest_err)
   message(FATAL_ERROR "Cider upstream: invalid manifest JSON: ${_manifest_err}")
 endif()
-if(NOT _manifest_sources_len EQUAL 34)
+list(LENGTH CIDER_KERNEL_SOURCES _expected_sources_len)
+if(NOT _manifest_sources_len EQUAL _expected_sources_len)
   message(FATAL_ERROR
-    "Cider upstream: manifest must list 34 sources, got ${_manifest_sources_len}")
+    "Cider upstream: manifest must list ${_expected_sources_len} sources, got ${_manifest_sources_len}")
 endif()
 string(JSON _upstream_commit GET "${_manifest_json}" upstream_commit)
 string(JSON _upstream_tree GET "${_manifest_json}" upstream_kernel_tree)

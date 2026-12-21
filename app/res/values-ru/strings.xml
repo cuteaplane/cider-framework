@@ -59,10 +59,16 @@
     <string name="phantom_off">Снято</string>
     <string name="phantom_adb_confirmed">Снято через ADB (с ваших слов)</string>
     <string name="phantom_on">Лимит не проверен</string>
-    <string name="phantom_adb_verify">Уже использовали ADB? Проверьте лимит ниже. Если там указано max_phantom_processes=2147483647, нажмите «%1$s» ниже, даже если предупреждение остаётся. В противном случае выполните шаги для снятия лимита.</string>
+    <string name="phantom_adb_verify">Уже использовали ADB? Проверьте лимит командой ниже. Если там указано max_phantom_processes=2147483647, нажмите «%1$s», даже если предупреждение остаётся.</string>
     <string name="phantom_not_needed">В этой версии Android такого ограничения нет.</string>
-    <string name="phantom_how_settings">Включите <b>Отключить ограничения дочерних процессов</b> в настройках разработчика, затем вернитесь.</string>
-    <string name="phantom_how_devoptions">Настройки разработчика скрыты. Откройте <b>О телефоне</b> и нажмите <b>Номер сборки</b> (на некоторых телефонах: версия ОС) семь раз, затем вернитесь.</string>
+    <string name="phantom_steps">Два шага в настройках Android снимают ограничение без компьютера. Одного первого шага недостаточно.</string>
+    <string name="phantom_step1">Шаг 1 из 2: показать настройки разработчика</string>
+    <string name="phantom_step2">Шаг 2 из 2: включить переключатель</string>
+    <string name="phantom_step_next">Сделать сейчас</string>
+    <string name="phantom_step_done">Готово</string>
+    <string name="phantom_other_way">Нет такого переключателя или уже сделано с компьютера?</string>
+    <string name="phantom_how_settings">Нажмите кнопку ниже. Далеко внизу списка включите <b>Отключить ограничения для дочерних процессов</b>, затем вернитесь сюда.</string>
+    <string name="phantom_how_devoptions">Нажмите кнопку ниже. В разделе <b>О телефоне</b> найдите <b>Номер сборки</b> (часто в самом низу, на Samsung — в «Сведения о ПО», на некоторых телефонах — версия ОС) и нажмите на него семь раз. Android может запросить PIN-код. Затем вернитесь сюда для шага 2.</string>
     <string name="phantom_how_adb">На этой версии Android лимит можно снять только с компьютера через ADB (включите отладку по USB). Выполните:</string>
     <string name="phantom_how_adb_fallback">Если на вашем телефоне нет такого переключателя, снимите лимит с компьютера через ADB:</string>
     <string name="phantom_open_devoptions">Открыть настройки разработчика</string>
@@ -172,6 +178,8 @@
     <string name="local_cancel">Отменить подготовку</string>
     <string name="local_hint">Выберите оригинальный IPSW iPhone 14 из локального хранилища. Могут потребоваться небольшие запросы ключей Apple.</string>
     <string name="settings_title">Настройки</string>
+    <string name="settings_search_hint">Поиск по настройкам</string>
+    <string name="settings_search_empty">Подходящих настроек нет</string>
     <string name="settings_version">Версия %1$s</string>
     <string name="settings_update">Проверить обновления</string>
     <string name="settings_beta">Бета-сборки</string>
@@ -184,7 +192,19 @@
     <string name="settings_language_guest">Язык гостевой системы</string>
     <string name="settings_language_guest_system">Как в Android</string>
     <string name="settings_language_guest_note">Гостевая система будет использовать этот язык при следующем запуске.</string>
+    <string name="settings_appearance">Оформление</string>
+    <string name="settings_theme">Тема</string>
+    <string name="theme_system">Как в системе</string>
+    <string name="theme_light">Светлая</string>
+    <string name="theme_dark">Тёмная</string>
     <string name="settings_device">Устройство</string>
+    <string name="settings_cat_display">Экран и графика</string>
+    <string name="settings_cat_controls">Навигация и ввод</string>
+    <string name="settings_cat_apps">Приложения и файлы</string>
+    <string name="settings_cat_hardware">Оборудование и разрешения</string>
+    <string name="settings_cat_support">Обратная связь и диагностика</string>
+    <string name="settings_cat_about">О приложении и обновления</string>
+    <string name="settings_advanced">Дополнительно</string>
     <string name="settings_download_connections">Соединения для загрузки прошивки</string>
     <string name="settings_download_connections_help">Серверы Apple дают каждому соединению ограниченную скорость, поэтому прошивка загружается несколькими диапазонами одновременно. Используйте одно соединение, если сеть блокирует или замедляет параллельные загрузки. Меньше соединений — меньше нагрузка на CPU, память и батарею, но загрузка может быть медленнее. Изменение применяется при следующем запуске загрузки; если она запущена, приостановите и продолжите.</string>
     <string name="settings_download_connections_one">1 соединение</string>
@@ -195,11 +215,18 @@
     <string name="settings_nav_bar">Панель навигации Android</string>
     <string name="settings_nav_bar_on">Всегда отображается под экраном, чтобы свайп от нижнего края всегда передавался в iOS</string>
     <string name="settings_nav_bar_off">Скрыта; можно вернуть свайпом от нижнего края</string>
+    <string name="settings_status_room">Полоса для жеста строки состояния Android</string>
+    <string name="settings_status_room_on">Верхняя полоса экрана отведена Android. Так Android реже перехватывает жесты и касания у верхнего края экрана iOS.</string>
+    <string name="settings_status_room_off">Изображение доходит до верхнего края экрана. Android может перехватывать жесты и касания в этой области.</string>
     <string name="location_access">Доступ к геолокации Android</string>
     <string name="location_allowed">Разрешён. Каждому приложению также требуется разрешение в гостевой системе.</string>
     <string name="location_denied">Выкл. Чтобы использовать геолокацию в Картах, откройте «Разрешения» → «Местоположение» и разрешите доступ во время использования iDroid.</string>
+    <string name="settings_audio_effects">Системные звуковые эффекты</string>
+    <string name="settings_audio_effects_on">Звук гостевой системы проходит через обычный микшер. Это может улучшить звучание за счёт системных эффектов, например Dolby Atmos или пространственного звука, если устройство и наушники их поддерживают. Отключите эту настройку, если вибрация не совпадает со звуком.</string>
+    <string name="settings_audio_effects_off">По умолчанию звук выводится с низкой задержкой, чтобы мелодия звонка и вибрация оставались синхронными.</string>
     <string name="settings_camera">Камера iPhone</string>
     <string name="settings_camera_detail">Выключите, чтобы снизить расход памяти и нагрузку на GPU, когда камера не нужна. Вступит в силу при следующем запуске iOS.</string>
+    <string name="bluetooth_permission_off">Чтобы находить устройства Bluetooth в iOS, в настройках Android разрешите iDroid доступ к устройствам поблизости, затем снова включите Bluetooth в iOS.</string>
     <string name="camera_permission_off">Разрешите доступ к камере в настройках приложения iDroid в Android.</string>
     <string name="camera_wide">Предпочитать сверхширокоугольную</string>
     <string name="camera_wide_detail">Использовать самый широкий угол при следующем открытии основной камеры iPhone. Подписи масштаба в iOS останутся прежними.</string>
@@ -256,6 +283,7 @@
     <string name="settings_gpu_driver">Драйвер GPU</string>
     <string name="settings_gpu_driver_auto">Авто</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_gpu_driver_system">Системный</string>
     <string name="settings_turnip_mode">Режим GPU Turnip</string>
     <string name="settings_turnip_detail">%1$s</string>
@@ -365,4 +393,15 @@
     <string name="running_channel">Работа системы</string>
     <string name="running_title">iOS работает</string>
     <string name="running_text">Продолжает работать в фоне, чтобы уведомления и таймеры не прерывались.</string>
+    <string name="settings_privilege">Мост с расширенными правами (Shizuku / root)</string>
+    <string name="settings_privilege_help">Shizuku или прямой root-доступ позволяют сканировать сети Wi-Fi без ограничения частоты и получать расширенные сведения о состоянии Wi-Fi. Если мост отключён или недоступен, стандартные API Android SDK продолжают работать.</string>
+    <string name="settings_priv_mode_off">Выкл. (стандартный Android SDK)</string>
+    <string name="settings_priv_mode_auto">Авто (Shizuku или прямой root-доступ)</string>
+    <string name="settings_priv_mode_shizuku">Только Shizuku</string>
+    <string name="settings_priv_mode_root">Только прямой root-доступ</string>
+    <string name="settings_priv_status_off">Отключён · стандартный Android SDK</string>
+    <string name="settings_priv_status_root">Активен (прямой root-доступ)</string>
+    <string name="settings_priv_status_shizuku_root">Активен (Shizuku с правами root)</string>
+    <string name="settings_priv_status_shizuku_adb">Активен (Shizuku через ADB)</string>
+    <string name="settings_priv_status_waiting">%1$s · Нажмите, чтобы подключиться или сменить режим</string>
 </resources>

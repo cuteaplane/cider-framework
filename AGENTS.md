@@ -91,8 +91,11 @@ possible:
   sibling `.<dir>.cider-view`. Tools that inspect APFS or macOS material open it read-only and
   write only outside it. Do not write to the APFS source volumes.
 - **Match XNU and firmware behaviour.** Judge changes by what the firmware actually does.
-  A vendor- or device-specific switch on a product path needs evidence that a general fix is
-  not possible.
+  Behavior that differs from XNU needs a clear reason. A vendor- or device-specific switch on
+  a product path needs evidence that a general fix is not possible.
+- **GPU patches live in `gpu/patches/`,** a series per upstream source: unnumbered
+  `<slug>.patch` files (one change a patch) listed in apply order in `gpu/patches/NAME/series`.
+  Never commit anything under `work/` or `build/`.
 
 ## Repository map
 
@@ -104,13 +107,13 @@ possible:
 | `ports/host/linux/` | Linux SUD dispatch and the 4 KiB sparse VM; native panel (Wayland) and audio (PipeWire/ALSA) back ends |
 | `ports/upstream/` | Manifest lock, K1–K7 adapters, the `cider` boot executable, G2 audit and G3 tests |
 | `ports/session/`, `ports/runner/` | Private prepared-session handling and the host CLI front end |
-| `ports/gpu/`, `gpu/` | `x86_64` GPU bundle preflight probe (`ports/gpu`); upstream `reims-vgpu`/`metal2vulkan` patches and locked config (`gpu/`, Phase 3) |
+| `ports/gpu/`, `gpu/` | `x86_64` GPU bundle preflight probe (`ports/gpu`); upstream `reims-vgpu`/`metal2vulkan` patches, `gpu-host` and locked config (`gpu/`, Phase 3) |
 | `ports/bridge/` | Early self-written bridges, comparison-only, not linked by default |
 | `tools/fwprep/` | Firmware/system preparation (Go): shared cache, Intel IOKit registry (`intel_*.go`), launchd job database verification, Data-volume layout, inventory |
 | `images/linux/` | Minimal bootable Linux prototype used by `qemu-boot`/`qemu-guest` (scripts only; artifacts stay out of tree) |
 | `tests/`, `ports/upstream/tests/` | Contract and unit tests, the G3 service-chain test, the G5 original-binary regression |
 | `docs/` | Developer documentation for the reused upstream components |
-| `build/` | Build outputs (ignored) |
+| `work/`, `build/` | Working files and build outputs (ignored) |
 
 ## Quick commands
 

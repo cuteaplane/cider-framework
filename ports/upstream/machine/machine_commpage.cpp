@@ -10,11 +10,14 @@
 #include "commpage.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
+#include <ctime>
 
 #include "arch/x86_64/machine/commpage.h"
 #include "log.h"
 #include "quiescent.h"
+#include "threads.h"
 #include "upstream/machine/machine_abi.h"
 #include "upstream/machine/machine_diag.h"
 
@@ -34,6 +37,17 @@ uint64_t now_ns() {
 uint64_t frequency() { return machine::kFrequency; }
 
 uint64_t absolute_time() { return now_ns(); }
+
+uint64_t wait_until(uint64_t deadline) {
+  const uint64_t now = absolute_time();
+  if (deadline <= now) return 0;
+  const uint64_t ns = deadline - now;
+  const timespec ts = {static_cast<time_t>(ns / 1000000000ull),
+                       static_cast<long>(ns % 1000000000ull)};
+  threads::BlockingGuard bg;
+  if (::nanosleep(&ts, nullptr) < 0 && errno == EINTR) return 14;  // KERN_ABORTED
+  return 0;
+}
 
 void update_fast_time(bool /*allow*/) {
   // x86_64 guests enter through the Cider dispatcher; there is no ARM fast-SVC

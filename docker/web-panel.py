@@ -5,6 +5,7 @@
 import argparse
 import io
 import json
+import math
 import socket
 import struct
 import threading
@@ -286,11 +287,59 @@ class PanelBridge:
             self._send_touch(2, x1, y1)
 
 
+MAX_CONTROL_BODY = 1 << 20
+
+
+class InvalidContentLength(ValueError):
+    pass
+
+
+class ContentTooLarge(ValueError):
+    pass
+
+
+class InvalidControl(ValueError):
+    """A control request whose body names something the panel cannot use."""
+
+
+def control_number(data: dict, key: str, default, low: float, high: float):
+    """The number `key` of a control body, or InvalidControl saying what is wrong with it."""
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidControl(f"{key} is not a number")
+    if not math.isfinite(value) or not low <= value <= high:
+        raise InvalidControl(f"{key} is outside {low:g}..{high:g}")
+    return value
+
+
+def parse_content_length(value: str | None) -> int:
+    """Length of a JSON control request; reject missing, invalid, negative or huge values."""
+    if value is None:
+        raise InvalidContentLength("missing Content-Length")
+    value = value.strip()
+    if not value or not value.isascii() or not value.isdigit():
+        raise InvalidContentLength("invalid Content-Length")
+    # Bound the digits before int(): Python 3.11+ refuses very long digit strings itself
+    # (ValueError, not our error type), and leading zeros count toward that limit. A body
+    # over MAX_CONTROL_BODY is rejected whatever the remaining digits are.
+    digits = value.lstrip("0") or "0"
+    if len(digits) > len(str(MAX_CONTROL_BODY)):
+        raise ContentTooLarge("control request body too large")
+    length = int(digits)
+    if length > MAX_CONTROL_BODY:
+        raise ContentTooLarge("control request body too large")
+    return length
+
+
 def _host_matches(url_header: str, host_header: str) -> bool:
     parsed = urlparse(url_header)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
     return parsed.netloc.lower() == host_header.strip().lower()
+
+
+def _reject_constant(name: str):
+    raise InvalidControl(f"{name} is not a number the panel can use")
 
 
 def make_handler(bridge: PanelBridge):
@@ -387,27 +436,50 @@ def make_handler(bridge: PanelBridge):
             if not self._same_origin_ok():
                 self.send_error(HTTPStatus.FORBIDDEN, "cross-origin or non-JSON control request rejected")
                 return
-            n = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(n) if n > 0 else b"{}"
             try:
-                data = json.loads(raw.decode("utf-8"))
-            except Exception:
-                self.send_error(HTTPStatus.BAD_REQUEST)
+                n = parse_content_length(self.headers.get("Content-Length"))
+            except ContentTooLarge as e:
+                self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(e))
                 return
-            if self.path == "/api/touch":
-                bridge.touch(int(data.get("phase", 0)), float(data.get("x", 0.5)), float(data.get("y", 0.5)))
-            elif self.path == "/api/key":
-                bridge.key(str(data.get("name", "")))
-            elif self.path == "/api/swipe":
-                bridge.swipe(
-                    float(data.get("x0", 0.5)),
-                    float(data.get("y0", 0.99)),
-                    float(data.get("x1", 0.5)),
-                    float(data.get("y1", 0.4)),
-                    float(data.get("duration", 0.25)),
-                )
-            else:
-                self.send_error(HTTPStatus.NOT_FOUND)
+            except InvalidContentLength as e:
+                self.send_error(HTTPStatus.BAD_REQUEST, str(e))
+                return
+            raw = self.rfile.read(n) if n > 0 else b""
+            try:
+                # NaN and Infinity are not JSON, and the panel cannot use them.
+                data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+            except InvalidControl as e:
+                self.send_error(HTTPStatus.BAD_REQUEST, str(e))
+                return
+            except Exception:
+                self.send_error(HTTPStatus.BAD_REQUEST, "control body is not JSON")
+                return
+            if not isinstance(data, dict):
+                self.send_error(HTTPStatus.BAD_REQUEST, "control body is not a JSON object")
+                return
+            try:
+                if self.path == "/api/touch":
+                    phase = int(control_number(data, "phase", 0, 0, 3))
+                    bridge.touch(phase, control_number(data, "x", 0.5, 0.0, 1.0),
+                                 control_number(data, "y", 0.5, 0.0, 1.0))
+                elif self.path == "/api/key":
+                    name = data.get("name", "")
+                    if not isinstance(name, str) or name not in KEY_CODES:
+                        raise InvalidControl(f"unknown key: {name!r}")
+                    bridge.key(name)
+                elif self.path == "/api/swipe":
+                    bridge.swipe(
+                        control_number(data, "x0", 0.5, 0.0, 1.0),
+                        control_number(data, "y0", 0.99, 0.0, 1.0),
+                        control_number(data, "x1", 0.5, 0.0, 1.0),
+                        control_number(data, "y1", 0.4, 0.0, 1.0),
+                        control_number(data, "duration", 0.25, 0.0, 60.0),
+                    )
+                else:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+            except InvalidControl as e:
+                self.send_error(HTTPStatus.BAD_REQUEST, str(e))
                 return
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Content-Length", "0")

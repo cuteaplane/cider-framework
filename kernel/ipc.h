@@ -62,6 +62,24 @@ int host_special_set(int which, uint32_t name);
 int registered_get(int task, int which, uint32_t* name);
 int registered_set(int task, int which, uint32_t name);
 
+// Exception ports (host/task/thread get, set, swap).
+inline constexpr uint32_t kMaxExceptionPorts = 32;
+struct ExceptionPorts {
+  uint32_t count;
+  uint32_t masks[kMaxExceptionPorts];
+  uint32_t ports[kMaxExceptionPorts];  // send-right names in caller's space (0 for unused)
+  int32_t behaviors[kMaxExceptionPorts];
+  int32_t flavors[kMaxExceptionPorts];
+};
+enum class ExcTarget : uint8_t { kHost, kTask, kThread };
+int exception_ports_get(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                        ExceptionPorts* out);
+int exception_ports_set(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                        uint32_t new_port_name, int32_t behavior, int32_t flavor);
+int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                         uint32_t new_port_name, int32_t behavior, int32_t flavor,
+                         ExceptionPorts* out);
+
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
@@ -94,9 +112,11 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data);
 bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
 // its name, which a task that has one already keeps.
-uint32_t io_object_port(uint32_t node);
+uint32_t io_object_port(uint64_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
+// The same for the thread port of kobject_key `key`, whatever names it has now.
+void kobject_destroy_key(uint64_t key);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
 // Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
@@ -111,13 +131,18 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_INTERRUPTED = 0x10000007,
+  MACH_SEND_MSG_TOO_SMALL = 0x10000008,
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
+  MACH_SEND_TOO_LARGE = 0x1000000e,
+  MACH_SEND_INVALID_TYPE = 0x1000000f,
   MACH_SEND_INVALID_HEADER = 0x10000010,
   MACH_RCV_INVALID_NAME = 0x10004002,
   MACH_RCV_TIMED_OUT = 0x10004003,
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
   MACH_RCV_PORT_CHANGED = 0x10004006,
+  MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
 };
 
@@ -186,11 +211,18 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count);
 int port_get_context(uint32_t name, uint64_t* context);
+// mach_port_peek: the queued message at *seqno (0: the head) of `name`'s receive right in
+// task's space, if task is still expected_pid's (-1: any). 0, or KERN_FAILURE when there is
+// none there, or the error XNU returns.
+int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_type, uint32_t* seqno,
+              uint32_t* size, int32_t* id, uint8_t trailer[68], uint32_t* trailer_bytes);
 int port_set_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
 // Threads blocked receiving on the port or port set `name` is in task's space (-1: neither
 // there); for tests, as semaphore_waiters.
 int port_receive_waiters(int task, uint32_t name);
+// Threads blocked sending to a full port `name` in task's space (-1: not a live port name).
+int port_send_waiters(int task, uint32_t name);
 
 // --- messages ----------------------------------------------------------------------
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.
@@ -201,6 +233,7 @@ struct MsgArgs {
   uint32_t rcv_size;
   uint32_t rcv_name;
   uint64_t timeout_ms;
+  uint64_t aux;       // vector receive's auxiliary buffer (empty aux header), 0 if none
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
@@ -213,20 +246,27 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 // Create the initial notifier right in the kernel. kernel_send transfers it with
 // the registration reply. The watcher holds a weak key.
 uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);
+// Matching notifications carry the iterator itself, without a provider descriptor.
+uint64_t io_matching_create(uint32_t wake_port, uint32_t iterator);
 void io_interest_cancel(uint64_t key);
+bool io_interest_alive(uint64_t key);
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
-bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
+// A nonzero key binds a knote to the original port generation, checked under the IPC lock.
+bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,
-                      bool* out_more = nullptr);
+                      bool* out_more = nullptr, uint64_t key = 0);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
+// Current receive or port-set identity, or zero. Never changes or posts a hook.
+uint64_t ready_hook_key(uint32_t name);
+// Returns the watched port identity, including its generation (0 if the name is invalid).
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void set_ready_batch_hook(ReadyBatchHook hook);
 void clear_ready_hook(uint32_t name, uint64_t cookie);
 

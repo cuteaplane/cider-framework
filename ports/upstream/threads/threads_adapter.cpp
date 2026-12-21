@@ -992,7 +992,27 @@ void kevent_request(bool manager) {
   batch.flush();
 }
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
+void registered() {}
+
+void qos_nice_set_self(qos_nice::SetSelfAction act) { (void)act; }
+
+void qos_nice_reset_self() {}
+
+bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act) {
+  (void)act;
+  return thread_with_port(port, [](ThreadHost*, void*) {}, nullptr);
+}
+
+int spawn_state(const GuestState& st, uint32_t port) {
+  GuestRegs r{};
+  for (int i = 0; i < 8; ++i) r.x[i] = st.x[i];
+  r.sp = st.sp;
+  r.pc = st.pc;
+  return spawn(r, port, false, 0);
+}
+
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_qos) {
+  (void)initial_qos;
   sem_t ready;
   if (sem_init(&ready, 0, 0)) return errno;
   auto* s = new Start{};

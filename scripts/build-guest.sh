@@ -11,14 +11,16 @@ for src in tests/guest/*.c tests/guest/*.m; do
   name=$(basename "${src%.*}")
   extra=
   case "$name" in
+    bootfixes) extra="-lobjc" ;;
     motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     postersnapshot) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
     metaldev|metalpvrtc) extra="-framework Metal" ;;
+    metalrecord) extra="-framework Metal -framework IOSurface -framework CoreVideo" ;;
     tone) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;
     atxwrite) extra="-framework CoreGraphics -framework ImageIO -framework IOSurface" ;;
-    metaltri|metalsurf|metalblur|metalfetch)
+    metaltri|metalsurf|metalblur|metalfetch|metalroute)
       # Their shaders (metaltri's), compiled here and carried in the binary.
       mkdir -p build/guest-shaders
       xcrun -sdk iphoneos metal -mios-version-min=27.0 -c tests/guest/metaltri.metal -o build/guest-shaders/metaltri.air

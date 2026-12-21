@@ -44,7 +44,7 @@
 #include "vm.h"
 
 namespace idroid::trap {
-int32_t volume_dev(const char* host_path);
+int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
 }
 
 namespace idroid::loader {

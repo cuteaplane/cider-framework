@@ -889,7 +889,7 @@ int boot_main(const cider::runner::CliOptions& options) {
       nullptr,
   };
 
-  idroid::proc::exec_image(program.c_str(), argv.data(), envp);
+  idroid::proc::exec_image(program.c_str(), program.c_str(), argv.data(), envp);
   return cider::runner::kExitExecutionError;
 }
 

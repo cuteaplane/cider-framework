@@ -4,9 +4,11 @@
 """The terms of the sources named on standard input, one path a line, that name no license
 (no SPDX identifier) but carry their own: the comment their first copyright line is in, from that
 line on, its copyright notices whole (a notice wrapped over lines too), each distinct text of
-terms once (the notices aside), under the first source that carries it. For Turnip's notices
-(build-gpu.sh, turnip_notices)."""
+terms once (the notices aside), under the first source that carries it. For the bundled Mesa
+drivers' notices (build-gpu.sh, mesa_notices). An optional root argument strips that prefix
+from the printed source path."""
 
+import os
 import re
 import sys
 
@@ -35,11 +37,12 @@ def terms(text):
         lines.append(MARKER.sub('', re.sub(r'\s*\*+/\s*$', '', line)).rstrip())
         if in_block and '*/' in line:
             break
-    # The terms without the notices, a notice's lines up to the next blank one: what tells
-    # two sources' terms apart.
+    # The terms without the notices, a notice's lines up to the next blank one or the first
+    # line that carries license terms: what tells two sources' terms apart.
     rest, notice = [], False
     for line in lines:
-        notice = bool(HOLDER.match(line)) or (notice and bool(line.strip()))
+        notice = bool(HOLDER.match(line)) or (
+            notice and bool(line.strip()) and not TERMS.search(line))
         if not notice:
             rest.append(line)
     rest = '\n'.join(rest)
@@ -49,6 +52,7 @@ def terms(text):
 
 
 def main():
+    root = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
     seen = {}
     for path in sys.stdin.read().split('\n'):
         if not path:
@@ -62,7 +66,9 @@ def main():
             seen.setdefault(found[1], [found[0], []])[1].append(path)
     for body, paths in seen.values():
         more = ' and %d more' % (len(paths) - 1) if len(paths) > 1 else ''
-        print('--- %s%s' % (re.sub(r'^.*?/mesa/', '', paths[0]), more))
+        shown = (os.path.relpath(os.path.abspath(paths[0]), root) if root
+                 else re.sub(r'^.*?/mesa/', '', paths[0])).replace(os.sep, '/')
+        print('--- %s%s' % (shown, more))
         print(body)
         print()
 

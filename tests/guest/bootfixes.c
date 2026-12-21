@@ -9,7 +9,8 @@
 //  - setrlimit(RLIMIT_NOFILE, 512) does not break fileport_makeport;
 //  - mach_thread_self() grants a send uref balanced by mach_port_deallocate();
 //  - mach_port_set_context() / mach_port_get_context() round-trip;
-//  - IOKit Root entry publishes OSKernelCPUType and OSKernelCPUSubtype.
+//  - IOKit Root entry publishes OSKernelCPUType and OSKernelCPUSubtype;
+//  - mprotect on an address unaligned to the 16 KiB guest page returns EINVAL.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
@@ -48,6 +49,38 @@ extern kern_return_t mach_vm_map(vm_map_t, mach_vm_address_t*, mach_vm_size_t, m
                                  vm_prot_t, vm_prot_t, vm_inherit_t);
 extern kern_return_t mach_vm_region_recurse(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, natural_t*,
                                             vm_region_recurse_info_t, mach_msg_type_number_t*);
+
+// Enter the allocator with a scratch value in x18. Check it survived the
+// call, then restore the platform register before returning to C.
+extern int scratch_memalign(void**, size_t, size_t, uintptr_t);
+asm(".text\n"
+    ".p2align 2\n"
+    "_scratch_memalign:\n"
+    "  stp x18, x30, [sp, #-32]!\n"
+    "  str x3, [sp, #16]\n"
+    "  mov x18, x3\n"
+    "  bl _posix_memalign\n"
+    "  ldr x9, [sp, #16]\n"
+    "  cmp x9, x18\n"
+    "  csinv w0, w0, wzr, eq\n"
+    "  ldp x18, x30, [sp], #32\n"
+    "  ret\n");
+
+// The Objective-C runtime also reads thread data outside libSystem.
+extern void* scratch_pool_push(uintptr_t);
+extern void objc_autoreleasePoolPop(void*);
+asm(".text\n"
+    ".p2align 2\n"
+    "_scratch_pool_push:\n"
+    "  stp x18, x30, [sp, #-32]!\n"
+    "  str x0, [sp, #16]\n"
+    "  mov x18, x0\n"
+    "  bl _objc_autoreleasePoolPush\n"
+    "  ldr x9, [sp, #16]\n"
+    "  cmp x9, x18\n"
+    "  csel x0, x0, xzr, eq\n"
+    "  ldp x18, x30, [sp], #32\n"
+    "  ret\n");
 
 static void* pidpath_worker(void* arg) {
   int* fail = (int*)arg;
@@ -574,6 +607,26 @@ int main(int argc, char** argv) {
     bad += !ok;
   }
 
+  // libsystem_malloc must read this thread's TSD even when x18 is nonzero.
+  {
+    void* p = NULL;
+    int r = scratch_memalign(&p, 16, 32, 0x494);
+    int ok = r == 0 && p && !((uintptr_t)p & 15);
+    free(p);
+    printf("posix_memalign with scratch x18: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  {
+    void* outer = scratch_pool_push(0x1a7c);
+    void* inner = outer ? scratch_pool_push(0x1a7c) : NULL;
+    int ok = outer && inner && outer != inner;
+    if (inner) objc_autoreleasePoolPop(inner);
+    if (outer) objc_autoreleasePoolPop(outer);
+    printf("nested autorelease pools with scratch x18: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
   // 14. Fast-svc trampoline & TPIDR_EL0 hiding:
   //     - guest `mrs xN, tpidr_el0` reads 0 (never exposes ThreadHost*);
   //     - direct inline `svc #0x80` still succeeds via seccomp/SIGSYS fallback;
@@ -973,6 +1026,29 @@ int main(int argc, char** argv) {
       }
     }
     printf("local-peerpid+csops+jb-chown+mode: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // mprotect with an address unaligned to the 16 KiB guest page must fail with EINVAL
+  // instead of rounding down and hiding adjacent 4 KiB sub-pages inside a PROT_NONE guard.
+  {
+    const size_t total = 0x8e000;
+    uint8_t* base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    int ok = base != MAP_FAILED;
+    if (ok) {
+      errno = 0;
+      ok &= mprotect(base + 0x1000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      base[0x1000] = 0x42;
+      ok &= base[0x1000] == 0x42;
+
+      ok &= mprotect(base, 0x1000, PROT_NONE) == 0;
+      errno = 0;
+      ok &= mprotect(base + 0x87000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      errno = 0;
+      ok &= mprotect(base + 0x8d000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      ok &= munmap(base, total) == 0;
+    }
+    printf("mprotect-unaligned-einval: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

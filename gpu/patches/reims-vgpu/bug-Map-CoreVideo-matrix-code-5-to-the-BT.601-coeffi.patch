@@ -32,10 +32,10 @@ index 4478f7225e4e68940446b7736ea271594c7fca6a..a9227f0985f50c906e5c8a19e67ebb65
  	    {CFSTR("ITU_R_2020"), RGFX_YCBCR_MATRIX_ITU_R_2020},
  	    {CFSTR("SMPTE_240M_1995"), RGFX_YCBCR_MATRIX_SMPTE_240M_1995},
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index a56fe4f7a1b252fceaed45c7e6115b927ab334a6..d80584fcbd34497bb417efdf2dc2858a485b150a 100644
+index 9121d04b0a5ef4af27ed223350e8b251cdc57099..ee412141b6a2a85085d44cf61ffb03d009cb878a 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -21021,9 +21021,11 @@ static void release(void *, uint64_t) {}
+@@ -21041,9 +21041,11 @@ static void release(void *, uint64_t) {}
  			                                           device:nil
  			                                       serializer:&fx.ser];
  		};

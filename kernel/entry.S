@@ -72,6 +72,42 @@ idroid_enter_guest_regs:
     br x16
     .size idroid_enter_guest_regs, .-idroid_enter_guest_regs
 
+// void idroid_enter_guest_state(const uint64_t state[34])
+// arm_thread_state64: x0..x28 at 0, fp 232, lr 240, sp 248, pc 256, cpsr 264. Every general
+// register comes from the state but x16, the intra-procedure scratch register, which carries
+// the branch to pc.
+    .globl idroid_enter_guest_state
+    .type idroid_enter_guest_state, %function
+idroid_enter_guest_state:
+    mov x19, x0                         // preserve state pointer across helper (noreturn)
+    bl  idroid_thread_host_for_enter    // x0 = ThreadHost* for this thread
+    msr tpidr_el0, x0                   // guest TPIDR_EL0 = ThreadHost*
+    mov x17, x19
+    ldr w9, [x17, #264]                 // cpsr: its condition flags
+    and w9, w9, #0xf0000000
+    msr nzcv, x9
+    ldr x9, [x17, #248]                 // sp
+    mov sp, x9
+    ldr x16, [x17, #256]                // pc
+    ldp x0, x1, [x17, #0]
+    ldp x2, x3, [x17, #16]
+    ldp x4, x5, [x17, #32]
+    ldp x6, x7, [x17, #48]
+    ldp x8, x9, [x17, #64]
+    ldp x10, x11, [x17, #80]
+    ldp x12, x13, [x17, #96]
+    ldp x14, x15, [x17, #112]
+    ldp x18, x19, [x17, #144]
+    ldp x20, x21, [x17, #160]
+    ldp x22, x23, [x17, #176]
+    ldp x24, x25, [x17, #192]
+    ldp x26, x27, [x17, #208]
+    ldp x28, x29, [x17, #224]
+    ldr x30, [x17, #240]
+    ldr x17, [x17, #136]
+    br x16
+    .size idroid_enter_guest_state, .-idroid_enter_guest_state
+
 // Userspace fast-svc entry reached from rewritten `svc #0x80` trampolines.
 // On entry:
 //   x17 = ThreadHost* th
@@ -284,6 +320,29 @@ idroid_guest_store32:
     mov w0, #0
     ret
     .size idroid_guest_store32, .-idroid_guest_store32
+
+// int idroid_guest_write(void* dst, const void* src, size_t n)
+// Copies n bytes into guest memory. A store that cannot be made (unmapped or
+// write-protected guest page; CoW writes are retried by the signal handler) faults
+// inside [fault_lo, fault_hi), which signals.cpp redirects to recover (-1).
+    .globl idroid_guest_write
+    .type idroid_guest_write, %function
+idroid_guest_write:
+    cbz x2, 3f
+1:  cmp x2, #8
+    b.lo 2f
+    ldr x3, [x1], #8
+    str x3, [x0], #8
+    sub x2, x2, #8
+    b.ne 1b
+    b 3f
+2:  ldrb w3, [x1], #1
+    strb w3, [x0], #1
+    subs x2, x2, #1
+    b.ne 2b
+3:  mov w0, #0
+    ret
+    .size idroid_guest_write, .-idroid_guest_write
 
 // int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired)
 // Fault-contained 32-bit sequentially-consistent compare-exchange on guest memory.

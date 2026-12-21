@@ -20,6 +20,7 @@ import java.io.FilterInputStream;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class SileoBootstrapTest {
@@ -116,11 +117,14 @@ public final class SileoBootstrapTest {
     private static void download(Path tmp) throws Exception {
         byte[] a = "bootstrap".getBytes(StandardCharsets.UTF_8), b = "package".getBytes(StandardCharsets.UTF_8);
         List<SileoDownload.Item> items = SileoDownload.parse(
-                "a.tar.zst\t" + a.length + "\t" + sha256(a) + "\thttps://one.invalid/a\n"
+                "a.tar.zst\t" + a.length + "\t" + sha256(a).toUpperCase(Locale.ROOT) + "\thttps://one.invalid/a\n"
                 + "b.deb\t" + b.length + "\t" + sha256(b) + "\thttps://two.invalid/b\n");
         check(items.size() == 2 && items.get(1).url.equals("https://two.invalid/b"), "listing parsed");
+        String notHex = String.join("", java.util.Collections.nCopies(64, "z"));
         for (String bad : new String[] {"", "x\t1\t" + sha256(a) + "\thttp://plain.invalid/x\n",
-                "../x\t1\t" + sha256(a) + "\thttps://one.invalid/x\n", "x\tmany\t" + sha256(a) + "\thttps://one.invalid/x\n"}) {
+                "../x\t1\t" + sha256(a) + "\thttps://one.invalid/x\n", "x\tmany\t" + sha256(a) + "\thttps://one.invalid/x\n",
+                "x\t-1\t" + sha256(a) + "\thttps://one.invalid/x\n", "\t1\t" + sha256(a) + "\thttps://one.invalid/x\n",
+                "x\t1\t" + notHex + "\thttps://one.invalid/x\n"}) {
             try {
                 SileoDownload.parse(bad);
                 throw new AssertionError("accepted listing: " + bad);
@@ -196,6 +200,26 @@ public final class SileoBootstrapTest {
     public static void main(String[] args) throws Exception {
         Path tmp = Files.createTempDirectory("sileo-bootstrap-test");
         try {
+            // A header cut short is not a zero-filled terminator.
+            try {
+                SileoBootstrap.extractTar(new ByteArrayInputStream(new byte[100]),
+                        tmp.resolve("truncated-tar").toFile(), SileoBootstrap::setPosixMode);
+                throw new AssertionError("truncated tar header accepted");
+            } catch (java.io.EOFException expected) { }
+            // An unresolved hard-link source doesn't prevent the next regular file from unpacking.
+            Path hardLinkRoot = Files.createDirectory(tmp.resolve("hard-link-root"));
+            Files.createSymbolicLink(hardLinkRoot.resolve("source"), hardLinkRoot.resolve("missing"));
+            Path existing = Files.write(hardLinkRoot.resolve("alias"), new byte[]{7});
+            ByteArrayOutputStream hardLinkTar = new ByteArrayOutputStream();
+            writeTarEntry(hardLinkTar, "alias", 0644, (byte) '1', "source", null);
+            writeTarEntry(hardLinkTar, "later", 0644, (byte) '0', null, new byte[]{9});
+            hardLinkTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(hardLinkTar.toByteArray()),
+                    hardLinkRoot.toFile(), SileoBootstrap::setPosixMode);
+            check(Arrays.equals(Files.readAllBytes(existing), new byte[]{7}), "unresolved link preserves destination");
+            check(Arrays.equals(Files.readAllBytes(hardLinkRoot.resolve("later")), new byte[]{9}),
+                    "later regular file extracted");
+
             File root = tmp.resolve("root").toFile();
             SileoBootstrap.Archive apk1 = archive(buildSampleTar("v1"));
             SileoBootstrap.Archive apk2 = archive(buildSampleTar("v2-upgraded"));
@@ -324,6 +348,41 @@ public final class SileoBootstrapTest {
                     "DynamicLibraries points to TweakInject");
             check(new File(ti, "AlreadyMoved.dylib").isFile()
                     && new File(ti, "Remaining.dylib").isFile(), "tweak files retained");
+
+            // 4. Tar extraction refuses entries whose parent resolves through a symlink outside destRoot,
+            //    rejects dangling parent symlinks, replaces symlinked directory targets, and never chmods outside.
+            File outside = Files.createTempDirectory(tmp, "outside").toFile();
+            File tarDest = Files.createTempDirectory(tmp, "tardest").toFile();
+            String outsideCanon = outside.getCanonicalPath();
+            boolean[] chmodOutside = { false };
+            ByteArrayOutputStream evilTar = new ByteArrayOutputStream();
+            writeTarEntry(evilTar, "Pax", 0644, (byte) 'x', null, pax("linkpath=" + outside.getAbsolutePath()));
+            writeTarEntry(evilTar, "escape", 0777, (byte) '2', "x", null);
+            writeTarEntry(evilTar, "escape/pwned", 0644, (byte) '0', null,
+                    "bad".getBytes(StandardCharsets.UTF_8));
+            writeTarEntry(evilTar, "dangling", 0777, (byte) '2', "/nonexistent-sileo-target", null);
+            writeTarEntry(evilTar, "dangling/pwned", 0644, (byte) '0', null,
+                    "bad".getBytes(StandardCharsets.UTF_8));
+            writeTarEntry(evilTar, "escape", 0755, (byte) '5', null, null);
+            writeTarEntry(evilTar, "ok/good", 0644, (byte) '0', null,
+                    "ok".getBytes(StandardCharsets.UTF_8));
+            evilTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(evilTar.toByteArray()), tarDest,
+                    (f, m, d) -> {
+                        String c = f.getCanonicalPath();
+                        if (c.equals(outsideCanon) || c.startsWith(outsideCanon + File.separator)) {
+                            chmodOutside[0] = true;
+                        }
+                    });
+            check(!new File(outside, "pwned").exists(),
+                    "tar extraction blocks symlink-parent escape outside destRoot");
+            check(!chmodOutside[0],
+                    "tar extraction never sets permissions outside destRoot");
+            check(Files.isDirectory(new File(tarDest, "escape").toPath(), LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isSymbolicLink(new File(tarDest, "escape").toPath()),
+                    "directory entry replaces symlink rather than following it");
+            check(new File(tarDest, "ok/good").isFile(),
+                    "tar extraction still writes safe entries after blocked escape");
 
         } finally {
             deleteTree(tmp);

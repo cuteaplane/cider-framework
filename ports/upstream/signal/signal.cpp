@@ -1203,6 +1203,106 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   }
 }
 
+int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout) {
+  dmask &= ~kUncatchableDarwinMask;
+  const uint32_t old_dmask = th ? th->guest_sigmask : read_host_sigmask_darwin();
+  sigset_t all_deliv{}, saved_lmask{}, lmask{};
+  sigemptyset(&all_deliv);
+  for (int dsig : kDeliverableDarwinSigs) {
+    int lsig = darwin_signal_to_linux(dsig);
+    if (lsig > 0) sigaddset(&all_deliv, lsig);
+  }
+  pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
+  lmask = saved_lmask;
+  apply_darwin_mask_to_sigset(dmask, &lmask);
+
+  uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+  uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
+  if (((th_pend | gl_pend) & ~dmask) != 0) {
+    if (th) {
+      th->sigsuspend_restore_mask = old_dmask;
+      th->sigsuspend_temp_mask = dmask;
+      th->has_sigsuspend_restore = 1;
+    }
+    pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+    errno = EINTR;
+    return -1;
+  }
+
+  timespec ts{};
+  timespec* tsp = nullptr;
+  if (timeout >= 0) {
+    ts.tv_sec = timeout / 1000;
+    ts.tv_nsec = (timeout % 1000) * 1000000L;
+    tsp = &ts;
+  }
+  int rc = 0;
+  int saved_errno = 0;
+  {
+    idroid::threads::BlockingGuard blocking_guard;
+    rc = ::ppoll(fds, count, tsp, &lmask);
+    saved_errno = errno;
+  }
+  if (rc < 0 && saved_errno == EINTR && th) {
+    th->sigsuspend_restore_mask = old_dmask;
+    th->sigsuspend_temp_mask = dmask;
+    th->has_sigsuspend_restore = 1;
+  }
+  pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+  errno = saved_errno;
+  return rc;
+}
+
+bool thread_ending() {
+  ThreadHost* th = current_thread();
+  return th && __atomic_load_n(&th->terminating, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void* ctx) {
+  if (!port || !fn) return false;
+  const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return false;
+  ThreadHost* self = current_thread();
+  auto matches = [&](ThreadHost* th) {
+    const uint64_t k = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    return k ? k == key : __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port;
+  };
+  if (self && matches(self)) {
+    fn(self, ctx);
+    return true;
+  }
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (th && matches(th)) {
+      fn(th, ctx);
+      return true;
+    }
+  }
+  return false;
+}
+
+int thread_terminate_port(uint32_t port) {
+  if (!port) return 4;  // KERN_INVALID_ARGUMENT
+  const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return 15;  // KERN_INVALID_NAME
+  ThreadHost* target = nullptr;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    const uint64_t tk = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (tk == key || (!tk && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port)) {
+      target = th;
+      break;
+    }
+  }
+  if (!target) return 4;
+  __atomic_store_n(&target->terminating, 1, __ATOMIC_RELEASE);
+  if (target != current_thread() && target->host_tid > 0) {
+    ::syscall(SYS_tgkill, ::getpid(), target->host_tid, SIGUSR2);
+  }
+  return 0;
+}
+
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr) {
   if (oss_addr && !vm::range_in_guest(oss_addr, sizeof(DarwinSigAltStack))) return d::EFAULT_;
   if (nss_addr && !vm::range_in_guest(nss_addr, sizeof(DarwinSigAltStack))) return d::EFAULT_;
@@ -1648,7 +1748,17 @@ extern "C" int idroid_deliver_pending_signals(idroid::ThreadHost* th, void* uc_r
   return delivered ? 1 : 0;
 }
 
-extern "C" [[noreturn]] void idroid_enter_guest_regs(const uint64_t* regs) {
+extern "C" int idroid_guest_write(void* dst, const void* src, size_t n) {
+  if (n == 0) return 0;
+  if (!dst || !src) return -1;
+  const uint64_t addr = reinterpret_cast<uintptr_t>(dst);
+  if (!idroid::vm::range_in_guest(addr, n)) return -1;
+  std::memcpy(dst, src, n);
+  return 0;
+}
+
+extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
+extern "C" void idroid_enter_guest_regs(const uint64_t* regs) {
   if (!regs) _exit(126);
   // Upstream GuestRegs layout: x[0..7], sp at [8], pc at [9], x18 at [10].
   idroid::enter_process(regs[9], regs[8]);

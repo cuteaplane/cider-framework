@@ -50,7 +50,8 @@ static int make_memfd(const std::vector<uint8_t>& bytes) {
 }
 
 static std::vector<uint8_t> build_codedir(uint32_t version, uint8_t hash_type, const char* ident,
-                                          bool nul_ident, const char* team, bool nul_team) {
+                                          bool nul_ident, const char* team, bool nul_team,
+                                          uint32_t cd_flags = 0) {
   const size_t ilen = ident ? strlen(ident) + (nul_ident ? 1 : 0) : 0;
   const size_t tlen = team ? strlen(team) + (nul_team ? 1 : 0) : 0;
   const size_t hdr = 56;
@@ -58,6 +59,7 @@ static std::vector<uint8_t> build_codedir(uint32_t version, uint8_t hash_type, c
   put_be32(cd, 0, 0xfade0c02);
   put_be32(cd, 4, static_cast<uint32_t>(cd.size()));
   put_be32(cd, 8, version);
+  put_be32(cd, 12, cd_flags);
   cd[37] = hash_type;
   uint32_t cursor = hdr;
   if (ident) {
@@ -368,6 +370,111 @@ int main() {
     check(cp::ensure_cdhash_status(&sig1, -1) == cp::CdhashResult::kAbsent,
           "ensure_cdhash_status distinguishes absent SHA-256 CodeDirectory from I/O error");
     cp::free_parsed_sig(&sig1);
+  }
+
+  // 7. Platform vs third-party binary classification (CS_OPS_STATUS & VALIDATION_CATEGORY).
+  // Assert literal XNU osfmk/kern/cs_blobs.h ABI numbers independently of constants:
+  //   CS_DYLD_PLATFORM = 0x02000000, CS_PLATFORM_BINARY = 0x04000000,
+  //   VALIDATION_CATEGORY: PLATFORM = 1, DEVELOPMENT = 3, APP_STORE = 4.
+  {
+    check(cp::is_system_binary_path("/System/Applications/Calculator.app/Contents/MacOS/Calculator"),
+          "System Applications is system path");
+    check(cp::is_system_binary_path("/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari"),
+          "System Cryptexes Safari is system path");
+    check(cp::is_system_binary_path("/usr/libexec/securityd"), "/usr/libexec is system path");
+    check(cp::is_system_binary_path("/sbin/launchd") && cp::is_system_binary_path("/bin/sh"),
+          "/sbin and /bin are system paths");
+    check(!cp::is_system_binary_path("/System/Volumes/Data/Applications/ThirdParty.app/Contents/MacOS/App"),
+          "/System/Volumes/Data is excluded from immutable system paths");
+    check(!cp::is_system_binary_path("/usr/local/bin/tool"),
+          "/usr/local is excluded from immutable system paths");
+    check(!cp::is_system_binary_path("/private/var/containers/Bundle/Application/UUID/App.app/App"),
+          "iOS app bundle directory is not a system path");
+    check(!cp::is_system_binary_path("/Applications/ThirdParty.app/Contents/MacOS/App"),
+          "macOS /Applications is not an immutable system path");
+
+    // Migrated Apple system app (empty team ID) keeps platform binary flags & category (1).
+    cp::ParsedSig apple_app{};
+    snprintf(apple_app.ident, sizeof apple_app.ident, "com.apple.mobilesafari");
+    const char* safari_ios = "/private/var/containers/Bundle/Application/UUID-APPLE/MobileSafari.app/MobileSafari";
+    check(cp::is_platform_binary(safari_ios, apple_app),
+          "migrated Apple system app with empty team stays platform binary");
+    const uint32_t apple_flags = cp::status_flags_for(safari_ios, apple_app);
+    check((apple_flags & 0x02000000u) != 0 && (apple_flags & 0x04000000u) != 0,
+          "migrated Apple system app sets CS_DYLD_PLATFORM and CS_PLATFORM_BINARY");
+    check(cp::validation_category_for(safari_ios, apple_app) == 1u,
+          "migrated Apple system app reports XNU PLATFORM validation category (1)");
+
+    // Non-ad-hoc signed third-party app (non-empty team -> approximated as App Store = 4).
+    auto cd_store = build_codedir(0x20400, 2, "com.thirdparty.app", true, "AB12CD34EF", true, 0);
+    int fd = make_memfd(build_thin_macho(build_superblob({{0, cd_store}})));
+    cp::ParsedSig store_sig{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &store_sig), "third-party store signature parses");
+    if (fd >= 0) close(fd);
+    const char* app_ios = "/private/var/containers/Bundle/Application/UUID-3P/MyApp.app/MyApp";
+    check(store_sig.cd_flags == 0 && !cp::is_platform_binary(app_ios, store_sig),
+          "third-party iOS app with Team ID is not platform binary");
+    const uint32_t store_flags = cp::status_flags_for(app_ios, store_sig);
+    check((store_flags & cp::kCsBaseFlags) == cp::kCsBaseFlags &&
+              (store_flags & 0x02000000u) != 0 &&
+              (store_flags & 0x04000000u) == 0,
+          "third-party iOS app keeps CS_DYLD_PLATFORM (platform dyld) and clears CS_PLATFORM_BINARY");
+    check(cp::validation_category_for(app_ios, store_sig) == 4u,
+          "third-party signed app reports XNU APP_STORE validation category (4)");
+    check(!cp::is_platform_binary("/System/Volumes/Data/Applications/MyApp.app/Contents/MacOS/MyApp", store_sig),
+          "third-party macOS app on Data volume is not platform binary");
+    check(cp::is_platform_binary("/usr/libexec/helper", store_sig),
+          "immutable /usr/libexec binary remains platform binary even if a team string is present");
+    cp::free_parsed_sig(&store_sig);
+
+    // A repackaged third-party app can have a CodeDirectory with no team offset.
+    auto cd_no_team = build_codedir(0x20400, 2, "Repackaged", true, nullptr, false);
+    fd = make_memfd(build_thin_macho(build_superblob({{0, cd_no_team}})));
+    cp::ParsedSig no_team{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &no_team), "teamless app signature parses");
+    if (fd >= 0) close(fd);
+    for (const char* path : {app_ios, "/var/containers/Bundle/Application/UUID-3P/MyApp.app/MyApp"}) {
+      check(cp::status_flags_for(path, no_team) == cp::kCsBaseFlags,
+            "teamless third-party app clears CS_PLATFORM_BINARY");
+      check(cp::validation_category_for(path, no_team) != cp::kValidationCategoryPlatform,
+            "teamless third-party app has a non-platform validation category");
+    }
+    cp::free_parsed_sig(&no_team);
+
+    // Sideloaded app signed by idroid-installd (team IDROIDAPPS + CS_ADHOC -> Development = 3).
+    auto cd_side = build_codedir(0x20400, 2, "com.sideload.app", true, "IDROIDAPPS", true, cp::kCsAdhocFlag);
+    fd = make_memfd(build_thin_macho(build_superblob({{0, cd_side}})));
+    cp::ParsedSig side_sig{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &side_sig), "IDROIDAPPS sideload signature parses");
+    if (fd >= 0) close(fd);
+    check(side_sig.cd_flags == cp::kCsAdhocFlag && !cp::is_platform_binary(app_ios, side_sig),
+          "IDROIDAPPS sideloaded app is not platform binary");
+    const uint32_t side_flags = cp::status_flags_for(app_ios, side_sig);
+    check((side_flags & 0x02000000u) != 0 &&
+              (side_flags & 0x04000000u) == 0 &&
+              (side_flags & cp::kCsAdhocFlag) == 0,
+          "IDROIDAPPS app keeps CS_DYLD_PLATFORM and clears CS_PLATFORM_BINARY without CS_ADHOC");
+    check(cp::validation_category_for(app_ios, side_sig) == 3u,
+          "IDROIDAPPS app reports XNU DEVELOPMENT validation category (3)");
+    cp::free_parsed_sig(&side_sig);
+  }
+
+  // 8. Direct parse_cdhash_at() matches parse_macho_signature() and rejects corrupt/short blobs.
+  {
+    auto cd = build_codedir(0x20400, 2, "cdhash.match", true, "TEAM123456", true);
+    auto sb = build_superblob({{0, cd}});
+    auto img = build_thin_macho(sb);
+    int fd = make_memfd(img);
+    cp::ParsedSig sig{};
+    uint8_t fast_cdhash[20]{};
+    const bool parsed_full = fd >= 0 && cp::parse_macho_signature(fd, &sig) && sig.has_cdhash;
+    const bool parsed_fast = fd >= 0 && cp::parse_cdhash_at(fd, 256, static_cast<uint32_t>(sb.size()), fast_cdhash);
+    check(parsed_full && parsed_fast && memcmp(sig.cdhash, fast_cdhash, 20) == 0,
+          "parse_cdhash_at matches parse_macho_signature SHA-256 cdhash");
+    check(!cp::parse_cdhash_at(fd, 256, 8, fast_cdhash), "parse_cdhash_at rejects short sig_size");
+    check(!cp::parse_cdhash_at(fd, 0, 64, fast_cdhash), "parse_cdhash_at rejects non-superblob offset");
+    if (fd >= 0) close(fd);
+    cp::free_parsed_sig(&sig);
   }
 
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");

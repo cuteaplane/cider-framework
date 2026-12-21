@@ -128,8 +128,15 @@ jobs:
               .github/scripts/*)
                 scripts=true ;;
             esac
+            # Host Python fixtures also exercise sources that need another job above.
             case "$f" in
-              scripts/*.sh|gpu/*.sh) bash32=true ;;
+              app/src/dev/idroid/panel/Gpu.java|app/src/dev/idroid/panel/NetworkLink.java|app/src/dev/idroid/panel/PanelView.java|\
+              fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
+              tests/host/queuewaiterstest.cpp|tests/host/surfacewritestest.cpp)
+                host_py=true ;;
+            esac
+            case "$f" in
+              scripts/*.sh|gpu/*.sh|docker/*.sh) bash32=true ;;
             esac
           done <<< "$FILES"
           echo "plan: changed files:"
@@ -164,7 +171,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/r:ro bash:3.2 bash -c '
             status=0
-            for f in $(find /r/scripts /r/gpu -name "*.sh"); do bash -n "$f" || status=1; done
+            for f in $(find /r/scripts /r/gpu /r/docker -name "*.sh"); do bash -n "$f" || status=1; done
             exit $status'
       - name: SurfaceFlinger timestamp tests
         if: needs.plan.outputs.gpu_perf == 'true'
@@ -178,6 +185,7 @@ jobs:
           mkdir -p build/host/java-classes
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
+            app/src/dev/idroid/panel/RealPath.java \
             app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java \
             tests/host/SileoBootstrapTest.java \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
@@ -187,6 +195,10 @@ jobs:
             tests/host/MacKeyMapCharTest.java \
             app/src/dev/idroid/panel/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
             app/src/dev/idroid/panel/AvcProtocol.java tests/android/AvcProtocolTest.java \
+            app/src/dev/idroid/panel/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
+            app/src/dev/idroid/panel/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
+            app/src/dev/idroid/panel/BluetoothSbc.java app/src/dev/idroid/panel/BluetoothSink.java \
+            tests/android/BluetoothSinkTest.java \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java \
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
             app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
@@ -197,28 +209,36 @@ jobs:
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
+            app/src/dev/idroid/panel/PanelOutput.java tests/host/PanelOutputTest.java \
             app/src/dev/idroid/panel/VolumeKeys.java tests/android/VolumeKeysTest.java \
             app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
             app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
+            app/src/dev/idroid/panel/SendToAndroidState.java tests/host/SendToAndroidStateTest.java \
             app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
             app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
             app/src/dev/idroid/panel/GpuCacheKey.java tests/android/GpuCacheKeyTest.java \
+            app/src/dev/idroid/panel/LocalSocketInput.java tests/android/LocalSocketInputTest.java \
             app/src/dev/idroid/panel/BootWait.java tests/android/BootWaitTest.java \
             app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
+            app/src/dev/idroid/panel/CameraSelection.java tests/android/CameraSelectionTest.java \
             app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
             app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
             app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java \
             app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
             app/src/dev/idroid/panel/UpdateSite.java app/src/dev/idroid/panel/UpdateFeed.java \
             tests/android/UpdateSiteTest.java tests/android/UpdateFeedTest.java \
-            app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
+            app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java \
+            app/src/dev/idroid/panel/PhantomGuide.java tests/android/PhantomGuideTest.java
           for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
-                     ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest \
+                     ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
+                     BluetoothSinkTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
-                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest VolumeKeysTest \
-                     OrientationLockSyncTest IosFileTreeTest FirmwareStagingTest AppCrashesTest \
-                     BootStatsTest GpuCacheKeyTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
-                     UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest; do
+                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
+                     VolumeKeysTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
+                     AppCrashesTest \
+                     CameraSelectionTest \
+                     BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
+                     UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest PhantomGuideTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"

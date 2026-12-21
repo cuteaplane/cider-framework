@@ -145,3 +145,26 @@ kernel void triple_plus_one(const device uint* in [[buffer(0)]], device uint* ou
                             uint id [[thread_position_in_grid]]) {
   out[id] = in[id] * 3 + 1;
 }
+
+// metalroute: an unnormalized byte pair fetched as floats and a read of the
+// previous draw at the same sample. Distinct sample values expose a read of
+// sample zero in every invocation after the resolve.
+struct RouteInput {
+  float2 values [[attribute(0)]];
+};
+struct RouteVertex {
+  float4 position [[position]];
+  float2 values;
+};
+
+vertex RouteVertex route_vertex(RouteInput in [[stage_in]], uint id [[vertex_id]]) {
+  return {float4(2 * kCorners[id] + 1, 0, 1), in.values};
+}
+
+fragment float4 route_seed(RouteVertex in [[stage_in]], uint sample [[sample_id]]) {
+  return float4(in.values / 255.0f, float(sample) / 4.0f, 1);
+}
+
+fragment float4 route_fetch(float4 prior [[color(0)]]) {
+  return float4(prior.g, prior.r, prior.b, 1);
+}

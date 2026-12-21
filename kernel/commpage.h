@@ -15,6 +15,12 @@ inline constexpr uint64_t kFrequency = 1000000000ull;
 inline constexpr uint64_t kTimebaseNumer = 125, kTimebaseDenom = 3;
 inline constexpr uint64_t kFrequency = 24000000;
 #endif
+// Nanoseconds in `ticks` timebase ticks, held at UINT64_MAX (about 584 years) instead of
+// wrapping, so a far-away deadline never turns into a short sleep.
+constexpr uint64_t ticks_to_ns_saturating(uint64_t ticks) {
+  const __uint128_t ns = static_cast<__uint128_t>(ticks) * kTimebaseNumer / kTimebaseDenom;
+  return ns > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(ns);
+}
 struct Scale {
   uint64_t mul_int;
   uint64_t mul_frac;
@@ -30,6 +36,11 @@ constexpr uint64_t scale_ticks(uint64_t elapsed, Scale s) {
 }
 uint64_t frequency();
 uint64_t absolute_time();
+// Sleeps until `deadline`, an absolute time as absolute_time() counts it (the mach_wait_until
+// trap). 0 if the time has come or is not after now (a deadline of 0 included); 14
+// (KERN_ABORTED) if a signal ended the sleep first, which is not restarted. A deadline too far
+// away to count, such as UINT64_MAX, waits until a signal ends it.
+uint64_t wait_until(uint64_t deadline);
 void update_fast_time(bool allow);
 // Moves the CPU quiescent counter on when its time has come. Called on guest traps (trap.cpp).
 void quiescent_tick();

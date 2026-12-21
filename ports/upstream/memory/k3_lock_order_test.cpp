@@ -204,7 +204,7 @@ int main() {
   require(vm::map_anon(&src, sz, 0, 1, 3) == 0, "vm::map_anon src");
   *reinterpret_cast<int*>(src) = 81;
   require(memobj::make_entry(&sz, src, 3, 0, &port) == 0, "memobj::make_entry");
-  const uint64_t id = ipc::g_port_entry[port];
+  const uint64_t id = memobj::entry_index(ipc::g_port_entry[port]);
   require(id != 0, "entry id present");
 
   uint64_t seed = 0;

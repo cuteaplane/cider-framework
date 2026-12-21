@@ -14,6 +14,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -26,15 +28,30 @@ import java.util.zip.ZipFile;
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
+    private static final long APP_CRYPTEX_BOOT_WAIT_MS = 8_000L;
+    private static final long APP_CRYPTEX_BG_DEADLINE_NS = 120_000_000_000L;
+    private static final long APP_CRYPTEX_MIN_FREE_BYTES = 64L << 20;
+    private static final Object BACKFILL_LOCK = new Object();
+    private static final Map<String, BackfillTask> activeBackfills = new HashMap<>();
+
+    private static final class BackfillTask {
+        final FirmwareDownload download;
+        final Thread thread;
+
+        BackfillTask(FirmwareDownload download, Thread thread) {
+            this.download = download;
+            this.thread = thread;
+        }
+    }
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo) {
+    static void install(Context c, File root, boolean enableCamera, boolean enableSileo, boolean islandFill) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
-            daemonJobs(c, root, false);
+            daemonJobs(c, root, false, null);
             timeZone(root, device);
             registry(c, root);
             return;
@@ -42,16 +59,19 @@ final class GuestFiles {
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root, false);
+            daemonJobs(c, root, false, null);
             registry(c, root);
             return;
         }
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
+        appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
-        daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root));
+        daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
+                device == Device.PHONE ? (islandFill ? "yes" : "no") : null);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
@@ -69,16 +89,219 @@ final class GuestFiles {
         }
     }
 
-    private static void camera(Context c, File root) {
-        File staging = new File(c.getFilesDir(), "camera-provider");
-        if (copyCached(c, "assets/camera/", staging) == 0) return;
+    /**
+     * Cancels any in-flight App cryptex backfill targeting {@code root} and waits briefly for it
+     * to exit so callers about to delete or replace {@code root} do not race with it.
+     */
+    static void cancelAppCryptexBackfill(File root) {
+        String key = rootKey(root);
+        BackfillTask task;
+        synchronized (BACKFILL_LOCK) {
+            task = activeBackfills.get(key);
+        }
+        if (task == null) return;
+        task.download.stop();
+        task.thread.interrupt();
         try {
-            // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
-            org.json.JSONObject lenses = CameraLink.capabilities(c);
-            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                    .putBoolean(CameraLink.HAS_WIDE, lenses.has(CameraLink.ULTRA_WIDE)).apply();
-            File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
-            android.util.AtomicFile file = new android.util.AtomicFile(inventory);
+            task.thread.join(2_000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String rootKey(File root) {
+        try {
+            return root.getCanonicalPath();
+        } catch (IOException e) {
+            return root.getAbsolutePath();
+        }
+    }
+
+    /**
+     * Roots installed before the App cryptex (141-08824-252.dmg) was unpacked lack
+     * private/preboot/Cryptexes/App, leaving System/Cryptexes/App dangling. Without it,
+     * launchd spawns xpcproxy for AuthenticationServicesAgent (which exits 78) and holds
+     * clients such as TikTok's ASAuthorizationController waiting forever, and Safari's
+     * Settings pane is empty. Fetch and unpack the small App cryptex once when missing;
+     * offline/metered boots skip downloading cleanly and fwprep job prunes the dangling
+     * daemons until it is present.
+     *
+     * Temporary files live inside {@code root/private/preboot/Cryptexes/.app-backfill} so
+     * {@link Kernel#deleteSystem} and {@link FirmwareInstall} remove them together with
+     * {@code root}. Downloads resume via {@code .part} and continue in the background after
+     * a short boot wait so slow connections complete once instead of restarting on every boot.
+     */
+    private static void appCryptex(Context c, File root, Device device) {
+        String member = device.appCryptex();
+        if (member == null) return;
+        File appRoot = new File(root, "private/preboot/Cryptexes/App");
+        File cryptexesDir = appRoot.getParentFile();
+        File backfillDir = new File(cryptexesDir, ".app-backfill");
+        File staging = new File(cryptexesDir, "App.new");
+        File old = new File(cryptexesDir, "App.old");
+        if (new File(appRoot, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+            cancelAppCryptexBackfill(root);
+            FirmwareInstall.deleteTree(backfillDir);
+            FirmwareInstall.deleteTree(staging);
+            FirmwareInstall.deleteTree(old);
+            return;
+        }
+        // Recover interrupted extraction leftovers before any early returns.
+        FirmwareInstall.deleteTree(staging);
+        FirmwareInstall.deleteTree(old);
+        File stagedDmg = new File(backfillDir, member);
+        File stagedInflated = new File(stagedDmg.getPath() + ".inflated");
+        String key = rootKey(root);
+        boolean active;
+        synchronized (BACKFILL_LOCK) {
+            active = activeBackfills.containsKey(key);
+        }
+        if (!active) stagedInflated.delete();
+
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        File home = root.getParentFile();
+        File existing = FirmwareDownload.file(c, member);
+        if (existing.isFile()) cancelAppCryptexBackfill(root);
+        File dmg = existing.isFile() ? existing : (stagedDmg.isFile() ? stagedDmg : null);
+        if (dmg == null) {
+            if (!hasUnmeteredInternet(c)) return;
+            if (!hasAppCryptexSpace(c, home)) return;
+            BackfillTask task = startAppCryptexBackfill(key, root, cryptexesDir, backfillDir, device, member, stagedDmg);
+            try {
+                task.thread.join(APP_CRYPTEX_BOOT_WAIT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (task.thread.isAlive()) {
+                Log.i(TAG, "App cryptex download continuing in background for next boot");
+                return;
+            }
+            if (!stagedDmg.isFile()) return;
+            dmg = stagedDmg;
+        }
+        // Check extraction space for cached, deferred, and newly downloaded images alike;
+        // preserve stagedDmg when space is low so a later boot can unpack it without re-downloading.
+        if (!hasAppCryptexSpace(c, home)) return;
+        boolean fromBackfill = dmg.equals(stagedDmg);
+        File extractLog = new File(home, "fwprep-cryptex.log");
+        try {
+            cryptexesDir.mkdirs();
+            Process p = new ProcessBuilder(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(extractLog)
+                    .start();
+            if (!BootWait.exited(p, 60)) {
+                p.destroyForcibly();
+                BootWait.exited(p, 5);
+                Log.w(TAG, "App cryptex extraction timed out");
+                return;
+            }
+            if (p.exitValue() != 0 || !new File(staging, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+                Log.w(TAG, "App cryptex extraction failed (files/fwprep-cryptex.log)");
+                if (fromBackfill && !isLowSpaceExtractionFailure(c, home, extractLog)) stagedDmg.delete();
+                return;
+            }
+            if (appRoot.exists() && !appRoot.renameTo(old)) {
+                if (!FirmwareInstall.deleteTree(appRoot)) {
+                    Log.w(TAG, "cannot replace incomplete App cryptex at " + appRoot);
+                    return;
+                }
+            }
+            if (!staging.renameTo(appRoot)) {
+                Log.w(TAG, "cannot move App cryptex into " + appRoot);
+                if (old.exists()) old.renameTo(appRoot);
+                return;
+            }
+            FirmwareInstall.deleteTree(backfillDir);
+            Log.i(TAG, "installed App cryptex into " + appRoot);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot unpack App cryptex", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            FirmwareInstall.deleteTree(staging);
+            FirmwareInstall.deleteTree(old);
+        }
+    }
+
+    private static BackfillTask startAppCryptexBackfill(String key, File root, File cryptexesDir,
+                                                        File backfillDir, Device device,
+                                                        String member, File stagedDmg) {
+        synchronized (BACKFILL_LOCK) {
+            BackfillTask current = activeBackfills.get(key);
+            if (current != null && current.thread.isAlive()) return current;
+            long deadline = System.nanoTime() + APP_CRYPTEX_BG_DEADLINE_NS;
+            if (deadline == 0) deadline = 1L;
+            FirmwareDownload download = FirmwareDownload.forMember(device, 5000, 10000, deadline);
+            Thread worker = new Thread(() -> {
+                try {
+                    if (download.isStopped() || !root.isDirectory()) return;
+                    if (!cryptexesDir.isDirectory() && !cryptexesDir.mkdirs()) return;
+                    if (!backfillDir.isDirectory() && !backfillDir.mkdir()) return;
+                    download.fetchMemberResumable(member, stagedDmg);
+                } catch (IOException e) {
+                    if (!download.isStopped() || download.isTimedOut())
+                        Log.w(TAG, "cannot fetch App cryptex " + member, e);
+                } finally {
+                    synchronized (BACKFILL_LOCK) {
+                        BackfillTask registered = activeBackfills.get(key);
+                        if (registered != null && registered.thread == Thread.currentThread())
+                            activeBackfills.remove(key);
+                    }
+                }
+            }, "idroid-app-cryptex");
+            worker.setDaemon(true);
+            BackfillTask task = new BackfillTask(download, worker);
+            activeBackfills.put(key, task);
+            worker.start();
+            return task;
+        }
+    }
+
+    private static boolean hasAppCryptexSpace(Context c, File home) {
+        if (new File(home, "setup-ignore-space").exists()) return true;
+        if (Setup.freeStorage(c) >= APP_CRYPTEX_MIN_FREE_BYTES) return true;
+        Log.w(TAG, "not enough free storage to install App cryptex");
+        return false;
+    }
+
+    private static boolean isLowSpaceExtractionFailure(Context c, File home, File log) {
+        if (!new File(home, "setup-ignore-space").exists() && Setup.freeStorage(c) < APP_CRYPTEX_MIN_FREE_BYTES)
+            return true;
+        try (InputStream in = new FileInputStream(log)) {
+            byte[] buf = new byte[8192];
+            int total = 0;
+            for (int n; total < buf.length && (n = in.read(buf, total, buf.length - total)) > 0; ) total += n;
+            String text = new String(buf, 0, total, java.nio.charset.StandardCharsets.UTF_8)
+                    .toLowerCase(java.util.Locale.ROOT);
+            return text.contains("no space left on device") || text.contains("enospc");
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean hasUnmeteredInternet(Context c) {
+        try {
+            android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return true;
+            android.net.Network network = cm.getActiveNetwork();
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && !cm.isActiveNetworkMetered();
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
+    // A transient Camera2 failure leaves the installed ISP usable. Rebuild its profile
+    // with the last lens inventory so a microphone setting change still takes effect.
+    static ProcessBuilder cameraCommand(File fwprep, File root, File provider, File inventory,
+                                        org.json.JSONObject lenses, boolean microphone) throws IOException {
+        android.util.AtomicFile file = new android.util.AtomicFile(inventory);
+        if (lenses != null && lenses.length() != 0) {
             FileOutputStream out = file.startWrite();
             try {
                 out.write(lenses.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -87,17 +310,41 @@ final class GuestFiles {
                 file.failWrite(out);
                 throw e;
             }
-            if (lenses.length() == 0) return;
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            Process p = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
-                    new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
-                    .redirectErrorStream(true)
+        } else if (!new File(root, "System/Library/MediaCapture/ISP.mediacapture").isFile()
+                || !inventory.isFile()) {
+            return null;
+        }
+        ProcessBuilder camera = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
+                provider.getPath(), inventory.getPath());
+        if (microphone) camera.command().add("-microphone");
+        return camera;
+    }
+
+    private static void camera(Context c, File root) {
+        File staging = new File(c.getFilesDir(), "camera-provider");
+        if (copyCached(c, "assets/camera/", staging) == 0) return;
+        org.json.JSONObject lenses = null;
+        try {
+            lenses = CameraLink.capabilities(c);
+            if (lenses.length() != 0) {
+                c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                        .putBoolean(CameraLink.HAS_WIDE, lenses.has(CameraLink.ULTRA_WIDE)).apply();
+            }
+        } catch (android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
+            Log.w(TAG, "Cannot refresh camera inventory", e);
+        }
+        try {
+            ProcessBuilder camera = cameraCommand(new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"),
+                    root, new File(staging, "ISP.mediacapture"), new File(c.getFilesDir(), "camera-capabilities.json"),
+                    lenses, MicLink.available(c));
+            if (camera == null) return;
+            Process p = camera.redirectErrorStream(true)
                     .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
             if (!BootWait.exited(p, 30)) {
                 p.destroyForcibly();
                 Log.w(TAG, "Camera preparation timed out");
             } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
-        } catch (IOException | android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
+        } catch (IOException | SecurityException e) {
             Log.w(TAG, "Cannot prepare camera", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -203,7 +450,7 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static void daemonJobs(Context c, File root, boolean packages) {
+    private static void daemonJobs(Context c, File root, boolean packages, String islandFill) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
                 && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
         try {
@@ -215,6 +462,10 @@ final class GuestFiles {
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
+            if (islandFill != null) {
+                command.add("-island-fill");
+                command.add(islandFill);
+            }
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))

@@ -45,7 +45,7 @@ char g_exe_path[1024];
 }
 
 namespace idroid::trap {
-int32_t volume_dev(const char* host_path);
+int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
 }
 
 namespace idroid::loader {

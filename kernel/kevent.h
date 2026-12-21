@@ -10,6 +10,8 @@
 
 namespace idroid::kevent {
 
+constexpr int kMaxKqs = 4096;
+
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
 bool is_internal_fd(int fd);
@@ -49,6 +51,8 @@ void before_fork();
 void after_fork(bool child);
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
+// Discard the old image's watches under the existing event lock.
+void reset_after_exec();
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`

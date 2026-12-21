@@ -66,6 +66,28 @@
     <string name="mac_desktop_mode_external">外接顯示器 / DeX</string>
     <string name="mac_desktop_mode_external_desc">直連 USB-C HDMI/DP、DeX 或開發者桌面模式，無需 scrcpy</string>
 
+    <string name="mac_desktop_video_codec">視訊編解碼器</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">壓縮效率較高，文字更清晰、色彩漸層更平滑（裝置支援時建議選用）</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">與舊款裝置的編碼器相容性最佳</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">配備 AV1 硬體編碼器的裝置可獲得最高壓縮效率</string>
+
+    <string name="mac_desktop_video_bitrate">視訊位元率</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">所需頻寬較低，適合無線 ADB 連線</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">兼顧畫面細節與色彩清晰度（建議）</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">適合透過 USB 輸出高畫質 QHD 或 WQXGA 畫面</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">透過 USB 連線時可獲得最佳畫質</string>
+
+    <string name="mac_desktop_full_range_color">全範圍 BT.709 色彩</string>
+    <string name="mac_desktop_full_range_color_on">要求以完整的 0–255 範圍輸出 BT.709 色彩，減少畫面泛白的情形（color-range=1, color-standard=1）</string>
+    <string name="mac_desktop_full_range_color_off">使用編碼器預設的色彩範圍與色彩矩陣</string>
+
     <string name="mac_desktop_swap_alt_cmd">交換 Alt ↔ Cmd</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt 作為 Command (⌘)，Meta/Win 作為 Option (⌥) — 適合 Windows/Linux 鍵盤</string>
     <string name="mac_desktop_swap_alt_cmd_off">標準對映：Alt → Option (⌥)，Meta/Win/Cmd → Command (⌘)</string>
@@ -88,4 +110,17 @@
     <string name="mac_desktop_restart_body_unknown">macOS 已在之前的會話中執行。是否立即重啟以應用 %1$s？</string>
     <string name="mac_desktop_restart_now">重啟並啟動</string>
     <string name="mac_desktop_open_without_restart">直接開啟當前會話</string>
+    <string name="settings_mac_mouse">觸控當作滑鼠</string>
+    <string name="settings_mac_mouse_detail">在「觸控當作滑鼠」模式下，輕點即可按一下，滑動即可拖曳。雙指輕點可開啟右鍵選單，雙指滑動可捲動。按住按鍵列上的指標按鈕可選擇模式。</string>
+    <string name="mac_command_key">Command 與 Mac 快捷鍵</string>
+    <string name="mac_shortcut_undo">復原</string>
+    <string name="mac_shortcut_redo">重做</string>
+    <string name="mac_shortcut_find">尋找</string>
+    <string name="mac_shortcut_save">儲存</string>
+    <string name="mac_shortcut_full_screen">全螢幕</string>
+    <string name="mac_unicode_input">使用 Android 輸入法輸入。Mac 會暫時改用 Unicode Hex Input。</string>
+    <string name="mac_unicode_unavailable">無法使用 Unicode 輸入。請先在 Mac 上登入，然後重試。</string>
+    <string name="mac_unicode_modifier">未傳送任何內容。請先放開修飾鍵，再輸入文字。</string>
+    <string name="mac_unicode_unsupported">未傳送任何內容。此文字含有不受支援的字元。請使用剪貼簿將其複製到 Mac。</string>
+    <string name="mac_unicode_retry">文字未傳送。請等輸入完成後，一次重試最多 256 個字元。</string>
 </resources>
