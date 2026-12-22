@@ -16,7 +16,8 @@
 # program (the shared arena, the address space's reservation, seccomp).
 #
 # `scripts` runs the tests of the bots' scripts in .github/scripts (the PR review and the issue
-# triage) with the runner's Node.
+# triage) with the runner's Node. `checks` also runs the launcher's Python tests when `ui/` or
+# `scripts/cider-ui.sh` changes, and host Python tests when desktop/restore scripts change.
 #
 # `guest` runs the guest tests (scripts/test-guest.sh) on the firmware, which the runner
 # makes itself as a phone does: the IPSW from Apple's servers (the app's FirmwareDownload.java
@@ -73,6 +74,7 @@ jobs:
       bash32: ${{ steps.filter.outputs.bash32 }}
       gpu_perf: ${{ steps.filter.outputs.gpu_perf }}
       host_py: ${{ steps.filter.outputs.host_py }}
+      ui: ${{ steps.filter.outputs.ui }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -80,7 +82,7 @@ jobs:
       - id: filter
         run: |
           all() {
-            for k in guest bench host fwprep scripts android bash32 gpu_perf host_py; do
+            for k in guest bench host fwprep scripts android bash32 gpu_perf host_py ui; do
               echo "$k=true" >> "$GITHUB_OUTPUT"
             done
             echo "plan: all jobs enabled ($1)"
@@ -97,7 +99,7 @@ jobs:
             all "empty diff"
           fi
           guest=false; bench=false; host=false; fwprep=false
-          scripts=false; android=false; bash32=false; gpu_perf=false; host_py=false
+          scripts=false; android=false; bash32=false; gpu_perf=false; host_py=false; ui=false
           while IFS= read -r f; do
             case "$f" in
               .github/workflows/test.yml) all "workflow changed" ;;
@@ -138,11 +140,15 @@ jobs:
             case "$f" in
               scripts/*.sh|gpu/*.sh|docker/*.sh) bash32=true ;;
             esac
+            case "$f" in
+              ui/*|scripts/cider-ui.sh) ui=true ;;
+              scripts/run-macos-desktop.sh|scripts/restore-dev-env.sh) host_py=true ;;
+            esac
           done <<< "$FILES"
           echo "plan: changed files:"
           echo "$FILES" | sed 's/^/  /'
           echo "plan: jobs:"
-          for k in guest bench host fwprep scripts android bash32 gpu_perf host_py; do
+          for k in guest bench host fwprep scripts android bash32 gpu_perf host_py ui; do
             eval "v=\$$k"
             echo "$k=$v" >> "$GITHUB_OUTPUT"
             echo "  $k=$v"
@@ -155,6 +161,7 @@ jobs:
       || needs.plan.outputs.bash32 == 'true'
       || needs.plan.outputs.gpu_perf == 'true'
       || needs.plan.outputs.host_py == 'true'
+      || needs.plan.outputs.ui == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -179,6 +186,9 @@ jobs:
       - name: Host Python tests
         if: needs.plan.outputs.host_py == 'true'
         run: python3 -m unittest discover -s tests/host -p 'test_*.py'
+      - name: Launcher Python tests
+        if: needs.plan.outputs.ui == 'true'
+        run: python3 -B -m unittest -v ui/test_launcher.py
       - name: Java unit tests
         if: needs.plan.outputs.android == 'true'
         run: |

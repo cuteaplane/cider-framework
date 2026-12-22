@@ -14,8 +14,10 @@ Delete the sections and comments that do not apply.
 
 <!--
 What you ran and what you observed. For a change in what users see or operate:
-the device (model, SoC/GPU, Android version), what you did, what happened.
-Say plainly what you could not test (a device or a guest you do not have).
+the device (model, SoC/GPU, Android version) or Linux desktop/Wayland setup,
+what you did, what happened. For the graphical launcher, include
+`python3 -B -m unittest -v ui/test_launcher.py` and relevant desktop checks.
+Say plainly what you could not test (a device, desktop, or a guest you do not have).
 A change that only developers reach, a translation, or a refactor that keeps
 behaviour needs no device run.
 -->
@@ -24,8 +26,9 @@ behaviour needs no device run.
 
 <!--
 Required when the PR changes how the interface looks: a screenshot (a recording
-for motion) of each new or changed screen, taken on a device running this PR.
-Before and after when it alters something that exists. Delete otherwise.
+for motion) of each new or changed screen, taken on a device or Linux desktop
+running this PR. Before and after when it alters something that exists. Delete
+otherwise.
 -->
 
 <!--

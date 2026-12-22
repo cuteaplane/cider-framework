@@ -7,7 +7,7 @@ Checks:
   1. DCO sign-off (`Signed-off-by: Name <email>`) on every commit in BASE..HEAD,
      including merge commits.
   2. SPDX-License-Identifier header (and license zone) on newly added source,
-     script, and app/res XML files in BASE...HEAD, plus newly added source files
+     script, QML, and app/res XML files in BASE...HEAD, plus newly added source files
      inside added or modified gpu/patches/**/*.patch files.
   3. gpu/patches/<series>/ series manifest integrity, unnumbered <slug>.patch
      filenames, and Upstream-Status: trailers across the tree.
@@ -64,6 +64,7 @@ SPDX_SOURCE_EXTS = {
     ".cjs",
     ".mjs",
     ".js",
+    ".qml",
 }
 
 SKIP_PREFIXES = (

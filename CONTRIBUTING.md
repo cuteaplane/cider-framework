@@ -10,6 +10,49 @@ theirs to make, or work in several issues or pull requests to coordinate. Say wh
 needed in that comment. Otherwise, what helps is what the forms ask for: the logs for a
 bug, and for a pull request what you ran and what you saw.
 
+## Upstream iDroid changes
+
+We merge upstream iDroid changes from time to time. Contributions made upstream are
+picked up when we merge those changes, so fixes that belong in shared iDroid code should
+stay easy to contribute upstream instead of being isolated here. Keep the Linux and
+x86_64 port in `ports/` and use the interfaces in `ports/api/` and the K1-K7 adapters
+rather than copying upstream units. Upstream "direct" `kernel/` units stay byte-identical,
+and intentional patches tracked by the manifest follow the provenance rules in `AGENTS.md`.
+Do not rewrite working code solely for formal independence.
+
+## Cider launcher, desktop, and GPU changes
+
+The graphical launcher lives in `ui/` and starts through `scripts/cider-ui.sh`. Its
+Python backend and helper tests need neither a display, Qt, nor a macOS root:
+
+```bash
+python3 -B -m unittest -v ui/test_launcher.py
+python3 -B -m unittest -v tests/host/test_run_macos_desktop.py
+for f in scripts/cider-ui.sh scripts/build-cider-dmabuf.sh scripts/run-macos-desktop.sh scripts/restore-dev-env.sh; do
+    bash -n "$f"
+done
+```
+
+QML changes should include a screenshot of the affected screen, including light/dark or
+narrow-window states where relevant, and say which Linux/Wayland environment was used.
+Do not commit personal launcher configuration (`${XDG_CONFIG_HOME:-$HOME/.config}/cider-framework/launcher.json`),
+macOS roots, overlay/state directories, `build/`, or `work/`. Use `CIDER_UI_CONFIG` with a
+temporary path for tests, and keep the JSON preference schema backward-compatible with
+read-only `.ini` imports and the pause-on-error behavior.
+
+GPU changes to `reims-vgpu` or `metal2vulkan` belong in `gpu/patches/<source>/` as
+unnumbered `<slug>.patch` files, listed in apply order in `series`, with their
+`Upstream-Status:` trailer; see [gpu/README.md](gpu/README.md). Do not modify `work/`
+sources directly or commit generated build products. Check the series with
+`scripts/test-gpu-patches.sh series`; a patch must apply and survive
+`scripts/gpu-sources.sh save` unchanged.
+
+CI runs DCO/SPDX and GPU-patch hygiene plus `scripts/test_*.py`; the Test workflow selects
+launcher tests for `ui/` and `scripts/cider-ui.sh` changes, host Python tests for desktop
+and restore script changes, shell syntax checks for shell scripts, and the relevant
+host/guest builds. When you add a new test path, update the `plan` job in
+`.github/workflows/test.yml` and cover it in `scripts/test_ci_plan.py`.
+
 ## Android settings and translations
 
 For a new setting, a change to user-facing text or a translation-only pull request,

@@ -212,6 +212,8 @@ class PrHygieneTest(unittest.TestCase):
         self.write("gpu/host/fns.inc", "// SPDX-License-Identifier: GPL-3.0-or-later\nFN(Foo)\n")
         self.write("scripts/tool.sh", "#!/bin/sh\n# SPDX-License-Identifier: GPL-3.0-or-later\necho hi\n")
         self.write("scripts/tool.py", "#!/usr/bin/env python3\n# SPDX-License-Identifier: GPL-3.0-or-later\n")
+
+        self.write("ui/panel.qml", "// SPDX-License-Identifier: GPL-3.0-or-later\nimport QtQuick\n")
         self.write(
             "app/res/values-es/feature.xml",
             '<!-- SPDX-License-Identifier: GPL-3.0-or-later -->\n<resources/>\n',
@@ -292,6 +294,11 @@ class PrHygieneTest(unittest.TestCase):
                 "scripts/late.py",
                 "#!/usr/bin/env python3\n\n# SPDX-License-Identifier: GPL-3.0-or-later\n",
                 "must be on line 1 (or line 2 after #!)",
+            ),
+            (
+                "ui/missing.qml",
+                "import QtQuick\n",
+                "missing SPDX-License-Identifier: GPL-3.0-or-later",
             ),
         ]
         for idx, (path, content, expected_err) in enumerate(cases):

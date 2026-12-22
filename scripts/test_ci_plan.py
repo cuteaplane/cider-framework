@@ -68,8 +68,26 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(actual["bash32"], "true")
         self.assertEqual(actual["host_py"], "false")
 
+    def test_launcher_changes_select_launcher_tests(self):
+        for path in ('ui/launcher.py', 'ui/shell.qml', 'ui/DesktopDisplay.qml', 'scripts/cider-ui.sh'):
+            with self.subTest(path=path):
+                actual = self.gates(path)
+                self.assertEqual(actual['ui'], 'true')
+        self.assertEqual(self.gates('scripts/cider-ui.sh')['bash32'], 'true')
+        self.assertEqual(self.gates('ui/shell.qml')['host_py'], 'false')
+
+    def test_desktop_scripts_select_host_python_tests(self):
+        for path in ('scripts/run-macos-desktop.sh', 'scripts/restore-dev-env.sh'):
+            with self.subTest(path=path):
+                actual = self.gates(path)
+                self.assertEqual(actual['host_py'], 'true')
+                self.assertEqual(actual['bash32'], 'true')
+                self.assertEqual(actual['ui'], 'false')
+
     def test_unrelated_docs_do_not_select_host_python(self):
-        self.assertEqual(self.gates('docs/development.md')['host_py'], 'false')
+        actual = self.gates('docs/development.md')
+        self.assertEqual(actual['host_py'], 'false')
+        self.assertEqual(actual['ui'], 'false')
 
     def test_existing_test_file_still_selects_host_python(self):
         self.assertEqual(self.gates('tests/host/test_cpu_refresh_limit.py')['host_py'], 'true')
