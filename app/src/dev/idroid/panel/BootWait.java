@@ -64,4 +64,28 @@ final class BootWait {
             step = Math.min(step * 2, TimeUnit.MILLISECONDS.toNanos(100));
         }
     }
+
+    /** Exponential reconnect delay in ms, capped at maxMs. */
+    static long retryDelayMs(int attempt, long maxMs) {
+        if (maxMs <= 0) return 0;
+        long delay = Math.min(10, maxMs);
+        for (int i = 0; i < attempt && delay < maxMs; i++) {
+            delay = Math.min(delay * 2, maxMs);
+        }
+        return delay;
+    }
+
+    /** Join a worker without losing an interrupt; restore the interrupt flag afterwards. */
+    static void joinUninterruptibly(Thread thread) {
+        boolean interrupted = false;
+        for (;;) {
+            try {
+                thread.join();
+                break;
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
 }
