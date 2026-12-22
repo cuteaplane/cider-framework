@@ -61,8 +61,7 @@ bundle-resolve-OpenGL-ES-s-multisampled-drawables-la.patch
 bundle-retain-command-buffer-handlers-via-_Block_cop.patch
 Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
 test-model-single-sample-2D-render-attachments-in-th.patch
-linux-wayland-and-mac15-sdk-compat.patch
+build-allow-a-Wayland-only-SDL-build-and-compile-the.patch
+perf-notify-Linux-presents-copied-early.patch
+feat-show-live-frame-rate-in-the-Linux-window-title.patch
 cider-linux-window-identity.patch
-
-linux-present-copied-notice.patch
-linux-window-title-fps-counter.patch

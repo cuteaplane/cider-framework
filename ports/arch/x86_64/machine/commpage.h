@@ -24,6 +24,11 @@ inline constexpr uint32_t kCommpageSignatureLength = 16;
 inline constexpr uint8_t kCommpagePageShift = 12;
 inline constexpr uint32_t kCommpagePageSize = 1u << kCommpagePageShift;
 
+// Guest-visible mach timebase frequency.  XNU on x86_64 publishes a 1 GHz
+// timebase (numer/denom 1:1, one tick per nanosecond); hw.tbfrequency,
+// mach_timebase_info and the Commpage timebase fields all agree on this value.
+inline constexpr uint64_t kGuestTimebaseFrequencyHz = 1000000000ULL;
+
 // _COMM_PAGE_NEWTIMEOFDAY_DATA (0xD0): a wall-clock snapshot that lets
 // __commpage_gettimeofday compute seconds:fraction = stamp + scale*(now - tick)
 // without a syscall.  A tick is one nanosecond, so Ticks_scale is 2^64 / 1e9.
@@ -172,6 +177,58 @@ struct CpuFeatureFlags {
   bool sgx = false;
 };
 
+// Raw CPUID leaves plus the host OS's own feature-enable state.  Kept as plain
+// data so the feature-translation rules can be exercised with restricted
+// masks without executing any of the instructions being probed.
+struct CpuIdLeaves {
+  bool leaf1_valid = false;
+  uint32_t leaf1_eax = 0;
+  uint32_t leaf1_ecx = 0;
+  uint32_t leaf1_edx = 0;
+  bool leaf7_valid = false;
+  uint32_t leaf7_ebx = 0;
+  uint32_t leaf7_ecx = 0;
+  bool ext1_valid = false;
+  uint32_t ext1_edx = 0;
+  bool ext7_valid = false;
+  uint32_t ext7_edx = 0;
+  bool osxsave_enabled = false;  // CPUID.1:ECX.OSXSAVE (CR4.OSXSAVE)
+  uint64_t xcr0 = 0;             // XCR0 when OSXSAVE is enabled, else 0
+  bool fsgsbase_usable = false;  // CPUID FSGSBASE AND a successful rdgsbase probe
+};
+
+struct CpuFeatureDerivation {
+  CpuFeatureFlags features{};
+  api::CpuCapability cpuid_capabilities = api::CpuCapability::none;
+  api::CpuCapability capabilities = api::CpuCapability::none;
+};
+
+// Translates raw CPUID leaves and OS state into effective, executable feature
+// flags following the XNU x86_64 capability ABI:
+//   - MMX/SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2/AVX form XNU's vector_unit chain
+//     (a higher unit implies the lower ones);
+//   - AVX, AVX2, FMA and F16C require OSXSAVE plus XCR0 XMM/YMM state;
+//   - BMI1/BMI2 (VEX encoded) require OSXSAVE plus XCR0 XMM state;
+//   - AVX-512 features require AVX/AVX2 plus XCR0 opmask/ZMM state, and the
+//     AVX-512 subfeatures require AVX-512F;
+//   - MPX/SGX are never advertised (XNU's kernel does not support them);
+//   - FSGSBASE requires both the CPUID bit and the live execution probe.
+CpuFeatureDerivation derive_cpu_features(const CpuIdLeaves& leaves) noexcept;
+
+// Derives the 64-bit Commpage capability word from effective feature flags,
+// cache line size, configured CPU count and TSC slowness.  Single source for
+// the Commpage and the sysctl hw.optional.* values.
+uint64_t derive_commpage_capabilities(const CpuFeatureFlags& features,
+                                      uint16_t cache_line_size,
+                                      uint32_t logical_cpus,
+                                      bool tsc_slow) noexcept;
+
+// Maps an Intel CPUID family/model pair to the public XNU CPUFAMILY_INTEL_*
+// constant.  Unknown families return CPUFAMILY_UNKNOWN (0); newer Intel
+// family-6 models without a distinct public constant map to the latest public
+// Intel family constant (Comet Lake).
+uint32_t derive_intel_cpufamily(uint32_t family, uint32_t model) noexcept;
+
 enum class ClockSource : uint8_t {
   kMonotonicRaw = 0,
   kTsc = 1,
@@ -242,10 +299,15 @@ struct MachineInfo {
   uint32_t cpufamily = 0;
   uint32_t cputype = 0x01000007u;  // CPU_TYPE_X86_64
   uint32_t cpusubtype = 3u;        // CPU_SUBTYPE_X86_64_ALL
-  uint32_t logical_cpus = 1;
-  uint32_t physical_cpus = 1;
-  uint32_t active_cpus = 1;
+  uint32_t logical_cpus = 1;           // configured/max logical CPUs (hw.ncpu)
+  uint32_t physical_cpus = 1;          // configured/max physical cores
+  uint32_t active_cpus = 1;            // online logical CPUs (hw.activecpu)
+  uint32_t online_physical_cpus = 1;   // online physical cores (hw.physicalcpu)
   uint32_t cpu_clusters = 1;
+  uint32_t packages = 1;
+  uint32_t l1_shared_cpus = 1;  // logical CPUs sharing an L1 cache
+  uint32_t l2_shared_cpus = 1;  // logical CPUs sharing an L2 cache
+  uint32_t l3_shared_cpus = 1;  // logical CPUs sharing an L3 cache
   uint64_t memory_size = 0;
   uint16_t cache_line_size = 64;
   uint64_t l1i_cache_size = 0;

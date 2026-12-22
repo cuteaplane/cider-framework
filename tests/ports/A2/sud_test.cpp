@@ -10,6 +10,8 @@
 // - Two concurrent threads each issuing 10,000 intercepted syscalls with
 //   independent per-thread selectors, callback contexts and alt stacks.
 // - New thread registration and fork-child re-registration.
+// - ucontext_handler opt-in callback that edits the real SIGSYS ucontext_t
+//   directly without the SyscallFrame snapshot copy.
 // - Teardown restores the selector and leaves host syscalls usable.
 
 #ifndef _GNU_SOURCE
@@ -662,6 +664,102 @@ bool run_scoped_allow_and_teardown(WorkerCtx& ctx) {
   return true;
 }
 
+struct UcontextCtx {
+  uint64_t magic = 0;
+  uint64_t hits = 0;
+  uint64_t bad = 0;
+};
+
+// Opt-in callback operating on the real SIGSYS ucontext_t, like the production
+// boot/thread_sud handlers.
+void ucontext_fast_handler(ucontext_t* uc, void* user_data) {
+  auto* ctx = static_cast<UcontextCtx*>(user_data);
+  if (ctx == nullptr || uc == nullptr) {
+    if (ctx != nullptr) {
+      ++ctx->bad;
+    }
+    return;
+  }
+  greg_t* const g = uc->uc_mcontext.gregs;
+  if (static_cast<uint64_t>(g[REG_RDI]) != ctx->magic ||
+      static_cast<uint64_t>(g[REG_RAX]) != kDarwinWrite ||
+      static_cast<uint64_t>(g[REG_RDX]) != kArg3 ||
+      static_cast<uint64_t>(g[REG_R10]) != kArg4 ||
+      static_cast<uint64_t>(g[REG_RSI]) > static_cast<uint64_t>(kThreadCalls + 8) ||
+      g[REG_RIP] == 0 || g[REG_RSP] == 0) {
+    ++ctx->bad;
+  }
+  g[REG_RAX] =
+      static_cast<greg_t>(kReturnBase + static_cast<uint64_t>(g[REG_RSI]));
+  g[REG_EFL] = static_cast<greg_t>(g[REG_EFL] | 1);
+  ++ctx->hits;
+}
+
+bool run_ucontext_fast_path() {
+  std::printf("\n=== A2 test 5: ucontext_handler fast path ===\n");
+  UcontextCtx ctx{};
+  ctx.magic = kMagicB;
+
+  SudError err{};
+  cider::sud::ThreadOptions options{};
+  options.ucontext_handler = &ucontext_fast_handler;
+  options.user_data = &ctx;
+  CHECK(cider::sud::prepare_thread(options, err) == SudStatus::ok);
+  CHECK(cider::sud::thread_info().prepared);
+
+  cider::sud::set_selector(Selector::block);
+  uint64_t mismatches = 0;
+  uint64_t flag_misses = 0;
+  for (int i = 0; i < kThreadCalls; ++i) {
+    unsigned long flags = 0;
+    const long ret =
+        a2_guest_syscall(kDarwinWrite, ctx.magic, static_cast<unsigned long>(i),
+                         kArg3, kArg4, &flags);
+    if (ret != static_cast<long>(kReturnBase + static_cast<uint64_t>(i))) {
+      ++mismatches;
+      break;
+    }
+    if ((flags & 1UL) == 0) {
+      ++flag_misses;
+      break;
+    }
+  }
+  const Selector selector_after_loop = cider::sud::current_selector();
+  const auto info = cider::sud::thread_info();
+  cider::sud::set_selector(Selector::allow);
+
+  std::printf("  hits=%llu mismatches=%llu flag_misses=%llu bad=%llu "
+              "sel=%d handled=%llu recursion=%llu unexpected=%llu\n",
+              static_cast<unsigned long long>(ctx.hits),
+              static_cast<unsigned long long>(mismatches),
+              static_cast<unsigned long long>(flag_misses),
+              static_cast<unsigned long long>(ctx.bad),
+              static_cast<int>(selector_after_loop),
+              static_cast<unsigned long long>(info.handled_count),
+              static_cast<unsigned long long>(info.recursion_count),
+              static_cast<unsigned long long>(info.unexpected_count));
+
+  CHECK(mismatches == 0);
+  CHECK(flag_misses == 0);
+  CHECK(ctx.bad == 0);
+  CHECK(ctx.hits == static_cast<uint64_t>(kThreadCalls));
+  CHECK(selector_after_loop == Selector::block);
+  CHECK(info.handled_count == static_cast<uint64_t>(kThreadCalls));
+  CHECK(info.recursion_count == 0);
+  CHECK(info.unexpected_count == 0);
+
+  // Idempotent re-prepare keeps the registration and ucontext handler.
+  CHECK(cider::sud::prepare_thread(options, err) == SudStatus::ok);
+  CHECK(cider::sud::current_selector() == Selector::allow);
+  CHECK(cider::sud::thread_info().handled_count ==
+        static_cast<uint64_t>(kThreadCalls));
+
+  const SudStatus ts = cider::sud::teardown_thread(err);
+  CHECK(ts == SudStatus::ok);
+  CHECK(!cider::sud::thread_info().prepared);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -674,9 +772,10 @@ int main() {
   const bool concurrent_ok = run_concurrent_threads();
   const bool fork_ok = single_ok && run_fork_child_test(main_ctx);
   const bool final_ok = single_ok && run_scoped_allow_and_teardown(main_ctx);
+  const bool ucontext_ok = final_ok && run_ucontext_fast_path();
 
   const bool all_ok = single_ok && concurrent_ok && fork_ok && final_ok &&
-                      g_failures == 0;
+                      ucontext_ok && g_failures == 0;
   std::printf("\nA2 SUD RESULT: %s (failures=%d)\n",
               all_ok ? "PASS" : "FAIL", g_failures);
   return all_ok ? 0 : 1;

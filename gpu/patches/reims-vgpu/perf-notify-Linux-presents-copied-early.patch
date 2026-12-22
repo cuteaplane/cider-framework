@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Tue, 22 Dec 2026 00:20:47 +0800
+Subject: [PATCH] perf: notify Linux presents copied early
+
+Enable the IDCP early present-copied notice on Linux: window draws
+scheduled on the GPU submit path tell the host the source was read, so
+gpu-host does not wait for the next refresh's COMPLETE answer. On the
+Wayland direct plane the source is what the compositor shows, not a
+copy: the notice waits for the compositor's real release of the replaced
+buffer, and the display hold keeps the source's block until then.
+
+Upstream-Status: Pending
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu-graphics/src/device.rs    |  5 +-
+ crates/reims-vgpu/src/graphics.rs           |  8 +-
+ crates/reims-vgpu/src/graphics/direct.rs    | 89 ++++++++++++++++++++-
+ crates/reims-vgpu/src/graphics/rt_window.rs |  4 +-
+ 4 files changed, 94 insertions(+), 12 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index e0cc595c94783d690489740fb90e2d8c3027aac3..1874d132718fff6b4cb1fc0d462f228200865d11 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -3196,9 +3196,10 @@ impl<'a> QueueClaim<'a> {
+ }
+ 
+ impl CompleteAnswer {
+-    /// Android's host can release this source early only after a window draw has read it.
++    /// Android and Linux hosts can release this source early once a window draw has been
++    /// scheduled, or, on the direct plane, once the compositor has released the source it showed.
+     /// The control-ring sequence number identifies the present even across a host timeout.
+-    #[cfg(target_os = "android")]
++    #[cfg(any(target_os = "android", target_os = "linux"))]
+     pub fn android_copy_notice(&self) -> Box<dyn FnOnce() + Send> {
+         let shared = self.shared.clone();
+         let epoch = self.epoch;
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 56cda1d1360742cad94f1854b7f517c72789569d..3ad85efa54610ccd853f3bb36e41b777aecafbb3 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -2812,11 +2812,11 @@ pub(crate) struct DisplayHold {
+ #[derive(Default)]
+ struct DisplayHoldAnswers {
+     released: Vec<DrainAnswer>,
+-    #[cfg(target_os = "android")]
++    #[cfg(any(target_os = "android", target_os = "linux"))]
+     copied: Option<DrainAnswer>,
+ }
+ 
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", target_os = "linux"))]
+ impl DisplayHold {
+     fn notify_copied(&self) {
+         let notice = self.answers.lock().copied.take();
+@@ -3402,7 +3402,7 @@ impl<P: Platform> DrawnPresents<P> {
+             {
+                 hold.stamps.drawn(clock.answers.now());
+             }
+-            #[cfg(target_os = "android")]
++            #[cfg(any(target_os = "android", target_os = "linux"))]
+             if info.status == CommandBufferStatus::COMPLETED
+                 && let Some(source) = &hold
+             {
+@@ -6239,7 +6239,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // Its block is held from here, before the texture's destroy and the block's
+                 // release can come: the present shows it later.
+                 let shown = presented.hold(texture, view, span, queued);
+-                #[cfg(target_os = "android")]
++                #[cfg(any(target_os = "android", target_os = "linux"))]
+                 {
+                     shown.hold.answers.lock().copied = Some(answer.android_copy_notice());
+                 }
+diff --git a/crates/reims-vgpu/src/graphics/direct.rs b/crates/reims-vgpu/src/graphics/direct.rs
+index 7e1888b534de13af1ea253f4211a6fb0d28c1117..4befbc4c04aa1d3e7f095e1f9e9a201ca51762d7 100644
+--- a/crates/reims-vgpu/src/graphics/direct.rs
++++ b/crates/reims-vgpu/src/graphics/direct.rs
+@@ -229,7 +229,7 @@ struct Showing {
+     /// When a later show or a detach replaced it; `None` while it shows.
+     replaced_at: Option<u64>,
+     /// The hold of its surface's block, kept until the release (the module doc, "Answers").
+-    _hold: Arc<DisplayHold>,
++    hold: Arc<DisplayHold>,
+ }
+ 
+ /// Where the route stands after a release that came late.
+@@ -331,8 +331,13 @@ impl DirectRoute {
+         let plane = &mut self.plane;
+         self.replaced.retain(|s| {
+             let released = plane.released(s.id, s.point);
+-            if released && let Some(at) = s.replaced_at {
+-                window_times::direct_released(now.saturating_sub(at));
++            if released {
++                // Only the compositor's real release lets the host report the source read and
++                // reusable: showing the dma-buf on the plane is not a copy.
++                s.hold.notify_copied();
++                if let Some(at) = s.replaced_at {
++                    window_times::direct_released(now.saturating_sub(at));
++                }
+             }
+             !released
+         });
+@@ -533,7 +538,7 @@ impl DirectRoute {
+                     id,
+                     point,
+                     replaced_at: None,
+-                    _hold: candidate.hold,
++                    hold: candidate.hold,
+                 });
+                 window_times::direct_shown();
+                 Took::Plane
+@@ -1325,6 +1330,82 @@ mod tests {
+         );
+     }
+ 
++    /// Showing a surface on the plane is not a copy: the host may report the source read and
++    /// reusable only after the compositor's real release of the replaced buffer. Until then the
++    /// display hold keeps the source's block from release and the copied notice stays pending.
++    #[test]
++    fn a_plane_frame_reports_copied_only_after_the_compositor_releases_it() {
++        let stand_in = StandIn::new(feedback(false));
++        let mut route = DirectRoute::new(stand_in.plane());
++        let here = |node: (u32, u32)| Some(node == GPU);
++        let file = || std::fs::File::open("/dev/null").ok().map(OwnedFd::from);
++        let copied = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let copied_flag = Arc::clone(&copied);
++        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let released_flag = Arc::clone(&released);
++        let hold = Arc::new(DisplayHold {
++            span: None,
++            answers: Mutex::new(super::super::DisplayHoldAnswers {
++                copied: Some(Box::new(move || {
++                    copied_flag.store(true, std::sync::atomic::Ordering::SeqCst);
++                })),
++                released: vec![Box::new(move || {
++                    released_flag.store(true, std::sync::atomic::Ordering::SeqCst);
++                })],
++            }),
++            queued: true,
++            stamps: Default::default(),
++        });
++        let lives = [Arc::new(()), Arc::new(())];
++        let show = |route: &mut DirectRoute, now: u64, n: usize, hold: &Arc<DisplayHold>| {
++            route.frame(Frame {
++                now,
++                refresh: R,
++                candidate: Some(Candidate {
++                    key: 1 + n as u64,
++                    life: Arc::downgrade(&lives[n]),
++                    layout: LAYOUT,
++                    file: &file,
++                    hold: Arc::clone(hold),
++                }),
++                blocked: None,
++                here: &here,
++                size: SIZE,
++            })
++        };
++        assert_eq!(show(&mut route, R, 0, &hold), Took::Plane);
++        assert!(
++            !copied.load(std::sync::atomic::Ordering::SeqCst),
++            "showing on the plane does not claim the source was copied"
++        );
++        drop(hold);
++        assert!(
++            !released.load(std::sync::atomic::Ordering::SeqCst),
++            "the route keeps the shown surface's hold"
++        );
++        let (first_id, first_point) = stand_in.held()[0];
++        assert_eq!(show(&mut route, 2 * R, 1, &a_hold()), Took::Plane);
++        route.tick(2 * R + R / 10, R);
++        assert!(
++            !copied.load(std::sync::atomic::Ordering::SeqCst),
++            "a replaced surface still held by the compositor is not reported copied"
++        );
++        assert!(
++            !released.load(std::sync::atomic::Ordering::SeqCst),
++            "its hold lasts until the compositor's release"
++        );
++        stand_in.release(first_id, first_point);
++        route.tick(2 * R + 2 * R / 10, R);
++        assert!(
++            copied.load(std::sync::atomic::Ordering::SeqCst),
++            "the compositor's real release reports the source read and reusable"
++        );
++        assert!(
++            released.load(std::sync::atomic::Ordering::SeqCst),
++            "the display hold drops with the release"
++        );
++    }
++
+     /// A display hold of a queued present's.
+     fn a_hold() -> Arc<DisplayHold> {
+         Arc::new(DisplayHold {
+diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
+index 475cda9ab9a57cffe7c6e16083c440be6d7c7f20..18de95596392624e89e23947cbe0bc3c1edf7d69 100644
+--- a/crates/reims-vgpu/src/graphics/rt_window.rs
++++ b/crates/reims-vgpu/src/graphics/rt_window.rs
+@@ -191,7 +191,7 @@ struct RtPresenter {
+     presented_size: Option<(u64, u64)>,
+ }
+ 
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", target_os = "linux"))]
+ impl super::DrawnPresents<RtPlatform> {
+     /// A drawable's scheduled callback runs after Vulkan accepted its submission, or on
+     /// retirement with Error. Only the former orders the next GPU write after this copy.
+@@ -275,7 +275,7 @@ impl Presenter for RtPresenter {
+                 if !swapchain.encode_ready(frame, &command_buffer) {
+                     return None;
+                 }
+-                #[cfg(target_os = "android")]
++                #[cfg(any(target_os = "android", target_os = "linux"))]
+                 presents.on_window_submission(command_buffer.rt()).ok()?;
+                 presents.after(&command_buffer);
+                 if window_times::on() {

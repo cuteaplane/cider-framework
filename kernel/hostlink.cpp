@@ -126,6 +126,9 @@ uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
 // 订阅宿主直出画面的软面板客户端数量（未发 'IDNP' 1 的连接），用于在 --gpu-direct 模式下跳过冗余唤醒。
 std::atomic<uint32_t> g_host_shown_clients{0};
+// 最近一次 changed() 标记的画面是否由 GPU host 直出。无客户端时的 changed(true)
+// 会在下面的优化中提前返回，但新连接仍须以此判定首帧是否属于 IDNP 1 过滤范围。
+std::atomic<bool> g_front_shown_by_host{false};
 pthread_mutex_t g_scanout_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 struct ScanoutCallbacks {
   bool (*lock)(Picture*) = nullptr;
@@ -408,6 +411,8 @@ void* touch_main(void* arg) {
         } else {
           g_host_shown_clients.fetch_sub(1, std::memory_order_release);
         }
+        // 唤醒可能在等待首帧或待发画面的 writer，让它立即按新过滤状态重新判断。
+        pthread_cond_broadcast(&g_cond);
       }
       pthread_mutex_unlock(&g_lock);
       continue;
@@ -530,8 +535,12 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
       vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
       vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
-      uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
-      uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
+      // Weight one block before adding so swapping two blocks (or pixels) cannot leave
+      // the hash unchanged the way a commutative XOR of block pairs would.
+      const uint64x2_t w0 = vreinterpretq_u64_u8(v0), w2 = vreinterpretq_u64_u8(v2);
+      const uint64x2_t w1 = vreinterpretq_u64_u8(v1), w3 = vreinterpretq_u64_u8(v3);
+      uint64x2_t q0 = vaddq_u64(w0, vaddq_u64(w2, w2));
+      uint64x2_t q1 = vaddq_u64(w1, vaddq_u64(w3, w3));
       h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
       h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
       h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
@@ -547,8 +556,12 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16), bgrx_to_rgba(v1));
       _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32), bgrx_to_rgba(v2));
       _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 48), bgrx_to_rgba(v3));
-      const __m128i q0 = _mm_xor_si128(v0, v2);
-      const __m128i q1 = _mm_xor_si128(v1, v3);
+      // A plain v0 ^ v2 hashes two block pairs commutatively: swapping pixels at
+      // x and x+8 within a 16-pixel group (or the two 4-pixel blocks) leaves the
+      // hash unchanged and scan() would skip the changed picture. Weight v2 by
+      // two before adding so that swap changes the value.
+      const __m128i q0 = _mm_add_epi64(v0, _mm_add_epi64(v2, v2));
+      const __m128i q1 = _mm_add_epi64(v1, _mm_add_epi64(v3, v3));
       uint64_t lane[4];
       _mm_storeu_si128(reinterpret_cast<__m128i*>(&lane[0]), q0);
       _mm_storeu_si128(reinterpret_cast<__m128i*>(&lane[2]), q1);
@@ -773,7 +786,10 @@ void* serve_client(void* arg) {
   pthread_mutex_lock(&g_lock);
   g_host_shown_clients.fetch_add(1, std::memory_order_release);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
-  uint32_t seen_host = g_host_changes;
+  // Count the synthetic initial change as host-shown when the current picture is, so an
+  // IDNP=1 client that sends its opt-in before the first send skips that host-shown frame.
+  uint32_t seen_host =
+      g_host_changes - (g_front_shown_by_host.load(std::memory_order_acquire) ? 1u : 0u);
   auto changed_pad = [&]() {
     for (unsigned i = 0; i < kGamepads; ++i) {
       const auto& p = g_outputs[i];
@@ -817,11 +833,18 @@ void* serve_client(void* arg) {
       if (sent_sensor_us[s] != desired_sensor_us(s)) return s;
     return 0;
   };
+  auto skips_host_picture = [&]() {
+    pthread_mutex_lock(&g_lock);
+    const bool skip = !client.host_shown && g_front_shown_by_host.load(std::memory_order_acquire);
+    pthread_mutex_unlock(&g_lock);
+    return skip;
+  };
   while (true) {
     uint32_t hdr[4] = {};
     std::vector<uint8_t> cursor_copy;
     bool gone = false;
     bool power_changed = false;
+    bool skip_picture = false;
     int sensor = 0;
     bool cursor_img = false;
     bool cursor_pos_changed = false;
@@ -845,9 +868,12 @@ void* serve_client(void* arg) {
           color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
       if (use_shm != was_shm) {
-        // 客户端切换共享内存模式时立即触发一次首帧同步。
+        // 客户端切换共享内存模式时立即触发一次首帧同步；IDNP 1 客户端跳过宿主直出画面，
+        // 但仍在本轮应用传输模式切换，避免反复触发同步。
         seen = g_changes;
         seen_host = g_host_changes;
+        skip_picture = !client.host_shown &&
+                       g_front_shown_by_host.load(std::memory_order_acquire);
         break;
       }
 
@@ -855,7 +881,9 @@ void* serve_client(void* arg) {
         pthread_cond_wait(&g_cond, &g_lock);
         continue;
       }
-      if (!client.host_shown && g_changes - seen == g_host_changes - seen_host) {
+      if (!client.host_shown &&
+          (g_changes - seen == g_host_changes - seen_host ||
+           g_front_shown_by_host.load(std::memory_order_acquire))) {
         seen = g_changes;
         seen_host = g_host_changes;
         continue;
@@ -955,6 +983,19 @@ void* serve_client(void* arg) {
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
+    if (skip_picture) {
+      if (use_shm) {
+        if (!was_shm) {
+          shm_ring.reset();
+          was_shm = true;
+        }
+      } else if (was_shm) {
+        shm_ring.reset();
+        was_shm = false;
+        sent_hash = 0;
+      }
+      continue;
+    }
     if (hdr[0] && hdr[0] != kCursorImageMagic) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       if (hdr[0] == kColorMatrixMagic && !write_all(fd, color, sizeof color)) break;
@@ -966,8 +1007,17 @@ void* serve_client(void* arg) {
         break;
       continue;
     }
-    pacer.note_scan(now_us(), scan_cap_fps);
     if (use_shm) {
+      // IDNP 1 may have arrived after the wait loop released g_lock; skip before mutating
+      // the shared ring so a later non-host picture still initialises it correctly.
+      if (skips_host_picture()) {
+        if (!was_shm) {
+          shm_ring.reset();
+          was_shm = true;
+        }
+        continue;
+      }
+      pacer.note_scan(now_us(), scan_cap_fps);
       if (!was_shm) {
         shm_ring.reset();
         was_shm = true;
@@ -998,8 +1048,12 @@ void* serve_client(void* arg) {
       sent_hash = 0;
     }
     uint32_t w = 0, h = 0;
+    pacer.note_scan(now_us(), scan_cap_fps);
     uint64_t hash = scan(&out, &w, &h);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+    // An IDNP=1 opt-in may have been received while scan() waited on the framebuffer.
+    // The frame is not on the wire yet, so drop it rather than blocking controls behind it.
+    if (skips_host_picture()) continue;
     sent_hash = hash;
     hdr[0] = kFrameMagic;
     hdr[1] = w;
@@ -2463,12 +2517,16 @@ bool is_scanout(bool (*lock)(Picture*)) {
 }
 
 void changed(bool shown_by_host) {
+  // 记录当前画面归属，即使没有订阅宿主直出画面的客户端（或尚无监听）也要更新：
+  // 新连接的首帧需要据此决定是否属于 'IDNP' 1 的过滤范围。
+  g_front_shown_by_host.store(shown_by_host, std::memory_order_release);
   if (!served()) return;
   start();
   // --gpu-direct 模式下唯一 panel.sock 客户端通常发了 'IDNP' 1（仅输入桥），
   // 无软面板客户端时跳过每帧加锁与条件变量广播。
   if (shown_by_host && g_host_shown_clients.load(std::memory_order_acquire) == 0) return;
   pthread_mutex_lock(&g_lock);
+  g_front_shown_by_host.store(shown_by_host, std::memory_order_release);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;
   pthread_cond_broadcast(&g_cond);

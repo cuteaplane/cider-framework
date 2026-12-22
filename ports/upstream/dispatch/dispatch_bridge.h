@@ -55,6 +55,22 @@ struct DispatchHooks {
                     uint64_t frame_addr, int flavor, int* err_out) noexcept = nullptr;
 };
 
+namespace detail {
+bool default_read_guest(void* context, uint64_t guest_address, void* host_dst,
+                        std::size_t length) noexcept;
+bool default_set_tsd(void* context, idroid::ThreadHost* th,
+                     uint64_t tsd_base) noexcept;
+bool default_sigreturn(void* context, idroid::ThreadHost* th, ucontext_t* uc,
+                       uint64_t frame_addr, int flavor, int* err_out) noexcept;
+}  // namespace detail
+
+// Production hook table. Inline so each dispatch does not pay a cross-TU
+// aggregate-return call; the callbacks themselves stay in platform_defaults.cpp.
+inline DispatchHooks default_hooks() noexcept {
+  return DispatchHooks{nullptr, &detail::default_read_guest,
+                       &detail::default_set_tsd, &detail::default_sigreturn};
+}
+
 // Result of dispatching one already-decoded TrapRequest.
 struct DispatchDecision {
   cider::api::TrapResult result{};
@@ -75,9 +91,6 @@ struct DispatchOutcome {
   bool restart_armed = false;   // EINTR whitelist restart saved
   bool frame_restored = false;  // sigreturn restored the frame directly
 };
-
-// Production defaults for read_guest / set_tsd / sigreturn.
-DispatchHooks default_hooks() noexcept;
 
 // Dispatch a normalized request to the real upstream BSD/Mach implementation
 // (or machdep TSD update). `original_regs` supplies the pre-dispatch RAX/RFLAGS

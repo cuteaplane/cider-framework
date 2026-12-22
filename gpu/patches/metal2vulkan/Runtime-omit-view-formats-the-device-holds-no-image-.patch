@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cuteaplane <p785683853@outlook.com>
+Date: Tue, 22 Dec 2026 00:41:53 +0800
+Subject: [PATCH] Runtime: omit view formats the device holds no image use of
+
+Intel ANV on Arrow Lake (the committed intel-arl-anv profile) reports
+R8G8_SRGB with no format features, but a shader-write RG8Unorm texture
+listed it as its sRGB sibling in VkImageFormatListCreateInfo. The image
+format query then refused the RG8Unorm image with
+TextureFormatCause::ImageQuery, and the failed texture left Safari's
+command buffer as CommandBufferError::InvalidResource (the --gpu-direct
+log's rt-refused-texture-format-30, decode-refused and
+command-buffers-failed-invalid-resource).
+
+Keep a view format in the list only where the device supports at least
+one image usage of it (sampled, storage or attachment). A sibling the
+device samples or attaches stays listed for storage-only images because
+Vulkan's format-list query does not require the sibling to hold the
+storage usage.
+
+Add a profile-only regression test with the intel-arl-anv profile.
+
+Upstream-Status: Pending
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ .../src/tests/format_views.rs                 | 39 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 22 ++++++++++-
+ 2 files changed, 60 insertions(+), 1 deletion(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/format_views.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/format_views.rs b/crates/metal2vulkan-runtime/src/tests/format_views.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..67109a3e7214af348d8ade9a073ef7ea24f27b78
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/format_views.rs
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A view format an image lists is one the device's format query accepts on every device:
++//! an unsupported format in the list makes `vkGetPhysicalDeviceImageFormatProperties2` refuse
++//! the image (`TextureFormatCause::ImageQuery`). `RG8Unorm`'s sRGB sibling, `R8G8_SRGB`, has no
++//! Vulkan format features on Intel ARL (the committed `intel-arl-anv` profile), so a shader-write
++//! `RG8Unorm` texture must not list it; the image is still made and keeps its storage element.
++
++use super::listed_tests::profile;
++use super::{checked, form, listed};
++use crate::{PixelFormat, TextureDescriptor, TextureType, TextureUsage};
++use ash::vk;
++
++#[test]
++fn a_shader_write_texture_does_not_list_an_unsupported_srgb_view_format() {
++    let (_, profile) = profile("intel-arl-anv");
++    let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RG8Unorm, 336, 189);
++    d.usage = TextureUsage::SHADER_WRITE;
++    let (_, usage) = checked(&d).expect("a texture");
++    let plan = form(&profile, &d, usage).expect("a plan");
++    let plan = listed(&profile, &d, usage, plan, true);
++    assert_eq!(plan.format.as_raw(), vk::Format::R8G8_UNORM.as_raw());
++    assert!(plan.storage, "the texture's image keeps its storage element");
++    assert!(
++        !plan.view_formats.contains(&vk::Format::R8G8_SRGB),
++        "lists {:?}",
++        plan.view_formats.iter().map(|f| f.as_raw()).collect::<Vec<_>>()
++    );
++    // The same usage keeps a sibling the device samples and attaches, even though the image's
++    // own usage is storage alone: its view format list does not require the sibling to store.
++    d.pixel_format = PixelFormat::RGBA8Unorm;
++    let (_, usage) = checked(&d).expect("a texture");
++    let plan = form(&profile, &d, usage).expect("a plan");
++    let plan = listed(&profile, &d, usage, plan, true);
++    assert!(
++        plan.view_formats.contains(&vk::Format::R8G8B8A8_SRGB),
++        "lists {:?}",
++        plan.view_formats.iter().map(|f| f.as_raw()).collect::<Vec<_>>()
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 8d6ae6efd5fc213c65825646f7cb6654324f2287..5869477332af57056444e483f77083e9161078dd 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4594,7 +4594,23 @@ fn view_formats(
+         };
+         let class = mapping.format.block().map(|block| block.class);
+         let format: vk::Format = mapping.format.into();
+-        if viewed(mapping.emulation) && class == Some(plan.class) && !list.contains(&format) {
++        // The device's image format query refuses a format list whose view format the device
++        // supports no image use of (such as `R8G8_SRGB` on Intel ARL); omit it. A view format
++        // the device samples, stores or attaches stays listed even where the image's own usage
++        // is storage alone, as Vulkan does not require the view format to hold that usage.
++        let held = [
++            FormatUsage::SampledImage,
++            FormatUsage::StorageImage,
++            FormatUsage::ColorAttachment,
++            FormatUsage::DepthStencilAttachment,
++        ]
++        .into_iter()
++        .any(|usage| profile.supports_format(mapping.format, usage));
++        if viewed(mapping.emulation)
++            && class == Some(plan.class)
++            && held
++            && !list.contains(&format)
++        {
+             list.push(format);
+             stored |= stores(profile, &mapping);
+         }
+@@ -11232,6 +11248,10 @@ mod listed_tests;
+ #[path = "tests/sampled_view.rs"]
+ mod sampled_view_tests;
+ 
++#[cfg(test)]
++#[path = "tests/format_views.rs"]
++mod format_view_tests;
++
+ #[cfg(test)]
+ mod explicit_in_block_tests {
+     use super::*;

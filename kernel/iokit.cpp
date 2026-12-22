@@ -2699,12 +2699,18 @@ struct PresentOutcome {
   bool on_host = false;    // 是否由 gpu-host 直接持有/直出（--gpu-direct）
 };
 
+// Serializes every path that presents a surface to the display (IOMobileFramebuffer swaps and
+// DisplayPipe transactions): both update g_front and order their host presents, and the host
+// display can only hold one front picture at a time.
+std::mutex g_pipe_present_lock;
+
 // A null swap is the CPU-only path (synchronous or composed). Return true when
 // the host copied the picture, with any signals it already posted removed from
 // the swap. `not_before_ns`: the time the screen is not to show the picture
 // before (0: none; kernel/frame_pace.h).
 PresentOutcome present_impl(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr,
                             bool combine = false, uint64_t not_before_ns = 0) {
+  std::lock_guard<std::mutex> present_hold(g_pipe_present_lock);
   using Result = gpulink::SwapResult;
   uint32_t prev_front_id = 0;
   {
@@ -2789,14 +2795,13 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
 
 // DisplayPipe 事务提交的呈现桥接：复用与 IOMobileFramebuffer 相同的 front buffer、
 // hostlink scanout 和 GPU host present_surface 路径（兼容 --gpu 软面板与 --gpu-direct 直出）。
-std::mutex g_pipe_present_lock;
-gpu::PipePresentStatus pipe_present_surface(uint32_t surface_id, uint32_t swap_id, uint64_t not_before_ns) {
+gpu::PipePresentStatus pipe_present_surface(uint32_t surface_id, uint32_t swap_id, uint64_t since_ns,
+                                            uint64_t not_before_ns) {
   if (!surface_id) return gpu::PipePresentStatus::kSkipped;  // 空 surface 事务保持当前显示的画面，不清屏
-  std::lock_guard<std::mutex> hold(g_pipe_present_lock);
   Swap swap;
   swap.id = swap_id;
   swap.surface = surface_id;
-  swap.queued_ns = frames_now_ns();
+  swap.queued_ns = since_ns ? since_ns : frames_now_ns();
   const PresentOutcome out = present_impl(swap_id, surface_id, &swap, false, not_before_ns);
   if (!out.presented) return gpu::PipePresentStatus::kFailed;
   if (out.on_host) {

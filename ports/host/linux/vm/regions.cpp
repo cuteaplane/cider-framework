@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 
 namespace cider::host::linuxvm {
@@ -20,6 +21,38 @@ using api::RegionState;
 using api::SparseRegion;
 using api::VmError;
 using api::VmStatus;
+
+// Lock-free page-coverage bitmap. The guest 47-bit address space has 2^35
+// 4 KiB pages; page indices are split 12/11/12 bits across a lazily allocated
+// radix tree. Readers (signal handlers) only perform atomic loads; writers
+// hold mutex_ and never free nodes while the GuestMemory is alive, so a
+// reader can never observe a dangling node.
+struct GuestMemory::PageRoot {
+  PageRoot() {
+    for (auto& slot : mid) {
+      slot.store(nullptr, std::memory_order_relaxed);
+    }
+  }
+  std::atomic<void*> mid[4096];
+};
+
+struct GuestMemory::PageMid {
+  PageMid() {
+    for (auto& slot : leaf) {
+      slot.store(nullptr, std::memory_order_relaxed);
+    }
+  }
+  std::atomic<void*> leaf[2048];
+};
+
+struct GuestMemory::PageLeaf {
+  PageLeaf() {
+    for (auto& word : bits) {
+      word.store(0, std::memory_order_relaxed);
+    }
+  }
+  std::atomic<uint64_t> bits[64];
+};
 
 namespace {
 
@@ -77,6 +110,167 @@ bool GuestMemory::find_region(uint64_t guest_address,
                               SparseRegion& region) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return find_region_locked(guest_address, region);
+}
+
+bool GuestMemory::overlaps(uint64_t start, uint64_t end) const {
+  if (end <= start) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  GuestRange conflict{};
+  return overlaps_locked({start, end}, conflict);
+}
+
+void GuestMemory::set_page_bits_locked(uint64_t start, uint64_t end,
+                                       bool set) {
+  if (end <= start || start >= kGuestAddressSpaceEnd) {
+    return;
+  }
+  if (end > kGuestAddressSpaceEnd) {
+    end = kGuestAddressSpaceEnd;
+  }
+  static_assert(api::kGuestPageSize == 4096, "radix bitmap assumes 4 KiB pages");
+  constexpr uint64_t kPageBits = 12;
+  constexpr uint64_t kPageSize = api::kGuestPageSize;
+  constexpr uint64_t kMaxPageIndex = kGuestAddressSpaceEnd / kPageSize;
+  uint64_t first = start / kPageSize;
+  uint64_t last = (end + kPageSize - 1) / kPageSize;
+  if (last > kMaxPageIndex) {
+    last = kMaxPageIndex;
+  }
+  if (last <= first) {
+    return;
+  }
+  PageRoot* root = page_root_.load(std::memory_order_relaxed);
+  if (root == nullptr) {
+    if (!set) {
+      return;
+    }
+    root = new (std::nothrow) PageRoot();
+    if (root == nullptr) {
+      return;
+    }
+    page_root_.store(root, std::memory_order_release);
+  }
+  uint64_t p = first;
+  while (p < last) {
+    const uint32_t i2 = static_cast<uint32_t>((p >> 23) & 0xfffu);
+    const uint32_t i1 = static_cast<uint32_t>((p >> kPageBits) & 0x7ffu);
+    const uint64_t leaf_base = p & ~uint64_t{0xfff};
+    const uint64_t leaf_end = std::min(last, leaf_base + 4096);
+    PageMid* mid = static_cast<PageMid*>(
+        root->mid[i2].load(std::memory_order_relaxed));
+    if (mid == nullptr) {
+      if (!set) {
+        // Skip the whole 2^23-page (32 GiB) root slot in one step.
+        p = std::min(last, ((p >> 23) + 1) << 23);
+        continue;
+      }
+      mid = new (std::nothrow) PageMid();
+      if (mid == nullptr) {
+        return;
+      }
+      root->mid[i2].store(mid, std::memory_order_release);
+    }
+    PageLeaf* leaf = static_cast<PageLeaf*>(
+        mid->leaf[i1].load(std::memory_order_relaxed));
+    if (leaf == nullptr) {
+      if (!set) {
+        p = leaf_end;
+        continue;
+      }
+      leaf = new (std::nothrow) PageLeaf();
+      if (leaf == nullptr) {
+        return;
+      }
+      mid->leaf[i1].store(leaf, std::memory_order_release);
+    }
+    const uint64_t a = p - leaf_base;
+    const uint64_t b = leaf_end - leaf_base;
+    const uint32_t w0 = static_cast<uint32_t>(a >> 6);
+    const uint32_t w1 = static_cast<uint32_t>((b - 1) >> 6);
+    for (uint32_t w = w0; w <= w1; ++w) {
+      const uint32_t lo = w == w0 ? static_cast<uint32_t>(a & 63) : 0;
+      const uint32_t hi =
+          w == w1 ? static_cast<uint32_t>(((b - 1) & 63) + 1) : 64;
+      const uint64_t mask =
+          (~uint64_t{0} << lo) & (hi == 64 ? ~uint64_t{0} : ((uint64_t{1} << hi) - 1));
+      const uint64_t old = leaf->bits[w].load(std::memory_order_relaxed);
+      leaf->bits[w].store(set ? (old | mask) : (old & ~mask),
+                          std::memory_order_relaxed);
+    }
+    p = leaf_end;
+  }
+}
+
+void GuestMemory::clear_all_page_bits_locked() {
+  PageRoot* root = page_root_.load(std::memory_order_relaxed);
+  if (root == nullptr) {
+    return;
+  }
+  for (auto& mid_slot : root->mid) {
+    PageMid* mid = static_cast<PageMid*>(mid_slot.load(std::memory_order_relaxed));
+    if (mid == nullptr) {
+      continue;
+    }
+    for (auto& leaf_slot : mid->leaf) {
+      PageLeaf* leaf =
+          static_cast<PageLeaf*>(leaf_slot.load(std::memory_order_relaxed));
+      if (leaf == nullptr) {
+        continue;
+      }
+      for (auto& word : leaf->bits) {
+        word.store(0, std::memory_order_relaxed);
+      }
+    }
+  }
+}
+
+void GuestMemory::release_page_bitmap_locked() {
+  PageRoot* root = page_root_.load(std::memory_order_relaxed);
+  if (root == nullptr) {
+    return;
+  }
+  page_root_.store(nullptr, std::memory_order_release);
+  for (auto& mid_slot : root->mid) {
+    PageMid* mid = static_cast<PageMid*>(mid_slot.load(std::memory_order_relaxed));
+    if (mid == nullptr) {
+      continue;
+    }
+    for (auto& leaf_slot : mid->leaf) {
+      PageLeaf* leaf =
+          static_cast<PageLeaf*>(leaf_slot.load(std::memory_order_relaxed));
+      delete leaf;
+    }
+    delete mid;
+  }
+  delete root;
+}
+
+bool GuestMemory::page_owned_unlocked(uint64_t guest_address) const noexcept {
+  if (guest_address >= kGuestAddressSpaceEnd) {
+    return false;
+  }
+  const uint64_t p = guest_address / api::kGuestPageSize;
+  PageRoot* root = page_root_.load(std::memory_order_acquire);
+  if (root == nullptr) {
+    return false;
+  }
+  const uint32_t i2 = static_cast<uint32_t>((p >> 23) & 0xfffu);
+  PageMid* mid = static_cast<PageMid*>(
+      root->mid[i2].load(std::memory_order_acquire));
+  if (mid == nullptr) {
+    return false;
+  }
+  const uint32_t i1 = static_cast<uint32_t>((p >> 12) & 0x7ffu);
+  PageLeaf* leaf = static_cast<PageLeaf*>(
+      mid->leaf[i1].load(std::memory_order_acquire));
+  if (leaf == nullptr) {
+    return false;
+  }
+  const uint32_t i0 = static_cast<uint32_t>(p & 0xfffu);
+  const uint64_t word = leaf->bits[i0 >> 6].load(std::memory_order_relaxed);
+  return ((word >> (i0 & 63)) & 1u) != 0;
 }
 
 std::size_t GuestMemory::region_count() const {
@@ -167,7 +361,9 @@ void GuestMemory::erase_range_locked(const GuestRange& range) {
     }
   }
 
+  bool touched = false;
   while (it != regions_.end() && it->second.range.start < range.end) {
+    touched = true;
     SparseRegion current = it->second;
     MappingMeta current_meta{};
     auto meta_it = meta_.find(current.range.start);
@@ -202,17 +398,19 @@ void GuestMemory::erase_range_locked(const GuestRange& range) {
   for (MetaSurvivor& survivor : meta_survivors) {
     meta_[survivor.start] = std::move(survivor.meta);
   }
+  if (touched) {
+    set_page_bits_locked(range.start, range.end, false);
+  }
 }
 
-void GuestMemory::erase_region_by_id_locked(uint32_t region_id) {
-  for (auto it = regions_.begin(); it != regions_.end(); ++it) {
-    if (it->second.region_id == region_id) {
-      const uint64_t start = it->first;
-      regions_.erase(it);
-      meta_.erase(start);
-      return;
-    }
+void GuestMemory::erase_region_at_locked(uint64_t start) {
+  auto it = regions_.find(start);
+  if (it == regions_.end()) {
+    return;
   }
+  set_page_bits_locked(it->second.range.start, it->second.range.end, false);
+  regions_.erase(it);
+  meta_.erase(start);
 }
 
 VmStatus GuestMemory::validate_page_range(const GuestRange& range,

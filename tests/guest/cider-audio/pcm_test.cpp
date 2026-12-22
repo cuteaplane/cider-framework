@@ -468,6 +468,41 @@ void test_reject_illegal() {
   }
 }
 
+void test_float32_decode() {
+  // The wire format allows 32 = IEEE float (iPhone).  The decoder normalizes
+  // to S16 stereo, clipping out-of-range values and treating NaN as silence.
+  const auto h = make_header(cider::audio::kIdauMagic, 48000, 2, 32);
+  const float samples[] = {
+      0.0f,  0.5f,   // frame 0
+      -0.5f, 1.0f,   // frame 1
+      -1.0f, 2.0f,   // frame 2: right clips to full scale
+      -2.0f, NAN,    // frame 3: left clips, NaN becomes silence
+  };
+  std::vector<std::uint8_t> stream(h.begin(), h.end());
+  for (float v : samples) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof bits);
+    for (int i = 0; i < 4; ++i)
+      stream.push_back(static_cast<std::uint8_t>(bits >> (8 * i)));
+  }
+
+  // One byte per feed exercises the 8-byte frame residual path.
+  CollectingSink sink;
+  IdauDecoder decoder;
+  for (std::uint8_t b : stream) {
+    CHECK(decoder.feed(&b, 1, sink) == IdauError::kNone);
+  }
+  CHECK(sink.got_format);
+  CHECK(sink.format.sample_rate == 48000);
+  CHECK(sink.format.channels == 2);
+  CHECK(sink.format.bits_per_sample == 32);
+  CHECK(sink.frames.size() == 4);
+  CHECK(sink.frames[0].left == 0 && sink.frames[0].right == 16384);
+  CHECK(sink.frames[1].left == -16384 && sink.frames[1].right == 32767);
+  CHECK(sink.frames[2].left == -32768 && sink.frames[2].right == 32767);
+  CHECK(sink.frames[3].left == -32768 && sink.frames[3].right == 0);
+}
+
 void test_empty_and_partial_header() {
   // A partial header (fewer than 16 bytes) must not error or emit frames.
   CollectingSink sink;
@@ -499,6 +534,7 @@ int main() {
   test_slow_reader_frame_alignment();
   test_disconnect_reconnect();
   test_reject_illegal();
+  test_float32_decode();
 
   std::printf("PCM TEST: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

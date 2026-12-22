@@ -11,10 +11,18 @@
 #   - /usr/bin/cider   the Phase 2 `cider` host runner (G6 + task A/B)
 #   - /usr/bin/cider_session_test  shared session launcher/manager CLI
 #   - needed glibc/libstdc++/libgcc_s shared objects + dynamic loader
-#   - /lib/modules/<kver>/.../overlay.ko + modules.dep (from host same-version
-#     kernel modules)
+#   - /lib/modules/<kver>/.../overlay.ko + modules.dep only when the kernel
+#     config has CONFIG_OVERLAY_FS=m; CONFIG_OVERLAY_FS=y builtin needs no
+#     overlay module
 #   - manifest.json + licenses.txt recording kernel, modules, licenses, digests
 #   - initrd.img.gz
+#
+# Kernel sources:
+#   - existing distro path: readable /boot/vmlinuz-*, /boot/config-<kver> and
+#     /lib/modules/<kver>
+#   - custom out-of-tree build: --kernel-build DIR (output of build-kernel.sh)
+#     supplies vmlinuz, config, release and modules/; --kernel, --kernel-config
+#     and --modules-dir can also be passed individually.
 #
 # Nothing is written inside the git repository. The host kernel image under
 # /boot is usually mode 0600; pass --kernel PATH (or set CIDER_KERNEL) when the
@@ -35,6 +43,8 @@ BUILD_CIDER=0
 BUSYBOX_BIN=""
 CC_BIN="${CC:-gcc}"
 KERNEL_CONFIG=""
+KERNEL_BUILD=""
+MODULES_DIR=""
 
 usage() {
   cat <<'EOF'
@@ -43,8 +53,11 @@ Usage: build-initrd.sh [OPTIONS]
 Options:
   --out-dir DIR       artifact directory outside the repository (default: /tmp/cider-p2g-out)
   --kernel PATH       x86_64 bzImage/vmlinuz (default: auto-detect readable kernel)
+  --kernel-build DIR  custom kernel build output from build-kernel.sh (vmlinuz,
+                      config, release, modules/); supplies kernel/config/modules
+  --modules-dir DIR   module tree root containing lib/modules/<kver> (overlay=m)
   --kver VER          kernel release override for module lookup
-  --kernel-config P   kernel config file for the manifest (default: /boot/config-<kver>)
+  --kernel-config P   kernel config file (default: --kernel-build/config or /boot/config-<kver>)
   --cider PATH        prebuilt `cider` binary (default: build ports/cider target)
   --session-tool PATH prebuilt `cider_session_test` binary
   --build-cider       build `cider` and `cider_session_test` in <out-dir>/build/ports
@@ -67,6 +80,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
     --kernel) KERNEL="${2:-}"; shift 2 ;;
+    --kernel-build) KERNEL_BUILD="${2:-}"; shift 2 ;;
+    --modules-dir) MODULES_DIR="${2:-}"; shift 2 ;;
     --kver) KVER="${2:-}"; shift 2 ;;
     --kernel-config) KERNEL_CONFIG="${2:-}"; shift 2 ;;
     --cider) CIDER_BIN="${2:-}"; shift 2 ;;
@@ -92,7 +107,7 @@ LOG_FILE="${OUT_DIR}/logs/build-initrd.log"
 # ---------------------------------------------------------------------------
 # Host tools
 # ---------------------------------------------------------------------------
-for tool in cpio gzip file sha256sum ldd readelf awk sed grep find sort install zstd; do
+for tool in cpio gzip file sha256sum ldd readelf awk sed grep find sort install zstd python3; do
   command -v "${tool}" >/dev/null 2>&1 || die "required host tool not found: ${tool}"
 done
 command -v "${CC_BIN}" >/dev/null 2>&1 || die "C compiler not found: ${CC_BIN}"
@@ -100,6 +115,38 @@ command -v "${CC_BIN}" >/dev/null 2>&1 || die "C compiler not found: ${CC_BIN}"
 # ---------------------------------------------------------------------------
 # Locate the kernel image
 # ---------------------------------------------------------------------------
+if [ -n "${KERNEL_BUILD}" ]; then
+  [ -d "${KERNEL_BUILD}" ] || die "--kernel-build directory not found: ${KERNEL_BUILD}"
+  KERNEL_BUILD="$(cd "${KERNEL_BUILD}" && pwd -P)"
+  if [ -z "${KERNEL}" ]; then
+    for cand in "${KERNEL_BUILD}/vmlinuz" "${KERNEL_BUILD}/build/arch/x86/boot/bzImage"; do
+      if [ -f "${cand}" ] && [ -r "${cand}" ]; then
+        KERNEL="${cand}"
+        break
+      fi
+    done
+    [ -n "${KERNEL}" ] || die "no readable vmlinuz in --kernel-build ${KERNEL_BUILD} (run build-kernel.sh without --config-only first)"
+  fi
+  if [ -z "${KERNEL_CONFIG}" ]; then
+    for cand in "${KERNEL_BUILD}/config" "${KERNEL_BUILD}/build/.config"; do
+      if [ -f "${cand}" ] && [ -r "${cand}" ]; then
+        KERNEL_CONFIG="${cand}"
+        break
+      fi
+    done
+    [ -n "${KERNEL_CONFIG}" ] || die "no readable config in --kernel-build ${KERNEL_BUILD}"
+  fi
+  if [ -z "${KVER}" ] && [ -r "${KERNEL_BUILD}/release" ]; then
+    KVER="$(tr -d '\r\n' < "${KERNEL_BUILD}/release")"
+  fi
+  if [ -z "${MODULES_DIR}" ] && [ -d "${KERNEL_BUILD}/modules" ]; then
+    MODULES_DIR="${KERNEL_BUILD}/modules"
+  fi
+fi
+KERNEL_ORIGIN="host"
+if [ -n "${KERNEL_BUILD}" ]; then
+  KERNEL_ORIGIN="custom-build"
+fi
 kernel_declared=""
 declare -a kernel_candidates=()
 if [ -n "${KERNEL}" ]; then
@@ -183,6 +230,38 @@ if [ -z "${KERNEL_CONFIG}" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Validate kernel config capabilities required by the boot/guest harness.
+# A readable config is checked strictly; without one the legacy distro path
+# keeps working by requiring a loadable overlay module.
+# ---------------------------------------------------------------------------
+BUILTIN_CONFIG_TSV="${OUT_DIR}/logs/builtin-config.tsv"
+: > "${BUILTIN_CONFIG_TSV}"
+OVERLAY_MODE="unknown"
+KERNEL_CONFIG_CHECK_JSON="${OUT_DIR}/logs/kernel-config.json"
+if [ -n "${KERNEL_CONFIG}" ]; then
+  [ -r "${KERNEL_CONFIG}" ] || die "kernel config is not readable: ${KERNEL_CONFIG}"
+  log "validating kernel config: ${KERNEL_CONFIG}"
+  if ! python3 "${SCRIPT_DIR}/check-kernel-config.py" check \
+      --config "${KERNEL_CONFIG}" \
+      --json-out "${KERNEL_CONFIG_CHECK_JSON}" \
+      --tsv-out "${BUILTIN_CONFIG_TSV}" \
+      > "${OUT_DIR}/logs/kernel-config-check.log" 2>&1; then
+    cat "${OUT_DIR}/logs/kernel-config-check.log" >&2 || true
+    die "kernel config lacks required capabilities (log: ${OUT_DIR}/logs/kernel-config-check.log)"
+  fi
+  cat "${OUT_DIR}/logs/kernel-config-check.log"
+  OVERLAY_MODE="$(python3 - "${KERNEL_CONFIG_CHECK_JSON}" <<'PY'
+import json, sys
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    print(json.load(f).get('overlay', 'missing'))
+PY
+)"
+else
+  log "WARN: no kernel config found; required CONFIG_* checks skipped (legacy distro path)"
+  OVERLAY_MODE="module"
+fi
+
+# ---------------------------------------------------------------------------
 # Locate or build `cider` and `cider_session_test` outside the repository.
 # ---------------------------------------------------------------------------
 BUILD_DIR="${OUT_DIR}/build/ports"
@@ -262,7 +341,6 @@ STAGE="${OUT_DIR}/initrd-root"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}"/{bin,sbin,usr/bin,usr/sbin,proc,sys,dev,run,tmp,mnt,etc,root,home/cider}
 mkdir -p "${STAGE}/lib/x86_64-linux-gnu" "${STAGE}/lib64"
-mkdir -p "${STAGE}/lib/modules/${KVER}/kernel/fs/overlayfs"
 
 log "installing BusyBox applets"
 install -m 0755 "${BUSYBOX_BIN}" "${STAGE}/bin/busybox"
@@ -347,103 +425,150 @@ copy_elf_libs "${SESSION_TOOL}"
 sort -u -o "${LIBS_TSV}" "${LIBS_TSV}"
 
 # ---------------------------------------------------------------------------
-# OverlayFS module (Ubuntu generic kernels ship CONFIG_OVERLAY_FS=m).
+# OverlayFS support: builtin (CONFIG_OVERLAY_FS=y) or loadable (=m).
 # ---------------------------------------------------------------------------
-log "staging kernel modules for release ${KVER}"
-MODSRC="/lib/modules/${KVER}"
-[ -d "${MODSRC}" ] || die "host modules for kernel release ${KVER} not found under ${MODSRC}"
+log "overlay support: ${OVERLAY_MODE}"
 MODULES_TSV="${OUT_DIR}/logs/modules.tsv"
 : > "${MODULES_TSV}"
-overlay_src=""
-for cand in \
-  "${MODSRC}/kernel/fs/overlayfs/overlay.ko" \
-  "${MODSRC}/kernel/fs/overlayfs/overlay.ko.zst" \
-  "${MODSRC}/kernel/fs/overlayfs/overlay.ko.xz" \
-  "${MODSRC}/kernel/fs/overlayfs/overlay.ko.gz"; do
-  if [ -f "${cand}" ]; then
-    overlay_src="${cand}"
-    break
+
+if [ "${OVERLAY_MODE}" = "builtin" ]; then
+  log "CONFIG_OVERLAY_FS=y builtin; no overlay module is staged"
+else
+  if [ -n "${MODULES_DIR}" ]; then
+    [ -d "${MODULES_DIR}" ] || die "--modules-dir not found: ${MODULES_DIR}"
+    MODULES_DIR="$(cd "${MODULES_DIR}" && pwd -P)"
+    MODROOT="${MODULES_DIR}"
+    MODSRC="${MODROOT}/lib/modules/${KVER}"
+  else
+    MODROOT="/"
+    MODSRC="/lib/modules/${KVER}"
   fi
-done
-[ -n "${overlay_src}" ] || die "overlay module not found under ${MODSRC}/kernel/fs/overlayfs"
-
-# Decompress a module file to the requested destination (always plain .ko).
-decompress_module() {
-  local src="$1" dst="$2"
-  mkdir -p "$(dirname "${dst}")"
-  case "${src}" in
-    *.ko) install -m 0644 "${src}" "${dst}" ;;
-    *.ko.zst) zstd -q -d -c "${src}" > "${dst}" && chmod 0644 "${dst}" ;;
-    *.ko.xz) xz -d -c "${src}" > "${dst}" && chmod 0644 "${dst}" ;;
-    *.ko.gz) gzip -d -c "${src}" > "${dst}" && chmod 0644 "${dst}" ;;
-    *) die "unsupported module compression: ${src}" ;;
-  esac
-}
-
-# Collect dependencies by name (modprobe --show-depends overlay lists the
-# ordered closure; fall back to overlay alone when modprobe is unavailable).
-declare -a mod_entries=()
-mod_entries+=("${overlay_src}")
-if command -v modprobe >/dev/null 2>&1; then
-  while IFS= read -r line; do
-    case "${line}" in
-      insmod\ *)
-        mpath="$(printf '%s\n' "${line}" | awk '{print $2}')"
-        [ -f "${mpath}" ] || continue
-        if [ "${mpath}" != "${overlay_src}" ]; then
-          mod_entries+=("${mpath}")
-        fi
-        ;;
-    esac
-  done < <(modprobe -S "${KVER}" --show-depends overlay 2>/dev/null || true)
-fi
-
-: > "${STAGE}/lib/modules/${KVER}/modules.dep"
-: > "${STAGE}/lib/modules/${KVER}/modules.order"
-for modsrc in "${mod_entries[@]}"; do
-  rel="${modsrc#${MODSRC}/}"
-  # Strip compression suffix from the staged module path.
-  relko="$(printf '%s\n' "${rel}" | sed -E 's/\.(zst|xz|gz)$//')"
-  dst="${STAGE}/lib/modules/${KVER}/${relko}"
-  decompress_module "${modsrc}" "${dst}"
-  modname="$(basename "${relko}" .ko)"
-  lic="$(modinfo -F license "${modsrc}" 2>/dev/null || echo unknown)"
-  deps="$(modinfo -F depends "${modsrc}" 2>/dev/null || true)"
-  vermagic="$(modinfo -F vermagic "${modsrc}" 2>/dev/null || true)"
-  sha="$(sha256sum "${dst}" | awk '{print $1}')"
-  # modules.dep entries are relative to /lib/modules/<kver>.
-  dep_paths=""
-  if [ -n "${deps}" ]; then
-    for d in $(printf '%s\n' "${deps}" | tr ',' ' '); do
-      dep_file="$(find "${STAGE}/lib/modules/${KVER}" -name "${d}.ko" -print -quit | sed "s#${STAGE}/lib/modules/${KVER}/##")"
-      [ -n "${dep_file}" ] && dep_paths="${dep_paths} ${dep_file}"
-    done
-  fi
-  printf '%s:%s\n' "${relko}" "${dep_paths}" >> "${STAGE}/lib/modules/${KVER}/modules.dep"
-  printf 'kernel/%s\n' "${relko}" >> "${STAGE}/lib/modules/${KVER}/modules.order"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${modname}" "${modsrc}" "${relko}" "${sha}" "${lic}" "${deps}" >> "${MODULES_TSV}"
-done
-if [ -f "${MODSRC}/modules.builtin" ]; then
-  cp -f "${MODSRC}/modules.builtin" "${STAGE}/lib/modules/${KVER}/modules.builtin"
-fi
-# Record built-in filesystems needed by the tests so the manifest documents
-# that no extra modules are required for virtio-blk/ext4/proc/sysfs/tmpfs.
-: > "${OUT_DIR}/logs/builtin-config.tsv"
-if [ -n "${KERNEL_CONFIG}" ] && [ -r "${KERNEL_CONFIG}" ]; then
-  for sym in CONFIG_VIRTIO=y CONFIG_VIRTIO_PCI=y CONFIG_VIRTIO_BLK=y \
-             CONFIG_EXT4_FS=y CONFIG_DEVTMPFS=y CONFIG_PROC_FS=y \
-             CONFIG_SYSFS=y CONFIG_TMPFS=y CONFIG_SERIAL_8250=y \
-             CONFIG_SERIAL_8250_CONSOLE=y CONFIG_BLK_DEV_INITRD=y \
-             CONFIG_RD_GZIP=y CONFIG_SECCOMP=y CONFIG_BINFMT_SCRIPT=y \
-             CONFIG_OVERLAY_FS=m CONFIG_ACPI=y; do
-    key="${sym%%=*}"; want="${sym#*=}"
-    got="$(grep -E "^${key}=" "${KERNEL_CONFIG}" | head -n 1 || true)"
-    if [ "${got}" = "${key}=${want}" ]; then
-      printf '%s\tmatch\n' "${key}=${want}" >> "${OUT_DIR}/logs/builtin-config.tsv"
-    else
-      printf '%s\tgot=%s\n' "${key}=${want}" "${got:-unset}" >> "${OUT_DIR}/logs/builtin-config.tsv"
+  [ -d "${MODSRC}" ] || die "kernel modules for release ${KVER} not found under ${MODSRC} (pass --modules-dir DIR or --kernel-build DIR; CONFIG_OVERLAY_FS=m requires overlay.ko)"
+  log "staging kernel modules for release ${KVER} from ${MODSRC}"
+  mkdir -p "${STAGE}/lib/modules/${KVER}"
+  overlay_src=""
+  for cand in \
+    "${MODSRC}/kernel/fs/overlayfs/overlay.ko" \
+    "${MODSRC}/kernel/fs/overlayfs/overlay.ko.zst" \
+    "${MODSRC}/kernel/fs/overlayfs/overlay.ko.xz" \
+    "${MODSRC}/kernel/fs/overlayfs/overlay.ko.gz"; do
+    if [ -f "${cand}" ]; then
+      overlay_src="${cand}"
+      break
     fi
   done
+  [ -n "${overlay_src}" ] || die "overlay module not found under ${MODSRC}/kernel/fs/overlayfs (CONFIG_OVERLAY_FS=y builtin needs no module)"
+
+  # Decompress a module file to the requested destination (always plain .ko).
+  decompress_module() {
+    local src="$1" dst="$2"
+    mkdir -p "$(dirname "${dst}")"
+    case "${src}" in
+      *.ko) install -m 0644 "${src}" "${dst}" ;;
+      *.ko.zst) zstd -q -d -c "${src}" > "${dst}" && chmod 0644 "${dst}" ;;
+      *.ko.xz) xz -d -c "${src}" > "${dst}" && chmod 0644 "${dst}" ;;
+      *.ko.gz) gzip -d -c "${src}" > "${dst}" && chmod 0644 "${dst}" ;;
+      *) die "unsupported module compression: ${src}" ;;
+    esac
+  }
+
+  # Collect the dependency closure. Prefer modules.dep from the module tree
+  # itself (works for custom --modules-dir without host modprobe); fall back
+  # to modprobe --show-depends for the legacy host module tree.
+  declare -a mod_entries=()
+  mod_entries+=("${overlay_src}")
+  dep_line=""
+  overlay_rel="${overlay_src#${MODSRC}/}"
+  if [ -f "${MODSRC}/modules.dep" ]; then
+    dep_line="$(grep -F "${overlay_rel}:" "${MODSRC}/modules.dep" | head -n 1 || true)"
+    if [ -n "${dep_line}" ]; then
+      # Transitive closure for the overlay module (post-order: deps first).
+      while IFS= read -r dep_rel; do
+        [ -n "${dep_rel}" ] || continue
+        dep_path="${MODSRC}/${dep_rel}"
+        [ -f "${dep_path}" ] || continue
+        [ "${dep_path}" = "${overlay_src}" ] && continue
+        mod_entries+=("${dep_path}")
+      done < <(python3 - "${MODSRC}/modules.dep" "${overlay_rel}" <<'PY'
+import sys
+deps = {}
+with open(sys.argv[1], 'r', encoding='utf-8', errors='replace') as f:
+    for line in f:
+        if ':' not in line:
+            continue
+        left, right = line.split(':', 1)
+        deps[left.strip()] = right.split()
+target = sys.argv[2]
+seen = set()
+order = []
+
+def visit(name):
+    if name in seen:
+        return
+    seen.add(name)
+    for dep in deps.get(name, []):
+        visit(dep)
+    order.append(name)
+
+visit(target)
+for name in order:
+    if name != target:
+        print(name)
+PY
+      )
+    fi
+  fi
+  if [ -z "${dep_line}" ] && [ "${#mod_entries[@]}" -eq 1 ] && command -v modprobe >/dev/null 2>&1; then
+    modprobe_args=(-S "${KVER}" --show-depends overlay)
+    if [ "${MODROOT}" != "/" ]; then
+      modprobe_args=(-d "${MODROOT}" "${modprobe_args[@]}")
+    fi
+    while IFS= read -r line; do
+      case "${line}" in
+        insmod\ *)
+          mpath="$(printf '%s\n' "${line}" | awk '{print $2}')"
+          [ -f "${mpath}" ] || continue
+          if [ "${mpath}" != "${overlay_src}" ]; then
+            mod_entries+=("${mpath}")
+          fi
+          ;;
+      esac
+    done < <(modprobe "${modprobe_args[@]}" 2>/dev/null || true)
+  fi
+
+  # Decompress every module first so dependency lookups see the full staged set.
+  declare -a mod_staged=()
+  for modsrc in "${mod_entries[@]}"; do
+    rel="${modsrc#${MODSRC}/}"
+    relko="$(printf '%s\n' "${rel}" | sed -E 's/\.(zst|xz|gz)$//')"
+    dst="${STAGE}/lib/modules/${KVER}/${relko}"
+    decompress_module "${modsrc}" "${dst}"
+    mod_staged+=("${modsrc}|${relko}|${dst}")
+  done
+
+  : > "${STAGE}/lib/modules/${KVER}/modules.dep"
+  : > "${STAGE}/lib/modules/${KVER}/modules.order"
+  for entry in "${mod_staged[@]}"; do
+    IFS='|' read -r modsrc relko dst <<< "${entry}"
+    modname="$(basename "${relko}" .ko)"
+    lic="$(modinfo -F license "${modsrc}" 2>/dev/null || echo unknown)"
+    deps="$(modinfo -F depends "${modsrc}" 2>/dev/null || true)"
+    sha="$(sha256sum "${dst}" | awk '{print $1}')"
+    # modules.dep entries are relative to /lib/modules/<kver>.
+    dep_paths=""
+    if [ -n "${deps}" ]; then
+      for d in $(printf '%s\n' "${deps}" | tr ',' ' '); do
+        dep_file="$(find "${STAGE}/lib/modules/${KVER}" -name "${d}.ko" -print -quit | sed "s#${STAGE}/lib/modules/${KVER}/##")"
+        [ -n "${dep_file}" ] && dep_paths="${dep_paths} ${dep_file}"
+      done
+    fi
+    printf '%s:%s\n' "${relko}" "${dep_paths}" >> "${STAGE}/lib/modules/${KVER}/modules.dep"
+    printf '%s\n' "${relko}" >> "${STAGE}/lib/modules/${KVER}/modules.order"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${modname}" "${modsrc}" "${relko}" "${sha}" "${lic}" "${deps}" >> "${MODULES_TSV}"
+  done
+  if [ -f "${MODSRC}/modules.builtin" ]; then
+    cp -f "${MODSRC}/modules.builtin" "${STAGE}/lib/modules/${KVER}/modules.builtin"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -484,6 +609,10 @@ export P2G_KERNEL="${KERNEL}"
 export P2G_KERNEL_DESC="${KERNEL_DESC}"
 export P2G_KERNEL_RELEASE="${KVER}"
 export P2G_KERNEL_CONFIG="${KERNEL_CONFIG}"
+export P2G_KERNEL_ORIGIN="${KERNEL_ORIGIN}"
+export P2G_KERNEL_BUILD="${KERNEL_BUILD}"
+export P2G_MODULES_DIR="${MODULES_DIR}"
+export P2G_OVERLAY_MODE="${OVERLAY_MODE}"
 export P2G_BUSYBOX="${BUSYBOX_BIN}"
 export P2G_BUSYBOX_VERSION="${BUSYBOX_VERSION}"
 export P2G_CIDER_SRC="${CIDER_BIN}"
@@ -518,7 +647,12 @@ out_dir = E['P2G_OUT_DIR']
 stage = os.path.join(out_dir, 'initrd-root')
 
 kernel_cfg = E.get('P2G_KERNEL_CONFIG', '')
-cfg_info = {'path': kernel_cfg, 'sha256': None, 'required_options': {}}
+cfg_info = {
+    'path': kernel_cfg,
+    'sha256': None,
+    'overlay_mode': E.get('P2G_OVERLAY_MODE', 'unknown'),
+    'required_options': {},
+}
 if kernel_cfg and os.path.isfile(kernel_cfg) and os.access(kernel_cfg, os.R_OK):
     cfg_info['sha256'] = sha(kernel_cfg)
 for row in tsv(E['P2G_BUILTIN_TSV']):
@@ -542,6 +676,12 @@ for row in tsv(E['P2G_LIBS_TSV']):
     if len(row) >= 4:
         libs.append({'name': row[0], 'source_path': row[1], 'sha256': row[2], 'kind': row[3]})
 
+kernel_origin = E.get('P2G_KERNEL_ORIGIN', 'host')
+if kernel_origin == 'custom-build':
+    kernel_license = 'GPL-2.0-only WITH Linux-syscall-note (Linux kernel; custom out-of-tree build)'
+else:
+    kernel_license = 'GPL-2.0-only WITH Linux-syscall-note (Linux kernel; Ubuntu linux-image package)'
+
 manifest = {
     'schema': 'cider-p2g-manifest-v1',
     'generated_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
@@ -552,10 +692,18 @@ manifest = {
         'description': E['P2G_KERNEL_DESC'],
         'sha256': sha(E['P2G_KERNEL']),
         'size': os.path.getsize(E['P2G_KERNEL']),
+        'origin': kernel_origin,
+        'build_dir': E.get('P2G_KERNEL_BUILD') or None,
+        'modules_dir': E.get('P2G_MODULES_DIR') or None,
         'config': cfg_info,
-        'license': 'GPL-2.0-only WITH Linux-syscall-note (Linux kernel; Ubuntu linux-image package)',
+        'license': kernel_license,
     },
     'modules': modules,
+    'overlay': {
+        'mode': E.get('P2G_OVERLAY_MODE', 'unknown'),
+        'builtin': E.get('P2G_OVERLAY_MODE') == 'builtin',
+        'staged_modules': len(modules),
+    },
     'firmware': {
         'included': [],
         'note': 'q35 + serial + virtio-pci/virtio-blk virtual devices need no firmware blobs; no firmware files were packaged',
@@ -608,11 +756,15 @@ lines = ['Cider Framework Phase 2 task G image component & license inventory', '
 lines.append('Kernel: %s (%s)' % (manifest['kernel']['path'], manifest['kernel']['release']))
 lines.append('  sha256: %s' % manifest['kernel']['sha256'])
 lines.append('  license: %s' % manifest['kernel']['license'])
+lines.append('  origin: %s' % manifest['kernel']['origin'])
 lines.append('  config: %s sha256=%s' % (cfg_info['path'], cfg_info['sha256']))
+lines.append('  overlay: %s' % manifest['overlay']['mode'])
 lines.append('')
 lines.append('Modules:')
 for m in modules:
     lines.append('  %s  sha256=%s  license=%s  depends=%s' % (m['staged_path'], m['sha256'], m['license'], m['depends'] or '(none)'))
+if not modules:
+    lines.append('  (none; overlay is builtin or no module was staged)')
 lines.append('Firmware: none required for q35 serial + virtio-blk virtual devices')
 lines.append('')
 lines.append('Components:')
@@ -631,7 +783,7 @@ with open(os.path.join(out_dir, 'licenses.txt'), 'w', encoding='utf-8') as f:
     f.write('\n'.join(lines) + '\n')
 PY
 
-log "kernel=${KVER} initrd=${INITRD} sha256=${INITRD_SHA} size=${INITRD_SIZE}"
+log "kernel=${KVER} origin=${KERNEL_ORIGIN} overlay=${OVERLAY_MODE} initrd=${INITRD} sha256=${INITRD_SHA} size=${INITRD_SIZE}"
 log "manifest: ${OUT_DIR}/manifest.json"
 log "licenses: ${OUT_DIR}/licenses.txt"
 log "artifacts are outside the repository: ${OUT_DIR}"

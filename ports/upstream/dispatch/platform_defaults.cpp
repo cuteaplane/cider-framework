@@ -20,7 +20,7 @@
 #include "trap.h"
 
 namespace cider::upstream::dispatch {
-namespace {
+namespace detail {
 
 bool default_read_guest(void* /*context*/, uint64_t guest_address,
                         void* host_dst, std::size_t length) noexcept {
@@ -54,14 +54,6 @@ bool default_sigreturn(void* /*context*/, idroid::ThreadHost* th,
   return idroid::guest_sigreturn(th, uc, frame_addr, flavor, err_out);
 }
 
-}  // namespace
-
-DispatchHooks default_hooks() noexcept {
-  DispatchHooks hooks{};
-  hooks.read_guest = &default_read_guest;
-  hooks.set_tsd = &default_set_tsd;
-  hooks.sigreturn = &default_sigreturn;
-  return hooks;
-}
+}  // namespace detail
 
 }  // namespace cider::upstream::dispatch

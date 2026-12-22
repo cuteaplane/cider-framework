@@ -957,16 +957,11 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
-    // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
-    // out-of-process in com.apple.audio.Core-Audio-Driver-Service.helper.
-    static constexpr const char* kMacDriverHelper =
-        "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
-        "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
-        "com.apple.audio.Core-Audio-Driver-Service.helper";
-    bool allowed = identity::mac()
-                       ? (!strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper))
-                       : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
-    if (!allowed) return Sys::fail(d::EPERM_);
+    // so nothing else may hold it first. macOS 15+ runs CoreAudio's HAL host out-of-process
+    // as com.apple.audio.Core-Audio-Driver-Service.xpc (the .helper XPC is kept for older
+    // layouts); each allowed executable is matched by exact path in the shared helper.
+    if (!hostlink::audio_device_opener_allowed(g_exe_path, identity::mac()))
+      return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
@@ -2856,7 +2851,34 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
     return Sys::fail(d::EBADF_);
   switch (n) {
-    case B_exit: do_exit(static_cast<int>(a[0]));
+    case B_exit: {
+      char comm[32] = {};
+      int cfd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+      if (cfd >= 0) {
+        ssize_t nr = read(cfd, comm, sizeof comm - 1);
+        close(cfd);
+        static int n_routined_exit = 0;
+        if (nr > 0 && strncmp(comm, "routined", 8) == 0 && n_routined_exit++ < 50) {
+          uint64_t rip = static_cast<uint64_t>(c.uc->uc_mcontext.gregs[REG_RIP]);
+          uint64_t rsp = static_cast<uint64_t>(c.uc->uc_mcontext.gregs[REG_RSP]);
+          uint64_t rbp = static_cast<uint64_t>(c.uc->uc_mcontext.gregs[REG_RBP]);
+          logf("routined-dbg: do_exit status=%d hostpid=%d rip=%#llx rsp=%#llx rbp=%#llx",
+               static_cast<int>(a[0]), static_cast<int>(getpid()),
+               static_cast<unsigned long long>(rip), static_cast<unsigned long long>(rsp),
+               static_cast<unsigned long long>(rbp));
+          uint64_t fp = rbp;
+          for (int i = 0; i < 12 && fp; ++i) {
+            uint64_t next_fp = 0, ret = 0;
+            if (!copy_in(&next_fp, fp, 8) || !copy_in(&ret, fp + 8, 8)) break;
+            logf("routined-dbg:   frame[%d] fp=%#llx ret=%#llx", i,
+                 static_cast<unsigned long long>(fp), static_cast<unsigned long long>(ret));
+            if (next_fp <= fp || next_fp - fp > 0x100000) break;
+            fp = next_fp;
+          }
+        }
+      }
+      do_exit(static_cast<int>(a[0]));
+    }
     case B_read: case B_read_nocancel: {
       const int fd = static_cast<int>(a[0]);
       threads::BlockingGuard bg(threads::fd_may_block(fd));

@@ -23,6 +23,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
 
 OUT_DIR="${CIDER_P2G_OUT:-/tmp/cider-p2g-out}"
 KERNEL=""
+KERNEL_BUILD=""
 INITRD=""
 REBUILD=0
 MEMORY=2048
@@ -38,6 +39,8 @@ Usage: run-qemu-boot.sh [OPTIONS]
 Options:
   --out-dir DIR    artifact/log directory outside the repository (default: /tmp/cider-p2g-out)
   --kernel PATH    kernel image (default: from manifest.json or readable /boot/vmlinuz)
+  --kernel-build DIR  custom kernel build output (build-kernel.sh); passed to
+                   build-initrd.sh when rebuilding and used as kernel fallback
   --initrd PATH    initramfs image (default: <out-dir>/initrd.img.gz)
   --rebuild        rebuild initrd via build-initrd.sh before running
   --memory MB      guest RAM in MiB (default: 2048)
@@ -56,6 +59,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
     --kernel) KERNEL="${2:-}"; shift 2 ;;
+    --kernel-build) KERNEL_BUILD="${2:-}"; shift 2 ;;
     --initrd) INITRD="${2:-}"; shift 2 ;;
     --rebuild) REBUILD=1; shift ;;
     --memory) MEMORY="${2:-}"; shift 2 ;;
@@ -90,6 +94,9 @@ if [ -z "${INITRD}" ]; then
     if [ -n "${KERNEL}" ]; then
       build_args+=(--kernel "${KERNEL}")
     fi
+    if [ -n "${KERNEL_BUILD}" ]; then
+      build_args+=(--kernel-build "${KERNEL_BUILD}")
+    fi
     if ! bash "${SCRIPT_DIR}/build-initrd.sh" "${build_args[@]}" > "${OUT_DIR}/logs/build-initrd.log" 2>&1; then
       tail -n 40 "${OUT_DIR}/logs/build-initrd.log" >&2 || true
       die "build-initrd.sh failed (log: ${OUT_DIR}/logs/build-initrd.log)"
@@ -101,6 +108,14 @@ fi
 # ---------------------------------------------------------------------------
 # Resolve kernel path (argument, manifest, or readable defaults).
 # ---------------------------------------------------------------------------
+if [ -z "${KERNEL}" ] && [ -n "${KERNEL_BUILD}" ]; then
+  for cand in "${KERNEL_BUILD}/vmlinuz" "${KERNEL_BUILD}/build/arch/x86/boot/bzImage"; do
+    if [ -f "${cand}" ] && [ -r "${cand}" ]; then
+      KERNEL="${cand}"
+      break
+    fi
+  done
+fi
 if [ -z "${KERNEL}" ] && [ -f "${OUT_DIR}/manifest.json" ]; then
   KERNEL="$(python3 - "${OUT_DIR}/manifest.json" <<'PY'
 import json, sys

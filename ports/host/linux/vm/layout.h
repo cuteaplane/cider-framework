@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -134,6 +135,24 @@ class GuestMemory {
   std::vector<RegionView> snapshot() const;
   uint64_t owned_bytes() const;
 
+  // Fast ledger queries used by the hot upstream idroid::vm paths. Unlike
+  // snapshot(), these never copy the whole region table or its path strings.
+  bool overlaps(uint64_t start, uint64_t end) const;
+  bool fully_covered(
+      uint64_t start, uint64_t end,
+      api::MemoryProtection* common_protection = nullptr) const;
+  bool find_covering(uint64_t start, uint64_t end, RegionView& region) const;
+  bool collect_overlapping(uint64_t start, uint64_t end,
+                           std::vector<RegionView>& out) const;
+  bool find_gap(uint64_t lo, uint64_t hi, uint64_t alignment, uint64_t length,
+                uint64_t& out) const;
+
+  // Signal-handler-safe, allocation-free check of whether the 4 KiB guest
+  // page containing guest_address is owned by a ledger region (mapped or
+  // reserved). Readers traverse an atomic radix bitmap; writers mutate it
+  // under mutex_. A concurrent map/unmap may be observed either way.
+  bool page_owned_unlocked(uint64_t guest_address) const noexcept;
+
   // Maps [range.start, range.end) with a host mapping exactly at that address.
   // `host_flags` is a Linux mmap flag set (MAP_SHARED/MAP_PRIVATE and
   // MAP_ANONYMOUS as appropriate); MAP_FIXED placement policy is controlled by
@@ -206,7 +225,10 @@ class GuestMemory {
 
   void split_region_at_locked(uint64_t address);
   void erase_range_locked(const api::GuestRange& range);
-  void erase_region_by_id_locked(uint32_t region_id);
+  void erase_region_at_locked(uint64_t start);
+  void set_page_bits_locked(uint64_t start, uint64_t end, bool set);
+  void clear_all_page_bits_locked();
+  void release_page_bitmap_locked();
   uint32_t allocate_region_id_locked();
   bool range_fully_covered_locked(const api::GuestRange& range,
                                   api::MemoryProtection* common_protection) const;
@@ -222,10 +244,15 @@ class GuestMemory {
   static int host_protection(api::MemoryProtection protection);
   static api::VmStatus status_from_errno(int host_errno);
 
+  struct PageRoot;
+  struct PageMid;
+  struct PageLeaf;
+
   mutable std::mutex mutex_;
   std::map<uint64_t, api::SparseRegion> regions_;
   std::map<uint64_t, MappingMeta> meta_;
   uint32_t next_region_id_ = 1;
+  std::atomic<PageRoot*> page_root_{nullptr};
 };
 
 static_assert(api::GuestMemory<GuestMemory>,

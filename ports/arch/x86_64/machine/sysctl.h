@@ -20,6 +20,13 @@ inline constexpr char kDefaultOsVersion[] = "25A354";
 inline constexpr char kDefaultOsProductVersion[] = "26.0";
 inline constexpr char kDefaultMachine[] = "x86_64";
 inline constexpr char kDefaultModel[] = "Cider x86_64";
+
+// Guest platform identity configured once by the boot layer from the prepared
+// Intel PlatformInfo/identity. Empty model clears it. The defaults above are
+// preserved when no profile is configured (no-profile legacy behavior), and
+// sysctl lookups read these in-memory strings without any file IO.
+void set_platform_identity(std::string_view model, std::string_view product_name,
+                           std::string_view target_type) noexcept;
 inline constexpr char kDefaultKernelVersion[] =
     "Darwin Kernel Version 25.0.0: Cider Framework x86_64; root:xnu-cider/RELEASE_X86_64";
 

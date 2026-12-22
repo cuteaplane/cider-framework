@@ -35,7 +35,9 @@ enum class PipePresentStatus : uint8_t {
   kHostPresented = 3,  // 由 gpu-host 持有/直出呈现（on_host=true）
 };
 // DisplayPipe 事务提交主画面时的呈现回调，由 iokit.cpp 注册以复用 front buffer/hostlink/present_surface 路径。
-using PipePresenter = PipePresentStatus (*)(uint32_t surface_id, uint32_t swap_id, uint64_t not_before_ns);
+// `since_ns` 是事务提交时刻（CLOCK_MONOTONIC，0 表示由回调取当前时刻），供 gpu-host 计算真实帧延迟。
+using PipePresenter = PipePresentStatus (*)(uint32_t surface_id, uint32_t swap_id, uint64_t since_ns,
+                                            uint64_t not_before_ns);
 void set_pipe_presenter(PipePresenter presenter);
 
 // --gpu-record FILE (a host path): the device the accelerator answers for. False, with

@@ -138,6 +138,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace idroid::hostlink {
 
@@ -323,6 +324,27 @@ void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, 
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
+
+// Only the audio server (iOS audiomxd, macOS coreaudiod) and CoreAudio's
+// out-of-process HAL hosts (macOS 15+'s current Core-Audio-Driver-Service XPC
+// and the legacy .helper XPC) may open the speaker. Every entry is an exact
+// executable path; no suffix, glob or arbitrary named helper is accepted.
+inline bool audio_device_opener_allowed(const char* exe_path, bool mac) {
+  if (exe_path == nullptr || exe_path[0] == '\0') return false;
+  if (!mac) return std::strcmp(exe_path, "/usr/libexec/audiomxd") == 0;
+  static constexpr char kCoreAudioDaemon[] = "/usr/sbin/coreaudiod";
+  static constexpr char kDriverService[] =
+      "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+      "com.apple.audio.Core-Audio-Driver-Service.xpc/Contents/MacOS/"
+      "com.apple.audio.Core-Audio-Driver-Service";
+  static constexpr char kDriverHelper[] =
+      "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper";
+  return std::strcmp(exe_path, kCoreAudioDaemon) == 0 ||
+         std::strcmp(exe_path, kDriverService) == 0 ||
+         std::strcmp(exe_path, kDriverHelper) == 0;
+}
 
 // The speaker's volume, from the driver in the guest to the app that plays its sound:
 // /dev/idroid-volume, 8-byte records, u32 'IDVL' and f32 (0..1), one when iOS's volume

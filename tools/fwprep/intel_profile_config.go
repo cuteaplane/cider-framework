@@ -400,7 +400,17 @@ func IntelJobEntriesFromLaunchd(root string) ([]IntelJobEntry, []string) {
 // matter to bring-up are listed: the platform, the ACPI expert, the display chain,
 // the display/GPU wranglers, LiveFS and the mounted APFS volumes.
 func IntelDeviceEntriesFromRegistry() []IntelDeviceEntry {
-	reg := buildIntelRegistry("")
+	return IntelDeviceEntriesFromRegistryFor(DefaultIntelRegistryOptions())
+}
+
+// IntelDeviceEntriesFromRegistryFor lists the synthetic device nodes for one
+// Intel profile, including the opt-in battery node only when enabled.
+func IntelDeviceEntriesFromRegistryFor(opts IntelRegistryOptions) []IntelDeviceEntry {
+	profile := NormalizeIntelPlatformInfo(opts.Platform)
+	if profile.Model == "" {
+		profile = DefaultIntelPlatformInfo()
+	}
+	reg := buildIntelRegistryWithOptions("", opts)
 	entries := []IntelDeviceEntry{}
 	seen := map[string]bool{}
 	add := func(name, class string, props map[string]string) {
@@ -418,7 +428,9 @@ func IntelDeviceEntriesFromRegistry() []IntelDeviceEntry {
 	intelWalk(reg, func(parent, node *regNode) {
 		switch node.class {
 		case "IOPlatformExpertDevice":
-			add("platform", node.class, map[string]string{"model": intelModel, "serial": intelSerial})
+			add("platform", node.class, map[string]string{"model": profile.Model, "serial": intelSerial})
+		case "AppleSmartBattery":
+			add("battery", node.class, map[string]string{"battery_installed": "false"})
 		case "AppleACPIPlatformExpert":
 			add("acpi", node.class, nil)
 		case "IOPCIDevice":
@@ -524,6 +536,14 @@ func prepareSessionCmd(args []string) error {
 	loginwindowBin := fl.String("loginwindow-bin", "", "optional open-source session program copied to Library/Application Support/Cider/loginwindow and wired into the loginwindow job (session root only)")
 	loginwindowUser := fl.String("loginwindow-user", intelLoginwindowDefaultUser, "console user argument passed to the open-source session program")
 	pruneMissing := fl.Bool("prune-missing-programs", false, "delete launchd jobs whose program is absent from the session and source roots (launchd otherwise waits forever on their Mach lookups)")
+	platformPreset := fl.String("platform-preset", "", "Intel PlatformInfo preset: "+strings.Join(IntelPlatformPresetNames(), ", "))
+	platformModel := fl.String("platform-model", "", "Intel Mac SystemProductName/model (default "+intelModel+")")
+	platformBoardID := fl.String("platform-board-id", "", "Intel board-id / SMBIOS BoardProduct (Mac-XXXXXXXXXXXXXXXX)")
+	platformProductName := fl.String("platform-product-name", "", "Intel IODeviceTree product-name (must match model)")
+	platformTargetType := fl.String("platform-target-type", "", "Intel target-type (must be Mac)")
+	platformSystemType := fl.Int("platform-system-type", 0, "Intel system-type: 1 desktop, 2 portable")
+	platformReplace := fl.Bool("platform-replace", false, "rewrite an existing valid session's platform selection (identity/registry/platform together)")
+	battery := fl.Bool("battery", false, "publish the opt-in AppleSmartBattery/IOPMPowerSource node for host battery reports")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -533,13 +553,34 @@ func prepareSessionCmd(args []string) error {
 	if *loginwindowBin == "" && *loginwindowUser != intelLoginwindowDefaultUser {
 		return fmt.Errorf("prepare-session: -loginwindow-user requires -loginwindow-bin")
 	}
-	opts := PrepareSessionOptions{LoginwindowBin: *loginwindowBin, LoginwindowUser: *loginwindowUser, PruneMissingPrograms: *pruneMissing}
+	opts := PrepareSessionOptions{
+		LoginwindowBin:       *loginwindowBin,
+		LoginwindowUser:      *loginwindowUser,
+		PruneMissingPrograms: *pruneMissing,
+		Battery:              *battery,
+		Platform: IntelPlatformOptions{
+			Preset:      *platformPreset,
+			Model:       *platformModel,
+			BoardID:     *platformBoardID,
+			ProductName: *platformProductName,
+			TargetType:  *platformTargetType,
+			SystemType:  *platformSystemType,
+			Replace:     *platformReplace,
+		},
+	}
 	return PrepareIntelSessionWithOptions(*root, *sessionDir, *expectBuild, opts)
 }
 
 // PrepareSessionOptions tunes optional artifacts written into the private
 // session root during prepare-session. Zero value is the plain prepare path.
 type PrepareSessionOptions struct {
+	// Platform selects the Intel PlatformInfo profile (model/board-id/
+	// product-name/target-type/system-type). Zero value preserves an existing
+	// valid session preset or uses the default MacBookPro16,2 preset.
+	Platform IntelPlatformOptions
+	// Battery opts in to the AppleSmartBattery/IOPMPowerSource registry node
+	// for Linux host battery reports. Without it no battery is advertised.
+	Battery bool
 	// LoginwindowBin, when set, is an open-source session program copied into
 	// the session root at Library/Application Support/Cider/loginwindow and
 	// recorded in both com.apple.loginwindow job representations (launchd cache
@@ -595,6 +636,35 @@ func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, 
 		return fmt.Errorf("prepare-session: session root build %q != source build %q", tbuild, build)
 	}
 
+	// Inspect the existing session's platform files before touching anything.
+	// A conflict is reported and the existing legal preset/session is kept
+	// byte-for-byte; the read-only source root is never involved.
+	existing, err := inspectIntelExistingPlatform(targetRoot)
+	if err != nil {
+		return fmt.Errorf("prepare-session: %w", err)
+	}
+	selected, specified, err := ResolveIntelPlatformOptions(opts.Platform)
+	if err != nil {
+		return fmt.Errorf("prepare-session: %w", err)
+	}
+	platform := selected
+	if existing.Profile != nil {
+		if specified && !EqualIntelPlatformInfo(selected, *existing.Profile) {
+			if !opts.Platform.Replace {
+				return fmt.Errorf("prepare-session: requested platform %s/%s conflicts with existing session platform %s/%s; use -platform-replace or a fresh session",
+					selected.Model, selected.BoardID, existing.Profile.Model, existing.Profile.BoardID)
+			}
+		}
+		if !specified || EqualIntelPlatformInfo(selected, *existing.Profile) {
+			platform = *existing.Profile
+		}
+	}
+	preserveIdentity := existing.HasIdentity && existing.Profile != nil && EqualIntelPlatformInfo(platform, *existing.Profile)
+	preservePlatformFile := existing.HasPlatformFile && existing.Profile != nil && EqualIntelPlatformInfo(platform, *existing.Profile)
+	preserveRegistry := existing.HasRegistry && existing.Profile != nil && EqualIntelPlatformInfo(platform, *existing.Profile) &&
+		existing.RegistryBattery == opts.Battery && existing.HasRegistryStamp && existing.RegistryStamp == strings.TrimSpace(macRegistryVersion)
+	preserveStamp := preserveRegistry && existing.HasRegistryStamp
+
 	// A stale completion marker must not survive a new attempt: drop it first so
 	// an interrupted re-prepare cannot leave a session that claims to be prepared.
 	if err := os.Remove(filepath.Join(targetRoot, ciderPreparedMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -620,10 +690,11 @@ func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, 
 	defer os.RemoveAll(tmp)
 
 	idroidTmp := filepath.Join(tmp, "idroid")
-	if err := generateIntelRegistry(targetRoot, idroidTmp); err != nil {
+	registryOpts := IntelRegistryOptions{Platform: platform, Battery: opts.Battery}
+	if err := generateIntelRegistryWithOptions(targetRoot, idroidTmp, registryOpts); err != nil {
 		return fmt.Errorf("prepare-session: generate registry: %w", err)
 	}
-	if err := verifyGeneratedRegistry(idroidTmp); err != nil {
+	if err := verifyGeneratedRegistry(idroidTmp, registryOpts); err != nil {
 		return fmt.Errorf("prepare-session: verify registry: %w", err)
 	}
 
@@ -658,12 +729,23 @@ func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, 
 		return fmt.Errorf("prepare-session: jobs diff did not re-read consistently")
 	}
 
-	// Commit the registry triple into the writable session root copy.
+	// Commit the registry group into the writable session root copy. A valid
+	// existing preset that already agrees with the selected profile stays
+	// byte-for-byte (legal presets and existing sessions are preserved).
 	idroidFinal, err := mkdirUnderNoSymlink(targetRoot, registryDir)
 	if err != nil {
 		return fmt.Errorf("prepare-session: prepare idroid dir: %w", err)
 	}
-	for _, name := range []string{identityFile, registryFile, registryStamp} {
+	preserve := map[string]bool{
+		identityFile:      preserveIdentity,
+		intelPlatformFile: preservePlatformFile,
+		registryFile:      preserveRegistry,
+		registryStamp:     preserveStamp,
+	}
+	for _, name := range []string{identityFile, intelPlatformFile, registryFile, registryStamp} {
+		if preserve[name] {
+			continue
+		}
 		b, rerr := os.ReadFile(filepath.Join(idroidTmp, name))
 		if rerr != nil {
 			return fmt.Errorf("prepare-session: read generated %s: %w", name, rerr)
@@ -825,18 +907,56 @@ func intelCheckOwner(st fs.FileInfo) error {
 	return nil
 }
 
-// verifyGeneratedRegistry re-reads the generated triple and proves it is a usable
-// identity, an intact registry and the expected version stamp.
-func verifyGeneratedRegistry(dir string) error {
-	id, err := os.ReadFile(filepath.Join(dir, identityFile))
+// verifyGeneratedRegistry re-reads the generated files and proves the identity,
+// platform sidecar, IORegistry and stamp all describe one Intel profile and that
+// the battery node state matches the opt-in decision.
+func verifyGeneratedRegistry(dir string, opts IntelRegistryOptions) error {
+	profile := NormalizeIntelPlatformInfo(opts.Platform)
+	if profile.Model == "" {
+		profile = DefaultIntelPlatformInfo()
+	}
+	if err := ValidateIntelPlatformInfo(profile); err != nil {
+		return err
+	}
+	idRaw, err := os.ReadFile(filepath.Join(dir, identityFile))
 	if err != nil {
 		return fmt.Errorf("read identity: %w", err)
 	}
-	if !bytes.Contains(id, []byte("machine="+intelModel+"\n")) && !bytes.Contains(id, []byte("machine="+intelModel)) {
-		return fmt.Errorf("identity does not name %s", intelModel)
+	id, err := ParseIntelIdentityText(string(idRaw))
+	if err != nil {
+		return fmt.Errorf("identity: %w", err)
 	}
-	if _, err := readRegistry(filepath.Join(dir, registryFile)); err != nil {
+	if err := IntelIdentityMatchesPlatform(id, profile); err != nil {
+		return fmt.Errorf("identity: %w", err)
+	}
+	platformRaw, err := os.ReadFile(filepath.Join(dir, intelPlatformFile))
+	if err != nil {
+		return fmt.Errorf("read platform: %w", err)
+	}
+	platform, err := ParseIntelPlatformText(string(platformRaw))
+	if err != nil {
+		return fmt.Errorf("platform: %w", err)
+	}
+	if err := MatchIntelPlatformInfo(platform, profile); err != nil {
+		return fmt.Errorf("platform profile: %w", err)
+	}
+	regRaw, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err != nil {
+		return fmt.Errorf("read registry.bin: %w", err)
+	}
+	regVal, err := parseIntelRegistryBytes(regRaw)
+	if err != nil {
 		return fmt.Errorf("registry.bin: %w", err)
+	}
+	registryProfile, battery, err := intelRegistryPlatformFromValue(regVal)
+	if err != nil {
+		return fmt.Errorf("registry.bin platform: %w", err)
+	}
+	if err := MatchIntelPlatformInfo(registryProfile, profile); err != nil {
+		return fmt.Errorf("registry.bin profile: %w", err)
+	}
+	if battery != opts.Battery {
+		return fmt.Errorf("registry.bin battery node present=%v, want %v", battery, opts.Battery)
 	}
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
 	if err != nil {
@@ -853,7 +973,7 @@ func verifyGeneratedRegistry(dir string) error {
 func buildCiderPreparedMarker(srcRoot, targetRoot, idroidDir, jobsManifestPath, build, version string) (*ciderPreparedMarkerFile, error) {
 	files := map[string]string{}
 	relIdroid := path.Join(registryDir)
-	for _, name := range []string{identityFile, registryFile, registryStamp} {
+	for _, name := range []string{identityFile, intelPlatformFile, registryFile, registryStamp} {
 		b, err := os.ReadFile(filepath.Join(idroidDir, name))
 		if err != nil {
 			return nil, err

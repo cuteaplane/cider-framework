@@ -28,9 +28,18 @@ PANEL="${CIDER_PANEL_BIN:-/tmp/cider-ports-build/host/linux/panel/cider-panel-wa
 STAGE_DIR="${CIDER_STAGE_DIR:-/tmp/cider-m3-ws/stage}"
 IDROID_SEED_DIR="${CIDER_IDROID_SEED:-/tmp/cider-m2-launchd/m2daemons/cider-5421086fa5dcecb8/root/System/Library/Caches/idroid}"
 REGISTRY_BIN="${CIDER_REGISTRY_BIN:-/tmp/cider-m3-ws/registry-wake.bin}"
+PROFILE="${CIDER_PLATFORM_PROFILE:-${CIDER_PROFILE:-}}"
+PROFILE_EXPLICIT=0
+if [[ -n "$PROFILE" ]]; then PROFILE_EXPLICIT=1; fi
+SEED_EXPLICIT=0
+if [[ -n "${CIDER_IDROID_SEED:-}" ]]; then SEED_EXPLICIT=1; fi
 IDROID_DNS_BIN="${CIDER_IDROID_DNS_BIN:-$REPO_ROOT/build/guest-dns/idroid-dns-x86_64}"
-WIDTH="${CIDER_WIDTH:-1440}"
-HEIGHT="${CIDER_HEIGHT:-900}"
+WIDTH="${CIDER_WIDTH:-}"
+HEIGHT="${CIDER_HEIGHT:-}"
+width_explicit=0
+height_explicit=0
+if [[ -n "$WIDTH" ]]; then width_explicit=1; fi
+if [[ -n "$HEIGHT" ]]; then height_explicit=1; fi
 TITLE="${CIDER_TITLE:-Cider macOS Desktop}"
 TIMEOUT="${CIDER_TIMEOUT:-}"
 HEADLESS="${CIDER_HEADLESS:-0}"
@@ -50,8 +59,17 @@ GPU_BUNDLE="${CIDER_GPU_BUNDLE:-$gpu_dir/reims-graphics.bundle}"
 GPU_SURFACE_RAM="${CIDER_GPU_SURFACE_RAM:-512}"
 GPU_VERBOSE="${CIDER_GPU_VERBOSE:-0}"
 REFRESH_HZ="${CIDER_REFRESH_HZ:-}"
+refresh_explicit=0
+if [[ -n "$REFRESH_HZ" ]]; then refresh_explicit=1; fi
+FPS_FILE="${CIDER_FPS_FILE:-}"
+ENABLE_AUDIO="${CIDER_AUDIO:-0}"
+AUDIO_BIN="${CIDER_AUDIO_BIN:-/tmp/cider-ports-build/host/linux/audio/cider-audio-linux}"
+AUDIO_HAL="${CIDER_AUDIO_HAL:-/tmp/cider-p2f-hal/iDroidAudio.driver}"
+ENABLE_BATTERY="${CIDER_BATTERY:-0}"
+BATTERY_SCRIPT="$REPO_ROOT/scripts/cider-battery.py"
 STATE_DIR="${CIDER_STATE_DIR:-$STAGE_DIR/state}"
 FRESH=0
+DIRECT_3K60=0
 
 while (($#)); do
   case "$1" in
@@ -68,23 +86,62 @@ while (($#)); do
     --refresh-hz)
       [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --refresh-hz 需要刷新率数值参数" >&2; exit 2; }
       REFRESH_HZ="$2"
+      refresh_explicit=1
       shift 2
       ;;
     --refresh-hz=*)
       REFRESH_HZ="${1#*=}"
       [[ -n "$REFRESH_HZ" ]] || { echo "ERROR: --refresh-hz 需要刷新率数值参数" >&2; exit 2; }
+      refresh_explicit=1
       shift
       ;;
     --fresh) FRESH=1; shift ;;
     --gpu) ENABLE_GPU=1; shift ;;
     --gpu-direct) ENABLE_GPU=1; ENABLE_GPU_DIRECT=1; shift ;;
+    --3k60) DIRECT_3K60=1; shift ;;
+    --audio) ENABLE_AUDIO=1; shift ;;
+    --battery) ENABLE_BATTERY=1; shift ;;
+    --profile)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --profile 需要 Intel profile 预设参数" >&2; exit 2; }
+      PROFILE="$2"
+      PROFILE_EXPLICIT=1
+      shift 2
+      ;;
+    --profile=*)
+      PROFILE="${1#*=}"
+      [[ -n "$PROFILE" ]] || { echo "ERROR: --profile 需要 Intel profile 预设参数" >&2; exit 2; }
+      PROFILE_EXPLICIT=1
+      shift
+      ;;
+    --seed)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --seed 需要 idroid 种子目录参数" >&2; exit 2; }
+      IDROID_SEED_DIR="$2"
+      SEED_EXPLICIT=1
+      shift 2
+      ;;
+    --seed=*)
+      IDROID_SEED_DIR="${1#*=}"
+      [[ -n "$IDROID_SEED_DIR" ]] || { echo "ERROR: --seed 需要 idroid 种子目录参数" >&2; exit 2; }
+      SEED_EXPLICIT=1
+      shift
+      ;;
     --net) ENABLE_NET=1; shift ;;
     -h|--help)
-      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--gpu-direct] [--refresh-hz HZ] [--net]"
+      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--gpu-direct] [--3k60] [--refresh-hz HZ] [--audio] [--battery] [--profile 预设] [--seed 目录] [--net]"
       echo "状态目录默认由 CIDER_STATE_DIR 指定，否则为 CIDER_STAGE_DIR/state。"
       echo "--fresh 清除该目录内由本脚本管理的持久状态。"
       echo "--gpu   启用桌面 Linux Vulkan 1.4 硬件 GPU 加速（等价于 CIDER_GPU=1）。"
       echo "--gpu-direct 启用 GPU 加速并由 gpu-host 直接打开 Wayland/Vulkan 窗口（不启动 cider-panel-wayland；等价于 CIDER_GPU=1 CIDER_GPU_DIRECT=1）。"
+      echo "--3k60  一键 3K 60 直出验收入口：等价于 --gpu-direct 且默认 2880x1800、刷新率目标 60 Hz（不保证实测帧率）。"
+      echo "        CIDER_WIDTH/CIDER_HEIGHT（如 3072x1920）与 --refresh-hz/CIDER_REFRESH_HZ 可覆盖预设；"
+      echo "        CIDER_FPS_FILE 指定实时上屏 FPS 文件，未指定时写入本次会话日志 fps.txt。"
+      echo "--audio 启用 x86_64 iDroidAudio HAL（CIDER_AUDIO_HAL）与 Linux 音频端（CIDER_AUDIO_BIN）；仅本次会话挂载到 /Library/Audio/Plug-Ins/HAL（等价于 CIDER_AUDIO=1）。"
+      echo "--battery 启用 Intel 电池桥（需配套含 AppleSmartBattery 的 Intel registry；等价于 CIDER_BATTERY=1）。"
+      echo "        未显式指定 --seed 时会调用 fwprep prepare-session -battery 生成匹配的 identity/platform/registry.bin。"
+      echo "--profile <预设> 选择 Intel PlatformInfo 预设（default 或 MacBookPro16,2 等，等价于 CIDER_PLATFORM_PROFILE）；"
+      echo "        未显式指定 --seed 时经 fwprep prepare-session 生成一致的 identity/platform/registry.bin 并部署到本次桌面。"
+      echo "--seed <目录> 显式指定外部 idroid 种子目录（含 identity/platform/registry.bin；等价于 CIDER_IDROID_SEED）；"
+      echo "        显式种子优先，不再被旧 registry-wake.bin 覆盖其配套 registry.bin。"
       echo "--net   启用宿主机网络共享、通告 DNS 同步及 idroid-dns 联网 DNS 桥（等价于 CIDER_NET=1；默认保持离线隔离）。"
       echo "        提示：普通用户 ICMP ping 需宿主机 net.ipv4.ping_group_range 包含当前用户 gid。"
       exit 0
@@ -92,6 +149,16 @@ while (($#)); do
     *) echo "ERROR: 未知参数: $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ "$DIRECT_3K60" == "1" ]]; then
+  ENABLE_GPU=1
+  ENABLE_GPU_DIRECT=1
+  [[ "$width_explicit" == "1" ]] || WIDTH=2880
+  [[ "$height_explicit" == "1" ]] || HEIGHT=1800
+  [[ "$refresh_explicit" == "1" ]] || REFRESH_HZ=60
+fi
+if [[ -z "$WIDTH" ]]; then WIDTH=1440; fi
+if [[ -z "$HEIGHT" ]]; then HEIGHT=900; fi
 
 [[ -d "$FR/System" && -e "$FR/System/Library/dyld" ]] || {
   echo "ERROR: 需要已挂载的只读合并根 CIDER_FULLROOT=$FR" >&2
@@ -106,6 +173,97 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
   [[ -x "$GPU_HOST" ]] || { echo "ERROR: 找不到可执行 gpu-host: $GPU_HOST" >&2; exit 2; }
   [[ -f "$GPU_BUNDLE/Contents/MacOS/reims-graphics" ]] || {
     echo "ERROR: 找不到 x86_64 reims-graphics.bundle: $GPU_BUNDLE" >&2
+    exit 2
+  }
+fi
+if [[ "$ENABLE_AUDIO" == "1" ]]; then
+  [[ -x "$AUDIO_BIN" ]] || {
+    echo "ERROR: --audio 找不到可执行的 cider-audio-linux: $AUDIO_BIN（可设置 CIDER_AUDIO_BIN）" >&2
+    exit 2
+  }
+  audio_hal_info="$(python3 - "$FR" <<'PY'
+import os, sys
+
+fr = os.path.abspath(sys.argv[1])
+root = os.path.realpath(fr)
+cur = fr
+for part in ("Library", "Audio", "Plug-Ins"):
+    cur = os.path.join(cur, part)
+    if os.path.islink(cur):
+        target = os.path.realpath(cur)
+        if target == root or not target.startswith(root + os.sep):
+            sys.exit(f"ERROR: --audio 拒绝越界符号链接: {cur} -> {target}")
+        if not os.path.isdir(target):
+            sys.exit(f"ERROR: --audio 路径符号链接不是目录: {cur} -> {target}")
+        cur = target
+    elif os.path.lexists(cur):
+        if not os.path.isdir(cur):
+            sys.exit(f"ERROR: --audio 路径不是目录: {cur}")
+    else:
+        sys.exit(f"ERROR: --audio CIDER_FULLROOT 缺少 /Library/Audio/Plug-Ins: {cur}")
+
+hal = os.path.join(cur, "HAL")
+if os.path.islink(hal):
+    target = os.path.realpath(hal)
+    sys.exit(f"ERROR: --audio 拒绝使用符号链接 HAL 目录: {hal} -> {target}")
+if os.path.lexists(hal):
+    if not os.path.isdir(hal):
+        sys.exit(f"ERROR: --audio HAL 路径不是目录: {hal}")
+    print("present\t" + hal)
+else:
+    print("missing\t" + cur)
+PY
+)" || exit 2
+  AUDIO_HAL_MODE="${audio_hal_info%%$'\t'*}"
+  AUDIO_HAL_LOWER="${audio_hal_info#*$'\t'}"
+  python3 - "$AUDIO_HAL" <<'PY' || exit 2
+import os, plistlib, struct, sys
+
+bundle = sys.argv[1]
+exe = os.path.join(bundle, 'Contents', 'MacOS', 'iDroidAudio')
+info = os.path.join(bundle, 'Contents', 'Info.plist')
+if not os.path.isdir(bundle):
+    sys.exit(f'ERROR: --audio 需要有效的 x86_64 iDroidAudio.driver 目录（CIDER_AUDIO_HAL={bundle}）')
+if not os.path.isfile(exe):
+    sys.exit(f'ERROR: iDroidAudio.driver 缺少可执行文件: {exe}')
+if not os.path.isfile(info):
+    sys.exit(f'ERROR: iDroidAudio.driver 缺少 Info.plist: {info}')
+try:
+    with open(info, 'rb') as f:
+        plist = plistlib.load(f)
+except Exception as exc:
+    sys.exit(f'ERROR: iDroidAudio.driver 的 Info.plist 无法解析: {exc}')
+if plist.get('CFBundleExecutable') != 'iDroidAudio':
+    sys.exit(f"ERROR: iDroidAudio.driver 的 CFBundleExecutable 必须为 iDroidAudio（实际 {plist.get('CFBundleExecutable')!r}）")
+try:
+    with open(exe, 'rb') as f:
+        head = f.read(4096)
+except OSError as exc:
+    sys.exit(f'ERROR: 无法读取 iDroidAudio.driver 可执行文件: {exc}')
+
+CPU_TYPE_X86_64 = 0x01000007
+
+def has_x86_64_macho(data):
+    if data[:4] == b'\xcf\xfa\xed\xfe':  # MH_MAGIC_64（小端文件头）
+        return len(data) >= 8 and struct.unpack_from('<I', data, 4)[0] == CPU_TYPE_X86_64
+    if data[:4] in (b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'):  # 通用 fat Mach-O
+        endian = '>' if data[:4] == b'\xca\xfe\xba\xbe' else '<'
+        if len(data) < 8:
+            return False
+        count = struct.unpack_from(endian + 'I', data, 4)[0]
+        if count == 0 or len(data) < 8 + 20 * count:
+            return False
+        return any(struct.unpack_from(endian + 'I', data, 8 + 20 * i)[0] == CPU_TYPE_X86_64
+                   for i in range(count))
+    return False
+
+if not has_x86_64_macho(head):
+    sys.exit(f'ERROR: iDroidAudio.driver 可执行文件不是 x86_64 Mach-O: {exe}')
+PY
+fi
+if [[ "$ENABLE_BATTERY" == "1" ]]; then
+  [[ -f "$BATTERY_SCRIPT" ]] || {
+    echo "ERROR: --battery 需要电池桥脚本: $BATTERY_SCRIPT" >&2
     exit 2
   }
 fi
@@ -161,8 +319,23 @@ S="$(mktemp -d "$STAGE_DIR/base/cider-desktop-XXXXXX")"
 R="$S/root"
 L="$S/logs"
 mkdir -p "$R" "$L" "$S/sockets"
+if [[ "$DIRECT_3K60" == "1" && -z "$FPS_FILE" ]]; then
+  FPS_FILE="$L/fps.txt"
+fi
+if [[ -n "$FPS_FILE" ]]; then
+  export CIDER_FPS_FILE="$FPS_FILE"
+fi
 echo "session=$S"
 echo "state=$STATE_DIR"
+if [[ "$ENABLE_GPU_DIRECT" == "1" ]]; then
+  echo "gpu_direct=${WIDTH}x${HEIGHT}"
+  if [[ -n "$REFRESH_HZ" ]]; then
+    echo "refresh_target_hz=$REFRESH_HZ"
+  fi
+  if [[ -n "$FPS_FILE" ]]; then
+    echo "fps_file=$FPS_FILE"
+  fi
+fi
 if [[ "$ENABLE_NET" == "1" ]]; then
   echo "net=host"
   echo "dns_bridge=idroid-dns"
@@ -189,6 +362,8 @@ fi
 
 panel_pid=""
 gpu_pid=""
+audio_pid=""
+battery_pid=""
 cleanup() {
   if [[ -n "$panel_pid" ]]; then
     kill "$panel_pid" 2>/dev/null || true
@@ -197,6 +372,14 @@ cleanup() {
   if [[ -n "$gpu_pid" ]]; then
     kill "$gpu_pid" 2>/dev/null || true
     wait "$gpu_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$audio_pid" ]]; then
+    kill "$audio_pid" 2>/dev/null || true
+    wait "$audio_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$battery_pid" ]]; then
+    kill "$battery_pid" 2>/dev/null || true
+    wait "$battery_pid" 2>/dev/null || true
   fi
   if [[ "$KEEP_SESSION" != "1" && -d "$S" ]]; then
     rm -rf -- "$S"
@@ -251,13 +434,14 @@ for layer in private Library sys-caches sys-xpc sys-preboot; do
   [[ ! -L "$O/$layer.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/$layer.upper" >&2; exit 2; }
   mkdir -p "$O/$layer.upper" "$O/$layer.work"
 done
+[[ ! -L "$O/ld.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/ld.upper" >&2; exit 2; }
+mkdir -p "$O/ld.upper" "$O/ld.work"
+chmod 0755 "$O/ld.upper"
 if [[ "$ENABLE_NET" == "1" ]]; then
-  # --net 模式：为 /usr/libexec（注入 idroid-dns）与 LaunchDaemons（覆盖 plist）准备独立 overlay 层。
-  for layer in usr-libexec ld; do
-    [[ ! -L "$O/$layer.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/$layer.upper" >&2; exit 2; }
-    mkdir -p "$O/$layer.upper" "$O/$layer.work"
-    chmod 0755 "$O/$layer.upper"
-  done
+  # --net 模式：为 /usr/libexec（注入 idroid-dns）准备独立 overlay 层。
+  [[ ! -L "$O/usr-libexec.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/usr-libexec.upper" >&2; exit 2; }
+  mkdir -p "$O/usr-libexec.upper" "$O/usr-libexec.work"
+  chmod 0755 "$O/usr-libexec.upper"
   cp -f "$IDROID_DNS_BIN" "$O/usr-libexec.upper/idroid-dns"
   chmod 0755 "$O/usr-libexec.upper/idroid-dns"
 fi
@@ -299,31 +483,321 @@ for kind in ('users', 'groups'):
             shutil.copy2(f, target)
 PY
 
-# 预置 Cider 身份与 IORegistry 镜像（如提供）；若旧种子路径不存在，自动回退到 registry 同级的持久化 idroid-seed。
-if [[ -z "${CIDER_IDROID_SEED:-}" && ! -d "$IDROID_SEED_DIR" && -d "$(dirname "$REGISTRY_BIN")/idroid-seed" ]]; then
-  IDROID_SEED_DIR="$(dirname "$REGISTRY_BIN")/idroid-seed"
-fi
-if [[ -d "$IDROID_SEED_DIR" ]]; then
-  mkdir -p "$O/sys-caches.upper/idroid"
-  cp -an "$IDROID_SEED_DIR/." "$O/sys-caches.upper/idroid/" 2>/dev/null || true
-fi
-if [[ -f "$REGISTRY_BIN" ]]; then
-  mkdir -p "$O/sys-caches.upper/idroid"
-  cp -f "$REGISTRY_BIN" "$O/sys-caches.upper/idroid/registry.bin"
-  for seed_file in identity registry.version; do
-    if [[ ! -f "$O/sys-caches.upper/idroid/$seed_file" && -f "$(dirname "$REGISTRY_BIN")/$seed_file" ]]; then
-      cp -f "$(dirname "$REGISTRY_BIN")/$seed_file" "$O/sys-caches.upper/idroid/$seed_file"
+# 预置 Cider 身份与 IORegistry 镜像（如提供）。
+find_fwprep_bin() {
+  local cand
+  for cand in \
+    "${CIDER_FWPREP_BIN:-}" \
+    "$REPO_ROOT/build/host/fwprep" \
+    "$REPO_ROOT/build/m2-ports-clang/host/fwprep" \
+    "$REPO_ROOT/build/m2-ports-gcc/host/fwprep"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      echo "$cand"
+      return 0
     fi
   done
+  return 1
+}
+
+# 读取并校验 fwprep 生成的 identity/platform/registry.bin 是否属于同一 Intel profile，
+# 并确认 --battery 所需的 AppleSmartBattery/IOPMPowerSource 节点真实存在。
+validate_idroid_artifacts() {
+  local src="$1" expected_profile="$2" battery_required="$3" require_platform="$4"
+  python3 - "$src" "$expected_profile" "$battery_required" "$require_platform" <<'PY' || exit 2
+import os, sys
+
+src, expected_profile, battery_flag, require_platform_flag = sys.argv[1:5]
+battery_required = battery_flag == "1"
+require_platform = require_platform_flag == "1"
+
+def fail(message):
+    sys.exit("ERROR: " + message)
+
+def read_kv(path):
+    values = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+def parse_registry(data):
+    if len(data) < 4 or data[:4] != b"\xd3\x00\x00\x00":
+        raise ValueError("invalid registry signature")
+    end = len(data)
+    pos = 4
+
+    def take(n):
+        nonlocal pos
+        if n < 0 or pos + n > end:
+            raise ValueError("truncated registry")
+        chunk = data[pos:pos + n]
+        pos += n
+        return chunk
+
+    def value(depth):
+        if depth > 128:
+            raise ValueError("registry is nested too deeply")
+        tag = int.from_bytes(take(4), "little") & 0x7FFFFFFF
+        kind = tag & 0x7F000000
+        count = tag & 0x00FFFFFF
+        if kind in (0x09000000, 0x08000000, 0x0A000000):
+            raw = take((count + 3) & ~3)
+            if kind == 0x0A000000:
+                return bytes(raw[:count])
+            if kind == 0x08000000:
+                if count == 0 or raw[count - 1] != 0:
+                    raise ValueError("invalid registry symbol")
+                count -= 1
+            return raw[:count].decode("utf-8", "replace")
+        if kind == 0x04000000:
+            return int.from_bytes(take(8), "little")
+        if kind == 0x0B000000:
+            if count > 1:
+                raise ValueError("invalid registry bool")
+            return count == 1
+        if kind in (0x01000000, 0x02000000):
+            items = count * 2 if kind == 0x01000000 else count
+            if items > end - pos:
+                raise ValueError("truncated registry collection")
+            parsed = [value(depth + 1) for _ in range(items)]
+            if kind == 0x02000000:
+                return parsed
+            out = {}
+            for i in range(0, len(parsed), 2):
+                if isinstance(parsed[i], str):
+                    out[parsed[i]] = parsed[i + 1]
+            return out
+        raise ValueError("invalid registry tag")
+
+    root = value(0)
+    if pos != end:
+        raise ValueError("trailing registry bytes")
+    return root
+
+def prop_str(props, key):
+    v = props.get(key)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bytes):
+        return v.split(b"\x00", 1)[0].decode("utf-8", "replace")
+    return ""
+
+def prop_byte(props, key):
+    v = props.get(key)
+    if isinstance(v, bytes) and v:
+        return v[0]
+    if isinstance(v, int):
+        return v
+    return None
+
+identity_path = os.path.join(src, "identity")
+platform_path = os.path.join(src, "platform")
+registry_path = os.path.join(src, "registry.bin")
+
+if not os.path.isfile(identity_path):
+    fail(f"idroid 种子缺少 identity 文件: {identity_path}")
+if not os.path.isfile(registry_path):
+    fail(f"idroid 种子缺少 registry.bin: {registry_path}")
+if require_platform and not os.path.isfile(platform_path):
+    fail(f"Intel profile 需要 platform 文件: {platform_path}")
+
+identity = read_kv(identity_path)
+if not identity.get("machine"):
+    fail(f"identity 缺少 machine: {identity_path}")
+platform = read_kv(platform_path) if os.path.isfile(platform_path) else None
+if platform is not None:
+    if not platform.get("model") or not platform.get("board_id"):
+        fail(f"platform 缺少 model/board_id: {platform_path}")
+    if identity.get("machine") != platform["model"]:
+        fail(f"identity machine {identity.get('machine')!r} 与 platform model {platform['model']!r} 不一致")
+    if identity.get("board") and identity["board"] != platform["model"]:
+        fail(f"identity board {identity['board']!r} 与 platform model {platform['model']!r} 不一致")
+    if identity.get("board_id") and identity["board_id"] != platform["board_id"]:
+        fail(f"identity board_id 与 platform board_id 不一致")
+    for key in ("product_name", "target_type", "system_type"):
+        if identity.get(key) and platform.get(key) and identity[key] != platform[key]:
+            fail(f"identity {key} 与 platform 不一致")
+    if expected_profile:
+        want_model = "MacBookPro16,2" if expected_profile == "default" else expected_profile
+        if platform["model"] != want_model:
+            fail(f"请求的 Intel profile {expected_profile!r} 对应 {want_model!r}，但种子 platform 是 {platform['model']!r}")
+        if want_model == "MacBookPro16,2" and platform["board_id"] != "Mac-5F9802EFE386AA28":
+            fail(f"预设 MacBookPro16,2 的 board_id 应为 Mac-5F9802EFE386AA28，得到 {platform['board_id']!r}")
+elif expected_profile:
+    fail(f"请求 Intel profile {expected_profile!r} 需要 platform 文件: {platform_path}")
+
+try:
+    with open(registry_path, "rb") as f:
+        root = parse_registry(f.read())
+except Exception as exc:
+    fail(f"无法解析 registry.bin ({registry_path}): {exc}")
+
+platform_props = []
+has_battery = False
+saw_arm = False
+
+def walk(node):
+    global has_battery, saw_arm
+    if not isinstance(node, dict):
+        return
+    cls = node.get("class")
+    if cls == "AppleARMPE":
+        saw_arm = True
+    if cls == "IOPlatformExpertDevice":
+        props = node.get("props")
+        if isinstance(props, dict):
+            platform_props.append(props)
+    if cls == "AppleSmartBattery":
+        has_battery = True
+    chain = node.get("chain")
+    if isinstance(chain, list) and "IOPMPowerSource" in chain:
+        has_battery = True
+    children = node.get("children")
+    if isinstance(children, list):
+        for child in children:
+            walk(child)
+
+walk(root)
+if saw_arm:
+    fail(f"registry.bin 是 Apple Silicon (AppleARMPE) registry，桌面需要 Intel registry: {registry_path}")
+if not platform_props:
+    fail(f"registry.bin 缺少 IOPlatformExpertDevice，无法确认 Intel profile: {registry_path}")
+if len(platform_props) != 1:
+    fail(f"registry.bin 有 {len(platform_props)} 个 IOPlatformExpertDevice，Want 1: {registry_path}")
+reg_props = platform_props[0]
+reg_model = prop_str(reg_props, "model")
+reg_board = prop_str(reg_props, "board-id")
+if not reg_model or not reg_board:
+    fail(f"registry.bin IOPlatformExpertDevice 缺少 model/board-id: {registry_path}")
+if platform is not None:
+    if reg_model != platform["model"] or reg_board != platform["board_id"]:
+        fail(f"registry.bin profile ({reg_model}/{reg_board}) 与 platform ({platform['model']}/{platform['board_id']}) 不一致")
+    reg_product = prop_str(reg_props, "product_name") or reg_model
+    if reg_product != (platform.get("product_name") or platform["model"]):
+        fail("registry.bin product_name 与 platform 不一致")
+    reg_target = prop_str(reg_props, "target-type") or "Mac"
+    if reg_target != (platform.get("target_type") or "Mac"):
+        fail("registry.bin target-type 与 platform 不一致")
+    reg_sys = prop_byte(reg_props, "system-type")
+    if platform.get("system_type") and reg_sys is not None and str(reg_sys) != platform["system_type"]:
+        fail("registry.bin system-type 与 platform 不一致")
+else:
+    if reg_model != identity["machine"]:
+        fail(f"registry.bin model {reg_model!r} 与 identity machine {identity['machine']!r} 不一致")
+    if identity.get("board_id") and reg_board != identity["board_id"]:
+        fail("registry.bin board-id 与 identity board_id 不一致")
+if battery_required and not has_battery:
+    fail(f"--battery 需要含 AppleSmartBattery/IOPMPowerSource 的 Intel registry.bin: {registry_path}（可用 fwprep prepare-session -battery 或 restore-dev-env.sh --battery 生成）")
+PY
+}
+
+deploy_idroid_artifacts() {
+  local src="$1" dst="$O/sys-caches.upper/idroid"
+  mkdir -p "$dst"
+  local f
+  for f in identity platform registry.bin registry.version; do
+    if [[ -f "$src/$f" ]]; then
+      cp -f "$src/$f" "$dst/$f.tmp.$$"
+      chmod 0644 "$dst/$f.tmp.$$"
+      mv -f "$dst/$f.tmp.$$" "$dst/$f"
+    else
+      rm -f "$dst/$f"
+    fi
+  done
+}
+
+generate_idroid_artifacts() {
+  local dest="$1" fwprep_bin tmp_sess idroid_src
+  if ! fwprep_bin="$(find_fwprep_bin)"; then
+    if [[ -x "$REPO_ROOT/tools/fwprep/with-apfs.sh" ]] && command -v go >/dev/null 2>&1; then
+      fwprep_bin="$REPO_ROOT/build/host/fwprep"
+      mkdir -p "$(dirname "$fwprep_bin")"
+      (cd "$REPO_ROOT/tools/fwprep" && ./with-apfs.sh build -o "$fwprep_bin" .) >&2 || {
+        echo "ERROR: 无法编译 fwprep 来生成 Intel profile registry" >&2
+        exit 2
+      }
+    else
+      echo "ERROR: 需要 fwprep 生成 Intel profile/电池 registry，但未找到 fwprep 或 Go 工具链（可设置 CIDER_FWPREP_BIN）" >&2
+      exit 2
+    fi
+  fi
+  tmp_sess="$(mktemp -d "$S/idroid-gen-XXXXXX")"
+  chmod 0700 "$tmp_sess"
+  mkdir -p "$tmp_sess/root/System/Library/CoreServices" "$tmp_sess/root/System/Library/Kernels"
+  if [[ -f "$FR/System/Library/CoreServices/SystemVersion.plist" ]]; then
+    ln -s "$FR/System/Library/CoreServices/SystemVersion.plist" "$tmp_sess/root/System/Library/CoreServices/SystemVersion.plist"
+  fi
+  if [[ -f "$FR/System/Library/Kernels/kernel" ]]; then
+    ln -s "$FR/System/Library/Kernels/kernel" "$tmp_sess/root/System/Library/Kernels/kernel"
+  fi
+  local -a gen_args=(prepare-session -root "$FR" -session-dir "$tmp_sess")
+  if [[ -n "$PROFILE" ]]; then
+    gen_args+=(-platform-preset "$PROFILE")
+  fi
+  if [[ "$ENABLE_BATTERY" == "1" ]]; then
+    gen_args+=(-battery)
+  fi
+  if ! "$fwprep_bin" "${gen_args[@]}" >/dev/null; then
+    echo "ERROR: fwprep prepare-session 生成 Intel profile registry 失败" >&2
+    exit 2
+  fi
+  idroid_src="$tmp_sess/root/System/Library/Caches/idroid"
+  for f in identity platform registry.bin registry.version; do
+    if [[ ! -s "$idroid_src/$f" ]]; then
+      echo "ERROR: fwprep prepare-session 未产出 $f: $idroid_src" >&2
+      exit 2
+    fi
+  done
+  mkdir -p "$dest"
+  for f in identity platform registry.bin registry.version; do
+    cp -f "$idroid_src/$f" "$dest/$f"
+    chmod 0644 "$dest/$f"
+  done
+}
+
+if [[ "$SEED_EXPLICIT" == "1" ]]; then
+  [[ -d "$IDROID_SEED_DIR" ]] || { echo "ERROR: --seed 目录不存在: $IDROID_SEED_DIR" >&2; exit 2; }
+  validate_idroid_artifacts "$IDROID_SEED_DIR" "$PROFILE" "$ENABLE_BATTERY" "$([[ -n "$PROFILE" ]] && echo 1 || echo 0)"
+  deploy_idroid_artifacts "$IDROID_SEED_DIR"
+elif [[ "$PROFILE_EXPLICIT" == "1" || "$ENABLE_BATTERY" == "1" ]]; then
+  GEN_DIR="$S/idroid-artifacts"
+  generate_idroid_artifacts "$GEN_DIR"
+  validate_idroid_artifacts "$GEN_DIR" "$PROFILE" "$ENABLE_BATTERY" 1
+  deploy_idroid_artifacts "$GEN_DIR"
+else
+  # 旧无 profile 设备：保留原有持久状态与 registry-wake.bin 回退行为，不覆盖已存在的 state 文件。
+  if [[ ! -d "$IDROID_SEED_DIR" && -d "$(dirname "$REGISTRY_BIN")/idroid-seed" ]]; then
+    IDROID_SEED_DIR="$(dirname "$REGISTRY_BIN")/idroid-seed"
+  fi
+  if [[ -d "$IDROID_SEED_DIR" ]]; then
+    mkdir -p "$O/sys-caches.upper/idroid"
+    cp -an "$IDROID_SEED_DIR/." "$O/sys-caches.upper/idroid/" 2>/dev/null || true
+  fi
+  if [[ -f "$REGISTRY_BIN" ]]; then
+    mkdir -p "$O/sys-caches.upper/idroid"
+    cp -f "$REGISTRY_BIN" "$O/sys-caches.upper/idroid/registry.bin"
+    for seed_file in identity platform registry.version; do
+      if [[ ! -f "$O/sys-caches.upper/idroid/$seed_file" && -f "$(dirname "$REGISTRY_BIN")/$seed_file" ]]; then
+        cp -f "$(dirname "$REGISTRY_BIN")/$seed_file" "$O/sys-caches.upper/idroid/$seed_file"
+      fi
+    done
+  fi
+fi
+if [[ -n "$PROFILE" ]]; then
+  echo "profile=$PROFILE"
 fi
 
 # 裁剪缺失可执行文件的 launchd.plist 任务（避免无意义的持续 spawn 失败）；--net 时注册 idroid-dns 联网 DNS 桥。
 if [[ -f "$FR/System/Library/xpc/launchd.plist" ]]; then
   cp -f "$FR/System/Library/xpc/launchd.plist" "$O/sys-xpc.upper/launchd.plist"
   chmod 0644 "$O/sys-xpc.upper/launchd.plist"
-  python3 - "$O/sys-xpc.upper/launchd.plist" "$FR" "$ENABLE_NET" "$O/ld.upper" <<'PY'
-import os, plistlib, sys
-p, fr, net_enabled, ld_upper = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+  python3 - "$O/sys-xpc.upper/launchd.plist" "$FR" "$ENABLE_NET" "$O/ld.upper" "$O/private.upper" <<'PY'
+import os, plistlib, shutil, struct, sys
+p, fr, net_enabled, ld_upper, private_upper = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 d = plistlib.load(open(p, 'rb'))
 removed = 0
 for sect in ('LaunchDaemons', 'LaunchAgents'):
@@ -333,6 +807,36 @@ for sect in ('LaunchDaemons', 'LaunchAgents'):
         if isinstance(prog, str) and prog.startswith('/') and not os.path.exists(fr + prog):
             del jobs[label]
             removed += 1
+os.makedirs(ld_upper, exist_ok=True)
+os.chmod(ld_upper, 0o755)
+# 去除 analyticsd 的 MTShim listener：macOS 15 的 analyticsd 在此 listener 上触发 XPC API Misuse SIGILL。
+analytics_src = os.path.join(fr, 'System/Library/LaunchDaemons/com.apple.analyticsd.plist')
+if os.path.exists(analytics_src):
+    with open(analytics_src, 'rb') as f:
+        analytics = plistlib.load(f)
+    ms = analytics.get('MachServices')
+    if isinstance(ms, dict):
+        ms.pop('com.apple.analyticsd.messagetracer', None)
+    analytics_out = os.path.join(ld_upper, 'com.apple.analyticsd.plist')
+    with open(analytics_out, 'wb') as f:
+        plistlib.dump(analytics, f, fmt=plistlib.FMT_XML)
+    os.chmod(analytics_out, 0o644)
+# 修复 /private/var/db/analyticsd 的 guest 属主为 _analyticsd (263:263)，
+# 使 analyticsd 启动时的 home 目录属主检查通过，跳过 MTShim listener 创建。
+analytics_db_src = os.path.join(fr, 'private/var/db/analyticsd')
+if os.path.isdir(analytics_db_src):
+    analytics_db_upper = os.path.join(private_upper, 'var/db/analyticsd')
+    if not os.path.isdir(analytics_db_upper):
+        os.makedirs(os.path.dirname(analytics_db_upper), exist_ok=True)
+        shutil.copytree(analytics_db_src, analytics_db_upper, symlinks=True)
+    for dirpath, dirnames, filenames in os.walk(analytics_db_upper, topdown=True, followlinks=False):
+        for entry in [dirpath] + [os.path.join(dirpath, n) for n in dirnames + filenames]:
+            if os.path.islink(entry):
+                continue
+            try:
+                os.setxattr(entry, b'user.idroid.owner', struct.pack('<II', 263, 263), follow_symlinks=False)
+            except OSError as exc:
+                print(f'warning: setxattr failed on {entry}: {exc}', file=sys.stderr)
 if net_enabled == '1':
     # 与 tools/fwprep/macos.go ensureMacGuestJobs 保持一致：
     # 将 com.apple.dnssd.service 从 mDNSResponder 转交给 dev.idroid.dns（/usr/libexec/idroid-dns）。
@@ -340,8 +844,6 @@ if net_enabled == '1':
     dnssd = 'com.apple.dnssd.service'
     mdns_key = '/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist'
     mdns = lds.get(mdns_key)
-    os.makedirs(ld_upper, exist_ok=True)
-    os.chmod(ld_upper, 0o755)
     if isinstance(mdns, dict):
         ms = mdns.get('MachServices')
         if isinstance(ms, dict):
@@ -462,14 +964,17 @@ for p in System usr bin sbin Library Applications opt cores Volumes private; do
   wrap+=(--ro-bind "$FR/$p" "$R/$p")
 done
 if [[ "$ENABLE_NET" == "1" ]]; then
-  # --net 模式：通过 overlay 注入 /usr/libexec/idroid-dns 并覆盖 LaunchDaemons 中的 DNS 相关 plist。
+  # --net 模式：通过 overlay 注入 /usr/libexec/idroid-dns。
   wrap+=(
     --overlay-src "$FR/usr/libexec"
     --overlay "$O/usr-libexec.upper" "$O/usr-libexec.work" "$R/usr/libexec"
-    --overlay-src "$FR/System/Library/LaunchDaemons"
-    --overlay "$O/ld.upper" "$O/ld.work" "$R/System/Library/LaunchDaemons"
   )
 fi
+# LaunchDaemons overlay 始终挂载（用于裁剪 analyticsd 的 messagetracer MachService；--net 时也用于 DNS plist）。
+wrap+=(
+  --overlay-src "$FR/System/Library/LaunchDaemons"
+  --overlay "$O/ld.upper" "$O/ld.work" "$R/System/Library/LaunchDaemons"
+)
 
 # 统一可写 Darwin Data 叠加层（替代原先 20+ 条零散手写 --bind）
 wrap+=(
@@ -493,6 +998,58 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
     --overlay-src "$FR/System/Library/Extensions" \
     --overlay "$S/gpu-ext.upper" "$S/gpu-ext.work" "$R/System/Library/Extensions"
   )
+fi
+
+# 可选的 x86_64 CoreAudio HAL：只放入本次会话的临时 upper 目录并叠加在
+# /Library/Audio/Plug-Ins/HAL 上，不写原盘也不落入持久化 state 目录。
+set_audio_overlay_permissions() {
+  local root="$1"
+  python3 - "$root" <<'PY'
+import os, stat, sys
+
+root = sys.argv[1]
+st = os.lstat(root)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    sys.exit(f"ERROR: --audio overlay 根目录无效: {root}")
+os.chmod(root, 0o755)
+for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    keep = []
+    for name in sorted(dirnames):
+        path = os.path.join(dirpath, name)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        os.chmod(path, 0o755)
+        keep.append(name)
+    dirnames[:] = keep
+    for name in sorted(filenames):
+        path = os.path.join(dirpath, name)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        os.chmod(path, 0o755 if (st.st_mode & 0o111) else 0o644)
+PY
+}
+if [[ "$ENABLE_AUDIO" == "1" ]]; then
+  if [[ "$AUDIO_HAL_MODE" == "present" ]]; then
+    mkdir -p "$S/audio-hal.upper/iDroidAudio.driver" "$S/audio-hal.work"
+    cp -a "$AUDIO_HAL/." "$S/audio-hal.upper/iDroidAudio.driver/"
+    set_audio_overlay_permissions "$S/audio-hal.upper"
+    wrap+=(
+      --overlay-src "$AUDIO_HAL_LOWER" \
+      --overlay "$S/audio-hal.upper" "$S/audio-hal.work" "$R/Library/Audio/Plug-Ins/HAL"
+    )
+  else
+    # fullroot 没有 HAL 目录（常见于精简只读合并根）：以只读 Plug-Ins 为 lower 叠加父目录，
+    # 把 driver 放入会话临时 upper 的 HAL/ 下，不改原盘、不创建持久 state 目录。
+    mkdir -p "$S/audio-hal.upper/HAL/iDroidAudio.driver" "$S/audio-hal.work"
+    cp -a "$AUDIO_HAL/." "$S/audio-hal.upper/HAL/iDroidAudio.driver/"
+    set_audio_overlay_permissions "$S/audio-hal.upper"
+    wrap+=(
+      --overlay-src "$AUDIO_HAL_LOWER" \
+      --overlay "$S/audio-hal.upper" "$S/audio-hal.work" "$R/Library/Audio/Plug-Ins"
+    )
+  fi
 fi
 
 # 隐私与运行时隔离层（叠加在统一 overlay 之上）
@@ -754,7 +1311,23 @@ if [[ -n "$REFRESH_HZ" ]]; then
   refresh_args=(--refresh "$REFRESH_HZ")
 fi
 
-cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --panel "${WIDTH}x${HEIGHT}" "${refresh_args[@]}" "${gpu_args[@]}" --dyld -- /sbin/launchd)
+audio_args=()
+if [[ "$ENABLE_AUDIO" == "1" ]]; then
+  "$AUDIO_BIN" --socket "$S/sockets/audio.sock" --backend auto \
+    >"$L/cider-audio.log" 2>&1 &
+  audio_pid=$!
+  audio_args=(--audio-socket "$S/sockets/audio.sock")
+fi
+
+battery_args=()
+if [[ "$ENABLE_BATTERY" == "1" ]]; then
+  python3 "$BATTERY_SCRIPT" --socket "$S/sockets/battery.sock" \
+    >"$L/cider-battery.log" 2>&1 &
+  battery_pid=$!
+  battery_args=(--battery-socket "$S/sockets/battery.sock")
+fi
+
+cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --panel "${WIDTH}x${HEIGHT}" "${refresh_args[@]}" "${gpu_args[@]}" "${audio_args[@]}" "${battery_args[@]}" --dyld -- /sbin/launchd)
 rc=0
 if [[ -n "$TIMEOUT" ]]; then
   timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?
@@ -767,4 +1340,4 @@ if ((rc != 0)); then
   if [[ -s "$L/panel.err" ]]; then tail -n 6 "$L/panel.err" >&2; fi
 fi
 echo "runner=$rc" | tee "$L/status"
-exit 0
+exit "$rc"

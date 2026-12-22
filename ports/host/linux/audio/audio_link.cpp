@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -142,6 +143,22 @@ void AudioLink::run() {
 
     bool keep = true;
     while (running_.load(std::memory_order_relaxed) && keep) {
+      // Wake periodically so stop() does not block in recv() while the guest
+      // is silent (the socket stays open between sounds).
+      pollfd pfd{fd, POLLIN, 0};
+      const int ready = ::poll(&pfd, 1, 100);
+      if (ready < 0) {
+        if (errno == EINTR) continue;
+        set_error(std::string("poll: ") + std::strerror(errno));
+        keep = false;
+        break;
+      }
+      if (ready == 0) continue;  // timeout: re-check running_
+      if (pfd.revents & POLLNVAL) {
+        set_error("audio socket became invalid");
+        keep = false;
+        break;
+      }
       ssize_t n = ::recv(fd, buffer.data(), buffer.size(), 0);
       if (n == 0) {
         set_error("peer closed the audio link");

@@ -73,6 +73,7 @@ using cider::sud::SyscallFrame;
 using cider::sud::SyscallHandler;
 using cider::sud::ThreadInfo;
 using cider::sud::ThreadOptions;
+using cider::sud::UcontextHandler;
 
 inline constexpr uint8_t kAllow = static_cast<uint8_t>(Selector::allow);
 
@@ -150,6 +151,7 @@ struct ThreadState {
   uint8_t alt_stack_installed;
   uint8_t has_previous_altstack;
   SyscallHandler handler;
+  UcontextHandler ucontext_handler;
   void* user_data;
   long owner_tid;
   uint64_t handled_count;
@@ -251,9 +253,13 @@ extern "C" void cider_sud_sigsys_handler(int signo, siginfo_t* info,
   st.selector = static_cast<uint8_t>(SYSCALL_DISPATCH_FILTER_ALLOW);
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
+  const SyscallHandler syscall_handler = st.handler;
+  const UcontextHandler ucontext_handler = st.ucontext_handler;
   if (previous_selector != static_cast<uint8_t>(SYSCALL_DISPATCH_FILTER_BLOCK) ||
-      st.configured == 0 || st.handler == nullptr || info == nullptr ||
-      uctx_raw == nullptr || info->si_code != SYS_USER_DISPATCH) {
+      st.configured == 0 ||
+      (syscall_handler == nullptr && ucontext_handler == nullptr) ||
+      info == nullptr || uctx_raw == nullptr ||
+      info->si_code != SYS_USER_DISPATCH) {
     ++st.unexpected_count;
     compiler_fence();
     st.selector = previous_selector;
@@ -269,49 +275,57 @@ extern "C" void cider_sud_sigsys_handler(int signo, siginfo_t* info,
     return;
   }
 
-  ucontext_t* uc = static_cast<ucontext_t*>(uctx_raw);
-  gregset_t& gregs = uc->uc_mcontext.gregs;
+  void* const user_data = st.user_data;
+  if (ucontext_handler != nullptr) {
+    // Register-only callback: it edits the real SIGSYS ucontext_t directly.
+    ++st.in_handler;
+    ucontext_handler(static_cast<ucontext_t*>(uctx_raw), user_data);
+    --st.in_handler;
+    ++st.handled_count;
+  } else {
+    ucontext_t* uc = static_cast<ucontext_t*>(uctx_raw);
+    gregset_t& gregs = uc->uc_mcontext.gregs;
+    // Aggregate initialization supplies every field, so the generic callback
+    // still gets the complete snapshot without an extra default-init pass.
+    SyscallFrame frame{
+        info->si_code,
+        info->si_errno,
+        static_cast<int32_t>(info->si_syscall),
+        static_cast<uint32_t>(info->si_arch),
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info->si_call_addr)),
+        static_cast<uint64_t>(gregs[REG_RAX]),
+        static_cast<uint64_t>(gregs[REG_RDI]),
+        static_cast<uint64_t>(gregs[REG_RSI]),
+        static_cast<uint64_t>(gregs[REG_RDX]),
+        static_cast<uint64_t>(gregs[REG_R10]),
+        static_cast<uint64_t>(gregs[REG_R8]),
+        static_cast<uint64_t>(gregs[REG_R9]),
+        static_cast<uint64_t>(gregs[REG_RCX]),
+        static_cast<uint64_t>(gregs[REG_R11]),
+        static_cast<uint64_t>(gregs[REG_RIP]),
+        static_cast<uint64_t>(gregs[REG_RSP]),
+        static_cast<uint64_t>(gregs[REG_EFL]),
+        uctx_raw};
 
-  SyscallFrame frame{};
-  frame.siginfo_code = info->si_code;
-  frame.siginfo_errno = info->si_errno;
-  frame.siginfo_syscall = static_cast<int32_t>(info->si_syscall);
-  frame.siginfo_arch = static_cast<uint32_t>(info->si_arch);
-  frame.siginfo_call_addr = static_cast<uint64_t>(
-      reinterpret_cast<uintptr_t>(info->si_call_addr));
+    ++st.in_handler;
+    syscall_handler(frame, user_data);
+    --st.in_handler;
 
-  frame.rax = static_cast<uint64_t>(gregs[REG_RAX]);
-  frame.rdi = static_cast<uint64_t>(gregs[REG_RDI]);
-  frame.rsi = static_cast<uint64_t>(gregs[REG_RSI]);
-  frame.rdx = static_cast<uint64_t>(gregs[REG_RDX]);
-  frame.r10 = static_cast<uint64_t>(gregs[REG_R10]);
-  frame.r8 = static_cast<uint64_t>(gregs[REG_R8]);
-  frame.r9 = static_cast<uint64_t>(gregs[REG_R9]);
-  frame.rcx = static_cast<uint64_t>(gregs[REG_RCX]);
-  frame.r11 = static_cast<uint64_t>(gregs[REG_R11]);
-  frame.rip = static_cast<uint64_t>(gregs[REG_RIP]);
-  frame.rsp = static_cast<uint64_t>(gregs[REG_RSP]);
-  frame.rflags = static_cast<uint64_t>(gregs[REG_EFL]);
-  frame.host_ucontext = uctx_raw;
-
-  ++st.in_handler;
-  st.handler(frame, st.user_data);
-  --st.in_handler;
-
-  // Step 2: write all callback changes back to the signal frame first.
-  gregs[REG_RAX] = static_cast<greg_t>(frame.rax);
-  gregs[REG_RDI] = static_cast<greg_t>(frame.rdi);
-  gregs[REG_RSI] = static_cast<greg_t>(frame.rsi);
-  gregs[REG_RDX] = static_cast<greg_t>(frame.rdx);
-  gregs[REG_R10] = static_cast<greg_t>(frame.r10);
-  gregs[REG_R8] = static_cast<greg_t>(frame.r8);
-  gregs[REG_R9] = static_cast<greg_t>(frame.r9);
-  gregs[REG_RCX] = static_cast<greg_t>(frame.rcx);
-  gregs[REG_R11] = static_cast<greg_t>(frame.r11);
-  gregs[REG_RIP] = static_cast<greg_t>(frame.rip);
-  gregs[REG_RSP] = static_cast<greg_t>(frame.rsp);
-  gregs[REG_EFL] = static_cast<greg_t>(frame.rflags);
-  ++st.handled_count;
+    // Step 2: write all callback changes back to the signal frame first.
+    gregs[REG_RAX] = static_cast<greg_t>(frame.rax);
+    gregs[REG_RDI] = static_cast<greg_t>(frame.rdi);
+    gregs[REG_RSI] = static_cast<greg_t>(frame.rsi);
+    gregs[REG_RDX] = static_cast<greg_t>(frame.rdx);
+    gregs[REG_R10] = static_cast<greg_t>(frame.r10);
+    gregs[REG_R8] = static_cast<greg_t>(frame.r8);
+    gregs[REG_R9] = static_cast<greg_t>(frame.r9);
+    gregs[REG_RCX] = static_cast<greg_t>(frame.rcx);
+    gregs[REG_R11] = static_cast<greg_t>(frame.r11);
+    gregs[REG_RIP] = static_cast<greg_t>(frame.rip);
+    gregs[REG_RSP] = static_cast<greg_t>(frame.rsp);
+    gregs[REG_EFL] = static_cast<greg_t>(frame.rflags);
+    ++st.handled_count;
+  }
 
   // Step 3: restore BLOCK strictly after the ucontext update and as the last
   // operation before returning to the allowed-page sigreturn restorer.
@@ -368,7 +382,7 @@ SudStatus prepare_thread(const ThreadOptions& options,
   st.selector = kAllow;
   compiler_fence();
 
-  if (options.handler == nullptr) {
+  if (options.handler == nullptr && options.ucontext_handler == nullptr) {
     set_error(error, SudStatus::invalid_argument);
     return error.status;
   }
@@ -394,6 +408,7 @@ SudStatus prepare_thread(const ThreadOptions& options,
 
   if (st.configured != 0 && st.owner_tid == tid) {
     st.handler = options.handler;
+    st.ucontext_handler = options.ucontext_handler;
     st.user_data = options.user_data;
     return SudStatus::ok;
   }
@@ -410,6 +425,7 @@ SudStatus prepare_thread(const ThreadOptions& options,
     st.alt_stack_installed = 0;
     st.has_previous_altstack = 0;
     st.handler = nullptr;
+    st.ucontext_handler = nullptr;
     st.user_data = nullptr;
     st.owner_tid = 0;
   }
@@ -477,6 +493,7 @@ SudStatus prepare_thread(const ThreadOptions& options,
 
   st.owner_tid = tid;
   st.handler = options.handler;
+  st.ucontext_handler = options.ucontext_handler;
   st.user_data = options.user_data;
   st.in_handler = 0;
   st.configured = 1;
@@ -488,7 +505,8 @@ SudStatus prepare_thread(const ThreadOptions& options,
 SudStatus rearm_after_fork_child(SudError& error) noexcept {
   error = SudError{};
   ThreadState& st = g_thread_state;
-  if (st.configured == 0 || st.handler == nullptr) {
+  if (st.configured == 0 ||
+      (st.handler == nullptr && st.ucontext_handler == nullptr)) {
     return SudStatus::ok;
   }
 
@@ -571,6 +589,7 @@ SudStatus teardown_thread(SudError& error) noexcept {
   st.configured = 0;
   st.in_handler = 0;
   st.handler = nullptr;
+  st.ucontext_handler = nullptr;
   st.user_data = nullptr;
   st.owner_tid = 0;
   st.selector = kAllow;

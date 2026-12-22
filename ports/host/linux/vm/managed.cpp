@@ -134,6 +134,7 @@ void GuestMemory::insert_region_locked(const GuestRange& range,
   region.protection = protection;
   region.max_protection = maximum_protection;
   regions_[range.start] = region;
+  set_page_bits_locked(range.start, range.end, true);
   MappingMeta meta{};
   if (path != nullptr) {
     meta.path = path;
@@ -188,6 +189,108 @@ uint64_t GuestMemory::owned_bytes() const {
     total += entry.second.range.size();
   }
   return total;
+}
+
+bool GuestMemory::fully_covered(
+    uint64_t start, uint64_t end,
+    MemoryProtection* common_protection) const {
+  if (end <= start) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  return range_fully_covered_locked({start, end}, common_protection);
+}
+
+bool GuestMemory::find_covering(uint64_t start, uint64_t end,
+                                RegionView& region) const {
+  if (end <= start) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = regions_.upper_bound(start);
+  if (it == regions_.begin()) {
+    return false;
+  }
+  --it;
+  if (it->second.range.start > start || it->second.range.end < end) {
+    return false;
+  }
+  region.region = it->second;
+  region.meta = MappingMeta{};
+  auto meta_it = meta_.find(it->first);
+  if (meta_it != meta_.end()) {
+    region.meta = meta_it->second;
+  }
+  return true;
+}
+
+bool GuestMemory::collect_overlapping(uint64_t start, uint64_t end,
+                                      std::vector<RegionView>& out) const {
+  out.clear();
+  if (end <= start) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = regions_.lower_bound(start);
+  if (it != regions_.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.range.end > start) {
+      it = prev;
+    }
+  }
+  while (it != regions_.end() && it->second.range.start < end) {
+    if (it->second.range.end > start) {
+      RegionView view{};
+      view.region = it->second;
+      auto meta_it = meta_.find(it->first);
+      if (meta_it != meta_.end()) {
+        view.meta = meta_it->second;
+      }
+      out.push_back(std::move(view));
+    }
+    ++it;
+  }
+  return !out.empty();
+}
+
+bool GuestMemory::find_gap(uint64_t lo, uint64_t hi, uint64_t alignment,
+                           uint64_t length, uint64_t& out) const {
+  if (length == 0 || lo >= hi || alignment < api::kGuestPageSize ||
+      (alignment & (alignment - 1)) != 0) {
+    return false;
+  }
+  const uint64_t mask = alignment - 1;
+  auto align_up = [mask](uint64_t value) {
+    if (value > std::numeric_limits<uint64_t>::max() - mask) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return (value + mask) & ~mask;
+  };
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint64_t cur = align_up(lo);
+  if (cur > hi || length > hi - cur) {
+    return false;
+  }
+  auto it = regions_.upper_bound(cur);
+  if (it != regions_.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.range.end > cur) {
+      it = prev;
+    }
+  }
+  for (;;) {
+    if (it == regions_.end() || it->second.range.start >= cur + length) {
+      out = cur;
+      return true;
+    }
+    if (it->second.range.end > cur) {
+      cur = align_up(it->second.range.end);
+      if (cur > hi || length > hi - cur) {
+        return false;
+      }
+    }
+    ++it;
+  }
 }
 
 VmStatus GuestMemory::map_host_range(const GuestRange& range,
@@ -487,6 +590,7 @@ void GuestMemory::clear_all() {
   }
   regions_.clear();
   meta_.clear();
+  clear_all_page_bits_locked();
 }
 
 void GuestMemory::clear_except(const std::vector<GuestRange>& kept) {
@@ -560,6 +664,14 @@ void GuestMemory::clear_except(const std::vector<GuestRange>& kept) {
     }
     new_regions.emplace(key, piece.region);
     new_meta.emplace(key, std::move(piece.meta));
+  }
+  for (const auto& entry : regions_) {
+    set_page_bits_locked(entry.second.range.start, entry.second.range.end,
+                         false);
+  }
+  for (const auto& entry : new_regions) {
+    set_page_bits_locked(entry.second.range.start, entry.second.range.end,
+                         true);
   }
   regions_.swap(new_regions);
   meta_.swap(new_meta);

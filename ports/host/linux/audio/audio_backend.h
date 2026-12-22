@@ -25,7 +25,15 @@ struct AudioFormat {
   std::uint32_t bits_per_sample = 16;
 };
 
-enum class BackendKind { kAuto, kNull, kFile, kPipeWire, kAlsa };
+enum class BackendKind {
+  kAuto,
+  kNull,
+  kFile,
+  kPipeWire,
+  kAlsa,
+  kPipeWireCli,  // pw-play from PipeWire's runtime tools (no -dev package needed)
+  kAlsaCli,      // aplay from alsa-utils (no -dev package needed)
+};
 
 const char* backend_kind_name(BackendKind kind);
 
@@ -64,6 +72,12 @@ class AudioBackend {
 // translation unit guards those calls with the same macros.
 AudioBackend* create_null_backend();
 AudioBackend* create_file_backend(const std::string& path);
+AudioBackend* create_pipewire_cli_backend();
+AudioBackend* create_alsa_cli_backend();
+
+// Looks up an executable in PATH (or returns true for a path containing '/'),
+// without executing it.  Used by the CLI-tool fallback backends.
+bool find_executable_in_path(const std::string& name, std::string* path = nullptr);
 
 #if defined(CIDER_HAVE_PIPEWIRE)
 AudioBackend* create_pipewire_backend();

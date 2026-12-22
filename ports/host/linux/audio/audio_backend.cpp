@@ -12,11 +12,43 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdlib>
 #include <string>
 
 #include "audio_backend.h"
 
 namespace cider::audio {
+
+bool find_executable_in_path(const std::string& name, std::string* path) {
+  if (name.empty()) return false;
+  if (name.find('/') != std::string::npos) {
+    struct stat st {};
+    if (::stat(name.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(name.c_str(), X_OK) == 0) {
+      if (path) *path = name;
+      return true;
+    }
+    return false;
+  }
+  const char* env = std::getenv("PATH");
+  const std::string dirs = env && *env ? env : "/usr/local/bin:/usr/bin:/bin";
+  std::size_t start = 0;
+  while (start <= dirs.size()) {
+    const std::size_t colon = dirs.find(':', start);
+    const std::size_t end = colon == std::string::npos ? dirs.size() : colon;
+    if (end > start) {
+      const std::string candidate = dirs.substr(start, end - start) + "/" + name;
+      struct stat st {};
+      if (::stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+          ::access(candidate.c_str(), X_OK) == 0) {
+        if (path) *path = candidate;
+        return true;
+      }
+    }
+    if (colon == std::string::npos) break;
+    start = colon + 1;
+  }
+  return false;
+}
 
 const char* backend_kind_name(BackendKind kind) {
   switch (kind) {
@@ -30,6 +62,10 @@ const char* backend_kind_name(BackendKind kind) {
       return "pipewire";
     case BackendKind::kAlsa:
       return "alsa";
+    case BackendKind::kPipeWireCli:
+      return "pipewire-cli";
+    case BackendKind::kAlsaCli:
+      return "alsa-cli";
   }
   return "unknown";
 }
@@ -70,10 +106,32 @@ BackendAvailability query_backend(BackendKind kind) {
       a.detail = "alsa (libasound) development files not found at build time";
 #endif
       break;
+    case BackendKind::kPipeWireCli: {
+      a.compiled = true;
+      std::string path;
+      a.runtime = find_executable_in_path("pw-play", &path);
+      a.detail = a.runtime ? ("pw-play runtime fallback: " + path)
+                           : "pw-play not found in PATH";
+      break;
+    }
+    case BackendKind::kAlsaCli: {
+      a.compiled = true;
+      std::string path;
+      const bool found = find_executable_in_path("aplay", &path);
+      a.runtime = found && access("/dev/snd", F_OK) == 0;
+      if (!found)
+        a.detail = "aplay not found in PATH";
+      else if (!a.runtime)
+        a.detail = "aplay found but /dev/snd is not present";
+      else
+        a.detail = "aplay runtime fallback: " + path;
+      break;
+    }
     case BackendKind::kAuto: {
       // Report the best compiled+runtime backend auto would pick.
-      for (BackendKind candidate :
-           {BackendKind::kPipeWire, BackendKind::kAlsa, BackendKind::kNull}) {
+      for (BackendKind candidate : {BackendKind::kPipeWire, BackendKind::kPipeWireCli,
+                                    BackendKind::kAlsa, BackendKind::kAlsaCli,
+                                    BackendKind::kNull}) {
         BackendAvailability c = query_backend(candidate);
         if (c.compiled && c.runtime) return c;
       }
@@ -88,6 +146,7 @@ BackendAvailability query_backend(BackendKind kind) {
 
 AudioBackend* create_backend(BackendKind kind, const std::string& file_path, std::string* error,
                              bool* blocked) {
+  (void)error;  // used only by feature-gated branches below
   if (blocked) *blocked = false;
   switch (kind) {
     case BackendKind::kNull:
@@ -115,6 +174,10 @@ AudioBackend* create_backend(BackendKind kind, const std::string& file_path, std
       if (blocked) *blocked = true;
       return nullptr;
 #endif
+    case BackendKind::kPipeWireCli:
+      return create_pipewire_cli_backend();
+    case BackendKind::kAlsaCli:
+      return create_alsa_cli_backend();
     case BackendKind::kAuto:
       // Prefer a real device; fall through to null.  The caller retries
       // start() on each candidate so a present-but-failing daemon falls back.
@@ -123,6 +186,9 @@ AudioBackend* create_backend(BackendKind kind, const std::string& file_path, std
 #elif defined(CIDER_HAVE_ALSA)
       return create_alsa_backend();
 #else
+      if (find_executable_in_path("pw-play")) return create_pipewire_cli_backend();
+      if (find_executable_in_path("aplay") && access("/dev/snd", F_OK) == 0)
+        return create_alsa_cli_backend();
       return create_null_backend();
 #endif
   }

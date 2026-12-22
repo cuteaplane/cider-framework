@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <ucontext.h>
 
 namespace cider::sud {
 
@@ -54,7 +55,10 @@ struct AllowedRegion {
 // Register and siginfo snapshot passed to a per-thread dispatch callback.
 // The callback may update rax, the argument registers, rip, rsp and rflags;
 // the handler writes all mutable fields back to the saved ucontext before
-// restoring the selector to BLOCK.
+// restoring the selector to BLOCK. Default initialization defines every field
+// for callers that do not populate all of them. Callbacks that operate on the
+// real SIGSYS ucontext_t can instead be registered through
+// ThreadOptions::ucontext_handler, which bypasses this snapshot entirely.
 struct SyscallFrame {
   // siginfo fields captured at SIGSYS delivery.
   int32_t siginfo_code = 0;
@@ -84,9 +88,19 @@ struct SyscallFrame {
 
 using SyscallHandler = void (*)(SyscallFrame& frame, void* user_data);
 
+// Register-only SUD callback: receives the real SIGSYS ucontext_t and owns all
+// guest register edits in place (no SyscallFrame snapshot is built or copied).
+using UcontextHandler = void (*)(ucontext_t* ucontext, void* user_data);
+
 struct ThreadOptions {
   SyscallHandler handler = nullptr;
   void* user_data = nullptr;
+  // Fast path for callbacks that read and write guest registers exclusively
+  // through the real SIGSYS ucontext_t. When non-null this takes precedence
+  // over `handler`; the backend skips building and writing back SyscallFrame,
+  // and the callback's gregs edits are what resume the guest. Setting neither
+  // handler is rejected by prepare_thread().
+  UcontextHandler ucontext_handler = nullptr;
 };
 
 struct ThreadInfo {

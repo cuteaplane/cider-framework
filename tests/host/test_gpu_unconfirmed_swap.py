@@ -26,6 +26,7 @@ def kernel_program(iokit):
     return (KERNEL_SETUP + function(GPU, 'gpulink::SwapResult swap_surface(') + KERNEL_END
             + function(iokit, 'bool front_lock(hostlink::Picture* out)')
             + function(iokit, 'void front_unlock()')
+            + function(iokit, 'PresentOutcome present_impl(')
             + function(iokit, 'bool present(uint32_t swap_id, uint32_t surface_id,')
             + KERNEL_TESTS)
 
@@ -80,6 +81,8 @@ bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0
 """
 KERNEL_END = r"""
 }
+struct PresentOutcome { bool copied=false, presented=false, on_host=false; };
+std::mutex g_pipe_present_lock;
 struct SwapEvent{uint64_t name,value;};
 struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
 struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; }g_front;
@@ -226,7 +229,7 @@ class UnconfirmedSwap(unittest.TestCase):
                          negative='an unconfirmed source must not become panel scanout')
 
     def test_recovery_before_front_retirement_is_detected(self):
-        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id,')
+        original = function(IOKIT, 'PresentOutcome present_impl(')
         calls = '      gpu::event_wait(w.name, w.value, kSwapWaitMs);\n      gpu::present_surface(0);\n'
         self.assertEqual(original.count(calls), 1)
         late = original.replace(calls, '', 1)
@@ -237,7 +240,7 @@ class UnconfirmedSwap(unittest.TestCase):
                          negative='front must be retired before every recovery RPC')
 
     def test_source_unheld_before_recovery_is_detected(self):
-        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id,')
+        original = function(IOKIT, 'PresentOutcome present_impl(')
         releases = '      if (old) iosurface::unhold(old);\n      if (changed) iosurface::unhold(surface_id);\n'
         self.assertEqual(original.count(releases), 1)
         early = original.replace(releases, '', 1)

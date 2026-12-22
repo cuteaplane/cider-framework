@@ -10,8 +10,11 @@ directory passed with `--out-dir` (default `/tmp/cider-p2g-out`).
 
 | File | Purpose |
 |---|---|
-| `build-initrd.sh` | Locates a readable x86_64 kernel (or `--kernel PATH`), builds/reuses out-of-tree `cider` + `cider_session_test`, compiles static probes, stages BusyBox/libs/overlay module/`/init`, packs `initrd.img.gz`, and writes `manifest.json` + `licenses.txt`. |
-| `init` | BusyBox ash `/init` (Linux PID 1). Mounts `/proc`, `/sys`, `/dev` (devtmpfs), tmpfs `/run` and `/tmp`, prepares `/run/cider`, loads the `overlay` module, then `exec`s `/bin/cider_driver`. |
+| `cider-x86_64.config` | Custom Linux x86_64 Kconfig fragment (merged over `x86_64_defconfig` by default): initramfs, serial console, virtio-blk, ext4, ACPI/PCI, 4 KiB pages, builtin OverlayFS, plus Cider runtime/desktop options. |
+| `build-kernel.sh` | Unprivileged out-of-tree kernel build entrypoint (`make O=<out-dir>/build`): takes a clean user-supplied Linux ≥ 5.11 source tree, merges/validates the config fragment, builds `bzImage` + modules, and writes `vmlinuz`, `config`, `System.map`, `release`, `modules/` and `kernel-build.json` under `--out-dir`. Never writes the source tree, `/boot` or `/lib/modules`; `--config-only` stops after config validation. |
+| `check-kernel-config.py` | Standalone config validator/merger: checks the hard capabilities required by the boot/guest harness and initrd manifest (`CONFIG_OVERLAY_FS=y` builtin or `=m` module), reports recommended runtime options as warnings, and emits the manifest `required_options` TSV. |
+| `build-initrd.sh` | Locates a readable x86_64 kernel (host `/boot` distro path, `--kernel PATH`, or `--kernel-build DIR`), validates the kernel config, builds/reuses out-of-tree `cider` + `cider_session_test`, compiles static probes, stages BusyBox/libs/optional overlay module/`/init`, packs `initrd.img.gz`, and writes `manifest.json` + `licenses.txt`. For `CONFIG_OVERLAY_FS=y` it stages no overlay module and needs no `/lib/modules/<kver>`. |
+| `init` | BusyBox ash `/init` (Linux PID 1). Mounts `/proc`, `/sys`, `/dev` (devtmpfs), tmpfs `/run` and `/tmp`, prepares `/run/cider`, loads the `overlay` module when present (builtin overlay needs none), then `exec`s `/bin/cider_driver`. |
 | `probes/cider_probe.c` | Static multi-probe: `sud` (`PR_SET_SYSCALL_USER_DISPATCH` + SIGSYS handler + allowed-page restorer + RAX rewrite + disable), `pagesize` (4 KiB sysconf/auxv + real guard-page SIGSEGV at +4096), `sigaltstack` (SA_ONSTACK, SS_ONSTACK, nested signal), `fork` (pipe + waitpid exit 42). |
 | `probes/cider_driver.c` | Static PID 1 test driver after `/init`. Reads `cider.test=boot\|guest`, `cider.token=...` from `/proc/cmdline`, runs each test as an unprivileged child (uid/gid 1000) with captured stdout/stderr, reaps children, prints structured `CIDER_RESULT` / `CIDER_BOOT_RESULT` lines with the per-run token, and cleanly powers off (`reboot(RB_POWER_OFF)`). |
 | `validate_serial.py` | Host-side structured-line validator for boot/guest modes (token match, all required tests PASS, detail assertions, guest digests). |
@@ -82,13 +85,117 @@ stamp; `--rebuild-image` forces a rebuild) and is never written to the repo.
 `mke2fs`'s root-owned `lost+found` directory is removed from the offline image
 so the unprivileged guest copy can traverse the root.
 
+## Custom x86_64 kernel (out-of-tree, unprivileged)
+
+The existing distro-kernel path above is unchanged. To run the same boot/guest
+initrd on your own Linux x86_64 kernel, supply a **clean Linux ≥ 5.11 source
+tree** (for example an extracted kernel.org tarball; `build-kernel.sh` never
+downloads anything) and a writable output directory outside the repository:
+
+```bash
+# Optional first step: merge images/linux/cider-x86_64.config over x86_64_defconfig,
+# resolve it with olddefconfig/syncconfig, and validate required capabilities
+# without compiling a kernel.
+bash images/linux/build-kernel.sh \
+  --source /path/to/linux-7.x \
+  --out-dir /tmp/cider-kernel-out \
+  --config-only
+
+# Full out-of-tree build: bzImage + modules (default --jobs 2).
+bash images/linux/build-kernel.sh \
+  --source /path/to/linux-7.x \
+  --out-dir /tmp/cider-kernel-out
+```
+
+`build-kernel.sh` accepts `--config FRAGMENT` (default `cider-x86_64.config`),
+`--base-config PATH` (start from a full `.config` instead of a defconfig),
+`--defconfig NAME` (default `x86_64_defconfig`) and `--jobs N`. It uses
+`make -C <source> O=<out-dir>/build ARCH=x86_64`; the source tree must be clean
+(no `.config`/generated include dirs), is only read, and host `/boot`,
+`/lib/modules` and boot entries are never touched. Run it as a normal user; no
+root/sudo is required. Build dependencies are the usual kernel host tools
+(`make`, `gcc`/clang, `flex`, `bison`, `bc`, `pahole`, `openssl`, `kmod`/`depmod`,
+binutils).
+
+Output of a successful build (`<out-dir>`):
+
+- `vmlinuz` — copy of `arch/x86/boot/bzImage`
+- `config` — final `.config` after fragment merge and `olddefconfig`
+- `release` — kernel release string (custom fragment sets `CONFIG_LOCALVERSION="-cider"`)
+- `System.map`
+- `modules/lib/modules/<release>/` — `modules_install` tree (self-contained; build/source symlinks removed)
+- `kernel-build.json` — source version, release, config/fragment sha256, image sha256/size, overlay mode, module count and build environment
+- `build/` — Kbuild `O=` output tree; `logs/` — configure/merge/olddefconfig/syncconfig/check/build logs
+
+For reproducible builds set `SOURCE_DATE_EPOCH` (converted to
+`KBUILD_BUILD_TIMESTAMP`) and optionally `KBUILD_BUILD_USER`/`KBUILD_BUILD_HOST`/
+`KBUILD_BUILD_VERSION`; the script defaults locale/timezone (`LC_ALL=C`,
+`TZ=UTC`), build user/host (`cider`), build version (`1`) and parallel jobs
+(`2`). The generated config and build inputs are digest-recorded in
+`kernel-build.json`.
+
+### Wiring the custom build into the initrd and QEMU drivers
+
+`--kernel-build DIR` tells `build-initrd.sh` to take `vmlinuz`, `config`,
+`release` and `modules/` from the custom build output:
+
+```bash
+bash images/linux/build-initrd.sh \
+  --out-dir /tmp/cider-p2g-out \
+  --kernel-build /tmp/cider-kernel-out
+
+bash images/linux/run-qemu-boot.sh \
+  --out-dir /tmp/cider-p2g-out \
+  --kernel-build /tmp/cider-kernel-out \
+  --rebuild
+
+bash images/linux/run-qemu-guest.sh \
+  --out-dir /tmp/cider-p2g-out \
+  --kernel-build /tmp/cider-kernel-out \
+  --rebuild \
+  --guest-root /home/cuteaplane/.gemini/antigravity/scratch/macos-rootfs
+```
+
+You can also pass `--kernel PATH`, `--kernel-config PATH` and
+`--modules-dir DIR` (a module tree root containing `lib/modules/<kver>`, not the
+`<kver>` directory itself) individually to `build-initrd.sh`.
+
+OverlayFS handling in `build-initrd.sh` follows the validated config:
+
+- `CONFIG_OVERLAY_FS=y` (the shipped fragment): OverlayFS is builtin, **no**
+  `overlay.ko` and no `/lib/modules/<kver>` are staged or required; the manifest
+  records `"overlay": {"mode": "builtin", ...}` and `modules: []`. `/init`
+  warns that no `modules.dep` exists and verifies the filesystem via
+  `/proc/filesystems`.
+- `CONFIG_OVERLAY_FS=m`: modules are taken first from `--modules-dir` /
+  `--kernel-build` (`<dir>/lib/modules/<kver>/kernel/fs/overlayfs/overlay.ko*`
+  and `modules.dep`), otherwise from the host `/lib/modules/<kver>` as before.
+  The overlay module and its dependency closure are decompressed into the
+  initrd and listed in the manifest; if `=m` but no module tree is available
+  `build-initrd.sh` fails with a clear error.
+- `CONFIG_OVERLAY_FS` unset/n, or any missing required capability (`X86_64`,
+  4 KiB page choice, `BLK_DEV_INITRD`/`RD_GZIP`, devtmpfs/proc/sysfs/tmpfs,
+  ext4, virtio-pci/blk, 8250 serial console, ACPI/PCI, ELF/script/multiuser,
+  seccomp): validation fails before packaging with the per-symbol
+  `KERNEL-CONFIG ERROR` lines and `manifest.json` is not replaced. Run the
+  checker directly with:
+  `python3 images/linux/check-kernel-config.py check --config /path/to/.config`.
+
+Config generation also requires Linux ≥ 5.11 (SUD); `build-kernel.sh` rejects
+older source trees. Recommended desktop/runtime options (`MEMFD_CREATE`,
+`FUSE_FS`, `NAMESPACES`/`USER_NS`, `SECCOMP_FILTER`, `UNIX`/`NET`, tmpfs xattr)
+are included in the fragment and reported as warnings only if a custom config
+omits them.
+
 ## Out-of-tree artifacts (`<out-dir>`)
 
 - `initrd.img.gz`, `initrd-root/` — packed and staged initramfs
-- `manifest.json` — kernel path/version/description/sha256, kernel config sha256
-  and required `CONFIG_*` checks, module list (path/sha256/license/depends),
-  firmware policy (`none` needed for q35 serial+virtio), BusyBox, `cider`,
-  `cider_session_test`, probes, shared libraries and initrd digest/size
+- `manifest.json` — kernel path/version/description/sha256, origin (`host` or
+  `custom-build`), optional build/modules directory, kernel config sha256 and
+  required `CONFIG_*` checks, overlay mode (`builtin`/`module`), module list
+  (path/sha256/license/depends; empty for builtin overlay), firmware policy
+  (`none` needed for q35 serial+virtio), BusyBox, `cider`, `cider_session_test`,
+  probes, shared libraries and initrd digest/size
 - `licenses.txt` — human-readable component/license/sha256 inventory
 - `build/ports/` — out-of-tree CMake build of `cider` and `cider_session_test`
 - `logs/qemu-boot-<token>.serial.log` / `.qemu.err.log` / `.cmd`
@@ -171,7 +278,11 @@ FAIL/SKIP results for required tests, and (guest) digest or marker mismatches.
 
 Host: `qemu-system-x86_64`, `busybox` (static), `cpio`, `gzip`, `zstd`,
 `gcc`, `cmake`, `readelf`/`ldd` (binutils), `file`, `mkfs.ext4`/`mke2fs`
-(e2fsprogs), `python3`, `timeout`, `sha256sum`, `od`. Kernel modules for the
-target release (`/lib/modules/<kver>/kernel/fs/overlayfs/overlay.ko*`) are taken
-from the host's matching same-version package; `build-initrd.sh` fails clearly
-if the kernel release and module directory do not match.
+(e2fsprogs), `python3`, `timeout`, `sha256sum`, `od`. Kernel modules are only
+needed when the kernel config has `CONFIG_OVERLAY_FS=m`: they are taken from
+`--modules-dir`/`--kernel-build` when given, otherwise from the host's matching
+same-version package (`/lib/modules/<kver>/kernel/fs/overlayfs/overlay.ko*`);
+`build-initrd.sh` fails clearly if the kernel release and module directory do
+not match. With builtin overlay (`CONFIG_OVERLAY_FS=y`) no host module tree is
+required. `build-kernel.sh` additionally needs a clean Linux ≥ 5.11 source tree
+and the usual kernel build tools.

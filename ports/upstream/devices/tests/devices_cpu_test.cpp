@@ -5,17 +5,64 @@
 // with --gc-sections so only the pure CPU paths are pulled in, without a
 // display, GPU host socket, or shared-memory arena.
 
+#include <pthread.h>
+
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
+#include "commpage.h"
 #include "gpu.h"
+#include "hostlink.h"
+#include "ipc.h"
 #include "iosurface.h"
+#include "path.h"
+#include "shm.h"
+#include "signals.h"
 #include "vm.h"
 
 namespace idroid {
 char g_exe_path[1024] = "/usr/bin/k7-probe";
+
+// Sibling-kernel symbols pulled in by the CPU sections linked here (gpu.cpp's pipe helpers
+// and iosurface.cpp's retire path). They stay inert: no GPU host or shared arena is used.
+namespace shm {
+void* alloc(size_t size) { return std::calloc(1, size); }
+void free(void* p) { std::free(p); }
+QuiesceGuard::QuiesceGuard() {}
+QuiesceGuard::~QuiesceGuard() {}
+}  // namespace shm
+
+namespace path {
+const char* shm_dir() { return "/tmp"; }
+}  // namespace path
+
+namespace vm {
+uint64_t allocate(uint64_t, uint64_t, uint64_t, bool) { return 0; }
+}  // namespace vm
+
+bool thread_ending() { return false; }
+
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  return pthread_create(t, attr, main, arg);
 }
+
+namespace commpage {
+uint64_t absolute_time() { return 0; }
+}  // namespace commpage
+
+namespace hostlink {
+int g_refresh_hz = 60;
+}  // namespace hostlink
+
+namespace ipc {
+uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 1; }
+uint64_t io_interest_create(uint32_t, uint64_t) { return 0; }
+void io_interest_cancel(uint64_t) {}
+bool io_interest_alive(uint64_t) { return false; }
+}  // namespace ipc
+}  // namespace idroid
 
 namespace {
 
@@ -131,6 +178,64 @@ void test_iosurface_layout() {
   }
 }
 
+void test_iosurface_3k_layout() {
+  // 3K BGRA8 at 3072x1920: 12288-byte rows already 64-byte aligned.
+  {
+    idroid::iosurface::Props p{};
+    p.width = 3072;
+    p.height = 1920;
+    p.pixel_format = 0x42475241u;  // 'BGRA'
+    check(idroid::iosurface::layout(p), "3K 3072x1920 BGRA layout succeeds");
+    check(p.bytes_per_row == 12288, "3K row stride is 12288");
+    check(p.alloc_size == idroid::vm::round_up(12288ull * 1920),
+          "3K alloc_size covers every row rounded to a page");
+  }
+
+  // 2880x1800 (3K60 desktop default): alloc_size rounds up to the next page.
+  {
+    idroid::iosurface::Props p{};
+    p.width = 2880;
+    p.height = 1800;
+    p.pixel_format = 0x42475241u;
+    check(idroid::iosurface::layout(p), "3K 2880x1800 BGRA layout succeeds");
+    check(p.bytes_per_row == 11520, "2880px row stride is 11520");
+    check(p.alloc_size == idroid::vm::round_up(11520ull * 1800),
+          "2880x1800 alloc_size is page-rounded");
+  }
+
+  // 3K with a stride shorter than one row is an error, not a clamped row.
+  {
+    idroid::iosurface::Props p{};
+    p.width = 3072;
+    p.height = 1920;
+    p.pixel_format = 0x42475241u;
+    p.bytes_per_row = 12284;
+    check(!idroid::iosurface::layout(p), "3K stride below width*4 is rejected");
+  }
+
+  // 3K with a size stopping before the last row's pixels is an error.
+  {
+    idroid::iosurface::Props p{};
+    p.width = 3072;
+    p.height = 1920;
+    p.pixel_format = 0x42475241u;
+    p.bytes_per_row = 12288;
+    p.alloc_size = 12288ull * 1919;
+    check(!idroid::iosurface::layout(p), "3K alloc_size short of the last row is rejected");
+  }
+
+  // 3K RGhA (half-float) uses 8 bytes per pixel and must still fit.
+  {
+    idroid::iosurface::Props p{};
+    p.width = 3072;
+    p.height = 1920;
+    p.pixel_format = 0x52476841u;  // 'RGhA'
+    check(idroid::iosurface::layout(p), "3K 3072x1920 RGhA layout succeeds");
+    check(p.bytes_per_element == 8 && p.bytes_per_row == 24576,
+          "3K RGhA row stride is 24576");
+  }
+}
+
 void test_bulk_attachments() {
   uint8_t at[132];
   uint8_t from[132];
@@ -196,6 +301,7 @@ void test_gpu_headless() {
 
 int main() {
   test_iosurface_layout();
+  test_iosurface_3k_layout();
   test_bulk_attachments();
   test_gpu_headless();
   std::printf("devices_cpu_test: checks=%d failures=%d\n", checks, failures);

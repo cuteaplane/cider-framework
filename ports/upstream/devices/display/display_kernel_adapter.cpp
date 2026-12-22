@@ -75,55 +75,62 @@ void* scanout_watch(void*) {
   dd::ScanoutDetector detector;
   using Clock = std::chrono::steady_clock;
   Clock::time_point next_vbl = Clock::now();
+  Clock::time_point next_scan = Clock::now();
   for (;;) {
     const uint64_t hz = idroid::hostlink::g_refresh_hz > 0
                             ? static_cast<uint64_t>(idroid::hostlink::g_refresh_hz)
                             : static_cast<uint64_t>(dd::kIntelDisplayRefreshHz);
     const uint64_t vbl_delta = idroid::commpage::kFrequency / hz;
     const auto vbl_period = std::chrono::nanoseconds(1000000000ull / hz);
-    const bool display_pipe_active = !idroid::hostlink::is_scanout(scanout_lock);
+    // Wake on the next VBL or scan deadline. VBL timestamps advance at the target
+    // refresh rate even while the VRAM scan backs off to 5 Hz when the desktop is
+    // static; scans are then aligned to the VBL grid so a 3K hash never delays a
+    // timestamp or drops the active 60 Hz cadence by its own scan time.
+    const auto wake = next_scan < next_vbl ? next_scan : next_vbl;
     {
       std::unique_lock<std::mutex> lk(g_watch_mu);
-      if (display_pipe_active) {
-        // DisplayPipe 接管后无需扫描软 VRAM，但按目标刷新率持续推进 StdFBShmem_t 的
-        // vblTime / vblDelta，使 WindowServer / CoreDisplay 始终看到活的硬件 VBL 时钟。
-        next_vbl += vbl_period;
-        const auto now = Clock::now();
-        if (next_vbl <= now) next_vbl = now + vbl_period;
-        if (g_watch_cv.wait_until(lk, next_vbl, [] { return !g_watch_run; })) break;
-      } else {
-        const auto delay =
-            std::chrono::microseconds(static_cast<int64_t>(detector.next_delay_us()));
-        if (g_watch_cv.wait_for(lk, delay, [] { return !g_watch_run; })) break;
-      }
+      if (g_watch_cv.wait_until(lk, wake, [] { return !g_watch_run; })) break;
     }
-    // 更新 StdFBShmem_t::vblTime (+64) 与 vblDelta (+72)。
-    {
-      std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
-      if (g_fb.cursor_addr && g_fb.cursor_bytes >= dd::kFbCursorVblDeltaOffset + 8) {
-        auto* header = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(g_fb.cursor_addr));
-        const uint64_t now_abs = idroid::commpage::absolute_time();
-        std::memcpy(header + dd::kFbCursorVblTimeOffset, &now_abs, sizeof(now_abs));
-        std::memcpy(header + dd::kFbCursorVblDeltaOffset, &vbl_delta, sizeof(vbl_delta));
+    const auto now = Clock::now();
+    if (now >= next_vbl) {
+      // 更新 StdFBShmem_t::vblTime (+64) 与 vblDelta (+72)。
+      {
+        std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
+        if (g_fb.cursor_addr && g_fb.cursor_bytes >= dd::kFbCursorVblDeltaOffset + 8) {
+          auto* header = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(g_fb.cursor_addr));
+          const uint64_t now_abs = idroid::commpage::absolute_time();
+          std::memcpy(header + dd::kFbCursorVblTimeOffset, &now_abs, sizeof(now_abs));
+          std::memcpy(header + dd::kFbCursorVblDeltaOffset, &vbl_delta, sizeof(vbl_delta));
+        }
       }
+      next_vbl += vbl_period;
+      if (next_vbl <= now) next_vbl = now + vbl_period;
     }
+    if (now < next_scan) continue;
     // 一旦 DisplayPipe (IOSurface) 接管了 hostlink scanout，软件 VRAM watcher
     // 必须停止触发 hostlink::changed()，避免双源抢刷导致画面撕裂与重影。
     if (!idroid::hostlink::is_scanout(scanout_lock)) {
       detector.note_unavailable();
-      continue;
-    }
-    bool changed = false;
-    {
-      std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
-      dd::FbPicture pic;
-      if (dd::fb_lock(g_fb, &pic)) {
-        changed = detector.check(pic.pixels, pic.width, pic.height, pic.bytes_per_row).changed;
-      } else {
-        detector.note_unavailable();
+    } else {
+      bool changed = false;
+      {
+        std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
+        dd::FbPicture pic;
+        if (dd::fb_lock(g_fb, &pic)) {
+          changed = detector.check(pic.pixels, pic.width, pic.height, pic.bytes_per_row).changed;
+        } else {
+          detector.note_unavailable();
+        }
       }
+      if (changed) idroid::hostlink::changed();
     }
-    if (changed) idroid::hostlink::changed();
+    // Schedule the next scan on the VBL grid: ceil-like rounding to the nearest
+    // refresh period preserves 60/30/15/10/5 Hz at 60 Hz and 120/240 Hz panels.
+    const uint64_t period_ns = static_cast<uint64_t>(vbl_period.count());
+    const uint64_t delay_ns = detector.next_delay_us() * 1000ull;
+    uint64_t ticks = (delay_ns + period_ns / 2) / period_ns;
+    if (ticks == 0) ticks = 1;
+    next_scan = next_vbl + std::chrono::nanoseconds((ticks - 1) * period_ns);
   }
   return nullptr;
 }
@@ -424,7 +431,9 @@ struct Reader {
     out.clear();
     const uint32_t n = u32();
     if (bad) return;
-    const uint32_t padded = (n + 3) & ~3u;
+    // n is guest-controlled: compute the padded length in 64 bits so
+    // 0xfffffffd..0xffffffff cannot wrap to 0 and bypass `need`.
+    const size_t padded = (static_cast<size_t>(n) + 3u) & ~static_cast<size_t>(3u);
     if (!need(padded)) return;
     out.assign(p, p + n);
     p += padded;
@@ -468,6 +477,12 @@ bool serve_method_locked(bool is_fb, const Request& rq, ReplySpec& out) {
     return true;
   }
   const uint32_t soc = scalar_out > 16 ? 16 : scalar_out;
+  // FB 0 and FB 9 mutate the shared cursor header that the scanout watcher also
+  // writes vblTime/vblDelta into; serialize them with hostlink's shared reader.
+  std::unique_lock<std::shared_mutex> cursor_lock;
+  if (is_fb && (selector == 0 || selector == 9)) {
+    cursor_lock = std::unique_lock<std::shared_mutex>(g_scanout_mu);
+  }
   dd::FbReply reply;
   const int32_t r =
       is_fb ? dd::fb_method(g_fb, selector, scalars, inband, static_cast<uint32_t>(eff), soc, reply)

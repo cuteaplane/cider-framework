@@ -92,6 +92,29 @@ endif()
 add_test(NAME k4_machine_test COMMAND k4_machine_test)
 set_tests_properties(k4_machine_test PROPERTIES TIMEOUT 60)
 
+add_executable(k4_sysctl_profile_test
+  k4_sysctl_profile_test.cpp
+  test_stubs.cpp
+  "${CIDER_REPO_ROOT}/kernel/bsd_sysctl.cpp"
+)
+target_link_libraries(k4_sysctl_profile_test PRIVATE
+  cider_upstream_machine
+  Threads::Threads
+)
+target_include_directories(k4_sysctl_profile_test PRIVATE "${CIDER_REPO_ROOT}/kernel")
+target_compile_features(k4_sysctl_profile_test PRIVATE cxx_std_20)
+set_target_properties(k4_sysctl_profile_test PROPERTIES CXX_EXTENSIONS ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(k4_sysctl_profile_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+# bsd_sysctl.cpp has sibling handlers that reference the rest of the kernel;
+# this test enters only the product sysctl entries, mirroring k4_mig_abi_test.
+target_link_options(k4_sysctl_profile_test PRIVATE
+  "-no-pie"
+  "-Wl,--unresolved-symbols=ignore-all")
+add_test(NAME k4_sysctl_profile_test COMMAND k4_sysctl_profile_test)
+set_tests_properties(k4_sysctl_profile_test PROPERTIES TIMEOUT 30)
+
 add_executable(k4_shm_test
   k4_shm_test.cpp
   test_stubs.cpp

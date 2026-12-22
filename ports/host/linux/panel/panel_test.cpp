@@ -415,13 +415,28 @@ void test_evdev_hid_mapping() {
   check_key(KEY_LEFT, 0x07, 0x50);
   check_key(KEY_MUTE, 0x0C, 0xE2);
   check_key(KEY_VOLUMEUP, 0x0C, 0xE9);
+  // ISO/JIS hardware keys that used to be dropped silently.
+  check_key(KEY_102ND, 0x07, 0x64);
+  check_key(KEY_RO, 0x07, 0x87);
+  check_key(KEY_KATAKANA, 0x07, 0x88);
+  check_key(KEY_HENKAN, 0x07, 0x8A);
+  check_key(KEY_MUHENKAN, 0x07, 0x8B);
+  check_key(KEY_YEN, 0x07, 0x89);
+  check_key(KEY_HANGEUL, 0x07, 0x90);
+  check_key(KEY_HANJA, 0x07, 0x91);
   CHECK(!cider::panel::evdev_key_to_hid(KEY_UNKNOWN).has_value());
   CHECK(cider::panel::is_modifier_usage(HidUsage{0x07, 0xE1}));
   CHECK(!cider::panel::is_modifier_usage(HidUsage{0x07, 0x04}));
   CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_LEFT), std::optional<uint32_t>(1u));
   CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_RIGHT), std::optional<uint32_t>(2u));
   CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_MIDDLE), std::optional<uint32_t>(4u));
-  CHECK(!cider::panel::evdev_button_to_mask(BTN_SIDE).has_value());
+  // hostlink.h IDPT already defines 8 = back, 16 = forward (the guest exposes
+  // five mouse buttons); Linux reports them as BTN_SIDE/BTN_EXTRA or aliases.
+  CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_SIDE), std::optional<uint32_t>(8u));
+  CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_EXTRA), std::optional<uint32_t>(16u));
+  CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_BACK), std::optional<uint32_t>(8u));
+  CHECK_EQ(cider::panel::evdev_button_to_mask(BTN_FORWARD), std::optional<uint32_t>(16u));
+  CHECK(!cider::panel::evdev_button_to_mask(BTN_TASK).has_value());
 
   const auto record = cider::panel::encode_key_record({0x07, 0x04}, true);
   CHECK_EQ(cider::panel::load_le32(record.data()), cider::panel::kMagicKey);
@@ -592,6 +607,285 @@ void test_wheel_directions() {
   }
 }
 
+void test_hidpi_pointer_geometry_recompute() {
+  RecordCapture capture;
+  InputEncoder encoder(capture.sink());
+  encoder.set_focus(true);
+
+  // 3K 3:2 panel inside a 1440x900 16:10 window: content is 1350x900 at x=45,
+  // so surface (720, 450) is the panel centre.
+  encoder.pointer_enter(720.0, 450.0);  // before the first frame sets the panel size
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(0));
+  encoder.set_panel_size(3000, 2000);
+  encoder.set_surface_size(1440, 900);
+  auto normalized = encoder.pointer_normalized();
+  CHECK(nearly_equal(normalized.first, 0.5f));
+  CHECK(nearly_equal(normalized.second, 0.5f));
+
+  // The first button press after the first frame must use the remembered
+  // surface position, not a made-up default centre or a dropped event.
+  encoder.pointer_button_event(BTN_LEFT, true);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  if (capture.records.size() == 1) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data()), cider::panel::kMagicPointer);
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 4), 1u);
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 12), 0.5f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 16), 0.5f));
+  }
+
+  // Moving then resizing the window without another motion event must still
+  // map the last surface-local point through the new geometry (the Wayland
+  // click location is the last enter/motion, in surface-local coordinates).
+  capture.clear();
+  encoder.pointer_motion(1395.0, 900.0);  // right/bottom edge of the old 1440x900 surface
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  encoder.set_surface_size(2880, 1800);
+  capture.clear();
+  encoder.pointer_button_event(BTN_RIGHT, true);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  if (capture.records.size() == 1) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 4), 3u);
+    // panel 3000x2000 inside 2880x1800: content 2700x1800 at x=90.
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 12),
+                       (1395.0f - 90.0f) / 2700.0f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 16), 0.5f));
+  }
+
+  // A panel resolution change updates the letterbox without a pointer move.
+  encoder.set_panel_size(3000, 1500);  // 2:1 panel inside 2880x1800: 2880x1440 at y=180
+  capture.clear();
+  encoder.pointer_button_event(BTN_RIGHT, false);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  if (capture.records.size() == 1) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 4), 1u);
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 12),
+                       1395.0f / 2880.0f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 16),
+                       (900.0f - 180.0f) / 1440.0f));
+  }
+
+  // Before the panel size is known a click is dropped instead of inventing a
+  // centre coordinate.
+  RecordCapture unknown;
+  InputEncoder fresh(unknown.sink());
+  fresh.set_focus(true);
+  fresh.pointer_enter(10.0, 10.0);
+  fresh.pointer_button_event(BTN_LEFT, true);
+  CHECK_EQ(unknown.records.size(), static_cast<size_t>(0));
+  CHECK_EQ(fresh.buttons(), 0u);
+}
+
+void test_pointer_leave_and_disconnect_state() {
+  RecordCapture capture;
+  InputEncoder encoder(capture.sink());
+  encoder.set_panel_size(1280, 720);
+  encoder.set_surface_size(1280, 720);
+  encoder.set_focus(true);
+
+  encoder.pointer_motion(640.0, 360.0);
+  encoder.pointer_button_event(BTN_LEFT, true);
+  encoder.pointer_button_event(BTN_MIDDLE, true);
+  CHECK_EQ(encoder.buttons(), 5u);
+  capture.clear();
+  encoder.pointer_leave();  // focus left the surface while buttons were held
+  CHECK_EQ(encoder.buttons(), 0u);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  if (capture.records.size() == 1) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data()), cider::panel::kMagicPointer);
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 4), 0u);
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 8), 1u);
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 12), 0.5f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 16), 0.5f));
+  }
+  capture.clear();
+  encoder.pointer_button_event(BTN_LEFT, false);  // stray release after leave
+  encoder.pointer_leave();
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(0));
+
+  // Side buttons use the wire protocol's back/forward bits.
+  encoder.pointer_enter(320.0, 180.0);
+  capture.clear();
+  encoder.pointer_button_event(BTN_SIDE, true);
+  encoder.pointer_button_event(BTN_EXTRA, true);
+  encoder.pointer_button_event(BTN_LEFT, true);
+  encoder.pointer_button_event(BTN_SIDE, false);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(4));
+  const uint32_t expected_masks[] = {8u, 24u, 25u, 17u};
+  for (size_t i = 0; i < capture.records.size() && i < 4; ++i) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[i].data()), cider::panel::kMagicPointer);
+    CHECK_EQ(cider::panel::load_le32(capture.records[i].data() + 4), expected_masks[i]);
+  }
+  CHECK_EQ(encoder.buttons(), 17u);
+
+  // Disconnect: held keys/buttons are cleared without emitting, focus and the
+  // pointer position stay, and the next press is not mistaken for a repeat.
+  encoder.key_event(KEY_LEFTCTRL, true);
+  encoder.key_event(KEY_A, true);
+  CHECK_EQ(encoder.buttons(), 17u);
+  CHECK_EQ(encoder.pressed_key_count(), static_cast<size_t>(2));
+  capture.clear();
+  encoder.reset_held_state();
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(0));
+  CHECK_EQ(encoder.buttons(), 0u);
+  CHECK_EQ(encoder.pressed_key_count(), static_cast<size_t>(0));
+  CHECK(encoder.focused());
+  CHECK(!encoder.modifier_active(Modifier::kControl));
+  capture.clear();
+  encoder.pointer_motion(650.0, 360.0);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));
+  if (capture.records.size() == 1) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data() + 4), 0u);
+  }
+  capture.clear();
+  encoder.key_event(KEY_A, true);
+  encoder.key_event(KEY_A, false);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(2));
+  encoder.set_focus(false);
+}
+
+void test_axis_accumulator_and_frame_encoding() {
+  cider::panel::PointerAxisAccumulator accumulator;
+  double vertical = 0.0;
+  double horizontal = 0.0;
+  accumulator.add_axis(WaylandAxis::kVertical, 4.0);
+  accumulator.add_axis(WaylandAxis::kVertical, 6.0);
+  accumulator.add_axis(WaylandAxis::kHorizontal, -10.0);
+  CHECK(accumulator.take(WaylandAxis::kVertical, &vertical));
+  CHECK(nearly_equal(vertical, 10.0));
+  CHECK(accumulator.take(WaylandAxis::kHorizontal, &horizontal));
+  CHECK(nearly_equal(horizontal, -10.0));
+  CHECK(!accumulator.take(WaylandAxis::kVertical, &vertical));
+
+  // axis_value120 (120 per detent) wins over the continuous axis value in the
+  // same frame and accumulates within the frame.
+  accumulator.add_axis(WaylandAxis::kVertical, 5.0);
+  accumulator.add_value120(WaylandAxis::kVertical, 60);
+  CHECK(accumulator.take(WaylandAxis::kVertical, &vertical));
+  CHECK(nearly_equal(vertical, 5.0));  // half a detent in 10-unit continuous scale
+  accumulator.add_value120(WaylandAxis::kVertical, -30);
+  accumulator.add_value120(WaylandAxis::kVertical, -90);
+  CHECK(accumulator.take(WaylandAxis::kVertical, &vertical));
+  CHECK(nearly_equal(vertical, -10.0));
+
+  // axis_relative_direction inverted: undo the host natural-scrolling flip so
+  // the guest receives the device direction.
+  accumulator.set_relative_direction(WaylandAxis::kVertical, true);
+  accumulator.add_axis(WaylandAxis::kVertical, 10.0);
+  CHECK(accumulator.take(WaylandAxis::kVertical, &vertical));
+  CHECK(nearly_equal(vertical, -10.0));
+  accumulator.add_axis(WaylandAxis::kHorizontal, 10.0);
+  CHECK(accumulator.take(WaylandAxis::kHorizontal, &horizontal));
+  CHECK(nearly_equal(horizontal, 10.0));  // direction flag was per-frame
+
+  // axis_discrete fallback when the continuous value is zero.
+  accumulator.add_axis(WaylandAxis::kVertical, 0.0);
+  accumulator.add_discrete(WaylandAxis::kVertical, 2);
+  CHECK(accumulator.take(WaylandAxis::kVertical, &vertical));
+  CHECK(nearly_equal(vertical, 20.0));
+
+  // A zero stop event clears state and is not emitted.
+  accumulator.add_axis(WaylandAxis::kVertical, 0.0);
+  CHECK(!accumulator.take(WaylandAxis::kVertical, &vertical));
+
+  RecordCapture capture;
+  InputEncoder encoder(capture.sink());
+  encoder.set_panel_size(1280, 720);
+  encoder.set_surface_size(1280, 720);
+  encoder.set_focus(true);
+  accumulator.set_relative_direction(WaylandAxis::kVertical, true);
+  accumulator.add_axis(WaylandAxis::kVertical, 10.0);  // natural-scroll flipped
+  accumulator.add_axis(WaylandAxis::kHorizontal, -20.0);
+  CHECK(accumulator.take(WaylandAxis::kVertical, &vertical));
+  CHECK(accumulator.take(WaylandAxis::kHorizontal, &horizontal));
+  encoder.pointer_axis_frame(vertical, horizontal);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(1));  // one diagonal record
+  if (capture.records.size() == 1) {
+    CHECK_EQ(cider::panel::load_le32(capture.records[0].data()), cider::panel::kMagicWheel);
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 4), 1.0f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(capture.records[0].data() + 8), 2.0f));
+  }
+  capture.clear();
+  encoder.pointer_axis_frame(0.0, 0.0);
+  CHECK_EQ(capture.records.size(), static_cast<size_t>(0));
+}
+
+void test_input_write_queue_pointer_coalescing() {
+  using cider::panel::InputWriteQueue;
+  constexpr size_t kRecordSize = cider::panel::kInputRecordBytes;
+  int fds[2];
+  const int rc = socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds);
+  CHECK_EQ(rc, 0);
+  if (rc != 0) return;
+
+  InputWriteQueue queue;
+  // A 5000 Hz hover stream during a peer stall used to overflow the 1024
+  // record queue and disconnect the panel.  Absolute motion records with the
+  // same button state coalesce to the newest position once the run is
+  // established.
+  bool all_pushed = true;
+  for (uint32_t i = 0; i < 5000; ++i) {
+    const auto record = cider::panel::encode_pointer_record(
+        0, true, static_cast<float>(i) / 10000.0f, 0.5f);
+    if (!queue.push(record.data(), record.size())) all_pushed = false;
+  }
+  CHECK(all_pushed);
+  std::vector<uint8_t> received;
+  while (!queue.empty()) {
+    CHECK(queue.flush(fds[0]) != InputWriteQueue::Result::kError);
+    uint8_t bytes[4096];
+    for (;;) {
+      const ssize_t n = recv(fds[1], bytes, sizeof(bytes), 0);
+      if (n <= 0) break;
+      received.insert(received.end(), bytes, bytes + n);
+    }
+  }
+  CHECK_EQ(received.size(), 2 * kRecordSize);
+  if (received.size() == 2 * kRecordSize) {
+    CHECK(nearly_equal(cider::panel::load_le_f32(received.data() + 12), 0.0f));
+    CHECK(nearly_equal(cider::panel::load_le_f32(received.data() + 12 + kRecordSize),
+                      4999.0f / 10000.0f));
+  }
+
+  // Button transitions stay explicit, key/wheel records are bars, and every
+  // run collapses to its last position.
+  auto motion = [](uint32_t buttons, float x) {
+    return cider::panel::encode_pointer_record(buttons, true, x, 0.5f);
+  };
+  const auto m0 = motion(0, 0.1f);
+  const auto press = motion(1, 0.2f);
+  const auto drag1 = motion(1, 0.3f);
+  const auto drag2 = motion(1, 0.4f);
+  const auto drag3 = motion(1, 0.9f);
+  const auto release = motion(0, 0.5f);
+  const auto hover1 = motion(0, 0.6f);
+  const auto hover2 = motion(0, 0.7f);
+  const auto key = cider::panel::encode_key_record({0x07, 0x04}, true);
+  const auto hover3 = motion(0, 0.8f);
+  const auto hover4 = motion(0, 0.9f);
+  for (const auto* record : {&m0, &press, &drag1, &drag2, &drag3, &release, &hover1, &hover2,
+                             &key, &hover3, &hover4}) {
+    CHECK(queue.push(record->data(), record->size()));
+  }
+  std::vector<uint8_t> bar_records;
+  CHECK(queue.flush(fds[0]) != InputWriteQueue::Result::kError);
+  uint8_t bytes[4096];
+  for (;;) {
+    const ssize_t n = recv(fds[1], bytes, sizeof(bytes), 0);
+    if (n <= 0) break;
+    bar_records.insert(bar_records.end(), bytes, bytes + n);
+  }
+  const std::vector<uint8_t> expected = [&] {
+    std::vector<uint8_t> out;
+    for (const auto* rec : {&m0, &press, &drag3, &release, &hover2, &key, &hover4}) {
+      out.insert(out.end(), rec->begin(), rec->end());
+    }
+    return out;
+  }();
+  CHECK(bar_records == expected);
+  close(fds[1]);
+  close(fds[0]);
+}
+
 void test_input_write_queue_backpressure() {
   using cider::panel::InputWriteQueue;
   constexpr size_t kRecordSize = cider::panel::kInputRecordBytes;
@@ -735,7 +1029,11 @@ int main() {
       {"key_encoding_and_dedupe", test_key_encoding_and_dedupe},
       {"xkb_modifiers_and_focus_release", test_xkb_modifiers_and_focus_release},
       {"pointer_mapping_and_buttons", test_pointer_mapping_and_buttons},
+      {"hidpi_pointer_geometry_recompute", test_hidpi_pointer_geometry_recompute},
+      {"pointer_leave_and_disconnect_state", test_pointer_leave_and_disconnect_state},
       {"wheel_directions", test_wheel_directions},
+      {"axis_accumulator_and_frame_encoding", test_axis_accumulator_and_frame_encoding},
+      {"input_write_queue_pointer_coalescing", test_input_write_queue_pointer_coalescing},
       {"input_write_queue_backpressure", test_input_write_queue_backpressure},
       {"shm_zero_copy_protocol", test_shm_zero_copy_protocol},
       {"no_pictures_opt_in_encoding", test_no_pictures_opt_in_encoding},

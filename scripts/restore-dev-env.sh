@@ -7,7 +7,7 @@
 #   1. 检查 APFS 块设备（默认 /dev/nvme0n1p5，可通过 CIDER_APFS_DEV 或 --dev 覆盖）；
 #   2. 检查或按需编译 apfsroot，并将只读合并根挂载到 /tmp/mnt/fullroot；
 #   3. 检查并配置 /tmp/cider-ports-build（CMake + Ninja + Clang），按需编译 cider；
-#   4. 按需生成 /tmp/cider-m3-ws/registry-wake.bin 及持久化 idroid 种子（identity/registry.bin/registry.version）；
+#   4. 按需生成 /tmp/cider-m3-ws/registry-wake.bin 及持久化 idroid 种子（identity/platform/registry.bin/registry.version，可按需选择 Intel profile 与电池 registry）；
 #   5. 按需交叉编译 x86_64 idroid-dns 联网 DNS 桥（供 --net 模式使用）；
 #   6. 复用仓库持久构建中已有的 Wayland 面板，并输出清晰的下一步启动命令。
 #
@@ -27,6 +27,12 @@ BUILD_DIR="${CIDER_PORTS_BUILD_DIR:-/tmp/cider-ports-build}"
 WORK_DIR="${CIDER_WORK_DIR:-/tmp/cider-m3-ws}"
 REGISTRY_BIN="${CIDER_REGISTRY_BIN:-$WORK_DIR/registry-wake.bin}"
 IDROID_SEED_DIR="${CIDER_IDROID_SEED:-$WORK_DIR/idroid-seed}"
+PLATFORM_PROFILE="${CIDER_PLATFORM_PROFILE:-${CIDER_PROFILE:-}}"
+PROFILE_EXPLICIT=0
+if [[ -n "$PLATFORM_PROFILE" ]]; then PROFILE_EXPLICIT=1; fi
+ENABLE_BATTERY="${CIDER_BATTERY:-0}"
+BATTERY_EXPLICIT=0
+if [[ "$ENABLE_BATTERY" == "1" ]]; then BATTERY_EXPLICIT=1; fi
 IDROID_DNS_BIN="${CIDER_IDROID_DNS_BIN:-$REPO_ROOT/build/guest-dns/idroid-dns-x86_64}"
 PANEL_BIN="${CIDER_PANEL_BIN:-$WORK_DIR/build/host/linux/panel/cider-panel-wayland}"
 BUILD_TYPE="${CIDER_BUILD_TYPE:-RelWithDebInfo}"
@@ -63,6 +69,8 @@ usage() {
   --dev <设备>       覆盖 APFS 块设备路径（默认: /dev/nvme0n1p5，等价于 CIDER_APFS_DEV）
   --no-build         仅检查/配置 CMake，跳过编译 cider（等价于 CIDER_RESTORE_BUILD=0）
   --no-registry      跳过 registry-wake.bin 生成（等价于 CIDER_RESTORE_REGISTRY=0）
+  --profile <预设>   选择 Intel PlatformInfo 预设重新生成 idroid 种子/registry（default 或 MacBookPro16,2 等，等价于 CIDER_PLATFORM_PROFILE）
+  --battery          生成含 AppleSmartBattery/IOPMPowerSource 的 Intel 电池 registry（等价于 CIDER_BATTERY=1）
   --dry-run          仅打印将要执行的动作，不实际创建/编译/挂载
   -h, --help         显示本帮助信息
 
@@ -74,7 +82,9 @@ usage() {
   CIDER_PORTS_BUILD_DIR    CMake 构建目录（默认: /tmp/cider-ports-build）
   CIDER_WORK_DIR           工作目录（默认: /tmp/cider-m3-ws）
   CIDER_REGISTRY_BIN       IOKit registry 输出路径（默认: /tmp/cider-m3-ws/registry-wake.bin）
-  CIDER_IDROID_SEED        idroid 种子目录（默认: $WORK_DIR/idroid-seed，含 identity/registry.bin/registry.version）
+  CIDER_IDROID_SEED        idroid 种子目录（默认: $WORK_DIR/idroid-seed，含 identity/platform/registry.bin/registry.version）
+  CIDER_PLATFORM_PROFILE   Intel PlatformInfo 预设（default 或 MacBookPro16,2 等；等价于 --profile）
+  CIDER_BATTERY            1 生成含 AppleSmartBattery/IOPMPowerSource 的 Intel registry（等价于 --battery）
   CIDER_IDROID_DNS_BIN     x86_64 idroid-dns 输出路径（默认: <repo>/build/guest-dns/idroid-dns-x86_64）
   CIDER_BUILD_TARGET       CMake 编译目标（默认: cider；all 表示全部）
   CIDER_RESTORE_BUILD      1/0 是否按需编译 cider（默认: 1）
@@ -102,6 +112,23 @@ while (($#)); do
       ;;
     --no-registry)
       DO_REGISTRY=0
+      shift
+      ;;
+    --profile)
+      [[ $# -ge 2 && -n "$2" ]] || { log_err "--profile 需要 Intel profile 预设参数"; exit 2; }
+      PLATFORM_PROFILE="$2"
+      PROFILE_EXPLICIT=1
+      shift 2
+      ;;
+    --profile=*)
+      PLATFORM_PROFILE="${1#*=}"
+      [[ -n "$PLATFORM_PROFILE" ]] || { log_err "--profile 需要 Intel profile 预设参数"; exit 2; }
+      PROFILE_EXPLICIT=1
+      shift
+      ;;
+    --battery)
+      ENABLE_BATTERY=1
+      BATTERY_EXPLICIT=1
       shift
       ;;
     --dry-run)
@@ -390,6 +417,10 @@ if [[ "$DO_REGISTRY" != "1" ]]; then
 else
   need_registry=0
   need_seed=0
+  if [[ "$PROFILE_EXPLICIT" == "1" || "$BATTERY_EXPLICIT" == "1" ]]; then
+    need_registry=1
+    need_seed=1
+  fi
   if [[ ! -s "$REGISTRY_BIN" ]]; then
     need_registry=1
   fi
@@ -404,7 +435,7 @@ else
     reg_size="$(stat -c%s "$REGISTRY_BIN" 2>/dev/null || wc -c <"$REGISTRY_BIN")"
     log_skip "registry 镜像与 idroid 种子已存在: $REGISTRY_BIN (${reg_size} 字节), $IDROID_SEED_DIR"
   elif [[ "$DRY_RUN" == "1" ]]; then
-    echo "[dry-run] 将经 fwprep prepare-session 生成 $REGISTRY_BIN 与 $IDROID_SEED_DIR/{identity,registry.bin,registry.version}"
+    echo "[dry-run] 将经 fwprep prepare-session 生成 $REGISTRY_BIN 与 $IDROID_SEED_DIR/{identity,platform,registry.bin,registry.version}"
   else
     if ! is_fullroot_ready "$FULLROOT"; then
       log_err "fullroot 未就绪，无法生成 registry: $FULLROOT"
@@ -444,19 +475,35 @@ else
         "$TMP_SESS/root/System/Library/Kernels/kernel"
     fi
 
-    "$fwprep_bin" prepare-session -root "$FULLROOT" -session-dir "$TMP_SESS" >/dev/null
+    fwprep_args=(prepare-session -root "$FULLROOT" -session-dir "$TMP_SESS")
+    if [[ -n "$PLATFORM_PROFILE" ]]; then
+      fwprep_args+=(-platform-preset "$PLATFORM_PROFILE")
+    fi
+    if [[ "$ENABLE_BATTERY" == "1" ]]; then
+      fwprep_args+=(-battery)
+    fi
+    "$fwprep_bin" "${fwprep_args[@]}" >/dev/null
     idroid_src="$TMP_SESS/root/System/Library/Caches/idroid"
     reg_src="$idroid_src/registry.bin"
-    if [[ ! -s "$reg_src" ]]; then
-      log_err "fwprep prepare-session 未产出有效的 registry.bin"
+    if [[ ! -s "$reg_src" || ! -s "$idroid_src/identity" || ! -s "$idroid_src/platform" ]]; then
+      log_err "fwprep prepare-session 未产出有效的 identity/platform/registry.bin"
       exit 1
     fi
 
+    install_artifact() {
+      local src="$1" dst="$2"
+      if [[ -s "$dst" ]] && cmp -s "$src" "$dst"; then
+        return 1
+      fi
+      cp -f "$src" "$dst.tmp.$$"
+      chmod 0644 "$dst.tmp.$$"
+      mv -f "$dst.tmp.$$" "$dst"
+      return 0
+    }
+
     if [[ "$need_registry" == "1" ]]; then
       mkdir -p "$(dirname "$REGISTRY_BIN")"
-      cp -f "$reg_src" "$REGISTRY_BIN.tmp.$$"
-      chmod 0644 "$REGISTRY_BIN.tmp.$$"
-      mv -f "$REGISTRY_BIN.tmp.$$" "$REGISTRY_BIN"
+      install_artifact "$reg_src" "$REGISTRY_BIN" || true
       reg_size="$(stat -c%s "$REGISTRY_BIN" 2>/dev/null || wc -c <"$REGISTRY_BIN")"
       log_done "已生成 IOKit registry: $REGISTRY_BIN (${reg_size} 字节)"
     else
@@ -465,15 +512,15 @@ else
     fi
 
     mkdir -p "$IDROID_SEED_DIR"
-    for seed_file in identity registry.bin registry.version; do
+    for seed_file in identity platform registry.bin registry.version; do
       if [[ -s "$idroid_src/$seed_file" ]]; then
-        cp -f "$idroid_src/$seed_file" "$IDROID_SEED_DIR/$seed_file.tmp.$$"
-        chmod 0644 "$IDROID_SEED_DIR/$seed_file.tmp.$$"
-        mv -f "$IDROID_SEED_DIR/$seed_file.tmp.$$" "$IDROID_SEED_DIR/$seed_file"
+        install_artifact "$idroid_src/$seed_file" "$IDROID_SEED_DIR/$seed_file" || true
       fi
     done
-    if [[ -s "$IDROID_SEED_DIR/identity" ]]; then
-      log_done "已持久化 idroid 种子: $IDROID_SEED_DIR (identity/registry.bin/registry.version)"
+    if [[ -s "$IDROID_SEED_DIR/identity" && -s "$IDROID_SEED_DIR/platform" ]]; then
+      log_done "已持久化 idroid 种子: $IDROID_SEED_DIR (identity/platform/registry.bin/registry.version)"
+    elif [[ -s "$IDROID_SEED_DIR/identity" ]]; then
+      log_warn "idroid 种子缺少 platform 文件: $IDROID_SEED_DIR"
     else
       log_warn "idroid 种子缺少 identity 文件: $IDROID_SEED_DIR"
     fi
@@ -568,10 +615,15 @@ if [[ -s "$REGISTRY_BIN" ]]; then
 else
   echo "  registry 镜像: $REGISTRY_BIN (缺失)"
 fi
-if [[ -s "$IDROID_SEED_DIR/identity" ]]; then
-  echo "  idroid 种子:   $IDROID_SEED_DIR (已就绪)"
+if [[ -s "$IDROID_SEED_DIR/identity" && -s "$IDROID_SEED_DIR/platform" ]]; then
+  echo "  idroid 种子:   $IDROID_SEED_DIR (已就绪, identity/platform/registry.bin)"
+elif [[ -s "$IDROID_SEED_DIR/identity" ]]; then
+  echo "  idroid 种子:   $IDROID_SEED_DIR (旧种子: identity/registry.bin，无 platform)"
 else
   echo "  idroid 种子:   $IDROID_SEED_DIR (缺失)"
+fi
+if [[ -n "$PLATFORM_PROFILE" || "$ENABLE_BATTERY" == "1" ]]; then
+  echo "  Intel profile: ${PLATFORM_PROFILE:-default}$([[ "$ENABLE_BATTERY" == "1" ]] && echo ' + battery registry' || true)"
 fi
 echo "  联网 DNS 桥:   $IDROID_DNS_BIN ($dns_bridge_status)"
 echo "  Wayland 面板:  $PANEL_BIN ($panel_status)"
@@ -585,6 +637,22 @@ echo
 echo "下一步启动命令："
 echo "  # 默认离线隔离桌面会话"
 echo "  \"$SCRIPT_DIR/run-macos-desktop.sh\""
+if [[ -s "$IDROID_SEED_DIR/identity" && -s "$IDROID_SEED_DIR/platform" ]]; then
+  echo "  # 使用本次生成的 Intel profile/registry 种子（--seed 不会被旧 registry-wake.bin 覆盖）"
+  if [[ "$ENABLE_BATTERY" == "1" ]]; then
+    echo "  \"$SCRIPT_DIR/run-macos-desktop.sh\" --seed \"$IDROID_SEED_DIR\" --battery"
+  else
+    echo "  \"$SCRIPT_DIR/run-macos-desktop.sh\" --seed \"$IDROID_SEED_DIR\""
+  fi
+fi
+if [[ "$PROFILE_EXPLICIT" == "1" || "$BATTERY_EXPLICIT" == "1" ]]; then
+  echo "  # 也可由启动脚本直接经 fwprep 生成相同 profile 的种子"
+  if [[ "$ENABLE_BATTERY" == "1" ]]; then
+    echo "  \"$SCRIPT_DIR/run-macos-desktop.sh\" --profile \"${PLATFORM_PROFILE:-default}\" --battery"
+  else
+    echo "  \"$SCRIPT_DIR/run-macos-desktop.sh\" --profile \"${PLATFORM_PROFILE:-default}\""
+  fi
+fi
 echo "  # 可选：开启宿主机网络并同步 DNS（便于在 macOS 中使用 curl/git/brew）"
 echo "  \"$SCRIPT_DIR/run-macos-desktop.sh\" --net"
 if [[ -x "${BUILD_DIR}/../cider-m3-ws/gpu-linux/bin/gpu-host" || -x "$WORK_DIR/gpu-linux/bin/gpu-host" ]]; then

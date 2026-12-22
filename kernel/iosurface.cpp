@@ -53,7 +53,8 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 // IOSurface.framework's accessors).
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
                    kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
-                   kStBulk = 0x34;  // the bulk attachments: kBulkAttachments bytes
+                   kStBulkMac = 0x30,  // macOS 15 IOSurfaceClientGetBulkAttachments
+                   kStBulkIos = 0x34;  // iOS 27 / macOS 26+ bulk attachments
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -73,6 +74,10 @@ struct Surface {
   // In the surface RAM: its state page and pixels are the `ram_len` bytes from `ram_at`.
   bool in_ram;
   bool on_gpu;  // the GPU was asked to work on it in place
+  // Which bulk-attachment ABI the surface's clients use: 0 until a client sets any,
+  // 1 for macOS 15 (state+0x30, 0x74 bytes, method-27 fields at 0x78/0x80/0x88),
+  // 2 for iOS 27 (state+0x34, 0x84 bytes, fields at 0x88/0x90/0x98).
+  uint8_t bulk_layout;
   uint64_t ram_at, ram_len;
   Registration* unconfirmed = nullptr;
   uint64_t poller = 0;  // host pid:tid, zero while unclaimed
@@ -1343,10 +1348,25 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
   }
 }
 
+constexpr uint8_t kBulkLayoutMac = 1;
+constexpr uint8_t kBulkLayoutIos = 2;
+
+struct BulkLayout {
+  uint64_t state_offset;
+  uint64_t bytes;
+};
+
+static BulkLayout bulk_layout_of(uint8_t layout) {
+  return layout == kBulkLayoutMac ? BulkLayout{kStBulkMac, 0x74}
+                                  : BulkLayout{kStBulkIos, kBulkAttachments};
+}
+
 // The same in the state page of surface id, where every client reads them.
-static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_t have, uint64_t changed) {
-  if (have > kBulkAttachments) return kIOReturnBadArgument;
-  const bool seed_empty_dict = from && changed && have >= kBulkAttachments;
+static int32_t set_bulk_attachments_for(uint32_t id, const uint8_t* from, uint64_t have,
+                                        uint64_t changed, uint8_t layout) {
+  const BulkLayout lay = bulk_layout_of(layout);
+  if (have > lay.bytes) return kIOReturnBadArgument;
+  const bool seed_empty_dict = from && changed && have >= lay.bytes;
   // Take the per-surface KV stripe outside g->lock so empty-dict metadata initialization
   // cannot overwrite a concurrent selector 9/11 update, while keeping the live local
   // reference check (no SurfacePin fallback).
@@ -1355,7 +1375,8 @@ static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_
   Local l;
   if (!local(id, &l)) return kIOReturnNotFound;
   shm::Hold h(g->lock);  // two processes changing different ones
-  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + kStBulk), from, have, changed);
+  if (Surface* s = find(id)) s->bulk_layout = layout;
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + lay.state_offset), from, have, changed);
   // QuartzCore calls IOSurfaceCopyAllValues on surfaces with bulk attachments and passes the
   // result directly to CFDictionaryGetValue; IOSurfaceClientCopyAllValues returns NULL if
   // kStAttachSize is 0. Expose an empty dict (8B OSSerializeBinary) until KV entries exist.
@@ -1363,6 +1384,19 @@ static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_
     word(l, kStAttachSize)->store(8);
     if (word(l, kStAttachSeed)->load() == 0) word(l, kStAttachSeed)->store(3);
   }
+  return 0;
+}
+
+// Trap 9 removes the fields of the mask from whatever layout the surface last used. A
+// surface that never had method 27 called has zeroed bulk attachments at every layout.
+static int32_t remove_bulk_attachments(uint32_t id, uint64_t changed) {
+  Local l;
+  if (!local(id, &l)) return kIOReturnNotFound;
+  shm::Hold h(g->lock);
+  Surface* s = find(id);
+  if (!s || !s->bulk_layout) return 0;
+  const BulkLayout lay = bulk_layout_of(s->bulk_layout);
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + lay.state_offset), nullptr, lay.bytes, changed);
   return 0;
 }
 
@@ -1405,7 +1439,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
             if (retiring(s)) unlist(&s - g->s);
             id = g->next_id++;
             if (!id) id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, ram_at, ram_len};
+            s = {true, id, 1, p, in_ram, false, 0, ram_at, ram_len};
             break;
           }
       }
@@ -1572,16 +1606,29 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return 0;
     }
     case 27: {  // set bulk attachments
-      // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments): the attachments, how
-      // many of their bytes the caller has at 0x88, which of them changed at 0x90, the surface at
-      // 0x98. There is no call to read them: every client does so in the state page.
-      if (struct_in.size() < 0xa0) return kIOReturnBadArgument;
+      // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments) is the
+      // attachments followed by their byte count, the changed-field mask and the surface
+      // id. The structure grew by 16 bytes in iOS 27: macOS 15 sends 0x90 bytes with the
+      // three words at 0x78/0x80/0x88 and reads the fields from state+0x30, while iOS 27
+      // sends 0xa0 bytes with them at 0x88/0x90/0x98 and reads state+0x34.
       uint64_t have, changed;
       uint32_t id;
-      memcpy(&have, struct_in.data() + 0x88, 8);
-      memcpy(&changed, struct_in.data() + 0x90, 8);
-      memcpy(&id, struct_in.data() + 0x98, 4);
-      return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
+      uint8_t layout;
+      if (struct_in.size() >= 0xa0) {
+        layout = kBulkLayoutIos;
+        memcpy(&have, struct_in.data() + 0x88, 8);
+        memcpy(&changed, struct_in.data() + 0x90, 8);
+        memcpy(&id, struct_in.data() + 0x98, 4);
+      } else if (struct_in.size() >= 0x90) {
+        layout = kBulkLayoutMac;
+        memcpy(&have, struct_in.data() + 0x78, 8);
+        memcpy(&changed, struct_in.data() + 0x80, 8);
+        memcpy(&id, struct_in.data() + 0x88, 4);
+      } else {
+        return kIOReturnBadArgument;
+      }
+      return set_bulk_attachments_for(id, reinterpret_cast<const uint8_t*>(struct_in.data()),
+                                      have, changed, layout);
     }
     // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
     // timestamps, accelerator binding, notifications.
@@ -1639,7 +1686,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
     case 8:  // remove bridged values
       return 0;
     case 9:  // remove bulk attachments (id, which: the mask of method 27)
-      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
+      return static_cast<uint32_t>(remove_bulk_attachments(id, p[1]));
     default:
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);

@@ -148,26 +148,42 @@ class ScanoutDetector {
   }
 
   static Hash128 hash_full(const uint8_t* p, size_t total) noexcept {
+    // Eight independent FNV-style lanes keep the multiply dependency off the
+    // critical path: a 2880x1800 (20.7 MB) frame is read in 64-byte blocks.
     uint64_t h0 = 0xcbf29ce484222325ULL;
     uint64_t h1 = 0x84222325cbf29ce4ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    uint64_t h3 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t h4 = 0x94d049bb133111ebULL;
+    uint64_t h5 = 0x2545f4914f6cdd1dULL;
+    uint64_t h6 = 0x517cc1b727220a95ULL;
+    uint64_t h7 = 0x6eed0e9da4d94a4fULL;
+    auto mix_block = [&](const uint64_t (&v)[8]) {
+      h0 = (h0 ^ v[0]) * kPrime0;
+      h1 = (h1 ^ v[1]) * kPrime1;
+      h2 = (h2 ^ v[2]) * kPrime2;
+      h3 = (h3 ^ v[3]) * kPrime3;
+      h4 = (h4 ^ v[4]) * kPrime0;
+      h5 = (h5 ^ v[5]) * kPrime1;
+      h6 = (h6 ^ v[6]) * kPrime2;
+      h7 = (h7 ^ v[7]) * kPrime3;
+    };
     size_t off = 0;
-    for (; off + 16 <= total; off += 16) {
-      uint64_t lo = 0, hi = 0;
-      std::memcpy(&lo, p + off, 8);
-      std::memcpy(&hi, p + off + 8, 8);
-      h0 = (h0 ^ lo) * kPrime0;
-      h1 = (h1 ^ hi) * kPrime1;
+    for (; off + 64 <= total; off += 64) {
+      uint64_t v[8];
+      std::memcpy(v, p + off, sizeof v);
+      mix_block(v);
     }
     if (off < total) {
-      uint8_t tail[16] = {};
+      uint8_t tail[64] = {};
       std::memcpy(tail, p + off, total - off);
-      uint64_t lo = 0, hi = 0;
-      std::memcpy(&lo, tail, 8);
-      std::memcpy(&hi, tail + 8, 8);
-      h0 = (h0 ^ lo) * kPrime0;
-      h1 = (h1 ^ hi) * kPrime1;
+      uint64_t v[8];
+      std::memcpy(v, tail, sizeof v);
+      mix_block(v);
     }
-    return mix_pair(h0, h1, total);
+    const uint64_t a = h0 ^ std::rotl(h2, 17) ^ std::rotl(h4, 29) ^ std::rotl(h6, 41);
+    const uint64_t b = h1 ^ std::rotl(h3, 19) ^ std::rotl(h5, 31) ^ std::rotl(h7, 43);
+    return mix_pair(a, b, total);
   }
 
   static Hash128 hash_sparse(const uint8_t* p, size_t total) noexcept {

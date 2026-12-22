@@ -292,6 +292,42 @@ struct WheelValues {
 // axes invert.  A logical wheel detent (10.0 in wl_fixed units) is one unit.
 WheelValues wheel_from_wayland_axis(WaylandAxis axis, double value) noexcept;
 
+// Collects the scroll events of one wl_pointer.frame before they become IDCR
+// records.  wl_pointer sends a continuous axis event plus axis_discrete
+// (version 5-7) or axis_value120 (version 8+); axis_value120 is preferred when
+// both are present because it carries the exact detent fraction.  Since
+// version 9, axis_relative_direction reports whether the host's natural
+// scrolling setting flipped the axis away from the device's own direction;
+// take() removes that flip so the guest's own natural-scrolling setting is the
+// one that applies, matching the direct GPU window path.
+class PointerAxisAccumulator {
+ public:
+  // Continuous wl_fixed value: 10.0 units per wheel detent, positive down/right.
+  void add_axis(WaylandAxis axis, double wayland_value) noexcept;
+  // axis_value120: 120 units per wheel detent, positive down/right.
+  void add_value120(WaylandAxis axis, int32_t value120) noexcept;
+  // axis_discrete: whole wheel detents, positive down/right.
+  void add_discrete(WaylandAxis axis, int32_t detents) noexcept;
+  void set_relative_direction(WaylandAxis axis, bool inverted) noexcept;
+  // Returns the accumulated delta in Wayland continuous units (positive
+  // down/right, device direction) and clears this axis.  False when there was
+  // no nonzero axis event in the frame.
+  bool take(WaylandAxis axis, double* wayland_units) noexcept;
+  void clear() noexcept;
+
+ private:
+  struct AxisState {
+    double continuous = 0.0;
+    double value120 = 0.0;
+    double discrete = 0.0;
+    bool has_continuous = false;
+    bool has_value120 = false;
+    bool has_discrete = false;
+    bool inverted = false;
+  };
+  AxisState axes_[2]{};
+};
+
 // Encodes one 20-byte record.  These are exposed so the unit test can compare
 // every byte; the InputEncoder uses the same functions.
 std::array<uint8_t, kInputRecordBytes> encode_key_record(HidUsage usage, bool down) noexcept;
@@ -371,10 +407,16 @@ class InputEncoder {
   uint32_t surface_height() const noexcept;
 
   void pointer_enter(double surface_x, double surface_y);
+  // Pointer focus was lost (wl_pointer.leave, pointer capability removal):
+  // release any held pointer buttons so the guest cannot keep them stuck.
   void pointer_leave();
   void pointer_motion(double surface_x, double surface_y);
   void pointer_button_event(int evdev_button_code, bool pressed);
   void pointer_axis_event(WaylandAxis axis, double wayland_value);
+  // Emits one IDCR record for all scroll axes collected in a Wayland pointer
+  // frame (vertical/horizontal in Wayland continuous units, positive down/right
+  // in the device's direction).  A diagonal gesture becomes one record.
+  void pointer_axis_frame(double vertical_wayland, double horizontal_wayland);
 
   void key_event(int evdev_key_code, bool pressed);
 
@@ -383,6 +425,13 @@ class InputEncoder {
   // this keeps it correct when a compositor sends a modifier change without a
   // matching key event (for example after focus enters).
   void set_xkb_modifiers(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
+
+  // Drops held keys/buttons and resets the XKB state without emitting records.
+  // Used when the panel socket disconnects: the peer's hostlink releases the
+  // source on EOF, so a reconnected connection starts from a neutral state
+  // instead of re-asserting a stale button on the next motion.  Focus and the
+  // last pointer position are kept.
+  void reset_held_state();
 
   uint32_t buttons() const noexcept;
   size_t pressed_key_count() const noexcept;

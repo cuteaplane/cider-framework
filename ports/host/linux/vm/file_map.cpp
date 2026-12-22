@@ -183,7 +183,7 @@ VmStatus GuestMemory::map_file_batch(const FileMapBatchRequest& request,
           reinterpret_cast<void*>(static_cast<uintptr_t>(c.range.start));
       const std::size_t len = static_cast<std::size_t>(c.range.size());
       if (::munmap(addr, len) == 0) {
-        erase_region_by_id_locked(c.region_id);
+        erase_region_at_locked(c.range.start);
         ++rolled_back;
       } else {
         ++failed;
@@ -343,6 +343,7 @@ VmStatus GuestMemory::map_file_batch(const FileMapBatchRequest& request,
     region.protection = req.protection;
     region.max_protection = req.maximum_protection;
     regions_.emplace(region.range.start, region);
+    set_page_bits_locked(region.range.start, region.range.end, true);
     meta_[region.range.start] = MappingMeta{req.path, req.file_offset, false};
     created.push_back(Created{region.region_id, region.range});
   }

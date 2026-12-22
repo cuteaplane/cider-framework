@@ -2,14 +2,16 @@
 //
 // Cider Framework Phase 2 task F: the 'IDAU' audio stream decoder.
 //
-// kernel/hostlink.h (lines 65-71): the guest's audio driver opens
+// kernel/hostlink.h (lines 105-115): the guest's audio driver opens
 // /dev/idroid-audio and first writes 16 bytes,
 //   u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample,
 // all little-endian, then the interleaved PCM it plays, one write per IO cycle.
 // A read on the Linux side may carry any number of bytes: half a sample, one
 // sample, several cycles.  This decoder consumes the header once, then turns
-// the byte stream into fixed 4-byte stereo S16LE frames, preserving the 0-3
-// trailing bytes between reads.
+// the byte stream into fixed 4-byte stereo S16LE frames, preserving the
+// trailing bytes between reads.  The wire carries 16-bit signed integer PCM
+// (iPad and Mac) or 32-bit IEEE float PCM (iPhone); 32-bit float is converted
+// to S16LE here so every playback backend consumes one canonical frame type.
 
 #pragma once
 
@@ -25,8 +27,9 @@ namespace cider::audio {
 inline constexpr std::uint32_t kIdauMagic = 0x55414449u;  // 'IDAU' in LE bytes
 inline constexpr std::size_t kIdauHeaderBytes = 16;
 
-// Phase 2 accepts only the format the driver actually sends and the sample
-// consumer handles: 16-bit stereo.  Sample rate is validated into a sane range.
+// The host link carries stereo, either 16-bit signed integer or 32-bit IEEE
+// float (kernel/hostlink.h: "16 = signed integer, 32 = IEEE float, both little
+// endian").  Sample rate is validated into a sane range.
 inline constexpr std::uint32_t kIdauMaxSampleRate = 768000;
 
 struct IdauFormat {
@@ -41,7 +44,7 @@ enum class IdauError : std::uint32_t {
   kZeroSampleRate,       // sample rate 0
   kSampleRateTooHigh,    // sample rate above kIdauMaxSampleRate
   kUnsupportedChannels,  // channels != 2
-  kUnsupportedBits,      // bits per sample != 16
+  kUnsupportedBits,      // bits per sample is not 16 or 32
   kAlreadyFailed,        // feed() after an error without reset()
 };
 
@@ -102,7 +105,8 @@ class IdauDecoder {
   std::array<std::uint8_t, kIdauHeaderBytes> header_{};
   std::size_t header_fill_ = 0;
   IdauFormat format_{};
-  std::array<std::uint8_t, 4> residual_{};
+  std::uint32_t frame_bytes_ = 0;  // 4 (S16) or 8 (F32), computed from bits
+  std::array<std::uint8_t, 8> residual_{};
   std::size_t residual_fill_ = 0;
 };
 

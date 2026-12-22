@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -452,6 +453,143 @@ void test_scanout_detector() {
         "unavailable VRAM also backs off to 5 Hz");
 }
 
+uint16_t edid_clock_10k(const std::vector<uint8_t>& e) {
+  return static_cast<uint16_t>(e[54] | (e[55] << 8));
+}
+
+uint32_t edid_active_width(const std::vector<uint8_t>& e) {
+  return static_cast<uint32_t>(e[56] | ((e[58] >> 4) << 8));
+}
+uint32_t edid_blank_width(const std::vector<uint8_t>& e) {
+  return static_cast<uint32_t>(e[57] | ((e[58] & 0xf) << 8));
+}
+uint32_t edid_active_height(const std::vector<uint8_t>& e) {
+  return static_cast<uint32_t>(e[59] | ((e[61] >> 4) << 8));
+}
+uint32_t edid_blank_height(const std::vector<uint8_t>& e) {
+  return static_cast<uint32_t>(e[60] | ((e[61] & 0xf) << 8));
+}
+
+void test_panel_modes() {
+  struct Mode {
+    uint32_t w, h;
+    uint64_t vram;
+    uint32_t clock;
+    uint16_t clock10k;
+  };
+  constexpr Mode modes[] = {
+      {1440, 900, 5185536ull, 106500000u, 10650u},
+      {2880, 1800, 20738048ull, 367973760u, 36797u},
+      {3072, 1920, 23592960ull, 414560640u, 41456u},
+  };
+  for (const Mode& m : modes) {
+    bool ok = false;
+    const uint64_t vram = fb_vram_bytes(m.w, m.h, &ok);
+    check(ok && vram == m.vram && (vram % 4096) == 0,
+          "panel mode VRAM is 4 KiB-aligned and matches its geometry");
+    check(intel_pixel_clock_for_refresh(m.w, m.h, 60) == m.clock,
+          "panel mode 60 Hz pixel clock matches the CVT timing");
+
+    FbGuard g;
+    check(fb_ensure(g.fb, m.w, m.h) == kIOReturnSuccess && g.fb.vram_bytes == m.vram,
+          "panel mode VRAM allocates");
+    FbPicture pic;
+    check(fb_lock(g.fb, &pic) && pic.width == m.w && pic.height == m.h &&
+              pic.bytes_per_row == static_cast<uint64_t>(m.w) * 4 && !pic.rgba16f,
+          "panel mode scanout layout has a width*4 BGRX stride");
+    FbReply r;
+    check(fb_method(g.fb, 1, {}, {}, 172, 0, r) == kIOReturnSuccess &&
+              get_u32(r.bytes, 0) == m.w * 4 && get_u32(r.bytes, 156) == m.w &&
+              get_u32(r.bytes, 160) == m.h,
+          "panel mode pixel information matches the geometry");
+    check(fb_method(g.fb, 5, {1}, {}, 204, 0, r) == kIOReturnSuccess &&
+              get_u32(r.bytes, 0) == m.w && get_u32(r.bytes, 4) == m.h &&
+              get_u32(r.bytes, 8) == (60u << 16) && get_u32(r.bytes, 16) == 7,
+          "panel mode mode information reports 60 Hz and dimensions");
+
+    const std::vector<uint8_t> e = make_intel_edid(m.w, m.h);
+    check(e.size() == 128, "panel mode EDID defaults to a 128-byte block");
+    if (e.size() != 128) continue;
+    uint8_t sum = 0;
+    for (uint8_t b : e) sum = static_cast<uint8_t>(sum + b);
+    check(sum == 0, "panel mode EDID checksum is zero");
+    check(edid_clock_10k(e) == m.clock10k,
+          "panel mode EDID derives the 60 Hz pixel clock from its dimensions");
+    check(edid_active_width(e) == m.w && edid_blank_width(e) == 464 &&
+              edid_active_height(e) == m.h && edid_blank_height(e) == 34,
+          "panel mode EDID detailed timing carries the active/blanking geometry");
+    const uint64_t total_px = static_cast<uint64_t>(m.w + 464u) * (m.h + 34u);
+    const double hz = static_cast<double>(edid_clock_10k(e)) * 10000.0 /
+                      static_cast<double>(total_px);
+    check(hz > 59.8 && hz < 60.2, "panel mode EDID pixel clock yields 60 Hz refresh");
+  }
+
+  // A second ensure with a different mode cannot silently reallocate VRAM.
+  FbGuard fixed;
+  check(fb_ensure(fixed.fb, 1440, 900) == kIOReturnSuccess &&
+            fb_ensure(fixed.fb, 2880, 1800) == kIOReturnBadArgument &&
+            fixed.fb.width == 1440 && fixed.fb.height == 900,
+        "fb_ensure keeps the fixed mode once VRAM is allocated");
+
+  // EDID fields and clock overflow boundaries must be refused, never wrapped.
+  check(make_intel_edid(0, 900).empty() && make_intel_edid(1440, 0).empty(),
+        "EDID refuses zero dimensions");
+  check(make_intel_edid(4096, 2160).empty() && make_intel_edid(3072, 4096).empty(),
+        "EDID refuses active dimensions beyond the 12-bit detailed-timing field");
+  check(make_intel_edid(2880, 1800, 655350000u).size() == 128 &&
+            make_intel_edid(2880, 1800, 655350001u).empty(),
+        "EDID accepts the maximum 16-bit 10 kHz clock and refuses above it");
+  check(make_intel_edid(2880, 1800, intel_pixel_clock_for_refresh(2880, 1800, 120)).empty(),
+        "EDID refuses a 3K 120 Hz clock that would wrap the 16-bit clock field");
+  check(intel_pixel_clock_for_refresh(0xffffffffu, 100, 60) ==
+                std::numeric_limits<uint32_t>::max() &&
+            intel_pixel_clock_for_refresh(0xffffffffu, 0xffffffffu, 0xffffffffu) ==
+                std::numeric_limits<uint32_t>::max() &&
+            intel_pixel_clock_for_refresh(8192, 8192, 60) == 4272255360u,
+        "pixel-clock arithmetic is 64-bit and saturates on uint32 overflow");
+
+  // High scalar bits must not alias mode 1.
+  FbGuard high;
+  check(fb_ensure(high.fb, 1440, 900) == kIOReturnSuccess, "mode high-bit test allocates");
+  FbReply r;
+  check(fb_method(high.fb, 5, {0x100000001ull}, {}, 204, 0, r) == kIOReturnBadArgument &&
+            fb_method(high.fb, 3, {0x100000001ull, 0}, {}, 0, 0, r) == kIOReturnUnsupported,
+        "mode selectors reject upper scalar bits instead of truncating to mode 1");
+}
+
+void test_scanout_detector_3k() {
+  constexpr uint32_t w = 2880, h = 1800;
+  constexpr uint64_t stride = static_cast<uint64_t>(w) * 4u;
+  std::vector<uint8_t> fb(static_cast<size_t>(stride) * h, 0);
+  for (size_t i = 0; i < fb.size(); i += 4096) fb[i] = static_cast<uint8_t>((i / 4096) & 0xffu);
+  ScanoutDetector det;
+  check(det.check(fb.data(), w, h, stride).changed, "3K detector baseline reports a change");
+  check(!det.check(fb.data(), w, h, stride).changed, "3K unchanged frame is not reported");
+  fb.back() ^= 0x80;
+  const auto last = det.check(fb.data(), w, h, stride);
+  check(last.changed && last.full_scan, "3K last-byte change is detected");
+  check(!det.check(fb.data(), w, h, stride).changed, "3K frame settles after the last-byte change");
+
+  // Let the detector reach deep idle, then verify a single-pixel change is
+  // still caught by the periodic full-scan fallback within 400 ms.
+  for (int i = 0; i < 80; ++i) det.check(fb.data(), w, h, stride);
+  check(det.next_delay_us() == ScanoutDetector::kBackoff5HzUs,
+        "3K detector reaches the 5 Hz idle cadence");
+  fb[(static_cast<size_t>(h / 2) * stride) + (w / 2) * 4] ^= 0x01;
+  uint64_t elapsed_us = 0;
+  bool detected = false;
+  for (int i = 0; i < 4; ++i) {
+    elapsed_us += det.next_delay_us();
+    const auto res = det.check(fb.data(), w, h, stride);
+    if (res.changed) {
+      detected = true;
+      break;
+    }
+  }
+  check(detected && elapsed_us <= 450000ULL,
+        "3K single-pixel change is caught by fallback within 400 ms");
+}
+
 void test_dynamic_refresh_rate() {
   FbState fb;
   fb.refresh_hz = 120;
@@ -489,6 +627,8 @@ int main() {
   test_edid();
   test_gpu_wrangler();
   test_scanout_detector();
+  test_panel_modes();
+  test_scanout_detector_3k();
   test_dynamic_refresh_rate();
   std::printf("intel_fb_test: checks=%d failures=%d\n", checks, failures);
   return failures == 0 ? 0 : 1;

@@ -51,7 +51,23 @@ using cider::panel::FrameDescriptor;
 using cider::panel::FrameLimits;
 using cider::panel::InputEncoder;
 using cider::panel::InputWriteQueue;
+using cider::panel::PointerAxisAccumulator;
 using cider::panel::WaylandAxis;
+
+// Newest wl_seat version whose wl_pointer events these headers declare.
+#if defined(WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION)
+constexpr uint32_t kWlSeatVersionCap = 9;
+#elif defined(WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+constexpr uint32_t kWlSeatVersionCap = 8;
+#elif defined(WL_POINTER_FRAME_SINCE_VERSION)
+constexpr uint32_t kWlSeatVersionCap = 7;
+#elif defined(WL_POINTER_AXIS_SOURCE_WHEEL_TILT_SINCE_VERSION)
+constexpr uint32_t kWlSeatVersionCap = 6;
+#elif defined(WL_SEAT_RELEASE_SINCE_VERSION)
+constexpr uint32_t kWlSeatVersionCap = 5;
+#else
+constexpr uint32_t kWlSeatVersionCap = 2;
+#endif
 
 uint64_t now_ms() {
   timespec ts{};
@@ -397,9 +413,8 @@ class PanelWindow {
     static_cast<PanelWindow*>(data)->handle_global(registry, name, interface, version);
   }
   static void registry_global_remove(void* data, wl_registry* registry, uint32_t name) {
-    (void)data;
     (void)registry;
-    (void)name;
+    static_cast<PanelWindow*>(data)->handle_global_remove(name);
   }
   static void wm_base_ping(void* data, xdg_wm_base* wm_base, uint32_t serial) {
     (void)data;
@@ -421,11 +436,13 @@ class PanelWindow {
   static void seat_capabilities(void* data, wl_seat* seat, uint32_t capabilities) {
     static_cast<PanelWindow*>(data)->handle_seat_capabilities(seat, capabilities);
   }
+#ifdef WL_SEAT_NAME_SINCE_VERSION
   static void seat_name(void* data, wl_seat* seat, const char* name) {
     (void)data;
     (void)seat;
     (void)name;
   }
+#endif
   static void keyboard_keymap(void* data, wl_keyboard* keyboard, uint32_t format, int32_t fd,
                               uint32_t size) {
     (void)keyboard;
@@ -449,8 +466,11 @@ class PanelWindow {
     (void)keyboard;
     (void)serial;
     (void)time;
+    // Version 10 added a "repeated" state (value 2); treating anything that is
+    // not an explicit release as down keeps a composite pass-through harmless
+    // if a compositor ever sends it (the encoder de-dupes repeats).
     static_cast<PanelWindow*>(data)->input_->key_event(static_cast<int>(key),
-                                                       state == WL_KEYBOARD_KEY_STATE_PRESSED);
+                                                       state != WL_KEYBOARD_KEY_STATE_RELEASED);
   }
   static void keyboard_modifiers(void* data, wl_keyboard* keyboard, uint32_t serial,
                                  uint32_t mods_depressed, uint32_t mods_latched,
@@ -460,12 +480,14 @@ class PanelWindow {
     static_cast<PanelWindow*>(data)->input_->set_xkb_modifiers(mods_depressed, mods_latched,
                                                                mods_locked, group);
   }
+#ifdef WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION
   static void keyboard_repeat_info(void* data, wl_keyboard* keyboard, int32_t rate, int32_t delay) {
     (void)data;
     (void)keyboard;
     (void)rate;
     (void)delay;
   }
+#endif
   static void pointer_enter(void* data, wl_pointer* pointer, uint32_t serial, wl_surface* surface,
                             wl_fixed_t sx, wl_fixed_t sy) {
     // 隐藏宿主机 Wayland 鼠标光标，避免与 guest macOS 渲染的光标叠成双光标。
@@ -495,17 +517,26 @@ class PanelWindow {
     static_cast<PanelWindow*>(data)->input_->pointer_button_event(
         static_cast<int>(button), state == WL_POINTER_BUTTON_STATE_PRESSED);
   }
+  static WaylandAxis wayland_axis(uint32_t axis) {
+    return axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? WaylandAxis::kVertical
+                                                   : WaylandAxis::kHorizontal;
+  }
   static void pointer_axis(void* data, wl_pointer* pointer, uint32_t time, uint32_t axis,
                            wl_fixed_t value) {
     (void)pointer;
     (void)time;
-    const WaylandAxis direction =
-        axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? WaylandAxis::kVertical : WaylandAxis::kHorizontal;
-    static_cast<PanelWindow*>(data)->input_->pointer_axis_event(direction, wl_fixed_to_double(value));
+    auto* window = static_cast<PanelWindow*>(data);
+    window->axis_accumulator_.add_axis(wayland_axis(axis), wl_fixed_to_double(value));
+    // wl_pointer.frame arrived in version 5; older compositors need the scroll
+    // flushed per event because no frame event will follow.
+    if (window->pointer_version_ < 5) {
+      window->flush_pointer_axis();
+    }
   }
+#ifdef WL_POINTER_FRAME_SINCE_VERSION
   static void pointer_frame(void* data, wl_pointer* pointer) {
-    (void)data;
     (void)pointer;
+    static_cast<PanelWindow*>(data)->flush_pointer_axis();
   }
   static void pointer_axis_source(void* data, wl_pointer* pointer, uint32_t source) {
     (void)data;
@@ -520,25 +551,34 @@ class PanelWindow {
   }
   static void pointer_axis_discrete(void* data, wl_pointer* pointer, uint32_t axis,
                                     int32_t discrete) {
-    (void)data;
     (void)pointer;
-    (void)axis;
-    (void)discrete;
+    // Version 5-7 clients get axis_discrete alongside the continuous axis
+    // event.  Keep it as a fallback for compositors that send a zero axis
+    // value with a nonzero discrete step.
+    static_cast<PanelWindow*>(data)->axis_accumulator_.add_discrete(wayland_axis(axis),
+                                                                    discrete);
   }
+#endif
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
   static void pointer_axis_value120(void* data, wl_pointer* pointer, uint32_t axis,
                                     int32_t value120) {
-    (void)data;
     (void)pointer;
-    (void)axis;
-    (void)value120;
+    // Version 8+ replaces axis_discrete with the exact 1/120-detent value.
+    static_cast<PanelWindow*>(data)->axis_accumulator_.add_value120(wayland_axis(axis),
+                                                                    value120);
   }
+#endif
+#ifdef WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION
   static void pointer_axis_relative_direction(void* data, wl_pointer* pointer, uint32_t axis,
                                               uint32_t direction) {
-    (void)data;
     (void)pointer;
-    (void)axis;
-    (void)direction;
+    // A v9 compositor says when the host's natural-scrolling setting reversed
+    // the axis from the device's direction; remove that flip so the guest's
+    // own setting applies (matching the --gpu-direct window path).
+    static_cast<PanelWindow*>(data)->axis_accumulator_.set_relative_direction(
+        wayland_axis(axis), direction == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
   }
+#endif
   static void buffer_release(void* data, wl_buffer* buffer) {
     (void)buffer;
     static_cast<Slot*>(data)->busy = false;
@@ -568,10 +608,75 @@ class PanelWindow {
           wl_registry_bind(registry, name, &xdg_wm_base_interface, std::min(version, 1u)));
       xdg_wm_base_add_listener(wm_base_, &s_wm_base_listener, this);
     } else if (std::strcmp(interface, wl_seat_interface.name) == 0) {
+      // Version 9 adds axis_relative_direction (host natural-scrolling
+      // inversion) without the unrelated version 10 key "repeated" state.
+      // Cap at the newest wl_pointer event this build's headers understand so
+      // an older wayland-client never receives an event it cannot decode.
+      seat_version_ = std::min(version, kWlSeatVersionCap);
+      seat_name_ = name;
       seat_ = static_cast<wl_seat*>(
-          wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 7u)));
+          wl_registry_bind(registry, name, &wl_seat_interface, seat_version_));
       wl_seat_add_listener(seat_, &s_seat_listener, this);
     }
+  }
+
+  void handle_global_remove(uint32_t name) {
+    if (seat_ != nullptr && name == seat_name_) handle_seat_removed();
+  }
+
+  void handle_seat_removed() {
+    if (seat_ == nullptr) return;
+    // The seat vanished without a guaranteed capabilities(0): release all held
+    // keys and buttons now, then destroy the focused devices before the seat.
+    input_->set_focus(false);
+    input_->pointer_leave();  // clears any stale buttons without emitting again
+    pointer_inside_ = false;
+    axis_accumulator_.clear();
+    destroy_pointer();
+    destroy_keyboard();
+    destroy_seat();
+    seat_name_ = 0;
+  }
+
+  void destroy_pointer() {
+    if (pointer_ == nullptr) return;
+#ifdef WL_POINTER_RELEASE_SINCE_VERSION
+    if (seat_version_ >= WL_POINTER_RELEASE_SINCE_VERSION) {
+      wl_pointer_release(pointer_);
+    } else
+#endif
+    {
+      wl_pointer_destroy(pointer_);
+    }
+    pointer_ = nullptr;
+    pointer_version_ = 0;
+  }
+
+  void destroy_keyboard() {
+    if (keyboard_ == nullptr) return;
+#ifdef WL_KEYBOARD_RELEASE_SINCE_VERSION
+    if (seat_version_ >= WL_KEYBOARD_RELEASE_SINCE_VERSION) {
+      wl_keyboard_release(keyboard_);
+    } else
+#endif
+    {
+      wl_keyboard_destroy(keyboard_);
+    }
+    keyboard_ = nullptr;
+  }
+
+  void destroy_seat() {
+    if (seat_ == nullptr) return;
+#ifdef WL_SEAT_RELEASE_SINCE_VERSION
+    if (seat_version_ >= WL_SEAT_RELEASE_SINCE_VERSION) {
+      wl_seat_release(seat_);
+    } else
+#endif
+    {
+      wl_seat_destroy(seat_);
+    }
+    seat_ = nullptr;
+    seat_version_ = 0;
   }
 
   bool init_wayland() {
@@ -643,18 +748,33 @@ class PanelWindow {
       input_->load_default_keymap();
     }
     if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) == 0 && keyboard_ != nullptr) {
-      wl_keyboard_release(keyboard_);
-      keyboard_ = nullptr;
       input_->set_focus(false);
+      destroy_keyboard();
     }
     if ((capabilities & WL_SEAT_CAPABILITY_POINTER) != 0 && pointer_ == nullptr) {
       pointer_ = wl_seat_get_pointer(seat);
+      pointer_version_ = seat_version_;
       wl_pointer_add_listener(pointer_, &s_pointer_listener, this);
     }
     if ((capabilities & WL_SEAT_CAPABILITY_POINTER) == 0 && pointer_ != nullptr) {
-      wl_pointer_release(pointer_);
-      pointer_ = nullptr;
+      // A pointer capability can disappear while a button is held (seat
+      // hot-unplug/switch); release it before dropping the proxy, otherwise
+      // the guest keeps the button down with no way to see the release.
+      input_->pointer_leave();
       pointer_inside_ = false;
+      axis_accumulator_.clear();
+      destroy_pointer();
+    }
+  }
+
+  void flush_pointer_axis() {
+    double vertical = 0.0;
+    double horizontal = 0.0;
+    const bool has_vertical = axis_accumulator_.take(WaylandAxis::kVertical, &vertical);
+    const bool has_horizontal =
+        axis_accumulator_.take(WaylandAxis::kHorizontal, &horizontal);
+    if (has_vertical || has_horizontal) {
+      input_->pointer_axis_frame(vertical, horizontal);
     }
   }
 
@@ -1048,6 +1168,7 @@ class PanelWindow {
     shm_ring_.destroy();
     shm_have_frame_ = false;
     clear_pending_shm_fds();
+    axis_accumulator_.clear();
     // 主动声明不接收 GPU host 直出的画面（'IDNP' 1），避免硬件直出时 hostlink
     // 每帧回头扫描同一 surface 诱发 kSurfaceLock / SURFACE_DOWNLOAD；同时协商
     // 三缓冲 memfd 零拷贝 + 脏区通知（'IDHS' 1）。
@@ -1076,6 +1197,13 @@ class PanelWindow {
     shm_force_full_ = true;
     clear_pending_shm_fds();
     input_queue_.clear();
+    // The guest hostlink releases every key and pointer button of a source
+    // when that source's socket reaches EOF (kernel/iokit.cpp kDisconnected).
+    // Mirror that locally: drop the encoder's held state without emitting, so
+    // a reconnected socket cannot re-assert a stale button on the next motion
+    // or lose the next press because the old key was still marked down.
+    input_->reset_held_state();
+    axis_accumulator_.clear();
     next_connect_ms_ = now_ms() + static_cast<uint64_t>(std::max(0, options_.retry_delay_ms));
   }
 
@@ -1156,14 +1284,8 @@ class PanelWindow {
       wl_callback_destroy(frame_cb_);
       frame_cb_ = nullptr;
     }
-    if (pointer_ != nullptr) {
-      wl_pointer_destroy(pointer_);
-      pointer_ = nullptr;
-    }
-    if (keyboard_ != nullptr) {
-      wl_keyboard_destroy(keyboard_);
-      keyboard_ = nullptr;
-    }
+    destroy_pointer();
+    destroy_keyboard();
     if (toplevel_ != nullptr) {
       xdg_toplevel_destroy(toplevel_);
       toplevel_ = nullptr;
@@ -1176,10 +1298,7 @@ class PanelWindow {
       wl_surface_destroy(surface_);
       surface_ = nullptr;
     }
-    if (seat_ != nullptr) {
-      wl_seat_destroy(seat_);
-      seat_ = nullptr;
-    }
+    destroy_seat();
     if (wm_base_ != nullptr) {
       xdg_wm_base_destroy(wm_base_);
       wm_base_ = nullptr;
@@ -1211,15 +1330,39 @@ class PanelWindow {
   static constexpr xdg_wm_base_listener s_wm_base_listener = {wm_base_ping};
   static constexpr xdg_surface_listener s_xdg_surface_listener = {xdg_surface_configure};
   static constexpr xdg_toplevel_listener s_toplevel_listener = {
-      toplevel_configure, toplevel_close, nullptr, nullptr};
-  static constexpr wl_seat_listener s_seat_listener = {seat_capabilities, seat_name};
+      toplevel_configure, toplevel_close,
+#ifdef XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION
+      nullptr,
+#endif
+#ifdef XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION
+      nullptr,
+#endif
+  };
+  static constexpr wl_seat_listener s_seat_listener = {
+      seat_capabilities,
+#ifdef WL_SEAT_NAME_SINCE_VERSION
+      seat_name,
+#endif
+  };
   static constexpr wl_keyboard_listener s_keyboard_listener = {
       keyboard_keymap, keyboard_enter, keyboard_leave, keyboard_key,
-      keyboard_modifiers, keyboard_repeat_info};
+      keyboard_modifiers,
+#ifdef WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION
+      keyboard_repeat_info,
+#endif
+  };
   static constexpr wl_pointer_listener s_pointer_listener = {
       pointer_enter, pointer_leave, pointer_motion, pointer_button, pointer_axis,
+#ifdef WL_POINTER_FRAME_SINCE_VERSION
       pointer_frame, pointer_axis_source, pointer_axis_stop, pointer_axis_discrete,
-      pointer_axis_value120, pointer_axis_relative_direction};
+#endif
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+      pointer_axis_value120,
+#endif
+#ifdef WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION
+      pointer_axis_relative_direction,
+#endif
+  };
   static constexpr wl_buffer_listener s_buffer_listener = {buffer_release};
   static constexpr wl_callback_listener s_frame_listener = {frame_done};
 
@@ -1249,6 +1392,10 @@ class PanelWindow {
   wl_shm* shm_ = nullptr;
   xdg_wm_base* wm_base_ = nullptr;
   wl_seat* seat_ = nullptr;
+  uint32_t seat_version_ = 0;
+  uint32_t seat_name_ = 0;
+  uint32_t pointer_version_ = 0;
+  PointerAxisAccumulator axis_accumulator_;
   wl_surface* surface_ = nullptr;
   xdg_surface* xdg_surface_ = nullptr;
   xdg_toplevel* toplevel_ = nullptr;

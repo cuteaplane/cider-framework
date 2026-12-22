@@ -125,6 +125,19 @@ constexpr HidKeyEntry kEvdevHid[] = {
     {KEY_KPDOT, {kHidPageKeyboard, 0x63}},
     {KEY_KPEQUAL, {kHidPageKeyboard, 0x67}},
     {KEY_KPCOMMA, {kHidPageKeyboard, 0x85}},
+    // ISO/JIS keyboard keys.  pc105 keyboards have KEY_102ND between Left
+    // Shift and Z; the international keys map to the HID International/LANG
+    // usages so a non-US layout reaches the guest's own layout handling.
+    {KEY_102ND, {kHidPageKeyboard, 0x64}},
+    {KEY_RO, {kHidPageKeyboard, 0x87}},
+    {KEY_KATAKANA, {kHidPageKeyboard, 0x88}},
+    {KEY_HIRAGANA, {kHidPageKeyboard, 0x88}},
+    {KEY_KATAKANAHIRAGANA, {kHidPageKeyboard, 0x88}},
+    {KEY_HENKAN, {kHidPageKeyboard, 0x8A}},
+    {KEY_MUHENKAN, {kHidPageKeyboard, 0x8B}},
+    {KEY_YEN, {kHidPageKeyboard, 0x89}},
+    {KEY_HANGEUL, {kHidPageKeyboard, 0x90}},
+    {KEY_HANJA, {kHidPageKeyboard, 0x91}},
     // Modifiers.
     {KEY_LEFTCTRL, {kHidPageKeyboard, 0xE0}},
     {KEY_LEFTSHIFT, {kHidPageKeyboard, 0xE1}},
@@ -405,6 +418,16 @@ std::optional<uint32_t> evdev_button_to_mask(int evdev_button_code) noexcept {
       return 2u;
     case BTN_MIDDLE:
       return 4u;
+    // hostlink.h's IDPT buttons word already defines 8 = back, 16 = forward
+    // and the guest's IOHID pointer path has five button children.  Linux
+    // mice report the thumb buttons as BTN_SIDE/BTN_EXTRA (some report the
+    // explicit BTN_BACK/BTN_FORWARD aliases).
+    case BTN_SIDE:
+    case BTN_BACK:
+      return 8u;
+    case BTN_EXTRA:
+    case BTN_FORWARD:
+      return 16u;
     default:
       return std::nullopt;
   }
@@ -423,6 +446,52 @@ WheelValues wheel_from_wayland_axis(WaylandAxis axis, double value) noexcept {
     out.dx = static_cast<float>(-detents);
   }
   return out;
+}
+
+void PointerAxisAccumulator::add_axis(WaylandAxis axis, double wayland_value) noexcept {
+  AxisState& state = axes_[axis == WaylandAxis::kVertical ? 0 : 1];
+  state.continuous += wayland_value;
+  state.has_continuous = true;
+}
+
+void PointerAxisAccumulator::add_value120(WaylandAxis axis, int32_t value120) noexcept {
+  AxisState& state = axes_[axis == WaylandAxis::kVertical ? 0 : 1];
+  // 120 value120 units are one wheel detent; Wayland's continuous axis scale
+  // is 10 units per detent, so divide by 12 to stay in continuous units.
+  state.value120 += static_cast<double>(value120) / 12.0;
+  state.has_value120 = true;
+}
+
+void PointerAxisAccumulator::add_discrete(WaylandAxis axis, int32_t detents) noexcept {
+  AxisState& state = axes_[axis == WaylandAxis::kVertical ? 0 : 1];
+  state.discrete += static_cast<double>(detents) * 10.0;
+  state.has_discrete = true;
+}
+
+void PointerAxisAccumulator::set_relative_direction(WaylandAxis axis, bool inverted) noexcept {
+  axes_[axis == WaylandAxis::kVertical ? 0 : 1].inverted = inverted;
+}
+
+bool PointerAxisAccumulator::take(WaylandAxis axis, double* wayland_units) noexcept {
+  AxisState& state = axes_[axis == WaylandAxis::kVertical ? 0 : 1];
+  double units = 0.0;
+  if (state.has_value120) {
+    units = state.value120;
+  } else if (state.has_continuous && state.continuous != 0.0) {
+    units = state.continuous;
+  } else if (state.has_discrete) {
+    units = state.discrete;
+  }
+  if (state.inverted) units = -units;
+  const bool nonzero = units != 0.0;
+  state = AxisState{};
+  if (wayland_units != nullptr) *wayland_units = units;
+  return nonzero;
+}
+
+void PointerAxisAccumulator::clear() noexcept {
+  axes_[0] = AxisState{};
+  axes_[1] = AxisState{};
 }
 
 std::array<uint8_t, kInputRecordBytes> encode_key_record(HidUsage usage, bool down) noexcept {
@@ -750,6 +819,25 @@ struct InputEncoder::Impl {
     return true;
   }
 
+  // Maps the last surface-local pointer position through the *current* panel
+  // and surface geometry.  Button events and focus-loss releases therefore use
+  // the right letterbox even if the panel resolution changed or the surface
+  // was resized since the last wl_pointer.motion.
+  bool normalized_now(float* out_x, float* out_y) const noexcept {
+    if (!has_position) return false;
+    return surface_to_panel_normalized(panel_width, panel_height, surface_width, surface_height,
+                                       surface_x, surface_y, out_x, out_y);
+  }
+
+  void refresh_normalized() noexcept {
+    float x = last_x;
+    float y = last_y;
+    if (normalized_now(&x, &y)) {
+      last_x = x;
+      last_y = y;
+    }
+  }
+
   RecordSink sink;
   xkb_context* context = nullptr;
   xkb_keymap* keymap = nullptr;
@@ -760,9 +848,11 @@ struct InputEncoder::Impl {
   uint32_t surface_width = 0;
   uint32_t surface_height = 0;
   uint32_t buttons = 0;
+  double surface_x = 0.0;
+  double surface_y = 0.0;
   float last_x = 0.5f;
   float last_y = 0.5f;
-  bool has_position = false;
+  bool has_position = false;  // a surface-local pointer position was seen
   std::map<uint32_t, HidUsage> pressed;
   std::vector<uint32_t> order;
 };
@@ -795,20 +885,32 @@ void InputEncoder::set_focus(bool focused) {
   if (!focused) {
     // Release in reverse press order, before marking the state unfocused, so
     // the guest cannot keep a key or button down (the sticky-key guard).
+    // Snapshot and clear the state before emitting: a sink that hits a full
+    // panel queue disconnects and resets the encoder, so no iterator into the
+    // containers may still be live across emit().
+    std::vector<std::array<uint8_t, kInputRecordBytes>> releases;
+    releases.reserve(impl_->order.size() + 1);
     for (auto it = impl_->order.rbegin(); it != impl_->order.rend(); ++it) {
       const auto found = impl_->pressed.find(*it);
       if (found != impl_->pressed.end()) {
-        impl_->emit(encode_key_record(found->second, false));
+        releases.push_back(encode_key_record(found->second, false));
       }
+    }
+    if (impl_->buttons != 0) {
+      float x = impl_->last_x;
+      float y = impl_->last_y;
+      if (impl_->normalized_now(&x, &y)) {
+        impl_->last_x = x;
+        impl_->last_y = y;
+      }
+      releases.push_back(encode_pointer_record(0, true, x, y));
     }
     impl_->pressed.clear();
     impl_->order.clear();
-    if (impl_->buttons != 0) {
-      impl_->buttons = 0;
-      impl_->emit(encode_pointer_record(0, true, impl_->last_x, impl_->last_y));
-    }
+    impl_->buttons = 0;
     impl_->focused = false;
     impl_->reset_state();
+    for (const auto& record : releases) impl_->emit(record);
   } else {
     impl_->focused = true;
     impl_->pressed.clear();
@@ -818,16 +920,25 @@ void InputEncoder::set_focus(bool focused) {
   }
 }
 
+void InputEncoder::reset_held_state() {
+  impl_->pressed.clear();
+  impl_->order.clear();
+  impl_->buttons = 0;
+  impl_->reset_state();
+}
+
 bool InputEncoder::focused() const noexcept { return impl_->focused; }
 
 void InputEncoder::set_panel_size(uint32_t width, uint32_t height) {
   impl_->panel_width = width;
   impl_->panel_height = height;
+  impl_->refresh_normalized();
 }
 
 void InputEncoder::set_surface_size(uint32_t width, uint32_t height) {
   impl_->surface_width = width;
   impl_->surface_height = height;
+  impl_->refresh_normalized();
 }
 
 uint32_t InputEncoder::panel_width() const noexcept { return impl_->panel_width; }
@@ -840,11 +951,25 @@ void InputEncoder::pointer_enter(double surface_x, double surface_y) {
 }
 
 void InputEncoder::pointer_leave() {
-  // Keep the last position: a button release or focus-loss release uses it.
-  // We do not inject a motion event just because the pointer left the window.
+  // No pointer button release can be delivered after pointer focus leaves this
+  // surface (and some compositors leave without an implicit button grab), so
+  // release any held button now.  Keep the last position for focus-loss and
+  // future events.
+  if (impl_->buttons == 0) return;
+  float x = impl_->last_x;
+  float y = impl_->last_y;
+  if (impl_->normalized_now(&x, &y)) {
+    impl_->last_x = x;
+    impl_->last_y = y;
+  }
+  impl_->buttons = 0;
+  if (impl_->focused) impl_->emit(encode_pointer_record(0, true, x, y));
 }
 
 void InputEncoder::pointer_motion(double surface_x, double surface_y) {
+  impl_->surface_x = surface_x;
+  impl_->surface_y = surface_y;
+  impl_->has_position = true;
   float x = 0.0f;
   float y = 0.0f;
   if (!surface_to_panel_normalized(impl_->panel_width, impl_->panel_height,
@@ -854,7 +979,6 @@ void InputEncoder::pointer_motion(double surface_x, double surface_y) {
   }
   impl_->last_x = x;
   impl_->last_y = y;
-  impl_->has_position = true;
   if (impl_->focused) impl_->emit(encode_pointer_record(impl_->buttons, true, x, y));
 }
 
@@ -864,8 +988,17 @@ void InputEncoder::pointer_button_event(int evdev_button_code, bool pressed) {
   if (!mask.has_value()) return;
   const uint32_t next = pressed ? (impl_->buttons | *mask) : (impl_->buttons & ~*mask);
   if (next == impl_->buttons) return;  // de-dupe repeated state
+  float x = 0.0f;
+  float y = 0.0f;
+  if (!impl_->normalized_now(&x, &y)) {
+    // Before the first frame establishes the panel size there is no valid
+    // coordinate to report; never invent a center click.
+    return;
+  }
   impl_->buttons = next;
-  impl_->emit(encode_pointer_record(impl_->buttons, true, impl_->last_x, impl_->last_y));
+  impl_->last_x = x;
+  impl_->last_y = y;
+  impl_->emit(encode_pointer_record(impl_->buttons, true, x, y));
 }
 
 void InputEncoder::pointer_axis_event(WaylandAxis axis, double wayland_value) {
@@ -873,6 +1006,15 @@ void InputEncoder::pointer_axis_event(WaylandAxis axis, double wayland_value) {
   const WheelValues values = wheel_from_wayland_axis(axis, wayland_value);
   if (values.dy == 0.0f && values.dx == 0.0f) return;
   impl_->emit(encode_wheel_record(values.dy, values.dx));
+}
+
+void InputEncoder::pointer_axis_frame(double vertical_wayland, double horizontal_wayland) {
+  if (!impl_->focused) return;
+  const WheelValues vertical = wheel_from_wayland_axis(WaylandAxis::kVertical, vertical_wayland);
+  const WheelValues horizontal =
+      wheel_from_wayland_axis(WaylandAxis::kHorizontal, horizontal_wayland);
+  if (vertical.dy == 0.0f && horizontal.dx == 0.0f) return;
+  impl_->emit(encode_wheel_record(vertical.dy, horizontal.dx));
 }
 
 void InputEncoder::set_xkb_modifiers(uint32_t depressed, uint32_t latched, uint32_t locked,
@@ -898,10 +1040,11 @@ void InputEncoder::key_event(int evdev_key_code, bool pressed) {
   } else {
     const auto found = impl_->pressed.find(key);
     if (found == impl_->pressed.end()) return;  // already released (e.g. focus loss)
-    impl_->emit(encode_key_record(*usage, false));
+    const HidUsage released = found->second;
     impl_->pressed.erase(found);
     impl_->order.erase(std::remove(impl_->order.begin(), impl_->order.end(), key),
                        impl_->order.end());
+    impl_->emit(encode_key_record(released, false));
   }
 }
 
@@ -925,7 +1068,10 @@ uint32_t InputEncoder::xkb_effective_mods() const noexcept {
 }
 
 std::pair<float, float> InputEncoder::pointer_normalized() const noexcept {
-  return {impl_->last_x, impl_->last_y};
+  float x = impl_->last_x;
+  float y = impl_->last_y;
+  impl_->normalized_now(&x, &y);
+  return {x, y};
 }
 
 }  // namespace cider::panel

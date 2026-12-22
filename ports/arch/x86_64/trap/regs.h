@@ -34,7 +34,10 @@ inline constexpr uint32_t kStackArgCount =
 
 // Complete x86_64 general-purpose snapshot needed by the trap codec. Fields
 // are plain integers so callers may map them from an execution backend
-// without depending on host register-file types.
+// without depending on host register-file types. Default initialization keeps
+// every field defined (0); hot callers that fill all fields with an aggregate
+// initializer or explicit assignments avoid the default stores without
+// weakening that contract for other callers.
 struct Registers {
   uint64_t rax = 0;
   uint64_t rbx = 0;

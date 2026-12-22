@@ -41,6 +41,7 @@
 namespace {
 
 namespace machine = cider::arch::x86_64::machine;
+namespace api = cider::api;
 
 __extension__ typedef unsigned __int128 u128;
 
@@ -251,6 +252,68 @@ bool run_clock_threads(machine::MonotonicClock& clock, const char* label,
   return ok;
 }
 
+int test_platform_identity_sysctl() {
+  int failures = 0;
+  auto check = [&](bool condition, const char* label) {
+    std::printf("%s %s\n", condition ? "PASS:" : "FAIL:", label);
+    if (!condition) ++failures;
+  };
+  machine::SysctlValue value{};
+  const auto str_is = [&](const char* name, const char* want) {
+    machine::SysctlValue v{};
+    return machine::sysctlbyname(name, v) && v.type == machine::SysctlType::string &&
+           v.as_string() != nullptr && std::strcmp(v.as_string(), want) == 0;
+  };
+
+  // No profile: original B3 defaults are untouched.
+  check(str_is("hw.model", "Cider x86_64"), "no-profile hw.model keeps default");
+  check(str_is("hw.product", "Cider x86_64"), "no-profile hw.product keeps default");
+  check(str_is("hw.target", "x86_64"), "no-profile hw.target keeps default");
+  check(!machine::sysctlbyname("hw.targettype", value),
+        "no-profile hw.targettype stays unset");
+
+  machine::set_platform_identity("MacBookPro16,2", "MacBookPro16,2", "Mac");
+  check(str_is("hw.model", "MacBookPro16,2"), "profile hw.model == model");
+  check(str_is("hw.product", "MacBookPro16,2"), "profile hw.product == product-name");
+  check(str_is("hw.target", "MacBookPro16,2"), "profile hw.target == model");
+  check(str_is("hw.targettype", "Mac"), "profile hw.targettype == target-type");
+  check(str_is("hw.machine", "x86_64"), "profile keeps hw.machine x86_64");
+
+  // Guest children (fork/exec is in-process) inherit the configured values.
+  const pid_t child = ::fork();
+  bool child_ok = false;
+  if (child == 0) {
+    ::_exit(str_is("hw.model", "MacBookPro16,2") &&
+                    str_is("hw.targettype", "Mac")
+                ? 0
+                : 1);
+  } else if (child > 0) {
+    int status = 0;
+    if (::waitpid(child, &status, 0) == child) {
+      child_ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+  }
+  check(child_ok, "forked child sees the same configured platform identity");
+
+  // Non-default Intel desktop profile still feeds all product fields.
+  machine::set_platform_identity("MacPro7,1", "MacPro7,1", "Mac");
+  check(str_is("hw.model", "MacPro7,1"), "desktop profile hw.model == model");
+  check(str_is("hw.product", "MacPro7,1"), "desktop profile hw.product == product-name");
+  check(str_is("hw.target", "MacPro7,1"), "desktop profile hw.target == model");
+  check(str_is("hw.targettype", "Mac"), "desktop profile hw.targettype == target-type");
+
+  // Empty model clears the profile back to the original defaults.
+  machine::set_platform_identity("", "", "");
+  check(str_is("hw.model", "Cider x86_64"), "cleared profile restores hw.model");
+  check(str_is("hw.target", "x86_64"), "cleared profile restores hw.target");
+  check(!machine::sysctlbyname("hw.targettype", value),
+        "cleared profile unsets hw.targettype");
+  if (failures != 0) {
+    std::printf("FAIL: platform identity checks: %d failed\n", failures);
+  }
+  return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -265,6 +328,8 @@ int main() {
     }
     return condition;
   };
+
+  failures += test_platform_identity_sysctl();
 
   // ---------------- 1. Initial state and address-conflict handling --------
   check(!machine::commpage_mapped(), "commpage initially unmapped");
@@ -384,8 +449,9 @@ int main() {
         "32-bit CPU capabilities field equals low 32 bits of 64-bit field");
 
   const TestCpuid cpu = read_test_cpuid();
-  const bool ymm_ok =
-      cpu.osxsave && (cpu.xcr0 & 0x6u) == 0x6u;
+  const bool xmm_ok =
+      cpu.osxsave && (cpu.xcr0 & 0x2u) == 0x2u;
+  const bool ymm_ok = xmm_ok && (cpu.xcr0 & 0x4u) == 0x4u;
   const bool zmm_ok = ymm_ok && (cpu.xcr0 & 0xE0u) == 0xE0u;
   auto b1c = [&](unsigned bit) {
     return cpu.leaf1_ok && (cpu.leaf1_ecx & (1u << bit)) != 0;
@@ -406,13 +472,43 @@ int main() {
     return cpu.ext7_ok && (cpu.ext7_edx & (1u << bit)) != 0;
   };
 
+  // Independent XNU vector_unit chain from raw CPUID and OS state.
+  int vector_unit = 0;
+  if (cpu.leaf1_ok) {
+    if (b1c(28) && ymm_ok) {
+      vector_unit = 9;
+    } else if (b1c(20)) {
+      vector_unit = 8;
+    } else if (b1c(19)) {
+      vector_unit = 7;
+    } else if (b1c(9)) {
+      vector_unit = 6;
+    } else if (b1c(0)) {
+      vector_unit = 5;
+    } else if (b1d(26)) {
+      vector_unit = 4;
+    } else if (b1d(25)) {
+      vector_unit = 3;
+    } else if (b1d(23)) {
+      vector_unit = 2;
+    }
+  }
+  const bool has_avx = vector_unit >= 9;
+  const bool has_avx2 = b7b(5) && has_avx;
+  const bool has_avx512f = b7b(16) && has_avx && b7b(5) && zmm_ok;
+  const bool has_fma = b1c(12) && has_avx;
+  const bool has_f16c = b1c(29) && has_avx;
+  const bool has_aes = b1c(25) && vector_unit >= 4;
+  const bool has_bmi1 = b7b(3) && xmm_ok;
+  const bool has_bmi2 = b7b(8) && xmm_ok;
+
   std::printf(
       "INFO: CPUID MMX=%d SSE=%d SSE2=%d SSE3=%d SSSE3=%d SSE4.1=%d "
       "SSE4.2=%d AES=%d AVX=%d AVX2=%d FMA=%d RDTSCP=%d invariant_tsc=%d\n",
       b1d(23) ? 1 : 0, b1d(25) ? 1 : 0, b1d(26) ? 1 : 0, b1c(0) ? 1 : 0,
-      b1c(9) ? 1 : 0, b1c(19) ? 1 : 0, b1c(20) ? 1 : 0, b1c(25) ? 1 : 0,
-      (b1c(28) && ymm_ok) ? 1 : 0, (b7b(5) && ymm_ok) ? 1 : 0,
-      (b1c(12) && ymm_ok) ? 1 : 0, e1d(27) ? 1 : 0, e7d(8) ? 1 : 0);
+      b1c(9) ? 1 : 0, b1c(19) ? 1 : 0, b1c(20) ? 1 : 0, has_aes ? 1 : 0,
+      has_avx ? 1 : 0, has_avx2 ? 1 : 0, has_fma ? 1 : 0, e1d(27) ? 1 : 0,
+      e7d(8) ? 1 : 0);
   std::printf("INFO: CommPage capabilities64=0x%016" PRIx64
               " capabilities32=0x%08x\n",
               caps64, caps32);
@@ -426,44 +522,45 @@ int main() {
       bit_checks_ok = false;
     }
   };
-  expect_comm_bit("MMX", machine::kCommCapHasMMX, b1d(23));
-  expect_comm_bit("SSE", machine::kCommCapHasSSE, b1d(25));
-  expect_comm_bit("SSE2", machine::kCommCapHasSSE2, b1d(26));
-  expect_comm_bit("SSE3", machine::kCommCapHasSSE3, b1c(0));
-  expect_comm_bit("SSSE3", machine::kCommCapHasSupplementalSSE3, b1c(9));
-  expect_comm_bit("SSE4.1", machine::kCommCapHasSSE4_1, b1c(19));
-  expect_comm_bit("SSE4.2", machine::kCommCapHasSSE4_2, b1c(20));
-  expect_comm_bit("AES", machine::kCommCapHasAES, b1c(25));
-  expect_comm_bit("AVX", machine::kCommCapHasAVX1_0, b1c(28) && ymm_ok);
-  expect_comm_bit("AVX2", machine::kCommCapHasAVX2_0, b7b(5) && ymm_ok);
-  expect_comm_bit("FMA", machine::kCommCapHasFMA, b1c(12) && ymm_ok);
-  expect_comm_bit("F16C", machine::kCommCapHasF16C, b1c(29));
+  expect_comm_bit("MMX", machine::kCommCapHasMMX, vector_unit >= 2);
+  expect_comm_bit("SSE", machine::kCommCapHasSSE, vector_unit >= 3);
+  expect_comm_bit("SSE2", machine::kCommCapHasSSE2, vector_unit >= 4);
+  expect_comm_bit("SSE3", machine::kCommCapHasSSE3, vector_unit >= 5);
+  expect_comm_bit("SSSE3", machine::kCommCapHasSupplementalSSE3,
+                  vector_unit >= 6);
+  expect_comm_bit("SSE4.1", machine::kCommCapHasSSE4_1, vector_unit >= 7);
+  expect_comm_bit("SSE4.2", machine::kCommCapHasSSE4_2, vector_unit >= 8);
+  expect_comm_bit("AES", machine::kCommCapHasAES, has_aes);
+  expect_comm_bit("AVX", machine::kCommCapHasAVX1_0, has_avx);
+  expect_comm_bit("AVX2", machine::kCommCapHasAVX2_0, has_avx2);
+  expect_comm_bit("FMA", machine::kCommCapHasFMA, has_fma);
+  expect_comm_bit("F16C", machine::kCommCapHasF16C, has_f16c);
   expect_comm_bit("RDRAND", machine::kCommCapHasRDRAND, b1c(30));
-  expect_comm_bit("BMI1", machine::kCommCapHasBMI1, b7b(3));
-  expect_comm_bit("BMI2", machine::kCommCapHasBMI2, b7b(8));
+  expect_comm_bit("BMI1", machine::kCommCapHasBMI1, has_bmi1);
+  expect_comm_bit("BMI2", machine::kCommCapHasBMI2, has_bmi2);
   expect_comm_bit("ENFSTRG", machine::kCommCapHasENFSTRG, b7b(9));
   expect_comm_bit("ADX", machine::kCommCapHasADX, b7b(19));
   expect_comm_bit("RDSEED", machine::kCommCapHasRDSEED, b7b(18));
   expect_comm_bit("64Bit", machine::kCommCap64Bit, e1d(29));
-  expect_comm_bit("AVX512F", machine::kCommCapHasAVX512F,
-                  b7b(16) && zmm_ok);
+  expect_comm_bit("AVX512F", machine::kCommCapHasAVX512F, has_avx512f);
+  // XNU does not support MPX or SGX, so these bits must never be advertised.
+  expect_comm_bit("MPX", machine::kCommCapHasMPX, false);
+  expect_comm_bit("SGX", machine::kCommCapHasSGX, false);
   check(bit_checks_ok,
         "required CommPage capability bits match independent host CPUID");
 
   const long logical_long = sysconf(_SC_NPROCESSORS_CONF);
-  const uint32_t logical_cpus =
-      logical_long > 0 && logical_long <= 255
-          ? static_cast<uint32_t>(logical_long)
-          : 1u;
+  const uint32_t logical_cpus = logical_long > 0 ? static_cast<uint32_t>(logical_long) : 1u;
+  const uint32_t commpage_cpus = logical_cpus > 255u ? 255u : logical_cpus;
   const long cache_line_long = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
   const uint32_t cache_line =
       cache_line_long > 0 ? static_cast<uint32_t>(cache_line_long) : 64u;
 
   uint64_t expected_caps = 0;
-  if (b1d(23)) expected_caps |= machine::kCommCapHasMMX;
-  if (b1d(25)) expected_caps |= machine::kCommCapHasSSE;
-  if (b1d(26)) expected_caps |= machine::kCommCapHasSSE2;
-  if (b1c(0)) expected_caps |= machine::kCommCapHasSSE3;
+  if (vector_unit >= 2) expected_caps |= machine::kCommCapHasMMX;
+  if (vector_unit >= 3) expected_caps |= machine::kCommCapHasSSE;
+  if (vector_unit >= 4) expected_caps |= machine::kCommCapHasSSE2;
+  if (vector_unit >= 5) expected_caps |= machine::kCommCapHasSSE3;
   if (cache_line == 32) {
     expected_caps |= machine::kCommCapCache32;
   } else if (cache_line == 64) {
@@ -472,40 +569,40 @@ int main() {
     expected_caps |= machine::kCommCapCache128;
   }
   expected_caps |= machine::kCommCapFastThreadLocalStorage;
-  if (b1c(9)) expected_caps |= machine::kCommCapHasSupplementalSSE3;
+  if (vector_unit >= 6) expected_caps |= machine::kCommCapHasSupplementalSSE3;
   if (e1d(29)) expected_caps |= machine::kCommCap64Bit;
-  if (b1c(19)) expected_caps |= machine::kCommCapHasSSE4_1;
-  if (b1c(20)) expected_caps |= machine::kCommCapHasSSE4_2;
-  if (b1c(25)) expected_caps |= machine::kCommCapHasAES;
-  if (logical_cpus == 1) expected_caps |= machine::kCommCapUP;
-  expected_caps |= static_cast<uint64_t>(logical_cpus & 0xFFu)
+  if (vector_unit >= 7) expected_caps |= machine::kCommCapHasSSE4_1;
+  if (vector_unit >= 8) expected_caps |= machine::kCommCapHasSSE4_2;
+  if (has_aes) expected_caps |= machine::kCommCapHasAES;
+  if (commpage_cpus == 1) expected_caps |= machine::kCommCapUP;
+  expected_caps |= static_cast<uint64_t>(commpage_cpus & 0xFFu)
                    << machine::kCommCapNumCpusShift;
-  if (b1c(28) && ymm_ok) expected_caps |= machine::kCommCapHasAVX1_0;
+  if (has_avx) expected_caps |= machine::kCommCapHasAVX1_0;
   if (b1c(30)) expected_caps |= machine::kCommCapHasRDRAND;
-  if (b1c(29)) expected_caps |= machine::kCommCapHasF16C;
+  if (has_f16c) expected_caps |= machine::kCommCapHasF16C;
   if (b7b(9)) expected_caps |= machine::kCommCapHasENFSTRG;
-  if (b1c(12) && ymm_ok) expected_caps |= machine::kCommCapHasFMA;
-  if (b7b(5) && ymm_ok) expected_caps |= machine::kCommCapHasAVX2_0;
-  if (b7b(3)) expected_caps |= machine::kCommCapHasBMI1;
-  if (b7b(8)) expected_caps |= machine::kCommCapHasBMI2;
+  if (has_fma) expected_caps |= machine::kCommCapHasFMA;
+  if (has_avx2) expected_caps |= machine::kCommCapHasAVX2_0;
+  if (has_bmi1) expected_caps |= machine::kCommCapHasBMI1;
+  if (has_bmi2) expected_caps |= machine::kCommCapHasBMI2;
   if (b7b(11)) expected_caps |= machine::kCommCapHasRTM;
   if (b7b(4)) expected_caps |= machine::kCommCapHasHLE;
   if (b7b(19)) expected_caps |= machine::kCommCapHasADX;
   if (b7b(18)) expected_caps |= machine::kCommCapHasRDSEED;
-  if (b7b(14)) expected_caps |= machine::kCommCapHasMPX;
-  if (b7b(2)) expected_caps |= machine::kCommCapHasSGX;
-  if (b7b(16) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512F;
-  if (b7b(28) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512CD;
-  if (b7b(17) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512DQ;
-  if (b7b(30) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512BW;
-  if (b7b(21) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512IFMA;
-  if (b7c(1) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512VBMI;
-  if (b7b(31) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512VL;
-  if (b7c(9) && zmm_ok) expected_caps |= machine::kCommCapHasVAES;
-  if (b7c(10) && zmm_ok) expected_caps |= machine::kCommCapHasVPCLMULQDQ;
-  if (b7c(11) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512VNNI;
-  if (b7c(12) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512BITALG;
-  if (b7c(14) && zmm_ok) expected_caps |= machine::kCommCapHasAVX512VPOPCNTDQ;
+  if (has_avx512f) {
+    expected_caps |= machine::kCommCapHasAVX512F;
+    if (b7b(28)) expected_caps |= machine::kCommCapHasAVX512CD;
+    if (b7b(17)) expected_caps |= machine::kCommCapHasAVX512DQ;
+    if (b7b(30)) expected_caps |= machine::kCommCapHasAVX512BW;
+    if (b7b(21)) expected_caps |= machine::kCommCapHasAVX512IFMA;
+    if (b7c(1)) expected_caps |= machine::kCommCapHasAVX512VBMI;
+    if (b7b(31)) expected_caps |= machine::kCommCapHasAVX512VL;
+    if (b7c(9)) expected_caps |= machine::kCommCapHasVAES;
+    if (b7c(10)) expected_caps |= machine::kCommCapHasVPCLMULQDQ;
+    if (b7c(11)) expected_caps |= machine::kCommCapHasAVX512VNNI;
+    if (b7c(12)) expected_caps |= machine::kCommCapHasAVX512BITALG;
+    if (b7c(14)) expected_caps |= machine::kCommCapHasAVX512VPOPCNTDQ;
+  }
   check(caps64 == expected_caps,
         "full CommPage capability mask matches independent CPUID probe");
 
@@ -531,7 +628,7 @@ int main() {
   const uint8_t user_shift =
       read_commpage<uint8_t>(page, machine::kOffsetUserPageShift64);
 
-  check(ncpus_field == static_cast<uint8_t>(logical_cpus) &&
+  check(ncpus_field == static_cast<uint8_t>(commpage_cpus) &&
             logical_field == ncpus_field,
         "CommPage NCPUS and LOGICAL_CPUS match sysconf(_SC_NPROCESSORS_CONF)");
   check(cache_line_field == cache_line && cache_line >= 16 &&
@@ -874,12 +971,52 @@ int main() {
   check(machine::sysctlbyname("hw.ncpu", value) &&
             value.as_i64() == static_cast<int64_t>(ncpus_field),
         "sysctl hw.ncpu matches CommPage NCPUS");
+  check(machine::sysctlbyname("hw.logicalcpu_max", value) &&
+            value.as_i64() == static_cast<int64_t>(logical_field) &&
+            value.as_i64() == static_cast<int64_t>(info.logical_cpus),
+        "sysctl hw.logicalcpu_max matches CommPage LOGICAL_CPUS");
   check(machine::sysctlbyname("hw.logicalcpu", value) &&
-            value.as_i64() == static_cast<int64_t>(logical_field),
-        "sysctl hw.logicalcpu matches CommPage LOGICAL_CPUS");
+            value.as_i64() == static_cast<int64_t>(active_field) &&
+            value.as_i64() <= static_cast<int64_t>(logical_field),
+        "sysctl hw.logicalcpu matches CommPage ACTIVE_CPUS");
+  check(machine::sysctlbyname("hw.activecpu", value) &&
+            value.as_i64() == static_cast<int64_t>(active_field),
+        "sysctl hw.activecpu matches CommPage ACTIVE_CPUS");
+  check(machine::sysctlbyname("hw.physicalcpu_max", value) &&
+            value.as_i64() == static_cast<int64_t>(physical_field) &&
+            value.as_i64() == static_cast<int64_t>(info.physical_cpus),
+        "sysctl hw.physicalcpu_max matches CommPage PHYSICAL_CPUS");
   check(machine::sysctlbyname("hw.physicalcpu", value) &&
-            value.as_i64() == static_cast<int64_t>(physical_field),
-        "sysctl hw.physicalcpu matches CommPage PHYSICAL_CPUS");
+            value.as_i64() ==
+                static_cast<int64_t>(info.online_physical_cpus) &&
+            value.as_i64() >= 1 &&
+            value.as_i64() <= static_cast<int64_t>(physical_field) &&
+            value.as_i64() <= static_cast<int64_t>(active_field),
+        "sysctl hw.physicalcpu matches online physical cores");
+  check(machine::sysctlbyname("hw.perflevel0.name", value) &&
+            value.type == machine::SysctlType::string &&
+            std::strcmp(value.as_string(), "Standard") == 0,
+        "sysctl hw.perflevel0.name == Standard (XNU x86 cluster name)");
+  check(machine::sysctlbyname("hw.perflevel0.logicalcpu_max", value) &&
+            value.as_i64() == static_cast<int64_t>(info.logical_cpus) &&
+            machine::sysctlbyname("hw.perflevel0.physicalcpu_max", value) &&
+            value.as_i64() == static_cast<int64_t>(info.physical_cpus) &&
+            machine::sysctlbyname("hw.perflevel0.cpusperl2", value) &&
+            value.as_i64() >= 1 &&
+            value.as_i64() <= static_cast<int64_t>(info.logical_cpus) &&
+            machine::sysctlbyname("hw.perflevel0.cpusperl3", value) &&
+            value.as_i64() >= 1 &&
+            value.as_i64() <= static_cast<int64_t>(info.logical_cpus),
+        "sysctl hw.perflevel0 topology matches MachineInfo");
+  check(machine::sysctlbyname("hw.perflevel0.l1icachesize", value) &&
+            value.as_i64() == static_cast<int64_t>(info.l1i_cache_size) &&
+            machine::sysctlbyname("hw.perflevel0.l1dcachesize", value) &&
+            value.as_i64() == static_cast<int64_t>(info.l1d_cache_size) &&
+            machine::sysctlbyname("hw.perflevel0.l2cachesize", value) &&
+            value.as_i64() == static_cast<int64_t>(info.l2_cache_size) &&
+            machine::sysctlbyname("hw.perflevel0.l3cachesize", value) &&
+            value.as_i64() == static_cast<int64_t>(info.l3_cache_size),
+        "sysctl hw.perflevel0 cache geometry matches MachineInfo");
   check(machine::sysctlbyname("hw.memsize", value) &&
             value.as_u64() == memory_field,
         "sysctl hw.memsize matches CommPage MEMORY_SIZE");
@@ -892,12 +1029,12 @@ int main() {
   check(machine::sysctlbyname("hw.byteorder", value) && value.as_i32() == 1234,
         "sysctl hw.byteorder == 1234 (little endian)");
 
-  const int64_t expected_tbfreq = cal.tsc_reliable && cal.tsc_hz != 0
-                                      ? static_cast<int64_t>(cal.tsc_hz)
-                                      : static_cast<int64_t>(1000000000ULL);
+  // XNU's x86_64 mach timebase is 1:1 with nanosecond ticks at 1 GHz; the
+  // raw calibrated TSC rate is not a timebase frequency.
   check(machine::sysctlbyname("hw.tbfrequency", value) &&
-            value.as_i64() == expected_tbfreq,
-        "sysctl hw.tbfrequency matches calibrated timebase");
+            value.as_i64() ==
+                static_cast<int64_t>(machine::kGuestTimebaseFrequencyHz),
+        "sysctl hw.tbfrequency matches CommPage/mach_timebase 1 GHz timebase");
 
   check(machine::sysctlbyname("kern.ostype", value) &&
             value.type == machine::SysctlType::string &&
@@ -927,31 +1064,48 @@ int main() {
   };
   const OptionalExpect optionals[] = {
       {"hw.optional.floatingpoint", b1d(0), 0},
-      {"hw.optional.mmx", b1d(23), machine::kCommCapHasMMX},
-      {"hw.optional.sse", b1d(25), machine::kCommCapHasSSE},
-      {"hw.optional.sse2", b1d(26), machine::kCommCapHasSSE2},
-      {"hw.optional.sse3", b1c(0), machine::kCommCapHasSSE3},
-      {"hw.optional.supplementalsse3", b1c(9),
+      {"hw.optional.mmx", vector_unit >= 2, machine::kCommCapHasMMX},
+      {"hw.optional.sse", vector_unit >= 3, machine::kCommCapHasSSE},
+      {"hw.optional.sse2", vector_unit >= 4, machine::kCommCapHasSSE2},
+      {"hw.optional.sse3", vector_unit >= 5, machine::kCommCapHasSSE3},
+      {"hw.optional.supplementalsse3", vector_unit >= 6,
        machine::kCommCapHasSupplementalSSE3},
-      {"hw.optional.sse4_1", b1c(19), machine::kCommCapHasSSE4_1},
-      {"hw.optional.sse4_2", b1c(20), machine::kCommCapHasSSE4_2},
-      {"hw.optional.aes", b1c(25), machine::kCommCapHasAES},
-      {"hw.optional.pclmulqdq", b1c(1), 0},
-      {"hw.optional.avx1_0", b1c(28) && ymm_ok, machine::kCommCapHasAVX1_0},
-      {"hw.optional.avx2_0", b7b(5) && ymm_ok, machine::kCommCapHasAVX2_0},
-      {"hw.optional.fma", b1c(12) && ymm_ok, machine::kCommCapHasFMA},
-      {"hw.optional.f16c", b1c(29), machine::kCommCapHasF16C},
+      {"hw.optional.sse4_1", vector_unit >= 7, machine::kCommCapHasSSE4_1},
+      {"hw.optional.sse4_2", vector_unit >= 8, machine::kCommCapHasSSE4_2},
+      {"hw.optional.aes", has_aes, machine::kCommCapHasAES},
+      {"hw.optional.pclmulqdq", b1c(1) && vector_unit >= 4, 0},
+      {"hw.optional.avx1_0", has_avx, machine::kCommCapHasAVX1_0},
+      {"hw.optional.avx2_0", has_avx2, machine::kCommCapHasAVX2_0},
+      {"hw.optional.fma", has_fma, machine::kCommCapHasFMA},
+      {"hw.optional.f16c", has_f16c, machine::kCommCapHasF16C},
       {"hw.optional.rdrand", b1c(30), machine::kCommCapHasRDRAND},
-      {"hw.optional.fsgsbase", b7b(0), 0},
+      {"hw.optional.fsgsbase", b7b(0) && info.features.fsgsbase, 0},
       {"hw.optional.rdtscp", e1d(27), 0},
       {"hw.optional.invariant_tsc", e7d(8), 0},
       {"hw.optional.la57", b7c(16), 0},
       {"hw.optional.xsave", b1c(26), 0},
       {"hw.optional.osxsave", b1c(27), 0},
-      {"hw.optional.avx512f", b7b(16) && zmm_ok,
+      {"hw.optional.avx512f", has_avx512f,
        machine::kCommCapHasAVX512F},
-      {"hw.optional.bmi1", b7b(3), machine::kCommCapHasBMI1},
-      {"hw.optional.bmi2", b7b(8), machine::kCommCapHasBMI2},
+      {"hw.optional.avx512cd", has_avx512f && b7b(28),
+       machine::kCommCapHasAVX512CD},
+      {"hw.optional.avx512dq", has_avx512f && b7b(17),
+       machine::kCommCapHasAVX512DQ},
+      {"hw.optional.avx512bw", has_avx512f && b7b(30),
+       machine::kCommCapHasAVX512BW},
+      {"hw.optional.avx512vl", has_avx512f && b7b(31),
+       machine::kCommCapHasAVX512VL},
+      {"hw.optional.avx512ifma", has_avx512f && b7b(21),
+       machine::kCommCapHasAVX512IFMA},
+      {"hw.optional.avx512vbmi", has_avx512f && b7c(1),
+       machine::kCommCapHasAVX512VBMI},
+      {"hw.optional.bmi1", has_bmi1, machine::kCommCapHasBMI1},
+      {"hw.optional.bmi2", has_bmi2, machine::kCommCapHasBMI2},
+      {"hw.optional.rtm", b7b(11), machine::kCommCapHasRTM},
+      {"hw.optional.hle", b7b(4), machine::kCommCapHasHLE},
+      {"hw.optional.mpx", false, machine::kCommCapHasMPX},
+      {"hw.optional.sgx", false, machine::kCommCapHasSGX},
+      {"hw.optional.enfstrg", b7b(9), machine::kCommCapHasENFSTRG},
       {"hw.optional.erms", b7b(9), machine::kCommCapHasENFSTRG},
       {"hw.optional.rdseed", b7b(18), machine::kCommCapHasRDSEED},
       {"hw.optional.adx", b7b(19), machine::kCommCapHasADX},
@@ -996,7 +1150,7 @@ int main() {
       {machine::kCtlHw, machine::kHwPagesize, "hw.pagesize"},
       {machine::kCtlHw, machine::kHwMemsize, "hw.memsize"},
       {machine::kCtlHw, machine::kHwByteorder, "hw.byteorder"},
-      {machine::kCtlHw, machine::kHwAvailcpu, "hw.availcpu"},
+      {machine::kCtlHw, machine::kHwAvailcpu, "hw.activecpu"},
   };
   bool mib_ok = true;
   for (const MibExpect& entry : mibs) {
@@ -1019,6 +1173,213 @@ int main() {
             !machine::sysctlbyname("hw.no_such_key", missing) &&
             !missing.valid(),
         "unknown sysctl names and MIBs return invalid values");
+
+  // ---------------- 5b. Restricted CPUID/OS masks (pure translation) ------
+  {
+    auto full_snapshot = [] {
+      machine::CpuIdLeaves l{};
+      l.leaf1_valid = true;
+      // Family 6, model 0x3C (Haswell), stepping 3.
+      l.leaf1_eax = (3u << 0) | (0xCu << 4) | (6u << 8) | (0x3u << 16);
+      l.leaf1_edx = (1u << 0) /* FPU */ | (1u << 23) /* MMX */ |
+                    (1u << 25) /* SSE */ | (1u << 26) /* SSE2 */;
+      l.leaf1_ecx = (1u << 0) /* SSE3 */ | (1u << 1) /* PCLMUL */ |
+                    (1u << 9) /* SSSE3 */ | (1u << 12) /* FMA */ |
+                    (1u << 19) /* SSE4.1 */ | (1u << 20) /* SSE4.2 */ |
+                    (1u << 22) /* MOVBE */ | (1u << 25) /* AES */ |
+                    (1u << 26) /* XSAVE */ | (1u << 27) /* OSXSAVE */ |
+                    (1u << 28) /* AVX */ | (1u << 29) /* F16C */ |
+                    (1u << 30) /* RDRAND */;
+      l.leaf7_valid = true;
+      l.leaf7_ebx = (1u << 0) /* FSGSBASE */ | (1u << 2) /* SGX */ |
+                    (1u << 3) /* BMI1 */ | (1u << 4) /* HLE */ |
+                    (1u << 5) /* AVX2 */ | (1u << 8) /* BMI2 */ |
+                    (1u << 9) /* ERMS */ | (1u << 11) /* RTM */ |
+                    (1u << 14) /* MPX */ | (1u << 16) /* AVX512F */ |
+                    (1u << 17) /* AVX512DQ */ | (1u << 18) /* RDSEED */ |
+                    (1u << 19) /* ADX */ | (1u << 21) /* AVX512IFMA */ |
+                    (1u << 28) /* AVX512CD */ | (1u << 30) /* AVX512BW */ |
+                    (1u << 31) /* AVX512VL */;
+      l.leaf7_ecx = (1u << 1) /* AVX512VBMI */ | (1u << 9) /* VAES */ |
+                    (1u << 10) /* VPCLMULQDQ */ | (1u << 11) /* VNNI */ |
+                    (1u << 12) /* BITALG */ | (1u << 14) /* VPOPCNT */ |
+                    (1u << 16) /* LA57 */;
+      l.ext1_valid = true;
+      l.ext1_edx = (1u << 27) /* RDTSCP */ | (1u << 29) /* long mode */;
+      l.ext7_valid = true;
+      l.ext7_edx = (1u << 8) /* invariant TSC */;
+      l.osxsave_enabled = true;
+      l.xcr0 = 0x7u;
+      l.fsgsbase_usable = true;
+      return l;
+    };
+
+    const machine::CpuIdLeaves full = full_snapshot();
+    const machine::CpuFeatureDerivation base =
+        machine::derive_cpu_features(full);
+    check(base.features.avx && base.features.avx2 && base.features.fma &&
+              base.features.f16c && base.features.bmi1 && base.features.bmi2 &&
+              base.features.aes && base.features.pclmul &&
+              base.features.sse4_2 && base.features.fsgsbase,
+          "full Haswell-class snapshot enables AVX/AVX2/FMA/F16C/BMI/AES");
+    check(!base.features.avx512f && !base.features.avx512dq &&
+              !base.features.vaes && !base.features.vpclmulqdq,
+          "AVX-512/VAES stay off without ZMM XCR0 state");
+    check(!base.features.mpx && !base.features.sgx,
+          "MPX/SGX are never advertised despite CPUID bits");
+    check(api::has_capability(base.cpuid_capabilities,
+                              api::CpuCapability::avx512f) &&
+              !api::has_capability(base.capabilities,
+                                   api::CpuCapability::avx512f) &&
+              api::has_capability(base.capabilities, api::CpuCapability::avx) &&
+              api::has_capability(base.capabilities, api::CpuCapability::fsgsbase),
+          "raw vs effective capability masks separate CPUID from OS state");
+
+    const uint64_t base_caps = machine::derive_commpage_capabilities(
+        base.features, 64, 4, false);
+    check((base_caps & machine::kCommCapHasAVX1_0) &&
+              (base_caps & machine::kCommCapHasAVX2_0) &&
+              (base_caps & machine::kCommCapHasFMA) &&
+              (base_caps & machine::kCommCapHasF16C) &&
+              (base_caps & machine::kCommCapHasBMI1) &&
+              (base_caps & machine::kCommCapHasBMI2) &&
+              (base_caps & machine::kCommCapHasENFSTRG) &&
+              (base_caps & machine::kCommCapCache64) &&
+              !(base_caps & machine::kCommCapHasAVX512F) &&
+              !(base_caps & machine::kCommCapHasMPX) &&
+              !(base_caps & machine::kCommCapHasSGX) &&
+              !(base_caps & machine::kCommCapSlow) &&
+              !(base_caps & machine::kCommCapUP) &&
+              ((base_caps >> machine::kCommCapNumCpusShift) & 0xFFu) == 4,
+          "CommPage derivation follows effective flags, cacheline and count");
+    const uint64_t capped_caps = machine::derive_commpage_capabilities(
+        base.features, 128, 300, true);
+    check((capped_caps & machine::kCommCapCache128) &&
+              (capped_caps & machine::kCommCapSlow) &&
+              !(capped_caps & machine::kCommCapCache64) &&
+              ((capped_caps >> machine::kCommCapNumCpusShift) & 0xFFu) == 255,
+          "CommPage derivation clamps 8-bit CPU count and sets Slow/UP flags");
+    const uint64_t up_caps = machine::derive_commpage_capabilities(
+        base.features, 32, 1, false);
+    check((up_caps & machine::kCommCapUP) && (up_caps & machine::kCommCapCache32),
+          "single-CPU and 32-byte cacheline bits are derived");
+
+    // AVX CPUID bit cleared: the vector chain falls back to SSE4.2 and every
+    // AVX-derived instruction must disappear.
+    machine::CpuIdLeaves no_avx = full_snapshot();
+    no_avx.leaf1_ecx &= ~(1u << 28);
+    const machine::CpuFeatureDerivation no_avx_d =
+        machine::derive_cpu_features(no_avx);
+    check(!no_avx_d.features.avx && !no_avx_d.features.avx2 &&
+              !no_avx_d.features.fma && !no_avx_d.features.f16c &&
+              !no_avx_d.features.avx512f && no_avx_d.features.sse4_2 &&
+              !api::has_capability(no_avx_d.capabilities,
+                                   api::CpuCapability::avx),
+          "masking AVX clears AVX/AVX2/FMA/F16C/AVX-512");
+
+    // OSXSAVE clear / XCR0 YMM clear: AVX family and BMI disappear while
+    // legacy SSE/AES stay; raw CPUID capability still records the hardware.
+    machine::CpuIdLeaves no_osxsave = full_snapshot();
+    no_osxsave.osxsave_enabled = false;
+    no_osxsave.leaf1_ecx &= ~(1u << 27);
+    no_osxsave.xcr0 = 0;
+    const machine::CpuFeatureDerivation no_osxsave_d =
+        machine::derive_cpu_features(no_osxsave);
+    check(!no_osxsave_d.features.avx && !no_osxsave_d.features.avx2 &&
+              !no_osxsave_d.features.fma && !no_osxsave_d.features.f16c &&
+              !no_osxsave_d.features.bmi1 && !no_osxsave_d.features.bmi2 &&
+              no_osxsave_d.features.aes && no_osxsave_d.features.sse4_2 &&
+              !no_osxsave_d.features.osxsave &&
+              api::has_capability(no_osxsave_d.cpuid_capabilities,
+                                  api::CpuCapability::avx) &&
+              !api::has_capability(no_osxsave_d.capabilities,
+                                   api::CpuCapability::avx),
+          "OSXSAVE disabled gates AVX family/BMI but not legacy SSE/AES");
+
+    machine::CpuIdLeaves no_xsave = full_snapshot();
+    no_xsave.leaf1_ecx &= ~(1u << 26);  // keep OSXSAVE bit set
+    const machine::CpuFeatureDerivation no_xsave_d =
+        machine::derive_cpu_features(no_xsave);
+    check(!no_xsave_d.features.xsave && !no_xsave_d.features.osxsave &&
+              !no_xsave_d.features.avx && !no_xsave_d.features.bmi1 &&
+              !api::has_capability(no_xsave_d.capabilities,
+                                   api::CpuCapability::osxsave),
+          "masking XSAVE disables OSXSAVE/AVX even if CPUID OSXSAVE is set");
+
+    machine::CpuIdLeaves no_ymm = full_snapshot();
+    no_ymm.xcr0 = 0x3u;  // XMM only, no YMM state
+    const machine::CpuFeatureDerivation no_ymm_d =
+        machine::derive_cpu_features(no_ymm);
+    check(!no_ymm_d.features.avx && !no_ymm_d.features.fma &&
+              !no_ymm_d.features.avx2 && !no_ymm_d.features.f16c &&
+              no_ymm_d.features.bmi1 && no_ymm_d.features.bmi2,
+          "XCR0 without YMM disables AVX family; BMI needs only XMM state");
+
+    // AVX-512 requires both AVX2 and XCR0 opmask/ZMM state, and its
+    // subfeatures require AVX-512F.
+    machine::CpuIdLeaves zmm = full_snapshot();
+    zmm.xcr0 = 0xFFu;
+    const machine::CpuFeatureDerivation zmm_d =
+        machine::derive_cpu_features(zmm);
+    check(zmm_d.features.avx512f && zmm_d.features.avx512cd &&
+              zmm_d.features.avx512dq && zmm_d.features.avx512bw &&
+              zmm_d.features.avx512vl && zmm_d.features.avx512ifma &&
+              zmm_d.features.avx512vbmi && zmm_d.features.avx512vnni &&
+              zmm_d.features.avx512bitalg &&
+              zmm_d.features.avx512vpopcntdq && zmm_d.features.vaes &&
+              zmm_d.features.vpclmulqdq && !zmm_d.features.mpx &&
+              !zmm_d.features.sgx,
+          "AVX-512 family enables with AVX2 and ZMM XCR0 state");
+    machine::CpuIdLeaves no_avx512f = zmm;
+    no_avx512f.leaf7_ebx &= ~(1u << 16);
+    const machine::CpuFeatureDerivation no_avx512f_d =
+        machine::derive_cpu_features(no_avx512f);
+    check(!no_avx512f_d.features.avx512f &&
+              !no_avx512f_d.features.avx512dq &&
+              !no_avx512f_d.features.vaes &&
+              !no_avx512f_d.features.vpclmulqdq &&
+              no_avx512f_d.features.avx2 && no_avx512f_d.features.fma,
+          "AVX-512 subfeatures require AVX-512F");
+
+    // SSE chain closure and XMM-dependent AES/PCLMUL gating.
+    machine::CpuIdLeaves closure = full_snapshot();
+    closure.leaf1_edx &= ~((1u << 25) | (1u << 26));
+    const machine::CpuFeatureDerivation closure_d =
+        machine::derive_cpu_features(closure);
+    check(closure_d.features.sse && closure_d.features.sse2 &&
+              closure_d.features.sse4_2,
+          "higher vector unit implies lower SSE/SSE2 bits (XNU chain)");
+    machine::CpuIdLeaves no_sse = full_snapshot();
+    no_sse.leaf1_edx &= ~((1u << 25) | (1u << 26));
+    no_sse.leaf1_ecx &=
+        ~((1u << 0) | (1u << 9) | (1u << 19) | (1u << 20) | (1u << 28));
+    const machine::CpuFeatureDerivation no_sse_d =
+        machine::derive_cpu_features(no_sse);
+    check(!no_sse_d.features.sse && !no_sse_d.features.sse2 &&
+              !no_sse_d.features.aes && !no_sse_d.features.pclmul &&
+              no_sse_d.features.mmx,
+          "without any SSE unit, AES/PCLMUL are not advertised");
+
+    machine::CpuIdLeaves no_fsgsbase = full_snapshot();
+    no_fsgsbase.fsgsbase_usable = false;
+    const machine::CpuFeatureDerivation no_fsgsbase_d =
+        machine::derive_cpu_features(no_fsgsbase);
+    check(!no_fsgsbase_d.features.fsgsbase &&
+              api::has_capability(no_fsgsbase_d.cpuid_capabilities,
+                                  api::CpuCapability::fsgsbase) &&
+              !api::has_capability(no_fsgsbase_d.capabilities,
+                                   api::CpuCapability::fsgsbase),
+          "failed rdgsbase probe clears effective FSGSBASE only");
+
+    using namespace cider::arch::x86_64::machine;
+    check(derive_intel_cpufamily(6, 0x3C) == 0x10b282dcu &&
+              derive_intel_cpufamily(6, 0x9F) == 0x38435547u &&
+              derive_intel_cpufamily(6, 0xC5) == 0x1cf8a03eu &&
+              derive_intel_cpufamily(0x17, 0x30) == 0u,
+          "CPUFAMILY maps known Intel models, Ice Lake 0x9F, fallback and AMD");
+    check(kGuestTimebaseFrequencyHz == 1000000000ull,
+          "guest timebase frequency constant is 1 GHz");
+  }
 
   // ---------------- 6. Concurrent two-thread clock monotonicity -------------
   run_clock_threads(machine::system_clock(),

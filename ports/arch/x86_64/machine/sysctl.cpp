@@ -14,6 +14,27 @@ namespace cider::arch::x86_64::machine {
 namespace {
 
 constexpr int32_t kInt32Max = 0x7FFFFFFF;
+
+// Platform identity configured once at boot (Intel PlatformInfo/identity).
+// Stored as fixed arrays so a sysctl lookup never allocates or touches disk.
+char g_platform_model[64] = {};
+char g_platform_product_name[64] = {};
+char g_platform_target_type[32] = {};
+bool g_platform_configured = false;
+
+bool copy_platform_string(char* dst, std::size_t cap, std::string_view src) noexcept {
+  if (src.empty() || src.size() >= cap) {
+    dst[0] = '\0';
+    return false;
+  }
+  if (src.find('\0') != std::string_view::npos) {
+    dst[0] = '\0';
+    return false;
+  }
+  std::memcpy(dst, src.data(), src.size());
+  dst[src.size()] = '\0';
+  return true;
+}
 constexpr int32_t kByteOrderLittle = 1234;  // XNU BYTE_ORDER value
 
 SysctlValue make_string(const char* value) noexcept {
@@ -51,6 +72,21 @@ int32_t saturate_i32(uint64_t value) noexcept {
 }
 
 }  // namespace
+
+void set_platform_identity(std::string_view model, std::string_view product_name,
+                           std::string_view target_type) noexcept {
+  g_platform_configured = false;
+  const bool ok = copy_platform_string(g_platform_model, sizeof g_platform_model, model) &&
+                  copy_platform_string(g_platform_product_name, sizeof g_platform_product_name, product_name) &&
+                  copy_platform_string(g_platform_target_type, sizeof g_platform_target_type, target_type);
+  if (ok) {
+    g_platform_configured = true;
+    return;
+  }
+  g_platform_model[0] = '\0';
+  g_platform_product_name[0] = '\0';
+  g_platform_target_type[0] = '\0';
+}
 
 int64_t SysctlValue::as_i64() const noexcept {
   switch (type) {
@@ -106,20 +142,28 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
   const MachineInfo& info = machine_info();
   const CpuFeatureFlags& f = info.features;
 
-  auto has = [&info](api::CpuCapability bit) -> SysctlValue {
-    return make_flag(api::has_capability(info.capabilities, bit));
-  };
-
   if (name == "hw.machine" || name == "hw.machine_arch") {
     value = make_string(kDefaultMachine);
     return true;
   }
-  if (name == "hw.model" || name == "hw.product") {
-    value = make_string(kDefaultModel);
+  if (name == "hw.model") {
+    value = make_string(g_platform_configured ? g_platform_model : kDefaultModel);
+    return true;
+  }
+  if (name == "hw.product") {
+    value = make_string(g_platform_configured ? g_platform_product_name : kDefaultModel);
     return true;
   }
   if (name == "hw.target") {
-    value = make_string(kDefaultMachine);
+    // The guest identity's board field (IODeviceTree compatible) is the model
+    // string on Intel; without a configured profile keep the original x86_64
+    // default.
+    value = make_string(g_platform_configured ? g_platform_model : kDefaultMachine);
+    return true;
+  }
+  if (name == "hw.targettype") {
+    if (!g_platform_configured) return false;
+    value = make_string(g_platform_target_type);
     return true;
   }
   if (name == "hw.cputype") {
@@ -142,13 +186,20 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
     value = make_i64(static_cast<int64_t>(kCommpagePageSize));
     return true;
   }
-  if (name == "hw.ncpu" || name == "hw.logicalcpu" ||
-      name == "hw.logicalcpu_max") {
+  if (name == "hw.ncpu" || name == "hw.logicalcpu_max") {
     value = make_i32(static_cast<int32_t>(info.logical_cpus));
     return true;
   }
-  if (name == "hw.physicalcpu" || name == "hw.physicalcpu_max") {
+  if (name == "hw.logicalcpu") {
+    value = make_i32(static_cast<int32_t>(info.active_cpus));
+    return true;
+  }
+  if (name == "hw.physicalcpu_max") {
     value = make_i32(static_cast<int32_t>(info.physical_cpus));
+    return true;
+  }
+  if (name == "hw.physicalcpu") {
+    value = make_i32(static_cast<int32_t>(info.online_physical_cpus));
     return true;
   }
   if (name == "hw.activecpu" || name == "hw.availcpu") {
@@ -157,6 +208,50 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
   }
   if (name == "hw.nperflevels") {
     value = make_i32(1);
+    return true;
+  }
+  if (name == "hw.perflevel0.name") {
+    value = make_string("Standard");
+    return true;
+  }
+  if (name == "hw.perflevel0.physicalcpu") {
+    value = make_i32(static_cast<int32_t>(info.online_physical_cpus));
+    return true;
+  }
+  if (name == "hw.perflevel0.physicalcpu_max") {
+    value = make_i32(static_cast<int32_t>(info.physical_cpus));
+    return true;
+  }
+  if (name == "hw.perflevel0.logicalcpu") {
+    value = make_i32(static_cast<int32_t>(info.active_cpus));
+    return true;
+  }
+  if (name == "hw.perflevel0.logicalcpu_max") {
+    value = make_i32(static_cast<int32_t>(info.logical_cpus));
+    return true;
+  }
+  if (name == "hw.perflevel0.cpusperl2") {
+    value = make_i32(static_cast<int32_t>(info.l2_shared_cpus));
+    return true;
+  }
+  if (name == "hw.perflevel0.cpusperl3") {
+    value = make_i32(static_cast<int32_t>(info.l3_shared_cpus));
+    return true;
+  }
+  if (name == "hw.perflevel0.l1icachesize") {
+    value = make_i32(saturate_i32(info.l1i_cache_size));
+    return true;
+  }
+  if (name == "hw.perflevel0.l1dcachesize") {
+    value = make_i32(saturate_i32(info.l1d_cache_size));
+    return true;
+  }
+  if (name == "hw.perflevel0.l2cachesize") {
+    value = make_i32(saturate_i32(info.l2_cache_size));
+    return true;
+  }
+  if (name == "hw.perflevel0.l3cachesize") {
+    value = make_i32(saturate_i32(info.l3_cache_size));
     return true;
   }
   if (name == "hw.byteorder") {
@@ -200,11 +295,9 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
     return true;
   }
   if (name == "hw.tbfrequency") {
-    const int64_t frequency =
-        (info.clock.tsc_reliable && info.clock.tsc_hz != 0)
-            ? static_cast<int64_t>(info.clock.tsc_hz)
-            : static_cast<int64_t>(1000000000ULL);
-    value = make_i64(frequency);
+    // mach_timebase_info is 1:1 with nanosecond ticks; hw.tbfrequency must
+    // advertise the same 1 GHz rate instead of the raw calibrated TSC Hz.
+    value = make_i64(static_cast<int64_t>(kGuestTimebaseFrequencyHz));
     return true;
   }
 
@@ -222,23 +315,23 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
     return true;
   }
   if (name == "hw.optional.sse2") {
-    value = has(api::CpuCapability::sse2);
+    value = make_flag(f.sse2);
     return true;
   }
   if (name == "hw.optional.sse3") {
-    value = has(api::CpuCapability::sse3);
+    value = make_flag(f.sse3);
     return true;
   }
   if (name == "hw.optional.supplementalsse3") {
-    value = has(api::CpuCapability::ssse3);
+    value = make_flag(f.ssse3);
     return true;
   }
   if (name == "hw.optional.sse4_1") {
-    value = has(api::CpuCapability::sse4_1);
+    value = make_flag(f.sse4_1);
     return true;
   }
   if (name == "hw.optional.sse4_2") {
-    value = has(api::CpuCapability::sse4_2);
+    value = make_flag(f.sse4_2);
     return true;
   }
   if (name == "hw.optional.x86_64") {
@@ -246,23 +339,23 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
     return true;
   }
   if (name == "hw.optional.aes") {
-    value = has(api::CpuCapability::aes);
+    value = make_flag(f.aes);
     return true;
   }
   if (name == "hw.optional.pclmulqdq") {
-    value = has(api::CpuCapability::pclmul);
+    value = make_flag(f.pclmul);
     return true;
   }
   if (name == "hw.optional.avx1_0") {
-    value = has(api::CpuCapability::avx);
+    value = make_flag(f.avx);
     return true;
   }
   if (name == "hw.optional.avx2_0") {
-    value = has(api::CpuCapability::avx2);
+    value = make_flag(f.avx2);
     return true;
   }
   if (name == "hw.optional.fma") {
-    value = has(api::CpuCapability::fma);
+    value = make_flag(f.fma);
     return true;
   }
   if (name == "hw.optional.f16c") {
@@ -274,31 +367,55 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
     return true;
   }
   if (name == "hw.optional.fsgsbase") {
-    value = has(api::CpuCapability::fsgsbase);
+    value = make_flag(f.fsgsbase);
     return true;
   }
   if (name == "hw.optional.rdtscp") {
-    value = has(api::CpuCapability::rdtscp);
+    value = make_flag(f.rdtscp);
     return true;
   }
   if (name == "hw.optional.invariant_tsc") {
-    value = has(api::CpuCapability::invariant_tsc);
+    value = make_flag(f.invariant_tsc);
     return true;
   }
   if (name == "hw.optional.la57") {
-    value = has(api::CpuCapability::la57);
+    value = make_flag(f.la57);
     return true;
   }
   if (name == "hw.optional.xsave") {
-    value = has(api::CpuCapability::xsave);
+    value = make_flag(f.xsave);
     return true;
   }
   if (name == "hw.optional.osxsave") {
-    value = has(api::CpuCapability::osxsave);
+    value = make_flag(f.osxsave);
     return true;
   }
   if (name == "hw.optional.avx512f") {
-    value = has(api::CpuCapability::avx512f);
+    value = make_flag(f.avx512f);
+    return true;
+  }
+  if (name == "hw.optional.avx512cd") {
+    value = make_flag(f.avx512cd);
+    return true;
+  }
+  if (name == "hw.optional.avx512dq") {
+    value = make_flag(f.avx512dq);
+    return true;
+  }
+  if (name == "hw.optional.avx512bw") {
+    value = make_flag(f.avx512bw);
+    return true;
+  }
+  if (name == "hw.optional.avx512vl") {
+    value = make_flag(f.avx512vl);
+    return true;
+  }
+  if (name == "hw.optional.avx512ifma") {
+    value = make_flag(f.avx512ifma);
+    return true;
+  }
+  if (name == "hw.optional.avx512vbmi") {
+    value = make_flag(f.avx512vbmi);
     return true;
   }
   if (name == "hw.optional.bmi1") {
@@ -309,7 +426,23 @@ bool sysctlbyname(std::string_view name, SysctlValue& value) noexcept {
     value = make_flag(f.bmi2);
     return true;
   }
-  if (name == "hw.optional.erms") {
+  if (name == "hw.optional.rtm") {
+    value = make_flag(f.rtm);
+    return true;
+  }
+  if (name == "hw.optional.hle") {
+    value = make_flag(f.hle);
+    return true;
+  }
+  if (name == "hw.optional.mpx") {
+    value = make_flag(f.mpx);
+    return true;
+  }
+  if (name == "hw.optional.sgx") {
+    value = make_flag(f.sgx);
+    return true;
+  }
+  if (name == "hw.optional.enfstrg" || name == "hw.optional.erms") {
     value = make_flag(f.erms);
     return true;
   }
@@ -458,7 +591,8 @@ bool sysctl(const int* mib, unsigned mib_len, SysctlValue& value) noexcept {
           name = "hw.memsize";
           break;
         case kHwAvailcpu:
-          name = "hw.availcpu";
+          // Classic MIB HW_AVAILCPU (6,25) is XNU's hw.activecpu node.
+          name = "hw.activecpu";
           break;
         case kHwTarget:
           name = "hw.target";

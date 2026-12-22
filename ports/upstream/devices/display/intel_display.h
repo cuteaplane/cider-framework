@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace cider::devices::display {
@@ -37,7 +38,9 @@ enum : int32_t {
 };
 
 // ---------------------------------------------------------------------------
-// Display description (one built-in 1440x900 60 Hz panel, BGRX VRAM).
+// Display description: default built-in 1440x900 60 Hz panel (legacy mode);
+// the kernel adapter selects the active geometry from --panel / g_panel_* and
+// the refresh rate from hostlink::g_refresh_hz.  VRAM is 32-bit BGRX.
 // ---------------------------------------------------------------------------
 
 inline constexpr uint32_t kIntelDisplayWidth = 1440;
@@ -100,18 +103,26 @@ inline constexpr uint32_t kGpuWranglerCardsBytes =
 static_assert(kGpuWranglerCardsBytes == 0x23bc, "AppleGPUWrangler card table is 0x23bc bytes");
 
 // 根据目标分辨率与刷新率计算 CVT 像素时钟（Hz）；默认 1440x900@60Hz 对应 106.5 MHz。
+// 使用 64 位中间量避免尺寸相加与乘法回绕，超过 uint32_t 表示范围时饱和到 UINT32_MAX。
 inline constexpr uint32_t intel_pixel_clock_for_refresh(uint32_t width, uint32_t height, uint32_t refresh_hz) {
-  const uint32_t hz = refresh_hz ? refresh_hz : kIntelDisplayRefreshHz;
+  const uint64_t hz = refresh_hz ? static_cast<uint64_t>(refresh_hz)
+                                 : static_cast<uint64_t>(kIntelDisplayRefreshHz);
   if (width == kIntelDisplayWidth && height == kIntelDisplayHeight && hz == kIntelDisplayRefreshHz)
     return kIntelDisplayPixelClockHz;
-  return static_cast<uint32_t>(static_cast<uint64_t>(width + 464u) * (height + 34u) * hz);
+  const uint64_t clock = (static_cast<uint64_t>(width) + 464ull) *
+                         (static_cast<uint64_t>(height) + 34ull) * hz;
+  constexpr uint64_t kMax = std::numeric_limits<uint32_t>::max();
+  return clock > kMax ? static_cast<uint32_t>(kMax) : static_cast<uint32_t>(clock);
 }
 
 // Builds the 128-byte EDID 1.4 block of the built-in display: Display P3
 // primaries, one CVT detailed timing, the display name and a correct checksum.
+// A zero pixel_clock_hz selects the 60 Hz clock for width x height.  Returns an
+// empty vector when the mode cannot be represented by the detailed-timing
+// 12-bit active fields or the 16-bit 10 kHz pixel-clock field.
 std::vector<uint8_t> make_intel_edid(uint32_t width = kIntelDisplayWidth,
                                      uint32_t height = kIntelDisplayHeight,
-                                     uint32_t pixel_clock_hz = kIntelDisplayPixelClockHz);
+                                     uint32_t pixel_clock_hz = 0);
 
 // ---------------------------------------------------------------------------
 // IOFramebuffer prototype.

@@ -1,5 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Tue, 22 Dec 2026 00:20:06 +0800
+Subject: [PATCH] build: allow a Wayland-only SDL build and compile the bundle
+ with the macOS 15 SDK
+
+The Linux host builds SDL3 without X11, which the window crate's build
+check otherwise refuses; RVG_SDL_ALLOW_WAYLAND_ONLY=1 opts into it. Cast
+the reflection selectors to id so the bundle compiles against the
+macOS 15 SDK headers.
+
+Upstream-Status: Inappropriate [iDroid's Wayland-only Linux build]
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu-window/build.rs | 5 ++++-
+ guest/bundle/src/RgfxFunction.mm  | 2 +-
+ guest/bundle/src/RgfxLibrary.mm   | 2 +-
+ 3 files changed, 6 insertions(+), 3 deletions(-)
+
 diff --git a/crates/reims-vgpu-window/build.rs b/crates/reims-vgpu-window/build.rs
-index f32c884..cb40780 100644
+index f32c884a0c5a51bd91be687f7d92fe157be7aacb..cb40780aabb908d1e56d33f232503a4b07a2bd6d 100644
 --- a/crates/reims-vgpu-window/build.rs
 +++ b/crates/reims-vgpu-window/build.rs
 @@ -48,7 +48,10 @@ const NO_BUILD_TYPE: &str = "SDL3's CMake cache names no CMAKE_BUILD_TYPE, so th
@@ -15,7 +34,7 @@ index f32c884..cb40780 100644
      }
      println!("cargo:rerun-if-env-changed=DEP_SDL3_OUT_DIR");
 diff --git a/guest/bundle/src/RgfxFunction.mm b/guest/bundle/src/RgfxFunction.mm
-index f82077e..3d5adfd 100644
+index f82077e510dee96d0fa72a4d7cd18b2578da33e8..3d5adfd05ea071bb48044739543105523fa9e0ab 100644
 --- a/guest/bundle/src/RgfxFunction.mm
 +++ b/guest/bundle/src/RgfxFunction.mm
 @@ -803,7 +803,7 @@ bool isRendererPluginData(NSData *data)
@@ -28,7 +47,7 @@ index f82077e..3d5adfd 100644
  			if (binding.type == MTLBindingTypeBuffer && binding.index == bufferIndex &&
  			    [(id)binding isKindOfClass:[MTLArgument class]])
 diff --git a/guest/bundle/src/RgfxLibrary.mm b/guest/bundle/src/RgfxLibrary.mm
-index 94c67b4..c541a99 100644
+index 94c67b424f039ac5d1ef34b47b4a5aa0148011b4..c541a9950bc1ee8a4f513334440c0e9400f044df 100644
 --- a/guest/bundle/src/RgfxLibrary.mm
 +++ b/guest/bundle/src/RgfxLibrary.mm
 @@ -1371,7 +1371,7 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)

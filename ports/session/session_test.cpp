@@ -355,6 +355,20 @@ bool case_boot_mode_pid(std::string& detail) {
     detail = "cannot create fake rootfs";
     return false;
   }
+  const std::string session = g_tmp + "/case1-session";
+  const std::string sockets = session + "/sockets";
+  if (!mkdirs(sockets, 0700)) {
+    detail = "cannot create fake session sockets dir";
+    return false;
+  }
+  const std::string panel_socket = sockets + "/panel.sock";
+  const std::string audio_socket = sockets + "/audio.sock";
+  const std::string battery_socket = sockets + "/battery.sock";
+  const std::string not_socket = sockets + "/not-a-socket";
+  if (!write_all(not_socket, "x")) {
+    detail = "cannot create non-socket file";
+    return false;
+  }
   const std::string capture = g_tmp + "/case1-stderr.txt";
   auto parse = [&](const std::vector<std::string>& args, CliOptions& opts, int& code) {
     std::vector<std::string> store;
@@ -382,7 +396,8 @@ bool case_boot_mode_pid(std::string& detail) {
       detail = "default boot mode is not cli/100";
       return false;
     }
-    if (opts.has_session_dir || opts.has_panel_socket || opts.has_audio_socket) {
+    if (opts.has_session_dir || opts.has_panel_socket || opts.has_audio_socket ||
+        opts.has_gpu_socket || opts.has_battery_socket || !opts.battery_socket.empty()) {
       detail = "default session/socket flags unexpectedly set";
       return false;
     }
@@ -410,6 +425,59 @@ bool case_boot_mode_pid(std::string& detail) {
             "bogus boot mode accepted"},
            {{"--panel-socket", "/tmp/x.sock", "--root", root, "--dyld", "--", "/usr/bin/x"},
             "socket without session dir accepted"},
+           {{"--battery-socket", "/tmp/x.sock", "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket without session dir accepted"},
+           {{"--session-dir", session, "--root", root, "--dyld", "--battery-socket"},
+            "battery socket without value accepted"},
+           {{"--session-dir", session, "--battery-socket", "battery.sock",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "relative battery socket accepted"},
+           {{"--session-dir", session, "--battery-socket=",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "empty battery socket accepted"},
+           {{"--session-dir", session, "--battery-socket", sockets + "/../battery.sock",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket with '..' accepted"},
+           {{"--session-dir", session, "--battery-socket", session,
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket equal to session dir accepted"},
+           {{"--session-dir", session, "--battery-socket", g_tmp + "/outside.sock",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket outside session accepted"},
+           {{"--session-dir", session, "--battery-socket", session + "/missing/battery.sock",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket with missing parent accepted"},
+           {{"--session-dir", session, "--battery-socket", not_socket,
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket on a regular file accepted"},
+           {{"--session-dir", session, "--battery-socket",
+             sockets + "/" + std::string(120, 'b'),
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "oversized battery socket accepted"},
+           {{"--session-dir", session, "--panel-socket", panel_socket,
+             "--battery-socket", panel_socket,
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket sharing panel path accepted"},
+           {{"--session-dir", session, "--audio-socket", audio_socket,
+             "--battery-socket", audio_socket,
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket sharing audio path accepted"},
+           {{"--session-dir", session, "--panel-socket", panel_socket,
+             "--battery-socket", sockets + "//panel.sock",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket aliasing panel path with repeated slashes accepted"},
+           {{"--session-dir", session, "--audio-socket", audio_socket,
+             "--battery-socket", sockets + "/./audio.sock",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket aliasing audio path with '.' accepted"},
+           {{"--session-dir", session, "--panel-socket", panel_socket,
+             "--battery-socket", panel_socket + "/",
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "battery socket aliasing panel path with trailing slash accepted"},
+           {{"--session-dir", session, "--panel-socket", panel_socket,
+             "--audio-socket", panel_socket,
+             "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "panel and audio sockets sharing a path accepted"},
        }) {
     CliOptions opts;
     int code = 0;
@@ -422,9 +490,98 @@ bool case_boot_mode_pid(std::string& detail) {
       return false;
     }
   }
+  {
+    CliOptions opts;
+    int code = 0;
+    if (!parse({"--battery-socket", battery_socket, "--session-dir", session,
+                "--root", root, "--dyld", "--", "/usr/bin/hello"}, opts, code)) {
+      detail = "battery socket parse failed";
+      return false;
+    }
+    if (!opts.has_battery_socket || opts.battery_socket != battery_socket) {
+      detail = "battery socket fields mismatch";
+      return false;
+    }
+    if (!opts.has_session_dir || opts.has_panel_socket || opts.has_audio_socket ||
+        opts.has_gpu_socket || opts.guest_path != "/usr/bin/hello") {
+      detail = "battery socket changed unrelated options";
+      return false;
+    }
+  }
+  {
+    CliOptions opts;
+    int code = 0;
+    const std::string first = sockets + "/battery-first.sock";
+    const std::string second = sockets + "/battery-second.sock";
+    if (!parse({"--session-dir", session,
+                "--panel-socket", first,
+                "--battery-socket", first,
+                "--battery-socket=" + second,
+                "--root", root, "--dyld", "--", "/usr/bin/hello"}, opts, code)) {
+      detail = "duplicate battery socket parse failed";
+      return false;
+    }
+    if (!opts.has_panel_socket || opts.panel_socket != first ||
+        !opts.has_battery_socket || opts.battery_socket != second) {
+      detail = "duplicate --battery-socket did not keep the last value";
+      return false;
+    }
+  }
+  {
+    CliOptions opts;
+    int code = 0;
+    if (!parse({"--session-dir", session,
+                "--panel-socket", panel_socket,
+                "--audio-socket", audio_socket,
+                "--battery-socket", battery_socket,
+                "--root", root, "--dyld", "--", "/usr/bin/hello"}, opts, code)) {
+      detail = "distinct panel/audio/battery socket paths rejected";
+      return false;
+    }
+    if (!opts.has_panel_socket || opts.panel_socket != panel_socket ||
+        !opts.has_audio_socket || opts.audio_socket != audio_socket ||
+        !opts.has_battery_socket || opts.battery_socket != battery_socket) {
+      detail = "distinct socket path fields mismatch";
+      return false;
+    }
+  }
+  {
+    CliOptions opts;
+    int code = 0;
+    if (parse({"--session-dir", session,
+               "--panel-socket", panel_socket,
+               "--battery-socket", session + "/sockets//./panel.sock",
+               "--root", root, "--dyld", "--", "/usr/bin/hello"}, opts, code)) {
+      detail = "aliased battery/panel socket collision accepted";
+      return false;
+    }
+    std::string text;
+    if (code != kExitUsage || !read_all(capture, text) ||
+        text.find("--panel-socket") == std::string::npos ||
+        text.find("--battery-socket") == std::string::npos ||
+        text.find("same socket path") == std::string::npos) {
+      detail = "aliased battery/panel socket collision was not clearly rejected";
+      return false;
+    }
+  }
+  {
+    CliOptions opts;
+    int code = 0;
+    if (!parse({"--root", root, "--dyld", "--", "/usr/bin/hello",
+                "--battery-socket", battery_socket}, opts, code)) {
+      detail = "guest argv containing --battery-socket parse failed";
+      return false;
+    }
+    if (opts.has_battery_socket || !opts.battery_socket.empty() ||
+        opts.guest_path != "/usr/bin/hello" ||
+        opts.guest_args != std::vector<std::string>{"--battery-socket", battery_socket}) {
+      detail = "--battery-socket after guest path was not passed through as guest argv";
+      return false;
+    }
+  }
   const std::string usage(usage_text());
   for (const char* token : {"--boot-mode", "--session-dir", "--panel-socket",
-                            "--audio-socket", "--dyld"}) {
+                            "--audio-socket", "--battery-socket", "--dyld"}) {
     if (usage.find(token) == std::string::npos) {
       detail = std::string("usage text missing ") + token;
       return false;

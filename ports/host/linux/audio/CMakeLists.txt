@@ -38,6 +38,7 @@ add_library(cider_audio_core STATIC
   idau_decoder.cpp
   audio_backend.cpp
   backend_paced.cpp
+  backend_cli.cpp
   audio_link.cpp
 )
 target_include_directories(cider_audio_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

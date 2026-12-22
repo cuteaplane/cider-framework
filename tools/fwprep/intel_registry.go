@@ -29,6 +29,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -47,6 +49,19 @@ const (
 	intelScreenHeight  = 900
 	intelScreenRefresh = 60
 )
+
+// IntelRegistryOptions selects the machine's PlatformInfo profile and whether
+// the opt-in IOPMPowerSource battery node is published.
+type IntelRegistryOptions struct {
+	Platform IntelPlatformInfo
+	Battery  bool
+}
+
+// DefaultIntelRegistryOptions keeps the existing Intel default preset with no
+// battery node: a desktop without a battery provider must not advertise one.
+func DefaultIntelRegistryOptions() IntelRegistryOptions {
+	return IntelRegistryOptions{Platform: DefaultIntelPlatformInfo()}
+}
 
 func dtString(s string) []byte { return append([]byte(s), 0) }
 
@@ -67,19 +82,25 @@ func dtMake(name string, props []dtProp, children ...*dtNode) *dtNode {
 // reads. It deliberately carries no ARM or mobile display nodes: the Intel display is
 // synthesized separately (intelDisplay), so the ARM disp0 / IOMobileFramebufferShim
 // default never reaches this tree.
-func intelTree() *dtNode {
+func intelTree() *dtNode { return intelTreeFor(DefaultIntelPlatformInfo()) }
+
+// intelTreeFor builds the IODeviceTree plane from one validated PlatformInfo
+// profile so model, board-id, product-name, target-type and system-type always
+// come from the same source.
+func intelTreeFor(profile IntelPlatformInfo) *dtNode {
+	profile = NormalizeIntelPlatformInfo(profile)
 	uuid := []byte{0x6B, 0x0E, 0x3C, 0x9A, 0xDA, 0xC0, 0x4F, 0x2A, 0x9C, 0x11, 0xDA, 0xC0, 0x00, 0x00, 0x00, 0x86}
 	root := dtMake("device-tree", []dtProp{
-		{name: "model", value: dtString(intelModel)},
-		{name: "compatible", value: dtString(intelModel)},
-		{name: "board-id", value: dtString(intelBoardID)},
+		{name: "model", value: dtString(profile.Model)},
+		{name: "compatible", value: dtString(profile.Model)},
+		{name: "board-id", value: dtString(profile.BoardID)},
 		{name: "manufacturer", value: dtString("Apple Inc.")},
-		{name: "product-name", value: dtString(intelModel)},
+		{name: "product-name", value: dtString(profile.ProductName)},
 		{name: "version", value: dtString("1.0")},
-		{name: "system-type", value: []byte{2}}, // a portable
+		{name: "system-type", value: []byte{byte(profile.SystemType)}},
 		{name: "serial-number", value: dtString(intelSerial)},
 		{name: "IOPlatformSerialNumber", value: dtString(intelSerial)},
-		{name: "target-type", value: dtString("Mac")},
+		{name: "target-type", value: dtString(profile.TargetType)},
 		{name: "clock-frequency", value: u32(1000000000)},
 		{name: "#address-cells", value: u32(2)},
 		{name: "#size-cells", value: u32(2)},
@@ -100,7 +121,7 @@ func intelTree() *dtNode {
 			{name: "firmware-revision", value: u32(0x0001000A)},
 		},
 			dtMake("platform", []dtProp{
-				{name: "Model", value: dtUTF16(intelModel)},
+				{name: "Model", value: dtUTF16(profile.Model)},
 				{name: "SystemSerialNumber", value: dtUTF16(intelSerial)},
 				{name: "system-id", value: uuid},
 				{name: "FSBFrequency", value: u64(400000000)},
@@ -202,7 +223,9 @@ func intelEDID() []byte {
 // a PCI device, the frame buffer (IONDRVFramebuffer, matching IOFramebuffer and
 // IOGraphicsDevice), the connection, the display. IOAccelerator is deliberately not
 // published: the target is software compositing of the first frame.
-func intelDisplay() *regNode {
+func intelDisplay() *regNode { return intelDisplayFor(intelModel) }
+
+func intelDisplayFor(model string) *regNode {
 	id := uint64(0x1000000e0)
 	next := func() uint64 { id++; return id - 1 }
 	display := &regNode{
@@ -216,7 +239,7 @@ func intelDisplay() *regNode {
 			{"DisplayProductID", vU32(0x717)},
 			{"DisplaySerialNumber", vU32(0)},
 			{"IODisplayConnectFlags", vData(u32(0x800))}, // built in
-			{"IODisplayPrefsKey", vStr("IOService:/" + intelModel + "/PCI0@0/display@2/IONDRVFramebuffer/display0/AppleDisplay-756e6b6e-717")},
+			{"IODisplayPrefsKey", vStr("IOService:/" + model + "/PCI0@0/display@2/IONDRVFramebuffer/display0/AppleDisplay-756e6b6e-717")},
 			{"IODisplayEDID", vData(intelEDID())},
 			{"IODisplayEDIDOriginal", vData(intelEDID())},
 			{"IOPowerManagement", vDict{{"CurrentPowerState", vNum(3)}, {"MaxPowerState", vNum(3)}}},
@@ -303,7 +326,19 @@ func intelRemoveChild(parent, child *regNode) {
 // parts that make the platform Intel: the platform expert, the ACPI platform expert,
 // the display, and the APFS mount layout that kernel/bsd_fs.cpp:kMacMounts mounts.
 func buildIntelRegistry(kernVersion string) *regNode {
-	reg := buildMacRegistry(intelTree())
+	return buildIntelRegistryWithOptions(kernVersion, DefaultIntelRegistryOptions())
+}
+
+// buildIntelRegistryWithOptions builds the Intel IORegistry for one profile.
+// The serial/platform UUID defaults stay the existing synthesized Intel values;
+// device_id still overrides them at runtime, so this never touches activation or
+// host identity.
+func buildIntelRegistryWithOptions(kernVersion string, opts IntelRegistryOptions) *regNode {
+	profile := NormalizeIntelPlatformInfo(opts.Platform)
+	if profile.Model == "" {
+		profile = DefaultIntelPlatformInfo()
+	}
+	reg := buildMacRegistry(intelTreeFor(profile))
 
 	// The root: what the kernel says of itself. 0x01000007 is CPU_TYPE_X86_64.
 	reg.props.set("OSKernelCPUType", vU32(0x01000007))
@@ -319,19 +354,20 @@ func buildIntelRegistry(kernVersion string) *regNode {
 		if n.class != "AppleARMPE" {
 			continue
 		}
-		n.name = intelModel
+		n.name = profile.Model
 		n.class = "IOPlatformExpertDevice"
 		n.chain = []string{"IOPlatformExpertDevice", "IOService", "IORegistryEntry", "OSObject"}
 		n.props = vDict{
 			{"IOPlatformSerialNumber", vStr(intelSerial)},
 			{"IOPlatformUUID", vStr(intelUUID)},
-			{"model", vData(dtString(intelModel))},
-			{"compatible", vData(dtString(intelModel))},
-			{"board-id", vData(dtString(intelBoardID))},
+			{"model", vData(dtString(profile.Model))},
+			{"compatible", vData(dtString(profile.Model))},
+			{"board-id", vData(dtString(profile.BoardID))},
 			{"manufacturer", vData(dtString("Apple Inc."))},
-			{"product-name", vData(dtString(intelModel))},
+			{"product-name", vData(dtString(profile.ProductName))},
 			{"version", vData(dtString("1.0"))},
-			{"system-type", vData([]byte{2})},
+			{"system-type", vData([]byte{byte(profile.SystemType)})},
+			{"target-type", vData(dtString(profile.TargetType))},
 			{"serial-number", vData(dtString(intelSerial))},
 			{"clock-frequency", vData(u32(1000000000))},
 			{"IOPolledInterface", vStr("")},
@@ -347,7 +383,7 @@ func buildIntelRegistry(kernVersion string) *regNode {
 				{"IONameMatch", vStr("ACPI")},
 			},
 		}
-		n.children = append(n.children, acpi, intelDisplay())
+		n.children = append(n.children, acpi, intelDisplayFor(profile.Model))
 	}
 
 	// The display wrangler and the GPU wrangler: the services the window server finds
@@ -403,8 +439,43 @@ func buildIntelRegistry(kernVersion string) *regNode {
 	// publishes, or launchd schedules the ARM64e-only data-protection (seputil) task.
 	intelStripSEPManager(reg)
 
+	// The battery is opt-in on Intel: without a host provider the desktop must not
+	// publish an IOPMPowerSource that looks like hardware. When opted in, keep the
+	// upstream-compatible AppleSmartBattery node (BatteryInstalled=false until a
+	// real report arrives; the kernel overlays every reading).
+	if !opts.Battery {
+		intelStripBattery(reg)
+	}
+
 	intelDiskLayout(reg)
 	return reg
+}
+
+// intelStripBattery removes the inherited AppleSmartBattery/IOPMPowerSource
+// service when battery reporting was not explicitly enabled.
+func intelStripBattery(reg *regNode) {
+	type drop struct{ parent, child *regNode }
+	var drops []drop
+	intelWalk(reg, func(parent, n *regNode) {
+		if parent == nil {
+			return
+		}
+		if n.class == "AppleSmartBattery" || n.name == "AppleSmartBattery" || intelChainContains(n.chain, "IOPMPowerSource") {
+			drops = append(drops, drop{parent, n})
+		}
+	})
+	for _, d := range drops {
+		intelRemoveChild(d.parent, d.child)
+	}
+}
+
+func intelChainContains(chain []string, want string) bool {
+	for _, c := range chain {
+		if c == want {
+			return true
+		}
+	}
+	return false
 }
 
 // intelStripSEPManager removes the Apple SEP services buildMacRegistry publishes for
@@ -567,25 +638,62 @@ func intelKernelVersion(root string) (version, release string) {
 
 // installIntelRegistry writes the registry and the identity of an Intel root.
 func installIntelRegistry(root string) error {
+	return installIntelRegistryWithOptions(root, DefaultIntelRegistryOptions())
+}
+
+// installIntelRegistryWithOptions writes the identity, platform sidecar, registry
+// and stamp for one validated Intel profile. The root is the writable target
+// (prepare-session's session copy or a throwaway skeleton); the read-only source
+// root is never passed here.
+func installIntelRegistryWithOptions(root string, opts IntelRegistryOptions) error {
+	profile := NormalizeIntelPlatformInfo(opts.Platform)
+	if profile.Model == "" {
+		profile = DefaultIntelPlatformInfo()
+	}
+	if err := ValidateIntelPlatformInfo(profile); err != nil {
+		return fmt.Errorf("intel registry platform: %w", err)
+	}
 	dir := filepath.Join(root, registryDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	dt := intelTree()
-	if err := writeIdentity(dir, dt); err != nil {
+	dt := intelTreeFor(profile)
+	if err := writeIntelIdentity(dir, root, profile); err != nil {
 		return err
 	}
-	version, release := intelKernelVersion(root)
-	if version != "" {
-		path := filepath.Join(dir, identityFile)
-		if b, err := os.ReadFile(path); err == nil {
-			b = append(b, fmt.Sprintf("kern_version=%s\nos_release=%s\n", version, release)...)
-			if err := writeFileAtomic(path, b); err != nil {
-				return err
-			}
+	if err := writeFileAtomic(filepath.Join(dir, intelPlatformFile), []byte(FormatIntelPlatformText(profile))); err != nil {
+		return err
+	}
+	version, _ := intelKernelVersion(root)
+	return writeRegistryAndStamp(dir, nodeValue(buildIntelRegistryWithOptions(version, opts)), stampFor(dt))
+}
+
+// writeIntelIdentity writes the Intel identity from the same profile as the
+// device tree and registry. Optional PlatformInfo fields are included so boot
+// can cross-check all three sources; serials/UUIDs are not written here.
+func writeIntelIdentity(dir, root string, profile IntelPlatformInfo) error {
+	profile = NormalizeIntelPlatformInfo(profile)
+	lines := []string{
+		"machine=" + profile.Model,
+		"board=" + profile.Model,
+		"target_type=" + profile.TargetType,
+		"board_id=" + profile.BoardID,
+		"product_name=" + profile.ProductName,
+		"system_type=" + strconv.Itoa(profile.SystemType),
+		"hostname=Mac",
+	}
+	if build, version, err := readIntelBuild(root); err == nil {
+		if version != "" {
+			lines = append(lines, "os_version="+version)
+		}
+		if build != "" {
+			lines = append(lines, "os_build="+build)
 		}
 	}
-	return writeRegistryAndStamp(dir, nodeValue(buildIntelRegistry(version)), stampFor(dt))
+	if version, release := intelKernelVersion(root); version != "" {
+		lines = append(lines, "kern_version="+version, "os_release="+release)
+	}
+	return writeFileAtomic(filepath.Join(dir, identityFile), []byte(strings.Join(lines, "\n")+"\n"))
 }
 
 // generateIntelRegistry regenerates the Intel identity, registry.bin and
@@ -596,6 +704,10 @@ func installIntelRegistry(root string) error {
 // files are copied out. This keeps the read-only source byte-for-byte unchanged
 // while reusing the exact production install path.
 func generateIntelRegistry(srcRoot, outDir string) error {
+	return generateIntelRegistryWithOptions(srcRoot, outDir, DefaultIntelRegistryOptions())
+}
+
+func generateIntelRegistryWithOptions(srcRoot, outDir string, opts IntelRegistryOptions) error {
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return err
 	}
@@ -622,11 +734,11 @@ func generateIntelRegistry(srcRoot, outDir string) error {
 			return err
 		}
 	}
-	if err := installIntelRegistry(skel); err != nil {
+	if err := installIntelRegistryWithOptions(skel, opts); err != nil {
 		return err
 	}
 	srcDir := filepath.Join(skel, registryDir)
-	for _, name := range []string{identityFile, registryFile, registryStamp} {
+	for _, name := range []string{identityFile, intelPlatformFile, registryFile, registryStamp} {
 		b, err := os.ReadFile(filepath.Join(srcDir, name))
 		if err != nil {
 			return fmt.Errorf("generate intel registry: read %s: %w", name, err)

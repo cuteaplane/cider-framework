@@ -79,6 +79,7 @@ constexpr uint32_t kIOGPUTrapBackgroundAppRole = 13;
 // wire's version 3 in crates/reims-vgpu-graphics/include/reims_graphics_wire.h).
 constexpr uint32_t kRgfxClient = 0x52474658;  // 'RGFX'
 constexpr uint32_t kRgfxSelectorMap = 1;
+constexpr uint32_t kRgfxSelSurfaceBlockRelease = 8;
 constexpr uint32_t kRgfxSelFeatures = 3;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
@@ -318,8 +319,24 @@ std::vector<int> g_connecting;
 // never held across the client's close, which takes g_lock alone.
 std::mutex g_connect_lock;
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
-std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
+// A mapped region block: its bytes and, for a surface block, how many times this process holds it
+// (the host counts one hold per surface_block call, released one per selector 8).
+struct MappedBlock {
+  uint64_t size = 0;
+  uint32_t surface_holds = 0;
+  uint64_t map_id = 0;  // identifies this block's stay at the offset across offset reuse
+  uint64_t serial = 0;  // the host's serial for a surface block (0 for other blocks)
+};
+std::map<uint64_t, MappedBlock> g_blocks;  // region offset -> mapping in the window
+uint64_t g_next_map_id = 1;
 int g_opens = 0;  // the 'RGFX' connections this process holds
+
+// The display's connection to the host (swap, DisplayPipe present and shared-event waits
+// share it). g_display_lock serializes each request/reply exchange; the connection is reset
+// across fork/exec because the fd is not the new process's (or was closed by CLOEXEC).
+std::mutex g_display_lock;
+int g_display_fd = -1;
+int g_display_pid = 0;
 
 // --log frames: this process's calls to the host. The completion thread's sleep is
 // left out. Keep the lock off the log write, and out of a fork's child.
@@ -652,6 +669,18 @@ void tell_gone_ports() {
   if (fd >= 0) give_plain(fd, true);
 }
 
+// g_lock held: the block leaves this process's window before its range can be reused.
+void drop_block_locked(uint64_t offset) {
+  auto it = g_blocks.find(offset);
+  if (it == g_blocks.end()) return;
+  if (g_window) {
+    mmap(reinterpret_cast<void*>(g_window + it->first), it->second.size, PROT_NONE,
+         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    memobj::bump_maps_gen();
+  }
+  g_blocks.erase(it);
+}
+
 int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::string& struct_in,
                     uint64_t struct_out_max, std::span<uint64_t> out,
                     std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod,
@@ -683,15 +712,15 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
     if (require_open && g_opens == 0) return kIOReturnNotOpen;
+    drop_block_locked(in[0]);
+  }
+  // A surface release belongs to the block mapped at this offset when the call begins. A later
+  // block that reuses the offset gets a new map_id, so this release's reply must not unmap it.
+  uint64_t release_map_id = 0;
+  if (selector == kRgfxSelSurfaceBlockRelease && in.size() == 1) {
+    std::lock_guard<std::mutex> hold(g_lock);
     auto it = g_blocks.find(in[0]);
-    if (it != g_blocks.end()) {
-      if (g_window) {
-        mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-        memobj::bump_maps_gen();
-      }
-      g_blocks.erase(it);
-    }
+    if (it != g_blocks.end()) release_map_id = it->second.map_id;
   }
   uint32_t generation = 0;
   uint64_t owner = 0;
@@ -724,6 +753,19 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
   if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
   if (rp.result != 0) return rp.result;
+  if (selector == kRgfxSelSurfaceBlockRelease && in.size() == 1) {
+    // The host accepted this let-go of the surface block. Ignore it where the offset has since
+    // been reused by another block. Otherwise keep the mapping while another ask in this process
+    // still holds the same block, and drop it on the last release.
+    std::lock_guard<std::mutex> hold(g_lock);
+    if (generation == g_generation && release_map_id != 0) {
+      auto it = g_blocks.find(in[0]);
+      if (it != g_blocks.end() && it->second.map_id == release_map_id &&
+          it->second.surface_holds > 0 && --it->second.surface_holds == 0)
+        drop_block_locked(in[0]);
+    }
+    return 0;
+  }
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
@@ -738,15 +780,56 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   }
   if (rp.map_size != 0) {
     if (!g_window || rp.map_offset > g_record.region_size ||
-        rp.map_size > g_record.region_size - rp.map_offset ||
-        mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+        rp.map_size > g_record.region_size - rp.map_offset) {
       logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;
     }
-    g_blocks[rp.map_offset] = rp.map_size;
-    memobj::bump_maps_gen();
+    // A cached surface block is answered with the same map span on every ask. Only map it
+    // once: repeated MAP_FIXED over a live mapping forces a TLB shootdown and serializes
+    // every guest thread behind g_lock for no change in what the window sees.
+    auto mapped = g_blocks.find(rp.map_offset);
+    if (mapped == g_blocks.end() || mapped->second.size != rp.map_size) {
+      const uint64_t old_size = mapped != g_blocks.end() ? mapped->second.size : 0;
+      if (mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
+               MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+        logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
+             (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
+        return kIOReturnNoMemory;
+      }
+      if (old_size > rp.map_size) {
+        mmap(reinterpret_cast<void*>(g_window + rp.map_offset + rp.map_size), old_size - rp.map_size,
+             PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+      }
+      g_blocks[rp.map_offset].size = rp.map_size;
+      memobj::bump_maps_gen();
+    }
+    MappedBlock& block = g_blocks[rp.map_offset];
+    if (selector == kRgfxSelSurfaceBlock) {
+      const uint64_t serial = rp.out[2];
+      // Repeated asks of one cached block carry the host's same serial and share its mapping
+      // identity. A different serial (or a block that had no surface holds) is a new stay.
+      if (block.map_id != 0 && block.surface_holds > 0 &&
+          (serial == 0 || block.serial == 0 || block.serial == serial)) {
+        ++block.surface_holds;
+        if (serial) block.serial = serial;
+      } else {
+        block.map_id = g_next_map_id++;
+        if (!block.map_id) block.map_id = g_next_map_id++;
+        block.serial = serial;
+        block.surface_holds = 1;
+      }
+    } else {
+      // The host only gives a non-surface block this offset after releasing the surface block
+      // that held it. Give the new block its own identity so a late surface release reply for
+      // the old block cannot unmap it.
+      if (block.map_id == 0 || block.surface_holds > 0 || block.serial != 0) {
+        block.map_id = g_next_map_id++;
+        if (!block.map_id) block.map_id = g_next_map_id++;
+      }
+      block.serial = 0;
+      block.surface_holds = 0;
+    }
   }
   return 0;
 }
@@ -939,12 +1022,16 @@ struct PipeConnState {
   uint32_t begun = 0;
   uint32_t completed = 0;
   uint32_t completion_words = 0;
+  uint32_t outstanding = 0;  // transactions submitted by this client and not yet completed
   bool registered = false;
   PipeAsyncRef txn_wake;
   std::vector<PipeVblRequest> vbl_requests;
 };
 
-constexpr size_t kPipeMaxPendingSubmits = 2;
+// 与上游 RgfxDisplayPipeUserClient::kMaxOutstanding 一致：每个连接最多 2 个未完成事务，
+// 第三个提交最多等 5 秒，超时返回 kIOReturnTimeout 且不发送。
+constexpr uint32_t kPipeMaxOutstanding = 2;
+constexpr uint32_t kPipeRoomWaitMs = 5000;
 
 struct PipeSubmitJob {
   uint64_t conn = 0;
@@ -956,6 +1043,7 @@ struct PipeSubmitJob {
   PipeAsyncRef txn_wake{};
   uint32_t completion_words = 0;
   uint64_t cookie = 0;
+  uint64_t queued_ns = 0;  // CLOCK_MONOTONIC when sSubmit accepted it
 };
 
 struct PipePerfStats {
@@ -982,8 +1070,12 @@ std::atomic<bool> g_pipe_thread_started{false};
 std::atomic<bool> g_pipe_present_thread_started{false};
 std::atomic<PipePresenter> g_pipe_presenter{nullptr};
 std::atomic<uint32_t> g_pipe_swap_counter{0};
-// 记录最近一次宿主机直出呈现完成时的 steady_clock 纳秒时间戳，用于微调软 VBL 相位。
-std::atomic<int64_t> g_pipe_last_present_ns{0};
+
+uint64_t monotonic_now_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
 
 uint32_t rd_le32(const std::string& s, size_t off) {
   uint32_t v = 0;
@@ -1053,6 +1145,7 @@ bool pipe_has_vbl_locked() {
 void* pipe_vbl_loop(void*) {
   using Clock = std::chrono::steady_clock;
   Clock::time_point next_tick{};  // 保留 VBL 相位锚点，空闲期间不重置
+  bool waiting = false;           // 有请求正在等待 next_tick 这一拍
   for (;;) {
     if (thread_ending()) return nullptr;
     const uint64_t hz_val = (hostlink::g_refresh_hz > 0) ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60ull;
@@ -1064,49 +1157,43 @@ void* pipe_vbl_loop(void*) {
         if (thread_ending()) return nullptr;
         if (!pipe_has_vbl_locked()) {
           // 空闲时停睡，不清 next_tick，保留相位锚点
+          waiting = false;
           g_pipe_cv.wait(lock, [] { return thread_ending() || pipe_has_vbl_locked(); });
           continue;
         }
         const auto now = Clock::now();
         if (next_tick == Clock::time_point{}) {
           next_tick = now + period;
+          waiting = true;
         } else if (now >= next_tick) {
-          // 已到（或超过）相位锚点：先处理本拍，再按周期锚点跳过空闲/阻塞期间漏掉的拍。
+          if (waiting) {
+            // 已等待的请求越过了这一拍：按相位锚点补发本拍，并跳到下一个严格未来的拍。
+            const auto missed = (now - next_tick) / period;
+            next_tick += period * (missed + 1);
+            for (auto& kv : g_pipes) {
+              for (const auto& r : kv.second.vbl_requests) due.push_back(r);
+              kv.second.vbl_requests.clear();
+            }
+            break;
+          }
+          // 空闲后重新有请求：不把已经过去的相位锚点当成刚到的一拍立即回包，
+          // 只把锚点推进到下一个未来拍并等待它，保持 VBL 周期不被打断。
           const auto missed = (now - next_tick) / period;
           next_tick += period * (missed + 1);
-          for (auto& kv : g_pipes) {
-            for (const auto& r : kv.second.vbl_requests) due.push_back(r);
-            kv.second.vbl_requests.clear();
-          }
-          break;
+          waiting = true;
         }
+        waiting = true;
         if (g_pipe_cv.wait_until(lock, next_tick) == std::cv_status::timeout) {
           const auto tick = Clock::now();
           for (auto& kv : g_pipes) {
             for (const auto& r : kv.second.vbl_requests) due.push_back(r);
             kv.second.vbl_requests.clear();
           }
-          // 按相位锚点推进到下一个严格未来的拍，避免唤醒/延迟造成累积漂移
+          // 按相位锚点推进到下一个严格未来的拍，避免唤醒/延迟造成累积漂移。
+          // 不依据 presenter 返回时刻做相位微调：该时刻由本 VBL 触发的提交因果决定，
+          // 会形成把周期拉长 L/9 的反馈环（60Hz 掉到约 57Hz，120Hz 掉到约 114Hz）。
           const auto missed = (tick > next_tick) ? ((tick - next_tick) / period) : 0;
           next_tick += period * (missed + 1);
-          // 利用宿主机真实呈现完成时间戳做小阻尼相位微调，使软 VBL 平滑贴合 Wayland/Vulkan VSync。
-          const int64_t last_present_ns = g_pipe_last_present_ns.load(std::memory_order_acquire);
-          if (last_present_ns > 0) {
-            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tick.time_since_epoch()).count();
-            const int64_t period_ns = period.count();
-            if (now_ns >= last_present_ns && (now_ns - last_present_ns) <= period_ns * 2) {
-              const int64_t next_ns =
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(next_tick.time_since_epoch()).count();
-              int64_t phase_err = (last_present_ns - next_ns) % period_ns;
-              if (phase_err > period_ns / 2) phase_err -= period_ns;
-              if (phase_err < -period_ns / 2) phase_err += period_ns;
-              const int64_t max_step = period_ns / 16;
-              int64_t adjust = phase_err / 8;
-              if (adjust > max_step) adjust = max_step;
-              if (adjust < -max_step) adjust = -max_step;
-              if (adjust != 0) next_tick += std::chrono::nanoseconds(adjust);
-            }
-          }
           break;
         }
       }
@@ -1170,14 +1257,14 @@ void* pipe_present_loop(void*) {
       PipePresenter presenter = g_pipe_presenter.load(std::memory_order_acquire);
       if (presenter) {
         const auto t0 = Clock::now();
-        status = presenter(job.surface, job.swap_id, 0);
+        status = presenter(job.surface, job.swap_id, job.queued_ns, 0);
         const auto t1 = Clock::now();
         present_dur_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-        if (status == PipePresentStatus::kHostPresented) {
-          g_pipe_last_present_ns.store(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count(),
-              std::memory_order_release);
-        }
+      }
+      if (status == PipePresentStatus::kFailed) {
+        static std::atomic<uint32_t> failed{0};
+        if (failed.fetch_add(1, std::memory_order_relaxed) < 8 && log_on(Log::kMissing))
+          logf("DisplayPipe: transaction %u surface %u was not presented", job.id, job.surface);
       }
     }
 
@@ -1192,6 +1279,7 @@ void* pipe_present_loop(void*) {
       }
       auto it = g_pipes.find(job.conn);
       if (it != g_pipes.end()) {
+        if (it->second.outstanding > 0) --it->second.outstanding;
         if (job.id > it->second.completed) it->second.completed = job.id;
         should_notify = job.notify;
       }
@@ -1383,11 +1471,7 @@ int32_t display_pipe_method(uint64_t conn, uint32_t selector, std::span<const ui
       job.surface = surface;
       job.needs_present = needs_present;
       job.cookie = cookie;
-      if (needs_present) {
-        uint32_t swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (swap_id == 0) swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
-        job.swap_id = swap_id;
-      }
+      job.queued_ns = monotonic_now_ns();
 
       {
         using Clock = std::chrono::steady_clock;
@@ -1407,21 +1491,32 @@ int32_t display_pipe_method(uint64_t conn, uint32_t selector, std::span<const ui
           job.completion_words = st.completion_words;
         }
 
-        // 与上游 Transactions::hasRoom() 对齐：允许最多 2 帧在途（排队 + 正在呈现），
-        // 仅满 2 帧时对提交方施加有限背压，解除 CPU/GPU 串行阻塞。
-        if (g_pipe_submit_queue.size() + g_pipe_present_inflight >= kPipeMaxPendingSubmits) {
+        // 与上游 RgfxDisplayPipeUserClient::submit() 对齐：每个连接最多 2 个未完成事务，
+        // 第三个提交最多等 5 秒，超时返回 kIOReturnTimeout 且不发送。
+        if (st.outstanding >= kPipeMaxOutstanding) {
           const auto wait_t0 = log_on(Log::kFrames) ? Clock::now() : Clock::time_point{};
-          g_pipe_present_cv.wait(lock, [&] {
-            return thread_ending() || g_pipes.find(conn) == g_pipes.end() ||
-                   (g_pipe_submit_queue.size() + g_pipe_present_inflight < kPipeMaxPendingSubmits);
+          const auto deadline = Clock::now() + std::chrono::milliseconds(kPipeRoomWaitMs);
+          const bool room = g_pipe_present_cv.wait_until(lock, deadline, [&] {
+            if (thread_ending()) return true;
+            auto cur = g_pipes.find(conn);
+            return cur == g_pipes.end() || cur->second.outstanding < kPipeMaxOutstanding;
           });
           if (log_on(Log::kFrames)) {
             const auto wait_dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wait_t0).count();
             ++g_pipe_perf.backpressure_waits;
             g_pipe_perf.backpressure_ns += static_cast<uint64_t>(wait_dt);
           }
-          if (thread_ending() || g_pipes.find(conn) == g_pipes.end()) return kIOReturnNotAttached;
+          if (thread_ending()) return kIOReturnNotAttached;
+          auto cur = g_pipes.find(conn);
+          if (cur == g_pipes.end() || !cur->second.associated) return kIOReturnNotAttached;
+          if (!room || cur->second.outstanding >= kPipeMaxOutstanding) return kIOReturnTimeout;
         }
+        if (needs_present) {
+          uint32_t swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (swap_id == 0) swap_id = g_pipe_swap_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+          job.swap_id = swap_id;
+        }
+        ++st.outstanding;
 
         if (log_on(Log::kFrames)) {
           const uint64_t now_ns = static_cast<uint64_t>(
@@ -1719,6 +1814,12 @@ void reset() {
     std::lock_guard<std::mutex> hold(g_accel_lock);
     g_accel_surfaces.clear();
   }
+  // Exec keeps only the calling thread; a sibling killed while inside display_call can
+  // leave g_display_lock held, so reset the connection without taking it.
+  if (g_display_fd >= 0) ::close(g_display_fd);
+  g_display_fd = -1;
+  g_display_pid = getpid();
+  new (&g_display_lock) std::mutex();
   std::lock_guard<std::mutex> hold(g_lock);
   g_opens = 0;
   g_window = 0;  // vm::reset dropped it
@@ -1753,6 +1854,7 @@ void reset_after_fork() {
   new (&g_pipe_lock) std::mutex();
   new (&g_pipe_cv) std::condition_variable();
   new (&g_pipe_present_cv) std::condition_variable();
+  new (&g_display_lock) std::mutex();
   g_accel_surfaces.clear();
   g_pipes.clear();  // 不清父进程的 IPC notifier key，子进程仅丢弃本地映射
   g_pipe_submit_queue.clear();
@@ -1760,7 +1862,9 @@ void reset_after_fork() {
   g_pipe_perf = {};
   g_pipe_thread_started.store(false, std::memory_order_relaxed);
   g_pipe_present_thread_started.store(false, std::memory_order_relaxed);
-  g_pipe_last_present_ns.store(0, std::memory_order_relaxed);
+  if (g_display_fd >= 0) ::close(g_display_fd);
+  g_display_fd = -1;
+  g_display_pid = getpid();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
   // Exec can also reach here without before_fork. Drop low slots before
@@ -1955,12 +2059,9 @@ void event_port_gone(uint64_t name) {
 }
 
 namespace {
-// The display's connection to the host: the thread that shows swaps is its only user.
-int g_display_fd = -1;
-int g_display_pid = 0;
-
 int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
+  std::lock_guard<std::mutex> hold(g_display_lock);
   if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
     if (g_display_fd >= 0) ::close(g_display_fd);
     g_display_fd = -1;

@@ -133,6 +133,7 @@ GuestMemory::~GuestMemory() {
   }
   regions_.clear();
   meta_.clear();
+  release_page_bitmap_locked();
 }
 
 VmStatus GuestMemory::validate_reserve_request(const ReserveRequest& request,
@@ -259,6 +260,7 @@ VmStatus GuestMemory::reserve_one_locked(const ReserveRequest& request,
       static_cast<MemoryProtection>(api::kAllProtectionBits);
   regions_.emplace(region.range.start, region);
   meta_[region.range.start] = MappingMeta{};
+  set_page_bits_locked(region.range.start, region.range.end, true);
 
   reservation = {};
   reservation.contract_version = api::kVmContractVersion;
@@ -324,7 +326,7 @@ VmStatus GuestMemory::reserve_batch(const ReserveBatchRequest& request,
             reinterpret_cast<void*>(static_cast<uintptr_t>(entry.range.start));
         const std::size_t len = static_cast<std::size_t>(entry.range.size());
         if (::munmap(addr, len) == 0) {
-          erase_region_by_id_locked(entry.region_id);
+          erase_region_at_locked(entry.range.start);
           ++rolled_back;
         } else {
           ++failed;

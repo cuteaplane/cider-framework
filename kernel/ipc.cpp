@@ -1136,7 +1136,6 @@ void kill_port(uint32_t id, bool wake_self) {
       leave_sets(id);
       set_recv_task(p, -1);
       p.recv_moves++;
-      p.hook_task = -1;
       Msg* m = shm::make<Msg>();
       m->id = 69;
       m->from_kernel = true;

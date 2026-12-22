@@ -196,16 +196,14 @@ int32_t fb_method(FbState& fb, uint32_t selector, const std::vector<uint64_t>& s
         reply.ret = kIOReturnUnsupported;
         return reply.ret;
       }
-      const uint32_t mode = static_cast<uint32_t>(scalars[0]);
-      const uint32_t depth = static_cast<uint32_t>(scalars[1]);
-      if (mode == static_cast<uint32_t>(kFbModeId) && depth == 0) {
+      if (scalars[0] == static_cast<uint64_t>(kFbModeId) && scalars[1] == 0) {
         return kIOReturnSuccess;
       }
       reply.ret = kIOReturnUnsupported;
       return reply.ret;
     }
     case 5: {  // a mode's IODisplayModeInformation
-      if (scalars.empty() || static_cast<int32_t>(scalars[0]) != kFbModeId) {
+      if (scalars.empty() || scalars[0] != static_cast<uint64_t>(kFbModeId)) {
         reply.ret = kIOReturnBadArgument;
         return reply.ret;
       }
@@ -332,6 +330,15 @@ bool fb_lock(FbState& fb, FbPicture* out) {
 }
 
 std::vector<uint8_t> make_intel_edid(uint32_t width, uint32_t height, uint32_t pixel_clock_hz) {
+  // EDID detailed timing encodes active/blanking in 12 bits and pixel clock in
+  // 10 kHz units up to 655.35 MHz.  Refuse modes that would otherwise wrap.
+  constexpr uint32_t kMaxActive = 0xfff;
+  constexpr uint32_t kMaxPixelClockHz = 65535u * 10000u;
+  if (!width || !height || width > kMaxActive || height > kMaxActive) return {};
+  const uint32_t clock_hz =
+      pixel_clock_hz ? pixel_clock_hz
+                     : intel_pixel_clock_for_refresh(width, height, kIntelDisplayRefreshHz);
+  if (clock_hz < 10000u || clock_hz > kMaxPixelClockHz) return {};
   std::vector<uint8_t> e(128, 0);
   const uint8_t header[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
   std::memcpy(e.data(), header, sizeof header);
@@ -363,7 +370,7 @@ std::vector<uint8_t> make_intel_edid(uint32_t width, uint32_t height, uint32_t p
   const uint16_t h_active = static_cast<uint16_t>(width);
   const uint16_t v_active = static_cast<uint16_t>(height);
   const uint16_t h_blank = 464, v_blank = 34;
-  const uint16_t clk10k = static_cast<uint16_t>(pixel_clock_hz / 10000);
+  const uint16_t clk10k = static_cast<uint16_t>(clock_hz / 10000u);
   uint8_t* d = e.data() + 54;
   std::memcpy(d, &clk10k, 2);
   d[2] = static_cast<uint8_t>(h_active & 0xff);

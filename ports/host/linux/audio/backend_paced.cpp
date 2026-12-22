@@ -61,10 +61,12 @@ class PacedBackend : public AudioBackend {
     }
   }
 
-  std::uint64_t frames_consumed() const override { return frames_out_; }
+  std::uint64_t frames_consumed() const override {
+    return frames_out_.load(std::memory_order_relaxed);
+  }
 
   std::string status() const override {
-    std::string s = "frames=" + std::to_string(frames_out_) +
+    std::string s = "frames=" + std::to_string(frames_out_.load(std::memory_order_relaxed)) +
                     " overrun=" + std::to_string(ring_ ? ring_->overrun_frames() : 0) +
                     " underrun=" + std::to_string(ring_ ? ring_->underrun_frames() : 0);
     s += extra_status();
@@ -88,7 +90,7 @@ class PacedBackend : public AudioBackend {
     while (running_.load(std::memory_order_relaxed)) {
       ring_->pop_with_silence(scratch_.data(), period_frames_);
       consume(scratch_.data(), period_frames_);
-      frames_out_ += period_frames_;
+      frames_out_.fetch_add(period_frames_, std::memory_order_relaxed);
       next += period;
       std::this_thread::sleep_until(next);
     }
@@ -101,7 +103,7 @@ class PacedBackend : public AudioBackend {
   AudioFormat format_{};
   std::size_t period_frames_ = 0;
   std::vector<StereoFrame> scratch_;
-  std::uint64_t frames_out_ = 0;
+  std::atomic<std::uint64_t> frames_out_{0};
 };
 
 class NullBackend final : public PacedBackend {
@@ -171,14 +173,15 @@ class FileBackend final : public PacedBackend {
       std::fwrite(buf, 1, batch * 4, file_);
       done += batch;
     }
-    data_bytes_ += static_cast<std::uint64_t>(count) * 4;
+    data_bytes_.fetch_add(static_cast<std::uint64_t>(count) * 4, std::memory_order_relaxed);
   }
 
   void on_stop() override {
     if (!file_) return;
+    const std::uint64_t bytes = data_bytes_.load(std::memory_order_relaxed);
     std::uint8_t hdr[44] = {};
     std::memcpy(hdr + 0, "RIFF", 4);
-    put_le32(hdr + 4, static_cast<std::uint32_t>(36 + data_bytes_));
+    put_le32(hdr + 4, static_cast<std::uint32_t>(36 + bytes));
     std::memcpy(hdr + 8, "WAVE", 4);
     std::memcpy(hdr + 12, "fmt ", 4);
     put_le32(hdr + 16, 16);
@@ -189,7 +192,7 @@ class FileBackend final : public PacedBackend {
     put_le16(hdr + 32, static_cast<std::uint16_t>(format_.channels * (format_.bits_per_sample / 8)));
     put_le16(hdr + 34, static_cast<std::uint16_t>(format_.bits_per_sample));
     std::memcpy(hdr + 36, "data", 4);
-    put_le32(hdr + 40, static_cast<std::uint32_t>(data_bytes_));
+    put_le32(hdr + 40, static_cast<std::uint32_t>(bytes));
     std::fseek(file_, 0, SEEK_SET);
     std::fwrite(hdr, 1, sizeof hdr, file_);
     std::fclose(file_);
@@ -197,14 +200,14 @@ class FileBackend final : public PacedBackend {
   }
 
   std::string extra_status() const override {
-    return " wav_bytes=" + std::to_string(data_bytes_);
+    return " wav_bytes=" + std::to_string(data_bytes_.load(std::memory_order_relaxed));
   }
 
  private:
   std::string path_;
   std::FILE* file_ = nullptr;
   AudioFormat format_{};
-  std::uint64_t data_bytes_ = 0;
+  std::atomic<std::uint64_t> data_bytes_{0};
 };
 
 }  // namespace

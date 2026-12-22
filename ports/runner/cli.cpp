@@ -25,13 +25,15 @@ constexpr const char* kUsage =
     "       cider --root <rootfs-dir> --dyld [--load-only] -- <guest-path> [args...]\n"
     "       cider [--boot-mode cli|launchd] [--session-dir <dir>]\n"
     "             [--panel-socket <path>] [--audio-socket <path>]\n"
+    "             [--battery-socket <path>]\n"
     "             --root <rootfs-dir> --dyld -- <guest-path> [args...]\n"
     "  --boot-mode cli     single guest program as guest PID 100 (default)\n"
     "  --boot-mode launchd guest /sbin/launchd as guest PID 1\n"
     "  --session-dir DIR   prepared private session directory (0700) holding\n"
     "                      the writable guest root copy, shm, logs and sockets\n"
     "  --panel-socket PATH Unix panel socket inside the session directory\n"
-    "  --audio-socket PATH Unix audio socket inside the session directory\n";
+    "  --audio-socket PATH Unix audio socket inside the session directory\n"
+    "  --battery-socket PATH Unix battery socket inside the session directory\n";
 
 // Validates and canonicalizes a directory argument for the named option.
 bool canonicalize_dir(const char* option, const std::string& raw, std::string& canonical,
@@ -57,6 +59,37 @@ bool canonicalize_dir(const char* option, const std::string& raw, std::string& c
 
 bool contains_parent_reference(const std::string& path) {
   return cider::session::has_parent_component(path);
+}
+
+// Lexical socket-path identity: collapses repeated slashes, drops "." segments
+// and trailing slashes so aliases like /a//b/./c.sock compare equal to
+// /a/b/c.sock. ".." and relative paths are rejected before this is used.
+std::string normalize_socket_path(std::string_view raw) {
+  const bool absolute = !raw.empty() && raw[0] == '/';
+  std::string normalized;
+  if (absolute) {
+    normalized.push_back('/');
+  }
+  std::size_t pos = 0;
+  while (pos < raw.size()) {
+    while (pos < raw.size() && raw[pos] == '/') {
+      ++pos;
+    }
+    if (pos >= raw.size()) {
+      break;
+    }
+    const std::size_t end = raw.find('/', pos);
+    const std::size_t limit = end == std::string_view::npos ? raw.size() : end;
+    const std::string_view part = raw.substr(pos, limit - pos);
+    if (part != ".") {
+      if (!normalized.empty() && normalized.back() != '/') {
+        normalized.push_back('/');
+      }
+      normalized.append(part.data(), part.size());
+    }
+    pos = limit;
+  }
+  return normalized;
 }
 
 }  // namespace
@@ -152,6 +185,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   std::string panel_socket_arg;
   bool has_audio_socket = false;
   std::string audio_socket_arg;
+  bool has_battery_socket = false;
+  std::string battery_socket_arg;
   bool has_gpu_socket = false;
   std::string gpu_socket_arg;
   bool has_refresh = false;
@@ -170,6 +205,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       {"--session-dir", &session_dir_arg, &has_session_dir},
       {"--panel-socket", &panel_socket_arg, &has_panel_socket},
       {"--audio-socket", &audio_socket_arg, &has_audio_socket},
+      {"--battery-socket", &battery_socket_arg, &has_battery_socket},
       {"--gpu", &gpu_socket_arg, &has_gpu_socket},
       {"--log", &log_arg, &has_log},
       {"--refresh", &refresh_arg, &has_refresh},
@@ -358,10 +394,11 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   }
 
   // Device sockets are only accepted inside a prepared session directory.
-  if (has_panel_socket || has_audio_socket) {
+  if (has_panel_socket || has_audio_socket || has_battery_socket) {
     if (!has_session_dir) {
       std::fprintf(stderr,
-                   "cider: --panel-socket/--audio-socket require --session-dir\n");
+                   "cider: --panel-socket/--audio-socket/--battery-socket "
+                   "require --session-dir\n");
       print_usage(stderr);
       exit_code = kExitUsage;
       return false;
@@ -374,7 +411,10 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     const SocketOption socket_options[] = {
         {"--panel-socket", &panel_socket_arg, has_panel_socket},
         {"--audio-socket", &audio_socket_arg, has_audio_socket},
+        {"--battery-socket", &battery_socket_arg, has_battery_socket},
     };
+    const std::size_t socket_option_count =
+        sizeof(socket_options) / sizeof(socket_options[0]);
     for (const SocketOption& option : socket_options) {
       if (!option.seen) {
         continue;
@@ -397,6 +437,36 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
         print_usage(stderr);
         exit_code = kExitUsage;
         return false;
+      }
+    }
+
+    // Each listener separately binds its own Unix socket; sharing an address
+    // (including "//" or "./" aliases) would overwrite or collide with another
+    // listener at startup.
+    for (std::size_t i = 0; i < socket_option_count; ++i) {
+      if (!socket_options[i].seen) {
+        continue;
+      }
+      const std::string left = normalize_socket_path(*socket_options[i].value);
+      for (std::size_t j = i + 1; j < socket_option_count; ++j) {
+        if (!socket_options[j].seen) {
+          continue;
+        }
+        if (left == normalize_socket_path(*socket_options[j].value)) {
+          std::fprintf(stderr,
+                       "cider: %s and %s cannot use the same socket path: %s\n",
+                       socket_options[i].name, socket_options[j].name,
+                       left.c_str());
+          print_usage(stderr);
+          exit_code = kExitUsage;
+          return false;
+        }
+      }
+    }
+
+    for (const SocketOption& option : socket_options) {
+      if (!option.seen) {
+        continue;
       }
       std::string socket_error;
       if (!cider::session::validate_socket_path(session_dir, *option.value,
@@ -456,6 +526,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.panel_socket = std::move(panel_socket_arg);
   out.has_audio_socket = has_audio_socket;
   out.audio_socket = std::move(audio_socket_arg);
+  out.has_battery_socket = has_battery_socket;
+  out.battery_socket = std::move(battery_socket_arg);
   out.has_gpu_socket = has_gpu_socket;
   out.gpu_socket = std::move(gpu_socket_arg);
   out.has_log = has_log;

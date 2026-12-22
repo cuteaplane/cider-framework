@@ -1,0 +1,999 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Tue, 22 Dec 2026 00:28:43 +0800
+Subject: [PATCH] feat: show live frame rate in the Linux window title
+
+Add a low-overhead presentation rate meter to the SDL window's render
+thread. Only newly presented guest surface frames count, not repaints
+from layout, exposure, cursor, overlay or window changes. Scanout
+redraws are drawn without counting where the host gives no real dirty
+log (Linux gpu-host does not), so a startup black scanout at the refresh
+rate does not report 60 fps; a host-supplied scanout dirty log still
+counts written scanout frames. The first frame after idle starts a fresh
+500 ms window instead of being lost or averaged across idle time. Timed
+wakeups stop once the rate reaches 0.0 fps. Title updates and the
+optional CIDER_FPS_FILE write are posted to the UI thread, leaving the
+render thread non-blocking; the file keeps its one-decimal fps format
+and is written by the primary display's window alone.
+
+Upstream-Status: Inappropriate [iDroid's Linux window-title FPS display]
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu-window/src/handle.rs        |  34 +-
+ .../reims-vgpu-window/src/native/android.rs   |   5 +
+ .../src/native/macos/render.rs                |   5 +
+ .../src/native/sdl_thread/render.rs           | 320 ++++++++++++++++--
+ crates/reims-vgpu-window/src/present.rs       |  13 +
+ crates/reims-vgpu-window/src/sdl/shell.rs     |  40 ++-
+ crates/reims-vgpu/src/graphics.rs             |  38 ++-
+ crates/reims-vgpu/src/graphics/tests.rs       |  90 +++++
+ 8 files changed, 504 insertions(+), 41 deletions(-)
+
+diff --git a/crates/reims-vgpu-window/src/handle.rs b/crates/reims-vgpu-window/src/handle.rs
+index da74753a9d53b9f4500e71539c535118a84141aa..695a446c3dc6cd6421c5c662dd7ff71706cc1aaa 100644
+--- a/crates/reims-vgpu-window/src/handle.rs
++++ b/crates/reims-vgpu-window/src/handle.rs
+@@ -270,8 +270,13 @@ pub struct Window {
+     open_posted: AtomicBool,
+     /// A cursor refresh is posted to the UI thread and has not run yet.
+     cursor_posted: AtomicBool,
+-    /// How many frames the window was asked to draw ([`Window::new_frame`]).
++    /// How many frames the window was asked to draw ([`Window::new_frame`],
++    /// [`Window::request_draw`]).
+     frames_asked: AtomicU64,
++    /// How many of those asked for a newly presented guest surface frame
++    /// ([`Window::new_frame`]), for tests of the live rate's count.
++    #[cfg(any(test, feature = "testkit"))]
++    frames_new: AtomicU64,
+     /// Set at the window's first frame presented ([`Window::shown`]).
+     shown: AtomicBool,
+     /// What the render thread draws with.
+@@ -322,6 +327,8 @@ impl Window {
+             open_posted: AtomicBool::new(false),
+             cursor_posted: AtomicBool::new(false),
+             frames_asked: AtomicU64::new(0),
++            #[cfg(any(test, feature = "testkit"))]
++            frames_new: AtomicU64::new(0),
+             shown: AtomicBool::new(false),
+             surface: Surface::new(),
+             posts,
+@@ -365,18 +372,37 @@ impl Window {
+         (self.posts.open)(self);
+     }
+ 
+-    /// The guest presented a frame: the window draws it.
++    /// The guest presented a new surface frame: the window draws it, and the live rate counts
++    /// it once presented.
+     pub fn new_frame(&self) {
++        self.frames_asked.fetch_add(1, Ordering::Relaxed);
++        #[cfg(any(test, feature = "testkit"))]
++        self.frames_new.fetch_add(1, Ordering::Relaxed);
++        self.surface.request_frame();
++    }
++
++    /// The window needs drawing again for something other than a newly presented guest surface
++    /// (the scanout, a reset, the panel's power, or a kept present): it draws it, without the
++    /// live rate counting it as a frame presented.
++    pub fn request_draw(&self) {
+         self.frames_asked.fetch_add(1, Ordering::Relaxed);
+         self.surface.request_draw();
+     }
+ 
+-    /// How many frames the window was asked to draw ([`Window::new_frame`]) since it was made,
+-    /// whether it drew each or took several in one draw.
++    /// How many frames the window was asked to draw ([`Window::new_frame`],
++    /// [`Window::request_draw`]) since it was made, whether it drew each or took several in one
++    /// draw.
+     pub fn frames_asked(&self) -> u64 {
+         self.frames_asked.load(Ordering::Relaxed)
+     }
+ 
++    /// How many of the frames the window was asked to draw were new guest surface frames
++    /// ([`Window::new_frame`]), for tests.
++    #[cfg(any(test, feature = "testkit"))]
++    pub fn new_frames_asked(&self) -> u64 {
++        self.frames_new.load(Ordering::Relaxed)
++    }
++
+     /// Whether the window presented its first frame: from then on it shows the display, where a
+     /// window on Wayland is not even mapped before (the host is told so on stderr, `crate::told`).
+     pub fn shown(&self) -> bool {
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index acb2e7e9352307793e67e2891988cd52f4d4da63..e0c759032a5883d94405f76b22592d29597dedc2 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -269,6 +269,11 @@ impl Surface {
+         self.update(|s| s.dirty = true);
+     }
+ 
++    /// A new frame: it is drawn.
++    pub(crate) fn request_frame(&self) {
++        self.request_draw();
++    }
++
+     /// A change of the guest's cursor: the window draws none (the module doc).
+     pub(crate) fn request_cursor_draw(&self) {}
+ 
+diff --git a/crates/reims-vgpu-window/src/native/macos/render.rs b/crates/reims-vgpu-window/src/native/macos/render.rs
+index 2b82652a708c830873d0a1060bc2e92541c25c22..914d1eac9ddb36d685290590a031489d51a15bb3 100644
+--- a/crates/reims-vgpu-window/src/native/macos/render.rs
++++ b/crates/reims-vgpu-window/src/native/macos/render.rs
+@@ -259,6 +259,11 @@ impl Surface {
+         self.update(|s| s.dirty = true);
+     }
+ 
++    /// The guest presented a frame: it is drawn.
++    pub(crate) fn request_frame(&self) {
++        self.request_draw();
++    }
++
+     /// The guest's cursor changed where the window draws it: drawn at most once a refresh of
+     /// the window's screen (`crate::pace`).
+     pub(crate) fn request_cursor_draw(&self) {
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/render.rs b/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
+index d147951571e16f2d6dd68cf5d4956531e56dda41..ea6abed40a2b517dbebe2e07ecfa37dfa41cfc0b 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
+@@ -138,6 +138,8 @@ struct SurfaceState {
+     visible: bool,
+     /// Something new to show: a frame, a layout, the window showing again, the overlay.
+     dirty: bool,
++    /// A new guest frame waits to be drawn, distinct from a repaint of the current frame.
++    new_frame: bool,
+     /// A change of the guest's cursor where the window draws it, drawn at most once a
+     /// [`SurfaceState::refresh`] (`crate::pace`).
+     cursor: CursorPace,
+@@ -160,6 +162,7 @@ impl Default for SurfaceState {
+             layout: None,
+             visible: false,
+             dirty: false,
++            new_frame: false,
+             cursor: CursorPace::default(),
+             refresh: DEFAULT_REFRESH,
+             closed: false,
+@@ -170,10 +173,12 @@ impl Default for SurfaceState {
+     }
+ }
+ 
+-/// A draw the render thread takes: SDL's window and the layout.
++/// A draw the render thread takes: SDL's window, the layout, and whether a new guest frame
++/// waits in it.
+ struct Work {
+     target: Target,
+     layout: Layout,
++    new_frame: bool,
+ }
+ 
+ /// What the render thread does next ([`Surface::next`]).
+@@ -195,9 +200,14 @@ impl SurfaceState {
+         let (Some(target), Some(layout)) = (self.target, self.layout) else {
+             return None;
+         };
++        let new_frame = std::mem::take(&mut self.new_frame);
+         self.dirty = false;
+         self.cursor.drawn(now);
+-        Some(Work { target, layout })
++        Some(Work {
++            target,
++            layout,
++            new_frame,
++        })
+     }
+ 
+     /// How long to wait for a change of the cursor's to be due, where one waits and would be
+@@ -222,7 +232,13 @@ impl SurfaceState {
+         if !self.visible {
+             return None;
+         }
+-        Some(self.take().unwrap_or(work))
++        Some(match self.take() {
++            Some(mut next) => {
++                next.new_frame |= work.new_frame;
++                next
++            }
++            None => work,
++        })
+     }
+ }
+ 
+@@ -302,11 +318,20 @@ impl Surface {
+         tell
+     }
+ 
+-    /// The guest presented a frame: it is drawn.
++    /// The window needs drawing again without a new guest frame (a layout, exposure, overlay
++    /// or repaint of the same frame).
+     pub(crate) fn request_draw(&self) {
+         self.update(|s| s.dirty = true);
+     }
+ 
++    /// The guest presented a new frame: it is drawn and counted once presented.
++    pub(crate) fn request_frame(&self) {
++        self.update(|s| {
++            s.dirty = true;
++            s.new_frame = true;
++        });
++    }
++
+     /// The guest's cursor changed where the window draws it: drawn at most once a refresh of
+     /// the window's screen (`crate::pace`).
+     pub(crate) fn request_cursor_draw(&self) {
+@@ -408,6 +433,117 @@ pub(crate) fn start(window: Arc<Window>) {
+     );
+ }
+ 
++/// How often the live presentation rate is computed for the window title and `CIDER_FPS_FILE`.
++const FPS_INTERVAL: Duration = Duration::from_millis(500);
++
++/// The live presentation rate shown in a window's title and optionally written to
++/// `CIDER_FPS_FILE`. Only newly presented guest surface frames count; scanout redraws,
++/// resets, power changes and other repaints of the same frame do not.
++struct FpsMeter {
++    /// The monotonic start of the open measurement window.
++    window_start: MonoTime,
++    /// New guest frames presented in the open window.
++    frames: u32,
++    /// Whether a measurement window is open and the render thread should wake at its deadline.
++    active: bool,
++    /// The last rate published, in tenths of a frame per second, to suppress duplicate updates.
++    last_tenths: Option<u32>,
++    /// Where the rate is written, only for the primary display's window (port 0) so several
++    /// windows cannot interleave writes into one file.
++    fps_file: Option<String>,
++}
++
++impl FpsMeter {
++    fn new(now: MonoTime, port: u64) -> Self {
++        let fps_file = if port == 0 {
++            std::env::var("CIDER_FPS_FILE")
++                .ok()
++                .filter(|path| !path.is_empty())
++        } else {
++            None
++        };
++        Self {
++            window_start: now,
++            frames: 0,
++            active: true,
++            last_tenths: None,
++            fps_file,
++        }
++    }
++
++    /// Closes the measurement window when [`FPS_INTERVAL`] has passed, returning a new rate to
++    /// publish in tenths of a frame per second. A window with no frames publishes 0.0 and stops
++    /// timed wakeups until another new frame arrives; a window with frames restarts the interval
++    /// so the next idle interval publishes 0.0 after motion stops.
++    fn close_if_due(&mut self, now: MonoTime) -> Option<u32> {
++        if !self.active {
++            return None;
++        }
++        let elapsed = now.saturating_duration_since(self.window_start);
++        if elapsed < FPS_INTERVAL {
++            return None;
++        }
++        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1);
++        let tenths = (u128::from(self.frames) * 10_000_000_000 + u128::from(elapsed_ns / 2))
++            / u128::from(elapsed_ns);
++        let tenths = u32::try_from(tenths).unwrap_or(u32::MAX);
++        self.frames = 0;
++        self.window_start = now;
++        self.active = tenths != 0;
++        if self.last_tenths == Some(tenths) {
++            None
++        } else {
++            self.last_tenths = Some(tenths);
++            Some(tenths)
++        }
++    }
++
++    /// Records a newly presented guest frame at `now`. A frame that arrives after the open
++    /// window's deadline closes that window first and starts the next one with this frame, rather
++    /// than measuring it over the idle gap or discarding it.
++    fn note_presented(&mut self, now: MonoTime) -> Option<u32> {
++        let published = self.close_if_due(now);
++        if !self.active {
++            self.window_start = now;
++            self.frames = 0;
++            self.active = true;
++        }
++        self.frames = self.frames.saturating_add(1);
++        published
++    }
++
++    /// Closes the open window if its deadline has passed, as a look does while no frame is drawn.
++    fn maybe_publish(&mut self, now: MonoTime) -> Option<u32> {
++        self.close_if_due(now)
++    }
++
++    /// How long until the open window closes, or `None` while idle with no timed wakeups.
++    fn next_wake(&self, now: MonoTime) -> Option<Duration> {
++        self.active.then(|| {
++            self.window_start
++                .saturating_add(FPS_INTERVAL)
++                .saturating_duration_since(now)
++        })
++    }
++
++    /// Posts a title update and the optional `CIDER_FPS_FILE` write to the UI thread, keeping
++    /// SDL calls and file I/O off the render thread.
++    fn publish(&self, window_id: u64, tenths: u32) {
++        let path = self.fps_file.clone();
++        super::ui::post(move || {
++            crate::sdl::shell::set_fps(window_id, tenths);
++            if let Some(path) = path.as_deref() {
++                let _ = std::fs::write(path, fps_text(tenths));
++            }
++        });
++    }
++}
++
++/// The rate as `CIDER_FPS_FILE` carries it: one decimal place, a space and `fps`.
++fn fps_text(tenths: u32) -> String {
++    format!("{}.{} fps\n", tenths / 10, tenths % 10)
++}
++
+ /// The render thread's body: draws until the window's end, then lets its presenter go and posts
+ /// the window's release to the UI thread.
+ fn run(window: &Window) {
+@@ -428,7 +564,9 @@ fn run(window: &Window) {
+     let mut presenting = Presenting::new(window.port());
+     let mut retry = None;
+     let mut look = None;
+-    while let Some(next) = surface.next(retry.take(), look) {
++    let mut fps = FpsMeter::new(super::now(), window.port());
++    let window_id = window.id();
++    while let Some(next) = surface.next(retry.take(), wait_for(look, fps.next_wake(super::now()))) {
+         // A frame, or a look, is a step of the exit gate's: the process's exit waits for the
+         // step in progress, and the next one parks the thread for good.
+         let Some(_step) = exit_gate::step() else {
+@@ -438,12 +576,18 @@ fn run(window: &Window) {
+             Next::Draw(work) => work,
+             Next::Look => {
+                 look = looked(&mut presenting, surface);
++                if let Some(tenths) = fps.maybe_publish(super::now()) {
++                    fps.publish(window_id, tenths);
++                }
+                 continue;
+             }
+         };
+         if presenting.needs_presenter() {
+             // The sink is copied out of the window's lock: none is held while it answers.
+             let Some(sink) = window.sink() else {
++                if let Some(tenths) = fps.maybe_publish(super::now()) {
++                    fps.publish(window_id, tenths);
++                }
+                 continue;
+             };
+             presenting.make(
+@@ -453,6 +597,7 @@ fn run(window: &Window) {
+         }
+         let cursor = window.drawn_cursor();
+         let overlay = surface.overlay();
++        let new_frame = work.new_frame;
+         if draw(
+             &mut presenting,
+             &work.layout,
+@@ -461,6 +606,15 @@ fn run(window: &Window) {
+         ) {
+             retry = Some(work);
+         }
++        let now = super::now();
++        let published = if new_frame && presenting.last_presented() {
++            fps.note_presented(now)
++        } else {
++            fps.maybe_publish(now)
++        };
++        if let Some(tenths) = published {
++            fps.publish(window_id, tenths);
++        }
+         look = looked(&mut presenting, surface);
+         if presenting.shown() {
+             window.set_shown();
+@@ -586,13 +740,18 @@ mod tests {
+         surface.set_target(a_target());
+         surface.set_layout(a_layout());
+         surface.set_visible(true);
+-        assert!(surface.state.lock().take().is_some());
++        let first = surface.state.lock().take().unwrap();
++        assert!(
++            !first.new_frame,
++            "showing and laying out is not a new frame"
++        );
+         surface.set_layout(a_layout());
+         assert!(surface.state.lock().take().is_none());
+         surface.request_draw();
+         let Some(Next::Draw(work)) = surface.next(None, None) else {
+             panic!("a draw");
+         };
++        assert!(!work.new_frame, "a repaint is not a new frame");
+         let Some(Next::Draw(again)) = surface.next(Some(work), None) else {
+             panic!("the draw again");
+         };
+@@ -601,13 +760,57 @@ mod tests {
+             a_layout(),
+             "the draw with no image comes again"
+         );
++        assert!(!again.new_frame, "a repaint retried is still a repaint");
++        surface.request_frame();
++        let Some(Next::Draw(frame)) = surface.next(None, None) else {
++            panic!("a new frame");
++        };
++        assert!(frame.new_frame, "the guest's frame is marked");
++        let Some(Next::Draw(again)) = surface.next(Some(frame), None) else {
++            panic!("the new frame again");
++        };
++        assert!(again.new_frame, "a retried new frame keeps its mark");
+         surface.set_visible(false);
+         surface.set_visible(true);
+-        assert!(surface.state.lock().take().is_some());
++        let shown = surface.state.lock().take().unwrap();
++        assert!(!shown.new_frame, "showing the window is a repaint");
+         surface.close();
+         assert!(surface.next(None, None).is_none());
+     }
+ 
++    /// Only a presented guest surface marks a draw as a new frame; a scanout or other repaint
++    /// request still draws, without the live rate counting it.
++    #[test]
++    fn only_a_new_surface_frame_is_counted() {
++        let window = Window::new(
++            crate::config::WindowConfig::default(),
++            0,
++            crate::handle::title(0),
++        );
++        let surface = window.surface();
++        surface.set_target(a_target());
++        surface.set_layout(a_layout());
++        surface.set_visible(true);
++        let first = surface.state.lock().take().unwrap();
++        assert!(
++            !first.new_frame,
++            "showing and laying out is not a new frame"
++        );
++        window.request_draw();
++        let draw = surface.state.lock().take().unwrap();
++        assert!(!draw.new_frame, "a repaint draws without counting");
++        window.new_frame();
++        let frame = surface.state.lock().take().unwrap();
++        assert!(frame.new_frame, "a guest surface frame is counted");
++        assert_eq!(window.frames_asked(), 2, "both asked for a draw");
++        assert_eq!(
++            window.new_frames_asked(),
++            1,
++            "only the surface frame counted"
++        );
++        window.close();
++    }
++
+     /// A surface shown, laid out with `layout` and drawn once, with no draw left to make.
+     fn drawn_with(layout: Layout) -> Surface {
+         let surface = Surface::new();
+@@ -628,12 +831,9 @@ mod tests {
+         let resized = geometry::layout((200.0, 120.0), 2.0, Insets::default(), Some((1920, 1080)));
+         assert_ne!(resized, a_layout());
+         surface.set_layout(resized);
+-        let work = surface.state.lock().take();
+-        assert_eq!(
+-            work.map(|w| w.layout),
+-            Some(resized),
+-            "drawn at the new size"
+-        );
++        let work = surface.state.lock().take().unwrap();
++        assert_eq!(work.layout, resized, "drawn at the new size");
++        assert!(!work.new_frame, "a resize repaints the current frame");
+         assert!(surface.state.lock().take().is_none(), "once");
+     }
+ 
+@@ -645,12 +845,9 @@ mod tests {
+         let rescaled = geometry::layout((100.0, 50.0), 1.5, Insets::default(), Some((1920, 1080)));
+         assert_ne!(rescaled, a_layout());
+         surface.set_layout(rescaled);
+-        let work = surface.state.lock().take();
+-        assert_eq!(
+-            work.map(|w| w.layout),
+-            Some(rescaled),
+-            "drawn at the new scale"
+-        );
++        let work = surface.state.lock().take().unwrap();
++        assert_eq!(work.layout, rescaled, "drawn at the new scale");
++        assert!(!work.new_frame, "a scale change repaints the current frame");
+         assert!(surface.state.lock().take().is_none(), "once");
+     }
+ 
+@@ -662,10 +859,8 @@ mod tests {
+     fn an_expose_of_a_shown_window_asks_a_draw() {
+         let surface = drawn_with(a_layout());
+         surface.set_visible(true);
+-        assert!(
+-            surface.state.lock().take().is_some(),
+-            "an expose of a shown window was not drawn"
+-        );
++        let work = surface.state.lock().take().unwrap();
++        assert!(!work.new_frame, "an expose repaints the current frame");
+         assert!(surface.state.lock().take().is_none(), "once");
+     }
+ 
+@@ -813,7 +1008,13 @@ mod tests {
+         let work = Work {
+             target: a_target(),
+             layout: a_layout(),
++            new_frame: true,
+         };
++        let work = s.retake(work).unwrap();
++        assert!(
++            work.new_frame,
++            "the retried draw still carries its new frame"
++        );
+         s.visible = false;
+         assert!(s.retake(work).is_none(), "hidden, it does not");
+         let surface = Surface::new();
+@@ -858,4 +1059,77 @@ mod tests {
+             "a draw first"
+         );
+     }
++
++    /// The first frame after a long idle starts a fresh window and is not discarded, and a zero
++    /// rate stops the render thread's timed wakeups until another frame arrives.
++    #[test]
++    fn the_first_frame_after_idle_starts_a_fresh_fps_window() {
++        let ms = |n: u64| MonoTime::from_nanos(n * 1_000_000);
++        let mut fps = FpsMeter::new(ms(0), 0);
++        assert_eq!(fps.next_wake(ms(0)), Some(FPS_INTERVAL));
++        assert_eq!(fps.maybe_publish(ms(499)), None, "not due yet");
++        assert_eq!(fps.maybe_publish(ms(500)), Some(0), "startup is 0.0");
++        assert_eq!(fps.next_wake(ms(500)), None, "idle wakes no more");
++        assert_eq!(fps.maybe_publish(ms(10_000)), None, "still idle");
++        // One frame after 10 s idle starts a fresh window and counts in it.
++        assert_eq!(fps.note_presented(ms(10_000)), None);
++        assert_eq!(fps.next_wake(ms(10_000)), Some(FPS_INTERVAL));
++        // 30 frames over the 500 ms from 10.0 s to 10.5 s is 60.0 fps.
++        for n in 1..30 {
++            let at = MonoTime::from_nanos(10_000_000_000 + n * 16_666_667);
++            assert_eq!(fps.note_presented(at), None, "inside the window");
++        }
++        assert_eq!(fps.maybe_publish(ms(10_500)), Some(600), "60.0 fps");
++        assert_eq!(fps.next_wake(ms(10_500)), Some(FPS_INTERVAL));
++        assert_eq!(fps.maybe_publish(ms(11_000)), Some(0), "idle after motion");
++        assert_eq!(fps.next_wake(ms(11_000)), None, "no timed wake while idle");
++    }
++
++    /// A frame that arrives at a window's deadline closes the previous window before it is
++    /// counted, so it is neither measured over the old window nor dropped.
++    #[test]
++    fn a_frame_at_the_fps_boundary_starts_the_next_window() {
++        let ms = |n: u64| MonoTime::from_nanos(n * 1_000_000);
++        let mut fps = FpsMeter {
++            window_start: ms(0),
++            frames: 30,
++            active: true,
++            last_tenths: None,
++            fps_file: None,
++        };
++        assert_eq!(fps.note_presented(ms(500)), Some(600));
++        assert_eq!(fps.frames, 1, "the boundary frame is in the next window");
++        assert_eq!(fps.window_start, ms(500));
++        assert_eq!(fps.next_wake(ms(500)), Some(FPS_INTERVAL));
++    }
++
++    /// An unchanged rate needs no title or file update, but the meter still closes windows and
++    /// publishes 0.0 once no frame arrives.
++    #[test]
++    fn an_unchanged_fps_is_not_published_again() {
++        let ms = |n: u64| MonoTime::from_nanos(n * 1_000_000);
++        let mut fps = FpsMeter {
++            window_start: ms(0),
++            frames: 30,
++            active: true,
++            last_tenths: Some(600),
++            fps_file: None,
++        };
++        assert_eq!(fps.maybe_publish(ms(500)), None);
++        assert!(fps.active, "the meter keeps timing the next window");
++        fps.frames = 30;
++        assert_eq!(fps.maybe_publish(ms(1000)), None, "60.0 fps again");
++        assert_eq!(fps.maybe_publish(ms(1500)), Some(0), "then idle");
++        assert!(!fps.active);
++        assert_eq!(fps.next_wake(ms(1500)), None);
++    }
++
++    /// `CIDER_FPS_FILE` carries one decimal place and a newline.
++    #[test]
++    fn the_fps_file_text_keeps_its_format() {
++        assert_eq!(fps_text(0), "0.0 fps\n");
++        assert_eq!(fps_text(1), "0.1 fps\n");
++        assert_eq!(fps_text(600), "60.0 fps\n");
++        assert_eq!(fps_text(599), "59.9 fps\n");
++    }
+ }
+diff --git a/crates/reims-vgpu-window/src/present.rs b/crates/reims-vgpu-window/src/present.rs
+index 0c1b1b124eca780f12371841b50a2832d64695c2..36c6a13ef626626fc37a2e1d645b39afb85a45d2 100644
+--- a/crates/reims-vgpu-window/src/present.rs
++++ b/crates/reims-vgpu-window/src/present.rs
+@@ -169,6 +169,8 @@ pub(crate) struct Presenting {
+     renewals: Renewals,
+     /// What the host was told of the window, once ([`Told`]).
+     told: Option<Told>,
++    /// Whether the last draw presented a frame, for the live FPS counter.
++    last_presented: bool,
+ }
+ 
+ /// What the host is told of a window, once, on stderr (`crate::told`): the first of its first
+@@ -217,6 +219,11 @@ impl Presenting {
+         self.told == Some(Told::Shown)
+     }
+ 
++    /// Whether the last draw presented a frame (through the swapchain or the direct plane).
++    pub(crate) fn last_presented(&self) -> bool {
++        self.last_presented
++    }
++
+     /// The window stays as it is, drawing no more, for `why`: where it presented no frame, the
+     /// host is told it stays empty.
+     fn end(&mut self, why: &str) {
+@@ -267,6 +274,7 @@ impl Presenting {
+         cursor: Option<&DrawnCursor>,
+         overlay: Option<&DrawnOverlay>,
+     ) -> bool {
++        self.last_presented = false;
+         if self.ended {
+             return false;
+         }
+@@ -274,6 +282,7 @@ impl Presenting {
+             return false;
+         };
+         let drawn = presenter.draw(drawable, scale, region, cursor, overlay);
++        self.last_presented = drawn == Drawn::Presented;
+         if drawn == Drawn::Presented && self.told.is_none() {
+             self.told = Some(Told::Shown);
+             told::shown(self.display);
+@@ -407,8 +416,11 @@ mod tests {
+         );
+         assert!(!p.needs_presenter());
+         assert!(p.draw((4, 4), 1.0, REGION, None, None), "no image: a retry");
++        assert!(!p.last_presented(), "a retry presented nothing");
+         assert!(!p.draw((4, 4), 1.0, REGION, None, None));
++        assert!(p.last_presented(), "the draw presented");
+         assert!(!p.draw((4, 4), 1.0, REGION, None, None));
++        assert!(!p.last_presented(), "an ended presenter presented nothing");
+         assert!(p.needs_presenter(), "an ended presenter is made again");
+         p.make(|| None, || None);
+         assert!(
+@@ -416,6 +428,7 @@ mod tests {
+             "no presenter: the window stays as it is"
+         );
+         assert!(!p.draw((4, 4), 1.0, REGION, None, None));
++        assert!(!p.last_presented(), "no presenter presented nothing");
+     }
+ 
+     /// A presenter whose device is lost is kept to the window's end, so the window keeps the frame
+diff --git a/crates/reims-vgpu-window/src/sdl/shell.rs b/crates/reims-vgpu-window/src/sdl/shell.rs
+index b043ebc756c6e15cd4caf9c932239eed9e9fa4f7..6ce6b56c99eb437b59365c4cf875a28eab67b89f 100644
+--- a/crates/reims-vgpu-window/src/sdl/shell.rs
++++ b/crates/reims-vgpu-window/src/sdl/shell.rs
+@@ -103,6 +103,9 @@ pub(crate) struct Shell {
+     shown: Option<bool>,
+     /// Its render thread has let its surface go.
+     released: bool,
++    /// The live presentation rate last shown in the title, in tenths of a frame per second
++    /// (e.g. 598 for 59.8 fps).
++    fps_tenths: Option<u32>,
+ }
+ 
+ /// What an OS made of a window that opened.
+@@ -205,6 +208,7 @@ pub(crate) fn open(window: &Arc<Window>) {
+             closed: false,
+             shown: None,
+             released: false,
++            fps_tenths: None,
+         });
+     });
+     with_shell(window.id(), |shell| {
+@@ -255,6 +259,22 @@ pub(crate) fn released(id: u64) {
+     }
+ }
+ 
++/// Shows `fps_tenths` (tenths of a frame per second) in window `id`'s title, updating SDL only
++/// when the value changes.
++#[cfg_attr(
++    not(any(target_os = "linux", target_os = "windows")),
++    expect(dead_code, reason = "only SDL render thread updates window title FPS")
++)]
++pub(crate) fn set_fps(id: u64, fps_tenths: u32) {
++    with_shell(id, |shell| {
++        if shell.closed || shell.fps_tenths == Some(fps_tenths) {
++            return;
++        }
++        shell.fps_tenths = Some(fps_tenths);
++        shell.refresh_title();
++    });
++}
++
+ /// Destroys window `id`'s SDL window and forgets it.
+ fn destroy(id: u64) {
+     let shell = OPEN.with(|open| {
+@@ -500,14 +520,20 @@ impl Shell {
+         self.refresh_title();
+     }
+ 
+-    /// Sets the title: the window's, then the release chord while something holds
+-    /// ([`Input::title_suffix`]).
++    /// Sets the title: the window's, optional live FPS, then the release chord while something
++    /// holds ([`Input::title_suffix`]).
+     pub(crate) fn refresh_title(&self) {
+-        let title = c_string(&format!(
+-            "{}{}",
+-            self.window.title(),
+-            self.input.title_suffix()
+-        ));
++        let formatted = match self.fps_tenths {
++            Some(tenths) => format!(
++                "{} | {}.{} fps{}",
++                self.window.title(),
++                tenths / 10,
++                tenths % 10,
++                self.input.title_suffix()
++            ),
++            None => format!("{}{}", self.window.title(), self.input.title_suffix()),
++        };
++        let title = c_string(&formatted);
+         // SAFETY: the window is SDL's, on this thread; the title is copied.
+         unsafe { SDL_SetWindowTitle(self.sdl, title.as_ptr()) };
+     }
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 3ad85efa54610ccd853f3bb36e41b777aecafbb3..df0c5901cd7b79a696c09c24b42bae8022b71280 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -978,6 +978,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+     pub fn with_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
+         entry::run(|_| {
+             let count = display_count(&config)?;
++            let scanout_dirty = config.callbacks.scanout_written.is_some();
+             let pool_host = pool_host(&config)?;
+             let pool_host_memory = config.pool_host_memory;
+             let size = usize::try_from(reims_vgpu_graphics::REGION_SIZE)
+@@ -1624,6 +1625,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                             window_config.clone(),
+                             display.to_u64(),
+                             &shown,
++                            scanout_dirty,
+                         );
+                         log::info!(
+                             target: "reims_vgpu::graphics",
+@@ -1703,6 +1705,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                     slots,
+                     desktop,
+                     presented: control.presented.clone(),
++                    scanout_dirty,
+                     lock: Mutex::new(()),
+                 },
+                 device,
+@@ -1972,6 +1975,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             config.clone(),
+             at.to_u64(),
+             &display.shown,
++            plugs.scanout_dirty,
+         );
+         plugs.desktop.set_window(at, Some(link.weak()));
+         drop(display.slot.swap(Arc::new(screen), &display.shown));
+@@ -3084,7 +3088,9 @@ impl<P: Platform> Presented<P> {
+ 
+     /// Shows `texture` (the surface `id`'s), or the scanout for `None`, or keeps what the display
+     /// shows where `shows` is [`Shows::Kept`], with the colour stages `color` sets
+-    /// ([`DisplayColor::apply`]), and asks the window for a frame; `answer` is given at the vblank
++    /// ([`DisplayColor::apply`]), and asks the window to draw it: only a presented surface's frame
++    /// is new for the live rate, while the scanout and a kept present are drawn without counting.
++    /// `answer` is given at the vblank
+     /// the display first shows it ([`PresentAnswers`]), or at once without a window to draw it (a
+     /// headless device, or a window with no sink: [`PresentAnswers::answered_at_show`]), and the
+     /// present's timing, from when it was `taken`, logged there at debug and counted in the host's
+@@ -3124,6 +3130,7 @@ impl<P: Platform> Presented<P> {
+             Shows::Surface(_, Some(shown)) if summary::on() => Some(Arc::clone(&shown.hold)),
+             _ => None,
+         };
++        let new_frame = matches!(&shows, Shows::Surface(id, Some(_)) if *id != 0);
+         let hold = match shows {
+             Shows::Kept => None,
+             Shows::Surface(id, texture) => self.swap(id, texture),
+@@ -3135,7 +3142,11 @@ impl<P: Platform> Presented<P> {
+                 if let Some(stamped) = stamped {
+                     stamped.stamps.shown(taken.at(), shown);
+                 }
+-                window.new_frame();
++                if new_frame {
++                    window.new_frame();
++                } else {
++                    window.request_draw();
++                }
+             }
+             None => self.answers.answered_at_show(answer, taken),
+         }
+@@ -3224,7 +3235,7 @@ impl<P: Platform> Presented<P> {
+         drop(hold);
+         let window = self.window.lock().clone();
+         if let Some(window) = window {
+-            window.new_frame();
++            window.request_draw();
+         }
+     }
+ 
+@@ -7224,6 +7235,9 @@ pub(crate) struct WindowScreen {
+     shown: Arc<Shown>,
+     /// Whether it shows a presented surface in place of the scanout ([`Presented`]).
+     shows_surface: Box<dyn Fn() -> bool + Send + Sync>,
++    /// The host keeps a dirty log of the scanout's pages, so a refresh calls [`Screen::present`]
++    /// only where it saw the guest write them.
++    scanout_dirty: bool,
+     /// The refresh rate of the host screen it opens on, in thousandths of a hertz: the window's
+     /// rate until its OS's side finds the screen it is on (`Window::screen`), titled or
+     /// borderless, whose rate it is from then on.
+@@ -7681,6 +7695,8 @@ struct Plugs<P: ApiPlatform> {
+     desktop: Arc<crate::window::Desktop>,
+     /// Each display's presented surfaces.
+     presented: Vec<Arc<Presented<P>>>,
++    /// The host keeps a dirty log of the scanout's pages ([`GraphicsCallbacks::scanout_written`]).
++    scanout_dirty: bool,
+     /// Held through a plug or an unplug, so they run one at a time.
+     lock: Mutex<()>,
+ }
+@@ -7698,6 +7714,7 @@ impl WindowScreen {
+         mut config: WindowConfig,
+         port: u64,
+         shown: &Arc<Shown>,
++        scanout_dirty: bool,
+     ) -> (WindowLink, WindowScreen) {
+         config.keeps_its_size = true;
+         // A window that keeps a shape opens at whole steps of it: inside the size it is given,
+@@ -7736,6 +7753,7 @@ impl WindowScreen {
+             window: Arc::clone(&window),
+             shown,
+             shows_surface: Box::new(move || presented.shows_surface()),
++            scanout_dirty,
+             refresh_mhz,
+             cursor: Mutex::new(CursorState {
+                 image: false,
+@@ -7891,7 +7909,7 @@ impl Screen for WindowScreen {
+             let mode = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
+             self.window.guest_mode(mode(s.width), mode(s.height));
+         }
+-        self.window.new_frame();
++        self.window.request_draw();
+     }
+ 
+     /// It shows the scanout while it shows no presented surface (`Presented`) and the display's
+@@ -7902,10 +7920,16 @@ impl Screen for WindowScreen {
+ 
+     /// The window draws the scanout again where it shows it; while it shows a presented surface,
+     /// or black while the display's panel is off, a refresh draws nothing, and the guest's
+-    /// presents draw (`Presented`).
++    /// presents draw (`Presented`). Only a host with a real dirty log counts a scanout redraw as
++    /// a frame: without one the device asks every refresh while the scanout shows, whether or
++    /// not the guest wrote anything.
+     fn present(&self) {
+         if self.shows_scanout() {
+-            self.window.new_frame();
++            if self.scanout_dirty {
++                self.window.new_frame();
++            } else {
++                self.window.request_draw();
++            }
+         }
+     }
+ 
+@@ -7946,7 +7970,7 @@ impl Screen for WindowScreen {
+         cursor.asleep = !on;
+         cursor.update(&self.window);
+         drop(cursor);
+-        self.window.new_frame();
++        self.window.request_draw();
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index 689f99e938f351d18e9863f5797b57170a73a211..d103245349f5b007b2349a16cbd69dbc2040e183 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -3250,6 +3250,11 @@ fn frames_asked(device: &GraphicsDevice<FakePlatform>) -> u64 {
+     device.window_of(0).expect("a window").frames_asked()
+ }
+ 
++/// The frames `device`'s window was asked to draw as new guest surface frames so far.
++fn new_frames_asked(device: &GraphicsDevice<FakePlatform>) -> u64 {
++    device.window_of(0).expect("a window").new_frames_asked()
++}
++
+ /// Waits ([`eventually`]) for `device`'s window to be asked for `count` frames past `from`.
+ fn frames_asked_past(device: &GraphicsDevice<FakePlatform>, from: u64, count: u64) -> bool {
+     eventually(|| frames_asked(device) >= from + count)
+@@ -3420,6 +3425,91 @@ fn a_refresh_draws_the_scanout_again_while_no_surface_shows() {
+     );
+ }
+ 
++/// Without a host dirty log (as on Linux gpu-host, which gives no [`ScanoutWrittenFn`]), the
++/// scanout still redraws at each refresh while no presented surface shows, but none of those
++/// draws counts as a new guest frame; presenting a real surface counts one, and presenting the
++/// scanout back draws without counting.
++#[test]
++fn a_scanout_refresh_draws_without_counting_as_a_guest_frame() {
++    let (device, _platform) = windowed();
++    let (mut guest, _ring) = surface_and_queue(&device);
++    assert_eq!(
++        answered(&device, &mut guest, set_scanout(64, 32, 256)),
++        RGFX_STATUS_OK
++    );
++    let frames = frames_asked(&device);
++    assert!(
++        frames_asked_past(&device, frames, 3),
++        "the refreshes drew the scanout {} times",
++        frames_asked(&device) - frames
++    );
++    assert_eq!(
++        new_frames_asked(&device),
++        0,
++        "scanout redraws are not guest frames"
++    );
++    // A window with a sink draws the presents, as the device's window does on a host: its
++    // presents ask that window for a frame.
++    *device.control.presented[0].window.lock() = device.window_of(0);
++
++    assert_eq!(
++        answered(&device, &mut guest, present_surface(0x77)),
++        RGFX_STATUS_OK
++    );
++    assert_eq!(shown_width(&device), Some(64));
++    assert_eq!(
++        new_frames_asked(&device),
++        1,
++        "the presented surface's frame is counted"
++    );
++
++    assert_eq!(
++        answered(&device, &mut guest, present_surface(0)),
++        RGFX_STATUS_OK
++    );
++    assert_eq!(shown_width(&device), None);
++    assert_eq!(
++        new_frames_asked(&device),
++        1,
++        "presenting the scanout again is not a guest surface frame"
++    );
++    let frames = frames_asked(&device);
++    assert!(frames_asked_past(&device, frames, 2));
++    assert_eq!(new_frames_asked(&device), 1);
++}
++
++/// Where the host keeps a real dirty log ([`GraphicsCallbacks::scanout_written`]), a refresh it
++/// says the guest wrote the scanout counts as a frame, as before, so valid scanout updates are
++/// not lost from the live rate.
++#[test]
++fn a_scanout_written_on_a_host_with_a_dirty_log_is_counted() {
++    let scanout_written: ScanoutWrittenFn = Arc::new(|_, _| true);
++    let platform = Arc::new(FakePlatform::new());
++    let config = GraphicsConfig {
++        callbacks: GraphicsCallbacks {
++            scanout_written: Some(scanout_written),
++            ..GraphicsCallbacks::default()
++        },
++        window: Some(WindowConfig::default()),
++        memory_map: None,
++        guest_arch: GuestArch::X86_64,
++        doorbell_pages: false,
++        ..GraphicsConfig::default()
++    };
++    let device = GraphicsDevice::with_platform(platform, config).unwrap();
++    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
++    let mut guest = Guest::new(&device);
++    assert_eq!(new_frames_asked(&device), 0);
++    assert_eq!(
++        answered(&device, &mut guest, set_scanout(64, 32, 256)),
++        RGFX_STATUS_OK
++    );
++    assert!(
++        eventually(|| new_frames_asked(&device) >= 1),
++        "the host's dirty log did not count a written scanout"
++    );
++}
++
+ /// Where the host keeps a dirty log of the scanout's pages, each refresh while the window shows
+ /// the scanout asks it, naming the scanout's span, and the window draws the scanout again only once
+ /// the log saw the guest write it: refreshes over unwritten pages ask the window for no frame, so

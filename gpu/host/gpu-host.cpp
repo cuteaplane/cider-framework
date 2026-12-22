@@ -407,6 +407,13 @@ constexpr int kPresentDrawnPanVkMs = 250;
 
 class Host {
  public:
+  // A present not yet answered by the device: the surface it shows and, once known, the
+  // guest swap it presents.
+  struct Presented {
+    uint32_t surface = 0;
+    uint32_t swap = 0;      // the guest's swap id, told of once the display shows its picture
+    bool reported = false;  // present() already gave the swap to display_out_->note_drawn
+  };
   // The listener handles the scan so reading /proc never holds up a present.
   int placement_fd() const { return placement_fd_; }
   void refresh_placement() {
@@ -446,6 +453,13 @@ class Host {
     cb.struct_size = sizeof cb;
     cb.ctx = this;
     cb.raise_interrupt = &Host::raise;
+#ifndef __ANDROID__
+    // The Linux desktop window shows the scanout while no guest surface shows. Its pages
+    // are the host's scanout room, before every guest block and never written by a guest or
+    // GPU resource; report real host scanout writes so reims-vgpu draws it when it changes
+    // instead of at every refresh. An older library without this field ignores it.
+    cb.scanout_written = &Host::scanout_written_cb;
+#endif
     RvgGraphicsDeviceConfig config = {};
     config.struct_size = sizeof config;
     config.callbacks = &cb;
@@ -516,6 +530,8 @@ class Host {
       say("the region's file is not among this process's");
       return false;
     }
+    static_assert(RGFX_CONTEXT_ALLOCATIONS_OFFSET == RGFX_ALLOCATIONS_OFFSET + RGFX_SCANOUT_SPAN,
+                  "the scanout room lies before every guest block");
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
@@ -1211,14 +1227,7 @@ class Host {
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           if (h.type == kPresentCopied) {
-            {
-              std::lock_guard<std::mutex> hold(present_lock_);
-              auto pending = copies_.find(h.seqno);
-              if (pending != copies_.end()) {
-                pending->second = CopyState::kDrawn;
-                copied = true;
-              }
-            }
+            if (present_copied(h.seqno)) copied = true;
             if (copied) flush_control();
             continue;
           }
@@ -1864,6 +1873,8 @@ class Host {
                   const Client* caller = nullptr, uint64_t through = UINT64_MAX) {
     for (auto it = free_.begin(); it != free_.end(); ++it) {
       const uint64_t at = (it->first + align - 1) & ~(align - 1);
+      // No guest block is ever mapped over the host's scanout room.
+      if (at < RGFX_CONTEXT_ALLOCATIONS_OFFSET) continue;
       if (at < it->first || at - it->first > it->second || it->second - (at - it->first) < bytes) continue;
       // Taking a later fit now can permanently split the span a subsequent
       // larger allocation needs. Retry after the earlier release completes,
@@ -3880,7 +3891,8 @@ class Host {
   // `signal`, where given, is the frame's render event as the display holds it and its value:
   // the device shows the present no sooner than a command buffer that signals it is submitted
   // to the GPU, or the event reaches it, or its timeout passes (RgfxPresentSurfaceWait).
-  // `render_ms` is how long its render may take before the copy's own wait starts.
+  // `render_ms` is how long its render may take before the copy's own wait starts; without
+  // `signal` the device waits for no render, so the budget is the copy's wait alone.
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
                   uint64_t epoch, uint32_t swap, uint64_t not_before_ns, FrameTrace* frame = nullptr,
                   int render_ms = 0, const RgfxPresentSurfaceWait* signal = nullptr) {
@@ -3919,26 +3931,34 @@ class Host {
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
+    if (auto posted = presents_.find(seqno); posted != presents_.end()) posted->second.swap = swap;
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
-    const int drawn_ms = present_drawn_ms_ + render_ms;
+    const int drawn_ms = present_drawn_ms_ + (signal ? std::max(0, render_ms) : 0);
     copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
                            [&] { return pending->second != CopyState::kPending; });
     const CopyState state = pending->second;
     if (frame) {
       frame->mark(FrameTrace::Notified);
-      frame->state = state == CopyState::kDrawn ? "drawn" : state == CopyState::kRefused ? "refused" : "pending";
+      frame->state = state == CopyState::kDrawn   ? "drawn"
+                     : state == CopyState::kShown ? "shown"
+                     : state == CopyState::kRefused ? "refused" : "pending";
     }
     copies_.erase(pending);
     if (state == CopyState::kRefused) {
       display_out_->forget_presented(swap);
       return kIOReturnUnsupported;
     }
-    const bool drawn = state == CopyState::kDrawn;
+    // kDrawn is the device's copy notice (IDCP): the source may be released. kShown is only
+    // its COMPLETE at a refresh: the frame is on the glass, but the device has made no copy,
+    // so the caller keeps holding the source (Held) until a later copy notice or swap.
+    const bool copied_ok = state == CopyState::kDrawn;
+    const bool drawn = copied_ok || state == CopyState::kShown;
     if (drawn) {
       // No image queued from now on is an earlier present's: the display tells the frames'
       // swaps by that.
       display_out_->note_drawn(swap);
-      *copied = 1;
+      if (auto posted = presents_.find(seqno); posted != presents_.end()) posted->second.reported = true;
+      if (copied_ok) *copied = 1;
     } else {
       // Its picture may be drawn yet, after the next present is posted: the display then cannot
       // tell that frame from the next present's, and gives it no time.
@@ -4013,40 +4033,136 @@ class Host {
     const size_t size = signal ? sizeof message : cached ? RGFX_PRESENT_SURFACE_WAIT_OFFSET : sizeof message.show;
     post(ControlMessage{reinterpret_cast<const uint8_t*>(&message), size},
          0, nullptr, &seqno, [] { return false; });
-    presents_[seqno] = surface;
+    presents_[seqno] = Presented{surface};
     shown_surface_ = surface;
     shown_seqno_ = seqno;
     return seqno;
   }
 
+  // The device scheduled or finished the copy of the present `seqno` (its kPresentCopied
+  // notice): the source may be released. A caller still waiting wakes; one that already
+  // timed out has its swap told of as shown now only if its COMPLETE has not come yet.
+  bool present_copied(uint64_t seqno) {
+    std::lock_guard<std::mutex> hold(present_lock_);
+    if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+      if (pending->second != CopyState::kRefused) {
+        pending->second = CopyState::kDrawn;
+        return true;
+      }
+      return false;
+    }
+#ifndef __ANDROID__
+    if (auto it = presents_.find(seqno); it != presents_.end()) mark_shown_locked(it->second);
+#else
+    (void)seqno;
+#endif
+    return false;
+  }
+
+#ifndef __ANDROID__
+  // present_lock_ held. The desktop host has no app to say when a frame is on the glass: tell
+  // the display's link of the swap once the device shows it, at most once per present.
+  void mark_shown_locked(Presented& p) {
+    if (p.reported || !p.swap || !display_out_) return;
+    p.reported = true;
+    display_out_->note_drawn(p.swap);
+  }
+
+  static bool scanout_written_cb(void* ctx, uint32_t display, uint32_t bar, uint64_t offset,
+                                 uint64_t length) {
+    return !ctx || static_cast<Host*>(ctx)->scanout_written(display, bar, offset, length);
+  }
+
+  // The display's refresh thread asks whether the guest may have written its scanout since
+  // the last ask (RvgGraphicsScanoutWrittenFn). In Cider the scanout is host-private: its
+  // room lies before RGFX_CONTEXT_ALLOCATIONS_OFFSET, where guest allocations start and
+  // where every guest block and mapping is placed (take_block), the GPU imports its pages
+  // only to sample them, and no guest request sets a scanout or grants them to a context.
+  // Host writes go through note_scanout_written(); this asks that real state. The first ask
+  // of a watch and any change of the watched span answer true, so the initial scanout, a
+  // SET_SCANOUT change and a resize each draw once. A span this host cannot account for
+  // answers true, keeping the library's conservative every-refresh redraw.
+  bool scanout_written(uint32_t display, uint32_t bar, uint64_t offset, uint64_t length) {
+    if (length == 0) {
+      std::lock_guard<std::mutex> hold(scanout_lock_);
+      scanout_watched_ = false;
+      return false;
+    }
+    if (display != 0 || bar != RGFX_PCI_BAR_REGION || offset < RGFX_ALLOCATIONS_OFFSET ||
+        offset > RGFX_CONTEXT_ALLOCATIONS_OFFSET ||
+        length > RGFX_CONTEXT_ALLOCATIONS_OFFSET - offset) {
+      std::lock_guard<std::mutex> hold(scanout_lock_);
+      scanout_watched_ = false;
+      return true;
+    }
+    std::lock_guard<std::mutex> hold(scanout_lock_);
+    if (!scanout_watched_ || scanout_display_ != display || scanout_bar_ != bar ||
+        scanout_offset_ != offset || scanout_length_ != length) {
+      scanout_watched_ = true;
+      scanout_display_ = display;
+      scanout_bar_ = bar;
+      scanout_offset_ = offset;
+      scanout_length_ = length;
+      scanout_seen_writes_ = scanout_writes_;
+      return true;
+    }
+    if (scanout_seen_writes_ != scanout_writes_) {
+      scanout_seen_writes_ = scanout_writes_;
+      return true;
+    }
+    return false;
+  }
+
+  // A host path wrote these bytes of display `display`'s scanout: the next ask of a watch
+  // covering them answers true. No host path writes scanout pixels today; a writer must
+  // call this. Writes while no watch runs need no record, as a watch's first ask is true.
+  void note_scanout_written(uint32_t display, uint64_t offset, uint64_t length) {
+    if (!length) return;
+    std::lock_guard<std::mutex> hold(scanout_lock_);
+    if (!scanout_watched_ || display != scanout_display_) return;
+    const uint64_t end = offset + length;
+    if (end >= offset && offset < scanout_offset_ + scanout_length_ && end > scanout_offset_)
+      ++scanout_writes_;
+  }
+#endif
+
   // The control ring's answer `seqno`, where it is a present's (the service thread).
   bool present_answered(uint64_t seqno, uint32_t status) {
-    std::lock_guard<std::mutex> hold(present_lock_);
-    auto it = presents_.find(seqno);
-    if (it == presents_.end()) return false;
-    if (status == RGFX_STATUS_OK) {
-      refused_surface_ = 0;
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> hold(present_lock_);
+      auto it = presents_.find(seqno);
+      if (it == presents_.end()) return false;
+      const uint32_t surface = it->second.surface;
+      if (status == RGFX_STATUS_OK) {
+        refused_surface_ = 0;
 #ifndef __ANDROID__
-      // 桌面 Linux 原生直出路径没有 Android 的 kPresentCopied ('IDCP') 提前通知；
-      // 设备在刷新/展示应答 RGFX_STATUS_OK 时完成呈现，唤醒 present() 避免空等 present_wait_ms。
-      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
-        pending->second = CopyState::kDrawn;
-        copy_changed_.notify_all();
-      }
+        // COMPLETE says the device's display showed the frame at a refresh; it is not the
+        // copy notice (IDCP) and does not make the source safe to reuse. Wake a waiting
+        // present so it returns Held at once instead of waiting out its budget, and report
+        // a present that already timed out as shown once.
+        if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+          if (pending->second == CopyState::kPending) pending->second = CopyState::kShown;
+          wake = true;
+        } else {
+          mark_shown_locked(it->second);
+        }
 #endif
-    } else {
-      // A refused replacement leaves the previous surface on the display.
-      if (seqno == shown_seqno_) shown_block_ = 0;
-      refused_surface_ = it->second;
-      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
-        pending->second = CopyState::kRefused;
-        copy_changed_.notify_all();
+      } else {
+        // A refused replacement leaves the previous surface on the display.
+        if (seqno == shown_seqno_) shown_block_ = 0;
+        refused_surface_ = surface;
+        if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+          pending->second = CopyState::kRefused;
+          wake = true;
+        }
+        if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
+          say("the display: the present of surface %u was answered %u (%u so far)", surface, status,
+              presents_refused_);
       }
-      if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
-        say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
-            presents_refused_);
+      presents_.erase(it);
     }
-    presents_.erase(it);
+    if (wake) copy_changed_.notify_all();
     return true;
   }
 
@@ -4188,14 +4304,26 @@ class Host {
   static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
+#ifndef __ANDROID__
+  // Host scanout write tracking (scanout_written), a leaf lock held briefly on the
+  // device's refresh thread and never waiting for another lock.
+  std::mutex scanout_lock_;
+  bool scanout_watched_ = false;
+  uint32_t scanout_display_ = 0;
+  uint32_t scanout_bar_ = 0;
+  uint64_t scanout_offset_ = 0, scanout_length_ = 0;
+  uint64_t scanout_writes_ = 0, scanout_seen_writes_ = 0;
+#endif
   FrameHint frame_hint_{say, g_guest_work_hint};
-  enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
+  // kDrawn: the device's copy notice (IDCP) released the source.
+  // kShown: COMPLETE only, the frame is on the glass (the source stays held).
+  enum class CopyState : uint8_t { kPending, kShown, kDrawn, kRefused };
   std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
-  std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
+  std::map<uint64_t, Presented> presents_;  // the presents not yet answered, by seqno
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint64_t shown_seqno_ = 0;

@@ -96,8 +96,8 @@ func TestPrepareIntelSessionSuccess(t *testing.T) {
 	if marker.RegistryStamp != strings.TrimSpace(macRegistryVersion) {
 		t.Errorf("marker stamp = %q", marker.RegistryStamp)
 	}
-	if len(marker.Files) != 4 {
-		t.Errorf("marker should digest identity, registry, stamp and jobs-diff: %v", marker.Files)
+	if len(marker.Files) != 5 {
+		t.Errorf("marker should digest identity, platform, registry, stamp and jobs-diff: %v", marker.Files)
 	}
 
 	jraw, err := os.ReadFile(filepath.Join(sess, "inventory", "jobs-diff.json"))

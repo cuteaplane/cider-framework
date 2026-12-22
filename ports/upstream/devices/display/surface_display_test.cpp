@@ -77,13 +77,14 @@ void check(bool ok, const char* what) {
 // bits.  Used for IOSurface attachments and the synthetic IOKit registry.
 // ---------------------------------------------------------------------------
 struct Os {
-  enum T { kDict, kArray, kNumber, kSymbol, kString } t = kNumber;
+  enum T { kDict, kArray, kNumber, kBool, kSymbol, kString } t = kNumber;
   uint64_t num = 0;
   std::string s;          // symbol/string bytes
   std::string key;        // dict member's key (unused when emitted as a value)
   std::vector<Os> items;  // dict values (each carrying its key) or array items
 
   static Os Num(uint64_t v) { Os o; o.t = kNumber; o.num = v; return o; }
+  static Os Bool(bool v) { Os o; o.t = kBool; o.num = v ? 1 : 0; return o; }
   static Os Sym(const char* v) { Os o; o.t = kSymbol; o.s = v; return o; }
   static Os Str(const char* v) { Os o; o.t = kString; o.s = v; return o; }
   static Os Arr(std::vector<Os> v) { Os o; o.t = kArray; o.items = std::move(v); return o; }
@@ -117,6 +118,9 @@ void emit(std::vector<uint8_t>& out, const Os& v, bool last) {
     case Os::kNumber:
       emit_word(out, 0x04000000u | end | 64u);
       emit_bytes_padded(out, &v.num, 8);
+      break;
+    case Os::kBool:
+      emit_word(out, 0x0b000000u | end | (v.num ? 1u : 0u));
       break;
     case Os::kSymbol:
       emit_word(out, 0x08000000u | end | static_cast<uint32_t>(v.s.size() + 1));
@@ -611,21 +615,44 @@ void test_frames(const char* path) {
 namespace {
 
 std::vector<uint8_t> build_hid_registry() {
-  auto hid_node = [](const char* name, uint64_t id, uint64_t page, uint64_t usage) {
+  // Modern built-in HID service layout produced by fwprep's hidService():
+  // IOHIDEventDriver conforming to IOHIDEventService, Built-In=true.  Built-in
+  // nodes are not external hotplug slots, so IOKit opens them immediately and
+  // panel key messages (IDKY page 0x07) route to this keyboard service.
+  auto hid_node = [](const char* name, const char* product, uint64_t id, uint64_t page,
+                     uint64_t usage) {
     return Os::Dict({
         Os::Field("name", Os::Sym(name)),
-        Os::Field("class", Os::Sym("IOHIDEventService")),
-        Os::Field("chain", Os::Arr({Os::Sym("IOHIDEventService"), Os::Sym("IOService"),
-                                    Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
+        Os::Field("class", Os::Sym("IOHIDEventDriver")),
+        Os::Field("chain", Os::Arr({Os::Sym("IOHIDEventDriver"), Os::Sym("IOHIDEventService"),
+                                    Os::Sym("IOService"), Os::Sym("IORegistryEntry"),
+                                    Os::Sym("OSObject")})),
         Os::Field("id", Os::Num(id)),
         Os::Field("planes", Os::Num(1)),
-        Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("IOHIDEventService")),
-                                     Os::Field("PrimaryUsagePage", Os::Num(page)),
-                                     Os::Field("PrimaryUsage", Os::Num(usage))})),
+        Os::Field("props", Os::Dict({
+            Os::Field("IOClass", Os::Str("IOHIDEventDriver")),
+            Os::Field("IOProviderClass", Os::Str("IOHIDInterface")),
+            Os::Field("IOUserClientClass", Os::Str("IOHIDEventServiceUserClient")),
+            Os::Field("HIDServiceSupport", Os::Bool(true)),
+            Os::Field("Built-In", Os::Bool(true)),
+            Os::Field("Transport", Os::Str("SPI")),
+            Os::Field("Product", Os::Str(product)),
+            Os::Field("Manufacturer", Os::Str("Apple Inc.")),
+            Os::Field("VendorID", Os::Num(0x05AC)),
+            Os::Field("ProductID", Os::Num(0)),
+            Os::Field("LocationID", Os::Num(0)),
+            Os::Field("PrimaryUsagePage", Os::Num(page)),
+            Os::Field("PrimaryUsage", Os::Num(usage)),
+            Os::Field("DeviceUsagePairs", Os::Arr({Os::Dict({
+                Os::Field("DeviceUsagePage", Os::Num(page)),
+                Os::Field("DeviceUsage", Os::Num(usage)),
+            })})),
+            Os::Field("ReportInterval", Os::Num(8333)),
+        })),
     });
   };
-  Os kb = hid_node("keyboard", 0x200, 0x01, 0x06);   // GenericDesktop / Keyboard
-  Os ptr = hid_node("pointer", 0x201, 0x01, 0x02);   // GenericDesktop / Pointer
+  Os kb = hid_node("keyboard", "Apple Internal Keyboard", 0x200, 0x01, 0x06);  // GenericDesktop / Keyboard
+  Os ptr = hid_node("pointer", "Apple Internal Trackpad", 0x201, 0x01, 0x02); // GenericDesktop / Pointer
   Os hidsys = Os::Dict({
       Os::Field("name", Os::Sym("IOHIDSystem")),
       Os::Field("class", Os::Sym("IOHIDSystem")),
@@ -667,13 +694,24 @@ std::vector<uint8_t> build_hid_registry() {
       Os::Field("planes", Os::Num(1)),
       Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("AppleGPUWrangler"))})),
   });
+  // AppleGraphicsDeviceControl (AGDC) node for the live 0x986 EDID selector.
+  Os agdc = Os::Dict({
+      Os::Field("name", Os::Sym("RgfxDeviceControl")),
+      Os::Field("class", Os::Sym("RgfxDeviceControl")),
+      Os::Field("chain", Os::Arr({Os::Sym("RgfxDeviceControl"),
+                                  Os::Sym("AppleGraphicsDeviceControl"), Os::Sym("IOService"),
+                                  Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
+      Os::Field("id", Os::Num(0x700)),
+      Os::Field("planes", Os::Num(1)),
+      Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("RgfxDeviceControl"))})),
+  });
   Os root = Os::Dict({
       Os::Field("name", Os::Sym("Root")),
       Os::Field("class", Os::Sym("IORegistryEntry")),
       Os::Field("chain", Os::Arr({Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
       Os::Field("id", Os::Num(0)),
       Os::Field("planes", Os::Num(3)),
-      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler})),
+      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler, agdc})),
   });
   return serialize(root);
 }
@@ -688,8 +726,10 @@ void write_file(const char* path, const std::vector<uint8_t>& bytes) {
 // The HID section: the registry must already be installed and iokit::load done
 // (both happen in main before any iokit::serve call).
 void test_hid(const char* panel_path) {
-  int kb_node = find_node_by_class("IOHIDEventService");  // first match: keyboard (usage 0x01/0x06)
-  check(kb_node >= 0, "the synthetic registry has an IOHIDEventService keyboard");
+  // Modern registry services are IOHIDEventDriver nodes conforming to
+  // IOHIDEventService; the first one is the built-in keyboard (0x01/0x06).
+  int kb_node = find_node_by_class("IOHIDEventDriver");
+  check(kb_node >= 0, "the synthetic registry has a built-in IOHIDEventService keyboard");
   if (kb_node < 0) return;
 
   // Open the keyboard service ('esuc').
@@ -952,7 +992,63 @@ MethodReply parse_method(const MigResp& r) {
   return mr;
 }
 
-void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
+// Exercises the live AGDC (kernel/iokit.cpp) EDID path at the configured panel
+// geometry, so the display adapter's mode and the EDID CoreDisplay reads cannot
+// drift apart at 1440x900 / 2880x1800 / 3072x1920.
+void check_live_agdc_edid(idroid::trap::Ctx& ctx, uint32_t width, uint32_t height,
+                          uint16_t expected_clk10k) {
+  const int dc_node = find_node_by_class("RgfxDeviceControl");
+  check(dc_node >= 0, "registry has an RgfxDeviceControl node");
+  if (dc_node < 0) return;
+  MigWire open_req;
+  open_req.u32(2);  // AppleGraphicsDeviceControlClient
+  MigResp open =
+      mig_call(ctx, idroid::mig::Kobj::kIoObject, static_cast<uint64_t>(dc_node), 2862, open_req.d);
+  const uint32_t dc_port = mig_first_port(open);
+  uint64_t dc_conn = ~0ull;
+  const bool opened =
+      dc_port != 0 && idroid::ipc::kobject_of(dc_port, &dc_conn) == idroid::mig::Kobj::kIoConnect;
+  check(opened, "open AGDC client (type 2) succeeds");
+  if (!opened) {
+    if (dc_port) idroid::ipc::port_deallocate(dc_port);
+    return;
+  }
+  std::vector<uint8_t> in(0x90, 0);
+  const uint32_t named = 1, display_index = 1;
+  std::memcpy(in.data(), &named, 4);
+  std::memcpy(in.data() + 8, &display_index, 4);
+  MethodReply mr = parse_method(mig_call(
+      ctx, idroid::mig::Kobj::kIoConnect, dc_conn, 2865,
+      method_req(0x986, {}, in, 0x90, 0)));
+  const bool ok = mr.ret == 0 && mr.inband.size() == 0x90;
+  check(ok, "AGDC 0x986 returns a 144-byte EDID reply");
+  if (ok) {
+    const uint8_t* e = mr.inband.data() + 0x0c;
+    const uint8_t header[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    uint8_t sum = 0;
+    for (int i = 0; i < 128; ++i) sum = static_cast<uint8_t>(sum + e[i]);
+    const uint16_t clk10k = static_cast<uint16_t>(e[54] | (e[55] << 8));
+    const uint32_t h_active = static_cast<uint32_t>(e[56] | ((e[58] >> 4) << 8));
+    const uint32_t h_blank = static_cast<uint32_t>(e[57] | ((e[58] & 0xf) << 8));
+    const uint32_t v_active = static_cast<uint32_t>(e[59] | ((e[61] >> 4) << 8));
+    const uint32_t v_blank = static_cast<uint32_t>(e[60] | ((e[61] & 0xf) << 8));
+    check(std::memcmp(e, header, 8) == 0 && e[18] == 1 && e[19] == 4 && sum == 0,
+          "live AGDC EDID has a valid header, version and checksum");
+    check(clk10k == expected_clk10k && h_active == width && h_blank == 464 &&
+              v_active == height && v_blank == 34,
+          "live AGDC EDID carries the panel geometry and 60 Hz pixel clock");
+  }
+  idroid::ipc::port_deallocate(dc_port);
+}
+
+void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t width,
+                      uint32_t height, uint64_t expected_vram, uint16_t expected_clk10k) {
+  idroid::iokit::g_panel_width = width;
+  idroid::iokit::g_panel_height = height;
+  idroid::hostlink::g_refresh_hz = 60;
+  // Release any previous mode's VRAM, watcher and hostlink callback before
+  // reconfiguring the panel geometry.
+  idroid::mig::cider_display_mig_shutdown();
   const int fb_node = find_node_by_class("IONDRVFramebuffer");
   const int wr_node = find_node_by_class("AppleGPUWrangler");
   const int pci_node = find_node_by_class("IOPCIDevice");
@@ -977,6 +1073,18 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
   }
   if (!fb_port) return;
 
+  // A guest-controlled inband length near UINT32_MAX must be rejected as a bad
+  // argument, not wrap its padded size to zero and read past the request body.
+  {
+    MigWire bad;
+    bad.u32(2);              // selector: current mode/depth
+    bad.u32(0);              // scalar count
+    bad.u32(0xfffffffeu);    // inband count with no bytes following
+    MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865, bad.d);
+    check(mig_ret(r) == dd::kIOReturnBadArgument,
+          "2865 rejects a wrapping inband length as BadArgument");
+  }
+
   // --- mode + pixel tables through 2865 --------------------------------------
   {
     MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
@@ -995,10 +1103,13 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
                                            method_req(5, {1}, {}, 204, 0)));
     check(mr.ret == 0 && mr.inband.size() == 204, "FB 5 returns a 204-byte IOFBDisplayModeDescription");
     if (mr.inband.size() == 204) {
-      uint32_t w = 0, h = 0;
+      uint32_t w = 0, h = 0, hz = 0, flags = 0;
       std::memcpy(&w, mr.inband.data(), 4);
       std::memcpy(&h, mr.inband.data() + 4, 4);
-      check(w == 1440 && h == 900, "FB 5 mode is 1440x900");
+      std::memcpy(&hz, mr.inband.data() + 8, 4);
+      std::memcpy(&flags, mr.inband.data() + 16, 4);
+      check(w == width && h == height && hz == (60u << 16) && flags == 7,
+            "FB 5 mode matches the configured panel geometry and 60 Hz refresh");
     }
   }
   {
@@ -1006,10 +1117,26 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
                                            method_req(1, {}, {}, 172, 0)));
     check(mr.ret == 0 && mr.inband.size() == 172, "FB 1 returns a 172-byte IOPixelInformation");
     if (mr.inband.size() == 172) {
-      uint32_t bpr = 0;
+      uint32_t bpr = 0, w = 0, h = 0;
       std::memcpy(&bpr, mr.inband.data(), 4);
-      check(bpr == 1440 * 4, "FB 1 row bytes are 5760");
+      std::memcpy(&w, mr.inband.data() + 156, 4);
+      std::memcpy(&h, mr.inband.data() + 160, 4);
+      check(bpr == width * 4 && w == width && h == height,
+            "FB 1 row bytes and dimensions match the panel geometry");
     }
+  }
+  {
+    MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                           method_req(7, {}, {}, 4, 0)));
+    uint32_t mode_id = 0;
+    if (mr.inband.size() == 4) std::memcpy(&mode_id, mr.inband.data(), 4);
+    check(mr.ret == 0 && mr.inband.size() == 4 && mode_id == 1, "FB 7 reports mode id 1");
+  }
+  {
+    MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
+                                           method_req(8, {}, {}, 0, 1)));
+    check(mr.ret == 0 && mr.scalars.size() == 1 && mr.scalars[0] == 0,
+          "FB 8 reports aperture offset 0");
   }
 
   // --- AppleGPUWrangler card table through 2865, delivered via OOL -----------
@@ -1071,20 +1198,22 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
                                            method_req(0, {7, 32, 32}, {}, 0, 0)));
     check(mr.ret == 0, "FB 0 create shared cursor succeeds");
   }
+  uint64_t cursor_addr = 0, cursor_size = 0;
   {
     MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2863, map_req(100));
     const std::vector<uint8_t> p = mig_payload(r);
-    uint64_t addr = 0, size = 0;
     if (p.size() >= 16) {
-      std::memcpy(&addr, p.data(), 8);
-      std::memcpy(&size, p.data() + 8, 8);
+      std::memcpy(&cursor_addr, p.data(), 8);
+      std::memcpy(&cursor_size, p.data() + 8, 8);
     }
-    check(mig_ret(r) == 0 && addr != 0 && size > 0, "2863 maps the cursor after create");
+    check(mig_ret(r) == 0 && cursor_addr != 0 && cursor_size > 0,
+          "2863 maps the cursor after create");
     const std::vector<uint8_t> empty_bounds(16);
     auto bounds = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
                                         method_req(9, {}, empty_bounds, 0, 0)));
-    check(bounds.ret == 0 && addr && size >= 56 &&
-              std::memcmp(reinterpret_cast<const void*>(addr + 48), empty_bounds.data(), 8) == 0,
+    check(bounds.ret == 0 && cursor_addr && cursor_size >= 56 &&
+              std::memcmp(reinterpret_cast<const void*>(cursor_addr + 48), empty_bounds.data(), 8) ==
+                  0,
           "FB 9 clears mapped bounds for the WindowServer startup request");
   }
 
@@ -1098,8 +1227,8 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
       std::memcpy(&vram_size, p.data() + 8, 8);
     }
     check(mig_ret(r) == 0 && vram != 0, "2863 maps VRAM (type 110)");
-    check(vram_size == dd::kIntelVramBytes,
-          "VRAM is 5,185,536 bytes (1440x900 BGRX rounded to 4 KiB)");
+    check(vram_size == expected_vram && (vram_size % 4096) == 0,
+          "VRAM is the panel mode's 4 KiB-aligned BGRX size");
     check(vram >= 0x100000000ull, "VRAM is a managed guest address, not a test heap pointer");
   }
   {
@@ -1121,9 +1250,34 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
     check(mig_ret(r) == dd::kIOReturnBadArgument, "2863 with a non-task owning port is refused");
   }
 
+  // --- live StdFBShmem VBL clock at the target refresh -----------------------
+  if (cursor_addr && cursor_size >= dd::kFbCursorVblDeltaOffset + 8) {
+    auto read_header_u64 = [&](size_t off) {
+      uint64_t v = 0;
+      std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(cursor_addr + off)), 8);
+      return v;
+    };
+    uint64_t t0 = 0;
+    for (int i = 0; i < 100 && !t0; ++i) {
+      t0 = read_header_u64(dd::kFbCursorVblTimeOffset);
+      if (!t0) usleep(5000);
+    }
+    uint64_t t1 = t0;
+    for (int i = 0; i < 100 && t1 == t0; ++i) {
+      usleep(5000);
+      t1 = read_header_u64(dd::kFbCursorVblTimeOffset);
+    }
+    const uint64_t delta = read_header_u64(dd::kFbCursorVblDeltaOffset);
+    check(t0 != 0 && t1 > t0 && delta == idroid::commpage::kFrequency / 60,
+          "StdFBShmem vblTime advances with a 60 Hz vblDelta");
+  }
+
+  // --- production EDID path matches the configured mode ----------------------
+  check_live_agdc_edid(ctx, width, height, expected_clk10k);
+
   // --- colour blocks in VRAM -> hostlink scanout -> panel IDFB frame ---------
   if (vram) {
-    const uint64_t bpr = 1440ull * 4;
+    const uint64_t bpr = static_cast<uint64_t>(width) * 4;
     auto* pix = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(vram));
     std::memset(pix, 0x20, static_cast<size_t>(vram_size));  // dark grey background, BGRX
     auto block = [&](uint32_t x0, uint32_t y0, uint8_t b, uint8_t g, uint8_t r) {
@@ -1136,10 +1290,10 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
           q[3] = 0;
         }
     };
-    block(0, 0, 0x00, 0x00, 0xFF);       // red
-    block(1438, 0, 0x00, 0xFF, 0x00);    // green
-    block(0, 898, 0xFF, 0x00, 0x00);     // blue
-    block(1438, 898, 0xFF, 0xFF, 0xFF);  // white
+    block(0, 0, 0x00, 0x00, 0xFF);                    // red
+    block(width - 2, 0, 0x00, 0xFF, 0x00);            // green
+    block(0, height - 2, 0xFF, 0x00, 0x00);           // blue
+    block(width - 2, height - 2, 0xFF, 0xFF, 0xFF);   // white
     idroid::hostlink::changed();
 
     const int fd = connect_panel(panel_path);
@@ -1147,14 +1301,15 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
     if (fd >= 0) {
       uint32_t w = 0, h = 0;
       std::vector<uint8_t> frame;
-      const bool got = recv_frame(fd, &w, &h, &frame, 4000);
-      check(got && w == 1440 && h == 900, "an IDFB 1440x900 frame is received from VRAM");
-      if (got && w == 1440 && h == 900) {
+      const bool got = recv_frame(fd, &w, &h, &frame, 5000);
+      check(got && w == width && h == height,
+            "an IDFB frame matching the panel geometry is received from VRAM");
+      if (got && w == width && h == height) {
         auto px = [&](uint32_t x, uint32_t y) { return &frame[(static_cast<size_t>(y) * w + x) * 4]; };
         const uint8_t* r = px(0, 0);
-        const uint8_t* g = px(1439, 0);
-        const uint8_t* b = px(0, 899);
-        const uint8_t* wh = px(1439, 899);
+        const uint8_t* g = px(width - 1, 0);
+        const uint8_t* b = px(0, height - 1);
+        const uint8_t* wh = px(width - 1, height - 1);
         check(r[0] == 0xFF && r[1] == 0x00 && r[2] == 0x00 && r[3] == 0xFF,
               "top-left VRAM block is red RGBA");
         check(g[0] == 0x00 && g[1] == 0xFF && g[2] == 0x00 && g[3] == 0xFF,
@@ -1169,14 +1324,14 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path) {
       // adapter's paced scanout watcher to push the new picture on this same
       // connection. This is the path that drives the desktop first frame (the
       // guest writes VRAM and never notifies the link).
-      block(0, 898, 0x11, 0x22, 0x33);  // new bottom-left colour; no changed() here
+      block(0, height - 2, 0x11, 0x22, 0x33);  // new bottom-left colour; no changed() here
       uint32_t w2 = 0, h2 = 0;
       std::vector<uint8_t> f2;
-      const bool got2 = recv_frame(fd, &w2, &h2, &f2, 2000);
-      check(got2 && w2 == 1440 && h2 == 900,
+      const bool got2 = recv_frame(fd, &w2, &h2, &f2, 3000);
+      check(got2 && w2 == width && h2 == height,
             "watcher pacer pushes a changed VRAM frame with no manual changed()");
-      if (got2 && w2 == 1440 && h2 == 900) {
-        const uint8_t* nb = &f2[(static_cast<size_t>(899) * w2 + 0) * 4];
+      if (got2 && w2 == width && h2 == height) {
+        const uint8_t* nb = &f2[(static_cast<size_t>(height - 1) * w2) * 4];
         check(nb[0] == 0x33 && nb[1] == 0x22 && nb[2] == 0x11 && nb[3] == 0xFF,
               "watcher frame carries the new bottom-left pixel (BGRX->RGBA)");
       }
@@ -1267,7 +1422,22 @@ int main() {
   test_hid(panel_path);
   // Intel display end-to-end through the real mig::serve (open, modes, wrangler
   // card table, cursor, VRAM map, hostlink frame, 10,000-call port re-check).
-  test_display_mig(ctx, panel_path);
+  // Exercise the 3K panel, the wider 16:10 panel and the legacy default.
+  struct DisplayMode {
+    uint32_t width;
+    uint32_t height;
+    uint64_t vram_bytes;
+    uint16_t edid_clk10k;
+  };
+  constexpr DisplayMode kDisplayModes[] = {
+      {2880, 1800, 20738048ull, 36797u},
+      {3072, 1920, 23592960ull, 41456u},
+      {1440, 900, 5185536ull, 10650u},
+  };
+  for (const DisplayMode& mode : kDisplayModes) {
+    test_display_mig(ctx, panel_path, mode.width, mode.height, mode.vram_bytes,
+                     mode.edid_clk10k);
+  }
 
   unlink(panel_path);
   if (g_failures != 0) {

@@ -74,35 +74,33 @@ TrapCodecStatus encode(const TrapRequest& request, const TrapResult& result,
     return TrapCodecStatus::invalid_argument;
   }
 
-  Registers updated = regs;
+  // Validated above: mutate the snapshot in place. Every failure returns before
+  // this point, so failed encodes still leave `regs` untouched.
   switch (result.action) {
     case TrapAction::Return:
-      write_return_values(request.trap_class, result, updated);
-      updated.rip = resolve_rip(request, result, regs);
-      updated.rsp = resolve_rsp(request, result, regs);
-      break;
+      write_return_values(request.trap_class, result, regs);
+      regs.rip = resolve_rip(request, result, regs);
+      regs.rsp = resolve_rsp(request, result, regs);
+      return TrapCodecStatus::ok;
     case TrapAction::Restart:
       // Re-execute the original syscall instruction: preserve RAX (syscall
       // number), RDX/other argument registers and RFLAGS while rewinding RIP.
-      updated.rip = resolve_rip(request, result, regs);
-      updated.rsp = resolve_rsp(request, result, regs);
-      break;
+      regs.rip = resolve_rip(request, result, regs);
+      regs.rsp = resolve_rsp(request, result, regs);
+      return TrapCodecStatus::ok;
     case TrapAction::Restore:
       // Guest state restoration is performed by the backend; the encoder only
       // installs the requested control-flow continuation.
-      updated.rip = resolve_rip(request, result, regs);
-      updated.rsp = resolve_rsp(request, result, regs);
-      break;
+      regs.rip = resolve_rip(request, result, regs);
+      regs.rsp = resolve_rsp(request, result, regs);
+      return TrapCodecStatus::ok;
     case TrapAction::Exit:
       // No guest continuation: leave the snapshot untouched and let the caller
       // observe TrapAction::Exit and result.exit_code.
-      break;
+      return TrapCodecStatus::ok;
     default:
       return TrapCodecStatus::unsupported_action;
   }
-
-  regs = updated;
-  return TrapCodecStatus::ok;
 }
 
 }  // namespace cider::arch::x86_64

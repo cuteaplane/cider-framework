@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,11 @@ namespace {
 constexpr int kExitOk = 0;
 constexpr int kExitError = 1;
 constexpr int kExitBlocked = 77;
+constexpr int kDefaultWaitMs = 60000;
+
+volatile std::sig_atomic_t g_stop = 0;
+
+void handle_stop_signal(int) { g_stop = 1; }
 
 void print_run_id() {
   const char* run_id = std::getenv("CIDER_P2_RUN_ID");
@@ -49,6 +55,8 @@ BackendKind parse_backend(const std::string& s, bool* ok) {
   if (s == "file") return BackendKind::kFile;
   if (s == "pipewire") return BackendKind::kPipeWire;
   if (s == "alsa") return BackendKind::kAlsa;
+  if (s == "pipewire-cli") return BackendKind::kPipeWireCli;
+  if (s == "alsa-cli") return BackendKind::kAlsaCli;
   *ok = false;
   return BackendKind::kAuto;
 }
@@ -109,7 +117,8 @@ std::vector<std::uint8_t> make_demo_stream(double seconds, std::uint32_t rate, d
 std::vector<BackendKind> candidates_for(BackendKind kind) {
   switch (kind) {
     case BackendKind::kAuto:
-      return {BackendKind::kPipeWire, BackendKind::kAlsa, BackendKind::kNull};
+      return {BackendKind::kPipeWire, BackendKind::kPipeWireCli, BackendKind::kAlsa,
+              BackendKind::kAlsaCli, BackendKind::kNull};
     default:
       return {kind};
   }
@@ -136,6 +145,11 @@ AudioBackend* start_backend(BackendKind requested, const std::string& out_path,
     }
     std::string start_err;
     if (backend->start(format, ring, &start_err)) {
+      if (requested == BackendKind::kAuto && kind == BackendKind::kNull && !last.empty()) {
+        std::fprintf(stderr,
+                     "cider-audio-linux: warning: real backends unavailable (%s); using null\n",
+                     last.c_str());
+      }
       return backend;
     }
     last = std::string(backend_kind_name(kind)) + ": " + start_err;
@@ -158,12 +172,16 @@ int run_stream(const std::vector<std::uint8_t>& bytes, BackendKind requested,
     std::fprintf(stderr, "cider-audio-linux: %s\n", err.c_str());
     return kExitError;
   }
-  AudioFormat format{fmt.sample_rate, fmt.channels, fmt.bits_per_sample};
+  // The decoder normalizes S16 and F32 wire streams to S16 stereo frames, so
+  // the backend format is always 16-bit regardless of the wire encoding.
+  AudioFormat format{fmt.sample_rate, fmt.channels, 16};
   std::printf("cider-audio-linux: stream %u Hz, %u ch, %u bit, %zu frames (%.2f s)\n",
-              format.sample_rate, format.channels, format.bits_per_sample, frames.size(),
-              double(frames.size()) / format.sample_rate);
+              fmt.sample_rate, fmt.channels, fmt.bits_per_sample, frames.size(),
+              double(frames.size()) / fmt.sample_rate);
 
   SpscRingBuffer ring(frames.empty() ? 1024 : frames.size() + 1);
+  const std::size_t total = frames.size();
+  if (total > 0) ring.push(frames.data(), total);
 
   std::string start_err;
   int exit_code = kExitBlocked;
@@ -174,9 +192,6 @@ int run_stream(const std::vector<std::uint8_t>& bytes, BackendKind requested,
   }
   std::printf("cider-audio-linux: backend = %s\n", backend->name());
 
-  const std::size_t total = frames.size();
-  ring.push(frames.data(), total);
-
   // Wait for the backend to drain the buffer in real time.
   const std::size_t expect = total;
   const auto deadline = std::chrono::steady_clock::now() +
@@ -184,7 +199,7 @@ int run_stream(const std::vector<std::uint8_t>& bytes, BackendKind requested,
                                                   3000);
   while (backend->frames_consumed() < expect &&
          std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   const std::uint64_t consumed = backend->frames_consumed();
   std::string status = backend->status();
@@ -209,7 +224,8 @@ int run_stream(const std::vector<std::uint8_t>& bytes, BackendKind requested,
 }
 
 int run_socket(const std::string& unix_path, const std::string& tcp_host, int tcp_port, bool tcp,
-               BackendKind requested, const std::string& out_path, int ring_ms, double run_seconds) {
+               BackendKind requested, const std::string& out_path, int ring_ms, double run_seconds,
+               int wait_ms) {
   // Ring: about ring_ms of stereo audio, a power of two.
   const std::size_t ring_frames =
       static_cast<std::size_t>(48000) * static_cast<std::size_t>(ring_ms) / 1000;
@@ -223,16 +239,19 @@ int run_socket(const std::string& unix_path, const std::string& tcp_host, int tc
   AudioLink link(cfg, ring);
   link.start();
 
-  if (!link.wait_for_format(15000)) {
+  if (!link.wait_for_format(wait_ms)) {
     link.stop();
-    std::fprintf(stderr, "77 BLOCKED: no audio stream (could not reach %s and read an IDAU header)\n",
+    std::fprintf(stderr,
+                 "77 BLOCKED: no audio stream within %d ms (could not reach %s and read an IDAU "
+                 "header)\n",
+                 wait_ms,
                  tcp ? (tcp_host + ":" + std::to_string(tcp_port)).c_str() : unix_path.c_str());
     return kExitBlocked;
   }
   const IdauFormat fmt = link.format();
-  AudioFormat format{fmt.sample_rate, fmt.channels, fmt.bits_per_sample};
-  std::printf("cider-audio-linux: connected, stream %u Hz, %u ch, %u bit\n", format.sample_rate,
-              format.channels, format.bits_per_sample);
+  AudioFormat format{fmt.sample_rate, fmt.channels, 16};
+  std::printf("cider-audio-linux: connected, stream %u Hz, %u ch, %u bit\n", fmt.sample_rate,
+              fmt.channels, fmt.bits_per_sample);
 
   std::string start_err;
   int exit_code = kExitBlocked;
@@ -245,20 +264,14 @@ int run_socket(const std::string& unix_path, const std::string& tcp_host, int tc
   std::printf("cider-audio-linux: backend = %s\n", backend->name());
 
   if (run_seconds > 0) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<long>(run_seconds * 1000)));
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(static_cast<long>(run_seconds * 1000));
+    while (!g_stop && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
   } else {
-    // Run until the link stalls for a while.
-    std::uint64_t last = 0;
-    int idle = 0;
-    while (idle < 50) {  // 5 s without new frames
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      const std::uint64_t now = link.frames_pushed();
-      if (now == last)
-        ++idle;
-      else
-        idle = 0;
-      last = now;
-    }
+    // Long-running speaker daemon: the guest link stays open through silence
+    // (between sounds and while paused), so keep playing until terminated.
+    while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
   std::string status = backend->status();
@@ -280,8 +293,8 @@ int run_socket(const std::string& unix_path, const std::string& tcp_host, int tc
 
 int probe() {
   std::printf("cider-audio-linux backend availability:\n");
-  for (BackendKind kind : {BackendKind::kPipeWire, BackendKind::kAlsa, BackendKind::kNull,
-                           BackendKind::kFile}) {
+  for (BackendKind kind : {BackendKind::kPipeWire, BackendKind::kPipeWireCli, BackendKind::kAlsa,
+                           BackendKind::kAlsaCli, BackendKind::kNull, BackendKind::kFile}) {
     const BackendAvailability a = query_backend(kind);
     std::printf("  %-9s compiled=%s runtime=%s  %s\n", backend_kind_name(kind),
                 a.compiled ? "yes" : "no ", a.runtime ? "yes" : "no ", a.detail.c_str());
@@ -293,8 +306,8 @@ void usage() {
   std::fprintf(
       stderr,
       "usage: cider-audio-linux [--probe] [--demo] [--input FILE | --socket PATH | --tcp HOST:PORT]\n"
-      "       [--backend auto|null|file|pipewire|alsa] [--out FILE.wav] [--ring-ms N]\n"
-      "       [--seconds N]\n");
+      "       [--backend auto|null|file|pipewire|alsa|pipewire-cli|alsa-cli] [--out FILE.wav]\n"
+      "       [--ring-ms N] [--seconds N] [--wait-ms N]\n");
 }
 
 }  // namespace
@@ -307,8 +320,9 @@ int main(int argc, char** argv) {
   std::string tcp_spec;
   std::string out_path;
   std::string backend_arg = "auto";
-  int ring_ms = 500;
+  int ring_ms = 1000;
   double seconds = 0.0;
+  int wait_ms = kDefaultWaitMs;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -337,6 +351,8 @@ int main(int argc, char** argv) {
       ring_ms = std::atoi(next("--ring-ms").c_str());
     else if (a == "--seconds")
       seconds = std::atof(next("--seconds").c_str());
+    else if (a == "--wait-ms")
+      wait_ms = std::atoi(next("--wait-ms").c_str());
     else if (a == "-h" || a == "--help") {
       usage();
       return kExitOk;
@@ -355,6 +371,10 @@ int main(int argc, char** argv) {
   }
   // Naming a WAV output selects the file backend.
   if (!out_path.empty() && requested == BackendKind::kAuto) requested = BackendKind::kFile;
+
+  if (wait_ms < 0) wait_ms = 0;
+  std::signal(SIGINT, handle_stop_signal);
+  std::signal(SIGTERM, handle_stop_signal);
 
   print_run_id();
 
@@ -392,7 +412,8 @@ int main(int argc, char** argv) {
       host = tcp_spec.substr(0, colon);
       port = std::atoi(tcp_spec.substr(colon + 1).c_str());
     }
-    return run_socket(unix_path, host, port, tcp, requested, out_path, ring_ms, seconds);
+    return run_socket(unix_path, host, port, tcp, requested, out_path, ring_ms, seconds,
+                      wait_ms);
   }
 
   std::fprintf(stderr, "cider-audio-linux: nothing to do (use --probe, --demo, --input, --socket or --tcp)\n");

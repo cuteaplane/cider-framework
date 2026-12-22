@@ -71,6 +71,46 @@ void test_cpu_subtype_reporting() {
         "hw.cpusubtype agrees with capability branch");
 }
 
+void test_haswell_subset() {
+  using namespace idroid::machine;
+  constexpr uint32_t kHaswellLeaf1 =
+      (1u << 12) | (1u << 20) | (1u << 22) | (1u << 23) | (1u << 26) |
+      (1u << 27) | (1u << 28);
+  constexpr uint32_t kHaswellLeaf7 = (1u << 3) | (1u << 5) | (1u << 8);
+  constexpr uint32_t kHaswellExt1 = (1u << 5);
+  check(haswell_feature_subset(kHaswellLeaf1, kHaswellLeaf7, kHaswellExt1,
+                               0x6u),
+        "Haswell subset accepts full feature mask with XMM/YMM state");
+  check(!haswell_feature_subset(kHaswellLeaf1 & ~(1u << 20), kHaswellLeaf7,
+                                kHaswellExt1, 0x6u),
+        "Haswell subset rejects missing SSE4.2");
+  check(!haswell_feature_subset(kHaswellLeaf1 & ~(1u << 23), kHaswellLeaf7,
+                                kHaswellExt1, 0x6u),
+        "Haswell subset rejects missing POPCNT");
+  check(!haswell_feature_subset(kHaswellLeaf1 & ~(1u << 22), kHaswellLeaf7,
+                                kHaswellExt1, 0x6u),
+        "Haswell subset rejects missing MOVBE");
+  check(!haswell_feature_subset(kHaswellLeaf1, kHaswellLeaf7 & ~(1u << 3),
+                                kHaswellExt1, 0x6u) &&
+            !haswell_feature_subset(kHaswellLeaf1, kHaswellLeaf7 & ~(1u << 5),
+                                    kHaswellExt1, 0x6u) &&
+            !haswell_feature_subset(kHaswellLeaf1, kHaswellLeaf7 & ~(1u << 8),
+                                    kHaswellExt1, 0x6u),
+        "Haswell subset rejects missing BMI1/AVX2/BMI2");
+  check(!haswell_feature_subset(kHaswellLeaf1, kHaswellLeaf7,
+                                kHaswellExt1 & ~(1u << 5), 0x6u),
+        "Haswell subset rejects missing LZCNT");
+  check(!haswell_feature_subset(kHaswellLeaf1, kHaswellLeaf7, kHaswellExt1,
+                                0x2u) &&
+            !haswell_feature_subset(kHaswellLeaf1, kHaswellLeaf7, kHaswellExt1,
+                                    0x4u) &&
+            !haswell_feature_subset(kHaswellLeaf1 & ~(1u << 27),
+                                    kHaswellLeaf7, kHaswellExt1, 0x6u) &&
+            !haswell_feature_subset(kHaswellLeaf1 & ~(1u << 26),
+                                    kHaswellLeaf7, kHaswellExt1, 0x6u),
+        "Haswell subset rejects missing OSXSAVE/XSAVE/XMM/YMM state");
+}
+
 void test_commpage_constants() {
   check(idroid::commpage::kTimebaseNumer == 1, "commpage numer 1");
   check(idroid::commpage::kTimebaseDenom == 1, "commpage denom 1");
@@ -81,6 +121,9 @@ void test_commpage_constants() {
         "commpage::host_frequency() == 1e9");
   check(idroid::commpage::reported_frequency() == 1000000000ull,
         "commpage::reported_frequency() == 1e9");
+  check(idroid::commpage::frequency() ==
+            cider::arch::x86_64::machine::kGuestTimebaseFrequencyHz,
+        "commpage frequency matches guest timebase constant");
 }
 
 void test_commpage_clock() {
@@ -187,9 +230,15 @@ void test_sysctl_bridge() {
       "hw.optional.fsgsbase",      "hw.optional.rdtscp",
       "hw.optional.invariant_tsc", "hw.optional.la57",
       "hw.optional.xsave",         "hw.optional.osxsave",
-      "hw.optional.avx512f",       "hw.optional.bmi1",
-      "hw.optional.bmi2",          "hw.optional.erms",
-      "hw.optional.rdseed",        "hw.optional.adx",
+      "hw.optional.avx512f",       "hw.optional.avx512cd",
+      "hw.optional.avx512dq",      "hw.optional.avx512bw",
+      "hw.optional.avx512vl",      "hw.optional.avx512ifma",
+      "hw.optional.avx512vbmi",    "hw.optional.bmi1",
+      "hw.optional.bmi2",          "hw.optional.rtm",
+      "hw.optional.hle",           "hw.optional.mpx",
+      "hw.optional.sgx",           "hw.optional.enfstrg",
+      "hw.optional.erms",          "hw.optional.rdseed",
+      "hw.optional.adx",
   };
   bool all_match = true;
   for (const char* name : kOptionalNames) {
@@ -204,6 +253,26 @@ void test_sysctl_bridge() {
     }
   }
   check(all_match, "bridge hw.optional.* matches B3");
+  {
+    const SysctlResult r = sysctlbyname("hw.tbfrequency");
+    check(r.kind == SysctlKind::kI64 &&
+              r.number == static_cast<int64_t>(
+                              cider::arch::x86_64::machine::
+                                  kGuestTimebaseFrequencyHz),
+          "bridge hw.tbfrequency == 1 GHz timebase");
+  }
+  {
+    const SysctlResult name = sysctlbyname("hw.perflevel0.name");
+    const SysctlResult logical = sysctlbyname("hw.perflevel0.logicalcpu_max");
+    const SysctlResult phys = sysctlbyname("hw.perflevel0.physicalcpu_max");
+    const SysctlResult l2 = sysctlbyname("hw.perflevel0.cpusperl2");
+    check(name.kind == SysctlKind::kString && name.string != nullptr &&
+              std::strcmp(name.string, "Standard") == 0 &&
+              logical.kind == SysctlKind::kI32 && logical.number >= 1 &&
+              phys.kind == SysctlKind::kI32 && phys.number >= 1 &&
+              l2.kind == SysctlKind::kI32 && l2.number >= 1,
+          "bridge hw.perflevel0 exposes XNU Standard topology");
+  }
   // Unknown name is reported as kNone.
   check(sysctlbyname("hw.no_such_key").kind == SysctlKind::kNone,
         "bridge unknown sysctl is kNone");
@@ -215,6 +284,7 @@ void test_sysctl_bridge() {
 
 int main() {
   test_machine_abi();
+  test_haswell_subset();
   test_cpu_subtype_reporting();
   test_commpage_constants();
   test_commpage_clock();

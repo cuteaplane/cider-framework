@@ -682,6 +682,70 @@ bool test_batch_success_and_limits() {
   return true;
 }
 
+bool test_fast_ledger_queries_and_page_bitmap() {
+  GuestMemory memory;
+  Reservation r1{};
+  Reservation r2{};
+  VmError error{};
+  const uint64_t a = 0x3000000000ull;
+  const uint64_t b = 0x3400000000ull;
+  ReserveRequest request = make_request(a, a + 3 * kPage);
+  REQUIRE(memory.reserve_exact(request, r1, error) == VmStatus::ok);
+  request = make_request(b, b + kPage);
+  REQUIRE(memory.reserve_exact(request, r2, error) == VmStatus::ok);
+
+  REQUIRE(memory.page_owned_unlocked(a));
+  REQUIRE(memory.page_owned_unlocked(a + 3 * kPage - 1));
+  REQUIRE(!memory.page_owned_unlocked(a + 3 * kPage));
+  REQUIRE(memory.page_owned_unlocked(b));
+  REQUIRE(!memory.page_owned_unlocked(b + kPage));
+
+  REQUIRE(memory.overlaps(a, a + kPage));
+  REQUIRE(!memory.overlaps(a + 3 * kPage, b));
+  REQUIRE(memory.fully_covered(a, a + 3 * kPage));
+  REQUIRE(!memory.fully_covered(a, a + 4 * kPage));
+  REQUIRE(!memory.fully_covered(a, b));
+
+  cider::host::linuxvm::RegionView view{};
+  REQUIRE(memory.find_covering(a + kPage, a + 2 * kPage, view));
+  REQUIRE(view.region.range.start == a &&
+          view.region.range.end == a + 3 * kPage);
+  cider::host::linuxvm::RegionView ignored{};
+  REQUIRE(!memory.find_covering(a + 2 * kPage, b, ignored));
+
+  std::vector<cider::host::linuxvm::RegionView> views;
+  REQUIRE(memory.collect_overlapping(a - kPage, a + kPage, views));
+  REQUIRE(views.size() == 1 && views[0].region.range.start == a);
+  REQUIRE(memory.collect_overlapping(a + 2 * kPage, b + kPage, views));
+  REQUIRE(views.size() == 2);
+  REQUIRE(views[0].region.range.start == a);
+  REQUIRE(views[1].region.range.start == b);
+
+  uint64_t gap = 0;
+  REQUIRE(memory.find_gap(a, b, kPage, kPage, gap));
+  REQUIRE(gap == a + 3 * kPage);
+  REQUIRE(memory.find_gap(b + kPage, b + 3 * kPage, kPage, kPage, gap));
+  REQUIRE(gap == b + kPage);
+  REQUIRE(memory.find_gap(a + 3 * kPage, b, 2 * kPage, kPage, gap));
+  REQUIRE(gap == a + 4 * kPage);
+  REQUIRE(!memory.find_gap(a, a + 3 * kPage, kPage, kPage, gap));
+
+  REQUIRE(memory.unmap(GuestRange{a + kPage, a + 2 * kPage}, error) ==
+          VmStatus::ok);
+  REQUIRE(memory.page_owned_unlocked(a));
+  REQUIRE(!memory.page_owned_unlocked(a + kPage));
+  REQUIRE(memory.page_owned_unlocked(a + 2 * kPage));
+  REQUIRE(!memory.fully_covered(a, a + 3 * kPage));
+
+  std::vector<GuestRange> kept{GuestRange{b, b + kPage}};
+  memory.clear_except(kept);
+  REQUIRE(memory.region_count() == 1);
+  REQUIRE(!memory.page_owned_unlocked(a));
+  REQUIRE(!memory.page_owned_unlocked(a + 2 * kPage));
+  REQUIRE(memory.page_owned_unlocked(b));
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -697,6 +761,8 @@ int main() {
       {"batch_atomic_rollback_with_sentinel",
        test_batch_atomic_rollback_with_sentinel},
       {"batch_success_and_limits", test_batch_success_and_limits},
+      {"fast_ledger_queries_and_page_bitmap",
+       test_fast_ledger_queries_and_page_bitmap},
   };
 
   int failed = 0;

@@ -111,9 +111,55 @@ static void check_private_connection() {
   puts("private audio across TCP retries: ok");
 }
 
+// The speaker's opener allowlist is exact-path only: adding the non-helper
+// macOS 15 XPC must not weaken the iOS/macOS checks or accept lookalikes.
+static void check_audio_acl() {
+  using idroid::hostlink::audio_device_opener_allowed;
+  const char* kService =
+      "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+      "com.apple.audio.Core-Audio-Driver-Service.xpc/Contents/MacOS/"
+      "com.apple.audio.Core-Audio-Driver-Service";
+  const char* kHelper =
+      "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper";
+  check(audio_device_opener_allowed("/usr/sbin/coreaudiod", true), "mac coreaudiod allowed");
+  check(audio_device_opener_allowed(kService, true), "mac driver service XPC allowed");
+  check(audio_device_opener_allowed(kHelper, true), "mac driver helper XPC allowed");
+  check(audio_device_opener_allowed("/usr/libexec/audiomxd", false), "ios audiomxd allowed");
+  check(!audio_device_opener_allowed("/usr/libexec/audiomxd", true), "ios audiomxd denied on mac");
+  check(!audio_device_opener_allowed("/usr/sbin/coreaudiod", false),
+        "mac coreaudiod denied on ios");
+  check(!audio_device_opener_allowed(kService, false), "mac driver service denied on ios");
+  check(!audio_device_opener_allowed(nullptr, true), "null path denied");
+  check(!audio_device_opener_allowed("", true), "empty path denied");
+  check(!audio_device_opener_allowed("/usr/sbin/coreaudiod2", true), "suffixed coreaudiod denied");
+  check(!audio_device_opener_allowed("/tmp/coreaudiod", true), "other coreaudiod path denied");
+  check(!audio_device_opener_allowed(
+            "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+            "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+            "com.apple.audio.Core-Audio-Driver-Service",
+            true),
+        "mismatched helper bundle/executable denied");
+  check(!audio_device_opener_allowed(
+            "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+            "com.apple.audio.Core-Audio-Driver-Service.xpc/Contents/MacOS/"
+            "com.apple.audio.Core-Audio-Driver-Service.helper",
+            true),
+        "mismatched service bundle/executable denied");
+  check(!audio_device_opener_allowed(
+            "/tmp/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+            "com.apple.audio.Core-Audio-Driver-Service.xpc/Contents/MacOS/"
+            "com.apple.audio.Core-Audio-Driver-Service",
+            true),
+        "prefixed driver service path denied");
+  puts("audio device opener allowlist: ok");
+}
+
 int main() {
   using namespace idroid::hostlink;
   alarm(8);
+  check_audio_acl();
   unsetenv("IDROID_PANEL_BIND");
   sockaddr_in sa{};
   sa.sin_family = AF_INET;

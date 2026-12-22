@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -43,8 +44,10 @@
 #include <string>
 #include <vector>
 
+#include "arch/x86_64/machine/sysctl.h"
 #include "battery.h"
 #include "commpage.h"
+#include "platform_profile.h"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-truncation"
@@ -309,20 +312,39 @@ bool read_guest_version(const std::string& root, std::string& version,
   return true;
 }
 
-// Reads a small regular file without following a final symlink. Returns false if
-// the path is missing, is not a regular file, or cannot be read.
-bool read_regular_file_nofollow(const std::string& path, std::string& out) {
+constexpr char kIdentityRel[] = "System/Library/Caches/idroid/identity";
+constexpr char kPlatformRel[] = "System/Library/Caches/idroid/platform";
+
+// Reads a small regular file below a root without following a final symlink.
+// Missing files are not errors; any other entry type is rejected so a session
+// import cannot redirect a read outside the root.
+bool read_root_regular(const std::string& path, bool& exists, std::string& out,
+                       std::string& error) {
+  exists = false;
   out.clear();
-  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) return false;
   struct stat st {};
-  bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+  if (lstat(path.c_str(), &st) != 0) {
+    if (errno == ENOENT) return true;
+    error = "cannot inspect " + path + ": " + std::strerror(errno);
+    return false;
+  }
+  if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+    error = path + " is not a regular file";
+    return false;
+  }
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    error = "cannot open " + path + ": " + std::strerror(errno);
+    return false;
+  }
   char buf[4096];
-  while (ok) {
+  bool ok = true;
+  while (true) {
     const ssize_t n = read(fd, buf, sizeof buf);
     if (n == 0) break;
     if (n < 0) {
       if (errno == EINTR) continue;
+      error = "read failed for " + path + ": " + std::strerror(errno);
       ok = false;
       break;
     }
@@ -330,98 +352,88 @@ bool read_regular_file_nofollow(const std::string& path, std::string& out) {
     if (out.size() > 64 * 1024) break;
   }
   close(fd);
+  if (ok) exists = true;
   return ok;
 }
 
-// A preset identity is valid when it parses like idroid::identity::get() and
-// names a Mac: the fields fwprep writes (machine, board, target_type and the
-// SystemVersion-derived os_build/os_version) must be present and non-empty, and
-// machine must be a Mac model. Such a file is preserved byte-for-byte instead of
-// being overwritten with a fixed machine.
-bool identity_file_valid(const std::string& text, std::string& reason) {
-  bool has_machine = false;
-  bool has_board = false;
-  bool has_target = false;
-  bool has_build = false;
-  bool has_version = false;
-  std::string machine;
+// Session-root variant: every path component is opened with O_NOFOLLOW from
+// root_fd, so a symlink in the guest image can never redirect a read.
+bool read_session_regular(int root_fd, const std::string& rel, bool& exists,
+                          std::string& out, std::string& error) {
+  exists = false;
+  out.clear();
+  int cur = openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (cur < 0) {
+    error = std::string("cannot open session root: ") + std::strerror(errno);
+    return false;
+  }
   std::size_t pos = 0;
-  while (pos < text.size()) {
-    std::size_t nl = text.find('\n', pos);
-    if (nl == std::string::npos) nl = text.size();
-    const std::string line = text.substr(pos, nl - pos);
-    pos = nl >= text.size() ? text.size() : nl + 1;
-    const std::size_t eq = line.find('=');
-    if (eq == std::string::npos) continue;
-    const std::string key = line.substr(0, eq);
-    const std::string value = line.substr(eq + 1);
-    if (key == "machine") {
-      has_machine = !value.empty();
-      machine = value;
-    } else if (key == "board") {
-      has_board = !value.empty();
-    } else if (key == "target_type") {
-      has_target = !value.empty();
-    } else if (key == "os_build") {
-      has_build = !value.empty();
-    } else if (key == "os_version") {
-      has_version = !value.empty();
+  std::string name;
+  while (pos <= rel.size()) {
+    const std::size_t slash = rel.find('/', pos);
+    const bool last = slash == std::string::npos;
+    const std::string part = last ? rel.substr(pos) : rel.substr(pos, slash - pos);
+    if (!part.empty() && part != ".") {
+      if (last) {
+        name = part;
+        break;
+      }
+      const int next = openat(cur, part.c_str(),
+                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      if (next < 0) {
+        const int err = errno;
+        close(cur);
+        if (err == ENOENT) return true;
+        error = "inspect " + rel + ": " + std::strerror(err);
+        return false;
+      }
+      close(cur);
+      cur = next;
     }
+    if (last) {
+      close(cur);
+      error = "invalid empty path";
+      return false;
+    }
+    pos = slash + 1;
   }
-  if (!has_machine || machine.rfind("Mac", 0) != 0) {
-    reason = "machine is not a Mac model";
+  const int fd = openat(cur, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  close(cur);
+  if (fd < 0) {
+    if (errno == ENOENT) return true;
+    error = "inspect " + rel + ": " + std::strerror(errno);
     return false;
   }
-  if (!has_board) {
-    reason = "missing board";
+  struct stat st {};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    error = rel + " is not a regular file";
     return false;
   }
-  if (!has_target) {
-    reason = "missing target_type";
-    return false;
+  char buf[4096];
+  while (true) {
+    const ssize_t n = read(fd, buf, sizeof buf);
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      error = "read failed for " + rel + ": " + std::strerror(errno);
+      close(fd);
+      return false;
+    }
+    out.append(buf, static_cast<std::size_t>(n));
+    if (out.size() > 64 * 1024) break;
   }
-  if (!has_build) {
-    reason = "missing os_build";
-    return false;
-  }
-  if (!has_version) {
-    reason = "missing os_version";
-    return false;
-  }
+  close(fd);
+  exists = true;
   return true;
 }
 
-std::string identity_content(const std::string& version, const std::string& build) {
-  return "machine=MacBookPro18,3\n"
-         "board=J313AP\n"
-         "target_type=J313\n"
-         "hostname=Mac\n"
-         "os_build=" + build + "\n"
-         "os_version=" + version + "\n"
-         "kern_version=Darwin Kernel Version 24.6.0: Cider x86_64\n";
-}
-
-bool write_identity_file(const std::string& view_root, const std::string& version,
-                         const std::string& build, std::string& error) {
-  const std::string identity_dir = view_root + "/System/Library/Caches/idroid";
-  if (!mkdir_p(identity_dir, error)) return false;
-  const std::string identity_path = identity_dir + "/identity";
-  // Preserve a valid preset identity (e.g. a MacBookPro16,2 file already in the
-  // guest root) byte-for-byte instead of overwriting it with a fixed machine.
-  std::string existing;
-  std::string reason;
-  if (read_regular_file_nofollow(identity_path, existing) &&
-      identity_file_valid(existing, reason)) {
-    return true;
-  }
-  // Legacy CLI fallback: only reached when there is truly no valid preset. The
-  // view may have hardlinked an identity file from the source root; unlink it in
-  // the view first so the source inode is never modified.
-  unlink(identity_path.c_str());
-  const std::string content = identity_content(version, build);
-  int fd = open(identity_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+bool write_root_identity_file(const std::string& path, const std::string& content,
+                              bool unlink_first, std::string& error) {
+  if (unlink_first) unlink(path.c_str());
+  const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd < 0) {
-    error = "cannot write identity view " + identity_path + ": " + std::strerror(errno);
+    error = "cannot write " + path + ": " + std::strerror(errno);
     return false;
   }
   std::size_t off = 0;
@@ -429,81 +441,202 @@ bool write_identity_file(const std::string& view_root, const std::string& versio
     const ssize_t n = write(fd, content.data() + off, content.size() - off);
     if (n < 0) {
       if (errno == EINTR) continue;
-      error = "write failed for " + identity_path + ": " + std::strerror(errno);
+      error = "write failed for " + path + ": " + std::strerror(errno);
       close(fd);
       return false;
     }
     off += static_cast<std::size_t>(n);
   }
   if (close(fd) != 0) {
-    error = "close failed for " + identity_path + ": " + std::strerror(errno);
+    error = "close failed for " + path + ": " + std::strerror(errno);
     return false;
   }
   return true;
 }
 
-// Phase 2: writes the identity file below a prepared session root. Every
-// component is opened with O_NOFOLLOW from the session root, so a symbolic link
-// in the guest image is never followed and nothing can be written outside the
-// session directory.
+std::string fallback_identity_content(const platform::Profile& profile,
+                                      const std::string& version,
+                                      const std::string& build) {
+  return platform::format_identity_text(
+      profile, version, build, "Darwin Kernel Version 24.6.0: Cider x86_64");
+}
+
+// Kept visible for callers/tests that validate a preset identity file on its
+// own. The actual rules live in platform_profile.h so boot, fwprep and the
+// host tests share one definition.
+[[maybe_unused]] bool identity_file_valid(const std::string& text, std::string& reason) {
+  platform::IdentityRecord id;
+  if (!platform::parse_identity_text(text, id, reason)) return false;
+  return platform::validate_identity_standalone(id, reason);
+}
+
+// Writes/prepares the identity (and, when falling back or selecting from an
+// explicit platform sidecar, the platform profile) below a writable view root.
+// A legal preset identity/platform pair is preserved byte-for-byte; a conflict
+// between them is reported instead of silently overwriting either side.
+bool write_identity_file(const std::string& view_root, const std::string& version,
+                         const std::string& build,
+                         platform::RuntimeIdentity& effective, std::string& error) {
+  const std::string identity_dir = view_root + "/System/Library/Caches/idroid";
+  if (!mkdir_p(identity_dir, error)) return false;
+  const std::string identity_path = identity_dir + "/identity";
+  const std::string platform_path = identity_dir + "/platform";
+
+  bool has_platform = false;
+  std::string platform_text;
+  if (!read_root_regular(platform_path, has_platform, platform_text, error)) return false;
+  platform::Profile selected = platform::default_profile();
+  if (has_platform) {
+    std::string reason;
+    if (!platform::parse_profile_text(platform_text, selected, reason)) {
+      error = "platform profile is invalid (" + reason + "): " + platform_path;
+      return false;
+    }
+  }
+
+  bool has_identity = false;
+  bool identity_valid = false;
+  std::string identity_text;
+  if (!read_root_regular(identity_path, has_identity, identity_text, error)) return false;
+  if (has_identity) {
+    platform::IdentityRecord id;
+    std::string reason;
+    if (platform::parse_identity_text(identity_text, id, reason) &&
+        platform::validate_identity_standalone(id, reason)) {
+      identity_valid = true;
+      if (has_platform) {
+        if (!platform::identity_matches_profile(id, selected, reason)) {
+          error = "identity conflicts with platform profile (" + reason + "): " + identity_path;
+          return false;
+        }
+        effective = platform::runtime_from_profile(selected);
+      } else {
+        // Legacy/custom legal identity without a platform sidecar is preserved
+        // byte-for-byte; its own machine/product/target fields configure B3.
+        effective = platform::runtime_from_identity(id);
+      }
+      return true;
+    }
+    if (has_platform) {
+      error = "identity conflicts with platform profile (" + reason + "): " + identity_path;
+      return false;
+    }
+    // Legacy CLI view fallback: replace only in the writable view, never the
+    // source root, when there is no explicit platform preset.
+  }
+
+  // No valid identity: either derive it from an explicit platform profile or use
+  // the Intel default fallback. Hardlinked view files are unlinked first so the
+  // source inode is never modified.
+  if (!identity_valid && !has_platform) {
+    selected = platform::default_profile();
+  }
+  if (!identity_valid) {
+    const std::string content = fallback_identity_content(selected, version, build);
+    if (!write_root_identity_file(identity_path, content, true, error)) return false;
+  }
+  if (!has_platform) {
+    const std::string ptext = platform::format_profile_text(selected);
+    if (!write_root_identity_file(platform_path, ptext, false, error)) return false;
+  }
+  effective = platform::runtime_from_profile(selected);
+  return true;
+}
+
+// Phase 2: validates/prepares the identity and platform profile below a
+// prepared session root. Every component is opened with O_NOFOLLOW from the
+// session root, so symbolic links in the guest image are never followed and
+// nothing can be written outside the session directory.
 //
-// A valid preset identity (e.g. MacBookPro16,2 from the device tree) is kept
-// byte-for-byte. A present-but-invalid identity is an inconsistent import and is
-// never silently replaced. Only the legacy CLI boot (allow_fallback) writes the
-// fixed MacBookPro18,3 default when the session truly has no preset file.
+// A legal preset (identity matching the platform sidecar, or a legacy custom
+// identity without a sidecar) is preserved byte-for-byte. A present-but-invalid
+// identity, invalid/mismatched platform sidecar, or conflict is an inconsistent
+// import and is never silently replaced. Only the legacy CLI boot
+// (allow_fallback) writes the default Intel profile when the session truly has
+// no preset at all.
 bool write_identity_file_in_session(const std::string& session_root,
                                     const std::string& version, const std::string& build,
-                                    bool allow_fallback, std::string& error) {
+                                    bool allow_fallback,
+                                    platform::RuntimeIdentity& effective,
+                                    std::string& error) {
   const int root_fd = open(session_root.c_str(),
                            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (root_fd < 0) {
     error = "cannot open session root " + session_root + ": " + std::strerror(errno);
     return false;
   }
-  const std::string rel = "System/Library/Caches/idroid/identity";
-  // Preserve an existing valid preset identity byte-for-byte.
-  const int existing = openat(root_fd, rel.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (existing >= 0) {
-    struct stat st {};
-    std::string text;
-    bool readable = fstat(existing, &st) == 0 && S_ISREG(st.st_mode);
-    char buf[4096];
-    while (readable) {
-      const ssize_t n = read(existing, buf, sizeof buf);
-      if (n == 0) break;
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        readable = false;
-        break;
-      }
-      text.append(buf, static_cast<std::size_t>(n));
-      if (text.size() > 64 * 1024) break;
-    }
-    close(existing);
+
+  bool has_platform = false;
+  std::string platform_text;
+  if (!read_session_regular(root_fd, kPlatformRel, has_platform, platform_text, error)) {
+    close(root_fd);
+    return false;
+  }
+  platform::Profile selected = platform::default_profile();
+  if (has_platform) {
     std::string reason;
-    if (readable && identity_file_valid(text, reason)) {
+    if (!platform::parse_profile_text(platform_text, selected, reason)) {
       close(root_fd);
-      return true;  // preserved without writing anything
+      error = "session platform profile is present but invalid (" + reason + "): " +
+              std::string(kPlatformRel);
+      return false;
     }
-    error = "session identity is present but invalid (" +
-            (readable ? reason : std::string("unreadable")) + "): " + rel;
+  }
+
+  bool has_identity = false;
+  std::string identity_text;
+  if (!read_session_regular(root_fd, kIdentityRel, has_identity, identity_text, error)) {
     close(root_fd);
     return false;
   }
-  if (errno != ENOENT) {
-    error = "cannot inspect session identity: " + std::string(std::strerror(errno));
+  if (has_identity) {
+    platform::IdentityRecord id;
+    std::string reason;
+    if (!platform::parse_identity_text(identity_text, id, reason) ||
+        !platform::validate_identity_standalone(id, reason)) {
+      close(root_fd);
+      error = "session identity is present but invalid (" + reason + "): " +
+              std::string(kIdentityRel);
+      return false;
+    }
+    if (has_platform) {
+      if (!platform::identity_matches_profile(id, selected, reason)) {
+        close(root_fd);
+        error = "session identity conflicts with platform profile (" + reason + "): " +
+                std::string(kIdentityRel) + " vs " + std::string(kPlatformRel);
+        return false;
+      }
+      effective = platform::runtime_from_profile(selected);
+    } else {
+      effective = platform::runtime_from_identity(id);
+    }
+    close(root_fd);
+    return true;  // preserved without writing anything
+  }
+
+  // No preset identity: an explicit platform sidecar selects the profile even
+  // for launchd boot; otherwise only the legacy CLI fallback may write default.
+  if (!has_platform && !allow_fallback) {
+    close(root_fd);
+    error = "session has no preset identity file (desktop boot requires one): " +
+            std::string(kIdentityRel);
+    return false;
+  }
+  const std::string content = fallback_identity_content(selected, version, build);
+  if (!cider::session::write_file_at(root_fd, kIdentityRel, content, 0644, error)) {
     close(root_fd);
     return false;
   }
-  if (!allow_fallback) {
-    error = "session has no preset identity file (desktop boot requires one): " + rel;
-    close(root_fd);
-    return false;
+  if (!has_platform) {
+    const std::string ptext = platform::format_profile_text(selected);
+    if (!cider::session::write_file_at(root_fd, kPlatformRel, ptext, 0644, error)) {
+      close(root_fd);
+      return false;
+    }
   }
-  const std::string content = identity_content(version, build);
-  const bool ok = cider::session::write_file_at(root_fd, rel, content, 0644, error);
+  effective = platform::runtime_from_profile(selected);
   close(root_fd);
-  return ok;
+  return true;
 }
 
 // Phase 2: opens and validates a session directory prepared by the launcher.
@@ -511,7 +644,7 @@ bool write_identity_file_in_session(const std::string& session_root,
 // mirror (prepare_identity_view) is skipped entirely.
 bool prepare_session_view(const std::string& session_dir_in, bool allow_identity_fallback,
                           std::string& view_base, std::string& view_root,
-                          std::string& error) {
+                          platform::RuntimeIdentity& effective, std::string& error) {
   const std::string session_dir = cider::session::strip_trailing_slashes(session_dir_in);
   if (!cider::session::check_session_dir(session_dir, error)) return false;
   view_base = session_dir;
@@ -529,15 +662,16 @@ bool prepare_session_view(const std::string& session_dir_in, bool allow_identity
   std::string build;
   read_guest_version(view_root, version, build);
   return write_identity_file_in_session(view_root, version, build,
-                                        allow_identity_fallback, error);
+                                        allow_identity_fallback, effective, error);
 }
 
 // Phase 2: Intel device links. `hostlink::g_port` always starts at 0 so the
 // TCP panel (27042) and audio (27043) listeners stay off; Unix sockets are only
 // accepted when they validate inside the prepared session directory. Without
-// --panel-socket/--audio-socket no listener is created at all.
+// --panel-socket/--audio-socket/--battery-socket no listener is created at all.
 std::string g_panel_socket_storage;
 std::string g_audio_socket_storage;
+std::string g_battery_socket_storage;
 std::string g_gpu_socket_storage;
 
 bool apply_device_links(const cider::runner::CliOptions& options, std::string& error) {
@@ -551,9 +685,12 @@ bool apply_device_links(const cider::runner::CliOptions& options, std::string& e
     idroid::iokit::g_panel_width = options.panel_width;
     idroid::iokit::g_panel_height = options.panel_height;
   }
-  if (!options.has_panel_socket && !options.has_audio_socket) return true;
+  if (!options.has_panel_socket && !options.has_audio_socket &&
+      !options.has_battery_socket) {
+    return true;
+  }
   if (!options.has_session_dir || options.session_dir.empty()) {
-    error = "--panel-socket/--audio-socket require --session-dir";
+    error = "--panel-socket/--audio-socket/--battery-socket require --session-dir";
     return false;
   }
   if (options.has_panel_socket) {
@@ -572,11 +709,19 @@ bool apply_device_links(const cider::runner::CliOptions& options, std::string& e
     g_audio_socket_storage = options.audio_socket;
     idroid::hostlink::g_audio_socket = g_audio_socket_storage.c_str();
   }
+  if (options.has_battery_socket) {
+    if (!cider::session::validate_socket_path(options.session_dir, options.battery_socket,
+                                              error)) {
+      return false;
+    }
+    g_battery_socket_storage = options.battery_socket;
+  }
   return true;
 }
 
 bool prepare_identity_view(const std::string& original_root, std::string& view_base,
-                           std::string& view_root, std::string& error) {
+                           std::string& view_root, platform::RuntimeIdentity& effective,
+                           std::string& error) {
   const std::string parent = dir_name(original_root);
   const std::string name = base_name(original_root);
   view_base = parent + "/." + name + ".cider-view";
@@ -588,7 +733,7 @@ bool prepare_identity_view(const std::string& original_root, std::string& view_b
   std::string version;
   std::string build;
   read_guest_version(original_root, version, build);
-  return write_identity_file(view_root, version, build, error);
+  return write_identity_file(view_root, version, build, effective, error);
 }
 
 void clear_shm_dir() {
@@ -661,55 +806,17 @@ std::string guest_program_path(const cider::runner::CliOptions& options) {
   return "/" + path;
 }
 
-// A2 SUD callback: adapt the saved Linux SyscallFrame to a ucontext_t and
-// hand it to the upstream idroid::trap::dispatch() bridge (K1), then copy the
-// result back into the frame. The A3 encode path updates RAX/RDX/CF and
+// Shared with spawned guest threads (ports/upstream/dispatch/thread_sud.cpp):
+// dispatches the real SIGSYS ucontext_t and delivers deferred pending signals.
+extern "C" void cider_host_sud_dispatch_ucontext(
+    ucontext_t* uc, void* user_data) noexcept;
+
+// A2 SUD callback: hand the real SIGSYS ucontext_t to the shared K1 dispatch
+// + deferred-signal path used by spawned guest threads. No SyscallFrame
+// snapshot is built or copied; the A3 encode path updates RAX/RDX/CF and
 // preserves handler rewrites of RIP/RSP/GPRs (K6 workq restarts).
-void sud_syscall_handler(cider::sud::SyscallFrame& frame, void* /*user_data*/) noexcept {
-  // 优先复用 SIGSYS 的真实 ucontext_t，确保延迟信号投递与 sigreturn 能完整读写
-  // callee-saved 寄存器 (RBX/RBP/R12-R15)、fpregs (FXSAVE/XMM) 以及 uc_sigmask。
-  ucontext_t fallback_uc{};
-  ucontext_t* const uc = frame.host_ucontext != nullptr
-                             ? static_cast<ucontext_t*>(frame.host_ucontext)
-                             : &fallback_uc;
-  greg_t* const g = uc->uc_mcontext.gregs;
-  if (frame.host_ucontext == nullptr) {
-    g[REG_RAX] = static_cast<greg_t>(frame.rax);
-    g[REG_RDI] = static_cast<greg_t>(frame.rdi);
-    g[REG_RSI] = static_cast<greg_t>(frame.rsi);
-    g[REG_RDX] = static_cast<greg_t>(frame.rdx);
-    g[REG_R10] = static_cast<greg_t>(frame.r10);
-    g[REG_R8] = static_cast<greg_t>(frame.r8);
-    g[REG_R9] = static_cast<greg_t>(frame.r9);
-    g[REG_RCX] = static_cast<greg_t>(frame.rcx);
-    g[REG_R11] = static_cast<greg_t>(frame.r11);
-    g[REG_RIP] = static_cast<greg_t>(frame.rip);
-    g[REG_RSP] = static_cast<greg_t>(frame.rsp);
-    g[REG_EFL] = static_cast<greg_t>(frame.rflags);
-  }
-
-  idroid::trap::dispatch(uc);
-
-  // Syscall-return delivery point: consume any Darwin signals queued while this
-  // thread was inside the host syscall and, for a caught/unblocked one, install a
-  // signal frame into the ucontext that is about to resume the guest. This is the
-  // deferred path paired with the host-signal-handler delivery.
-  if (idroid::ThreadHost* const th = idroid::current_thread()) {
-    (void)idroid_deliver_pending_signals(th, uc);
-  }
-
-  frame.rax = static_cast<uint64_t>(g[REG_RAX]);
-  frame.rdi = static_cast<uint64_t>(g[REG_RDI]);
-  frame.rsi = static_cast<uint64_t>(g[REG_RSI]);
-  frame.rdx = static_cast<uint64_t>(g[REG_RDX]);
-  frame.r10 = static_cast<uint64_t>(g[REG_R10]);
-  frame.r8 = static_cast<uint64_t>(g[REG_R8]);
-  frame.r9 = static_cast<uint64_t>(g[REG_R9]);
-  frame.rcx = static_cast<uint64_t>(g[REG_RCX]);
-  frame.r11 = static_cast<uint64_t>(g[REG_R11]);
-  frame.rip = static_cast<uint64_t>(g[REG_RIP]);
-  frame.rsp = static_cast<uint64_t>(g[REG_RSP]);
-  frame.rflags = static_cast<uint64_t>(g[REG_EFL]);
+void sud_syscall_handler(ucontext_t* uc, void* user_data) noexcept {
+  cider_host_sud_dispatch_ucontext(uc, user_data);
 }
 
 }  // namespace
@@ -767,6 +874,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   std::string view_base;
   std::string view_root;
   std::string error;
+  platform::RuntimeIdentity runtime_identity;
   const bool session_mode = options.has_session_dir;
   // Only the legacy CLI boot (default --boot-mode cli) may fall back to the fixed
   // identity when a session truly has no preset file; a launchd desktop session
@@ -783,11 +891,12 @@ int boot_main(const cider::runner::CliOptions& options) {
       return cider::runner::kExitExecutionError;
     }
     if (!prepare_session_view(options.session_dir, allow_identity_fallback,
-                              view_base, view_root, error)) {
+                              view_base, view_root, runtime_identity, error)) {
       std::fprintf(stderr, "cider: session view failed: %s\n", error.c_str());
       return cider::runner::kExitExecutionError;
     }
-  } else if (!prepare_identity_view(options.root_path, view_base, view_root, error)) {
+  } else if (!prepare_identity_view(options.root_path, view_base, view_root,
+                                    runtime_identity, error)) {
     std::fprintf(stderr, "cider: identity view failed: %s\n", error.c_str());
     return cider::runner::kExitExecutionError;
   }
@@ -814,6 +923,11 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::darwin::g_macos_ssv = is_mac;
   idroid::loader::g_platform = 1;  // PLATFORM_MACOS
   std::snprintf(idroid::g_exe_path, sizeof idroid::g_exe_path, "%s", program.c_str());
+  // Publish the same model/product/target the identity and IORegistry use to
+  // B3 once, before guest threads start; sysctl reads it from memory afterwards.
+  cider::arch::x86_64::machine::set_platform_identity(
+      runtime_identity.model, runtime_identity.product_name,
+      runtime_identity.target_type);
 
   idroid::threads::qos_nice_init();
   clear_shm_dir();
@@ -842,6 +956,20 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::battery::init();
   idroid::sensors::init();
   idroid::wifi::init();
+  // Serve the battery link before iokit::init() (upstream kernel/main.cpp order)
+  // so the first report can arrive before MobileGestalt/powerd read
+  // BatteryInstalled. A requested socket that cannot be served aborts boot
+  // instead of silently pretending the host has no battery.
+  bool battery_link_started = false;
+  if (!g_battery_socket_storage.empty()) {
+    if (!idroid::hostlink::serve_battery(g_battery_socket_storage.c_str())) {
+      std::fprintf(stderr, "cider: failed to serve --battery socket: %s\n",
+                   g_battery_socket_storage.c_str());
+      return cider::runner::kExitExecutionError;
+    }
+    idroid::battery::enable();
+    battery_link_started = true;
+  }
   idroid::iokit::init();
   idroid::torch::init();
 
@@ -862,6 +990,12 @@ int boot_main(const cider::runner::CliOptions& options) {
   // 6. A4 address-space reservation, B3 Commpage, signal entry.
   idroid::vm::reserve_all();
   idroid::commpage::install();
+  if (battery_link_started) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    if (!idroid::battery::wait_for_report_until(deadline)) {
+      idroid::logf("cider: battery link: no initial reading before guest start");
+    }
+  }
   idroid::install_seccomp();
 
   // 7. Main thread guest TSD (%gs) + A2 SUD selector. enter_process() flips
@@ -893,7 +1027,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::install_signal_handlers();
   cider::sud::SudError sud_error{};
   cider::sud::ThreadOptions sud_options{};
-  sud_options.handler = &sud_syscall_handler;
+  sud_options.ucontext_handler = &sud_syscall_handler;
   sud_options.user_data = nullptr;
   if (cider::sud::prepare_thread(sud_options, sud_error) != cider::sud::SudStatus::ok) {
     std::fprintf(stderr,

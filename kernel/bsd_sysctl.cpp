@@ -191,10 +191,11 @@ const Entry kEntries[] = {
     {"hw.osenvironment", {0}, [] { return str(""); }},
 #if defined(__x86_64__)
     {"hw.target", {0}, [] { return from_b3("hw.target"); }},
+    {"hw.jetsam_properties_product_type", {0}, [] { return from_b3("hw.targettype"); }},
 #else
     {"hw.target", {0}, [] { return str(loader::is_macos() ? "J313AP" : identity::get().board); }},
-#endif
     {"hw.jetsam_properties_product_type", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
+#endif
     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
@@ -233,7 +234,7 @@ const Entry kEntries[] = {
     {"hw.pagesize", {6, 7}, [] { return i64(16384); }},
 #endif
     {"hw.memsize", {6, 24}, [] { return i64(memsize()); }},
-    {"hw.availcpu", {6, 25}, []
+    {"hw.availcpu", {0}, []
      {
 #if defined(__x86_64__)
        return from_b3("hw.availcpu");
@@ -241,7 +242,7 @@ const Entry kEntries[] = {
        return i32(ncpu());
 #endif
      }},
-    {"hw.activecpu", {0}, []
+    {"hw.activecpu", {6, 25}, []
      {
 #if defined(__x86_64__)
        return from_b3("hw.activecpu");
@@ -314,13 +315,29 @@ const Entry kEntries[] = {
 #if defined(__x86_64__)
     {"hw.machine_arch", {6, 12}, [] { return from_b3("hw.machine_arch"); }},
 #endif
+#if defined(__x86_64__)
+    {"hw.targettype", {0}, [] { return from_b3("hw.targettype"); }},
+#else
     {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
+#endif
 #if defined(__x86_64__)
     {"hw.product", {0}, [] { return from_b3("hw.product"); }},
 #else
     {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
 #endif
-#if !defined(__x86_64__)
+#if defined(__x86_64__)
+    {"hw.perflevel0.name", {0}, [] { return from_b3("hw.perflevel0.name"); }},
+    {"hw.perflevel0.physicalcpu", {0}, [] { return from_b3("hw.perflevel0.physicalcpu"); }},
+    {"hw.perflevel0.logicalcpu", {0}, [] { return from_b3("hw.perflevel0.logicalcpu"); }},
+    {"hw.perflevel0.physicalcpu_max", {0}, [] { return from_b3("hw.perflevel0.physicalcpu_max"); }},
+    {"hw.perflevel0.logicalcpu_max", {0}, [] { return from_b3("hw.perflevel0.logicalcpu_max"); }},
+    {"hw.perflevel0.cpusperl2", {0}, [] { return from_b3("hw.perflevel0.cpusperl2"); }},
+    {"hw.perflevel0.cpusperl3", {0}, [] { return from_b3("hw.perflevel0.cpusperl3"); }},
+    {"hw.perflevel0.l1icachesize", {0}, [] { return from_b3("hw.perflevel0.l1icachesize"); }},
+    {"hw.perflevel0.l1dcachesize", {0}, [] { return from_b3("hw.perflevel0.l1dcachesize"); }},
+    {"hw.perflevel0.l2cachesize", {0}, [] { return from_b3("hw.perflevel0.l2cachesize"); }},
+    {"hw.perflevel0.l3cachesize", {0}, [] { return from_b3("hw.perflevel0.l3cachesize"); }},
+#else
     {"hw.perflevel0.name", {0}, [] { return str("Performance"); }},
     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
@@ -366,8 +383,19 @@ const Entry kEntries[] = {
     {"hw.optional.xsave", {0}, [] { return i32(b3_i32("hw.optional.xsave")); }},
     {"hw.optional.osxsave", {0}, [] { return i32(b3_i32("hw.optional.osxsave")); }},
     {"hw.optional.avx512f", {0}, [] { return i32(b3_i32("hw.optional.avx512f")); }},
+    {"hw.optional.avx512cd", {0}, [] { return i32(b3_i32("hw.optional.avx512cd")); }},
+    {"hw.optional.avx512dq", {0}, [] { return i32(b3_i32("hw.optional.avx512dq")); }},
+    {"hw.optional.avx512bw", {0}, [] { return i32(b3_i32("hw.optional.avx512bw")); }},
+    {"hw.optional.avx512vl", {0}, [] { return i32(b3_i32("hw.optional.avx512vl")); }},
+    {"hw.optional.avx512ifma", {0}, [] { return i32(b3_i32("hw.optional.avx512ifma")); }},
+    {"hw.optional.avx512vbmi", {0}, [] { return i32(b3_i32("hw.optional.avx512vbmi")); }},
     {"hw.optional.bmi1", {0}, [] { return i32(b3_i32("hw.optional.bmi1")); }},
     {"hw.optional.bmi2", {0}, [] { return i32(b3_i32("hw.optional.bmi2")); }},
+    {"hw.optional.rtm", {0}, [] { return i32(b3_i32("hw.optional.rtm")); }},
+    {"hw.optional.hle", {0}, [] { return i32(b3_i32("hw.optional.hle")); }},
+    {"hw.optional.mpx", {0}, [] { return i32(b3_i32("hw.optional.mpx")); }},
+    {"hw.optional.sgx", {0}, [] { return i32(b3_i32("hw.optional.sgx")); }},
+    {"hw.optional.enfstrg", {0}, [] { return i32(b3_i32("hw.optional.enfstrg")); }},
     {"hw.optional.erms", {0}, [] { return i32(b3_i32("hw.optional.erms")); }},
     {"hw.optional.rdseed", {0}, [] { return i32(b3_i32("hw.optional.rdseed")); }},
     {"hw.optional.adx", {0}, [] { return i32(b3_i32("hw.optional.adx")); }},
@@ -472,6 +500,12 @@ const Entry kEntries[] = {
        return str(loader::is_macos() ? "Apple M1" : "Apple Silicon");
 #endif
      }},
+#if defined(__x86_64__)
+    {"machdep.cpu.vendor", {0}, [] { return from_b3("machdep.cpu.vendor"); }},
+    {"machdep.cpu.family", {0}, [] { return from_b3("machdep.cpu.family"); }},
+    {"machdep.cpu.model", {0}, [] { return from_b3("machdep.cpu.model"); }},
+    {"machdep.cpu.stepping", {0}, [] { return from_b3("machdep.cpu.stepping"); }},
+#endif
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},
