@@ -1475,11 +1475,11 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     // reply and port right is handed to iokit::serve unchanged below. Turned off
     // with CIDER_DISPLAY_MIG=0, restoring the pre-existing path verbatim.
     {
-      extern bool cider_display_mig_enabled();
-      extern bool cider_display_mig_serve(Kobj, const Request&, ReplySpec&);
-      if (cider_display_mig_enabled()) {
+      extern bool cider_display_mig_enabled() __attribute__((weak));
+      extern bool cider_display_mig_serve(Kobj, const Request&, ReplySpec&) __attribute__((weak));
+      if (cider_display_mig_enabled != nullptr && cider_display_mig_enabled()) {
         ReplySpec dp;
-        if (cider_display_mig_serve(kind, rq, dp)) {
+        if (cider_display_mig_serve != nullptr && cider_display_mig_serve(kind, rq, dp)) {
           *reply_notifier = dp.reply_notifier;
           n = r.spec(dp);
           return 0;

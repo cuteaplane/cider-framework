@@ -162,12 +162,16 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
 bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return excluded; }
+bool memory_size(uint64_t*, bool*) { return false; }
 int32_t open(uint32_t) { return 0; }
-void close(uint32_t) {}
+void bind_connection(uint64_t, uint32_t) {}
+void set_pipe_presenter(PipePresenter) {}
+void close(uint32_t, uint64_t) {}
 // Echo the first and last scalar and a short, unaligned structure. Deliberately
 // leave the middle words untouched to check zero initialization in the reply.
 int32_t method(uint32_t, uint32_t, std::span<const uint64_t> in, const std::string&, uint64_t room,
-               std::span<uint64_t> out, std::vector<uint8_t>& bytes) {
+               std::span<uint64_t> out, std::vector<uint8_t>& bytes,
+               uint64_t, uint32_t, uint32_t, const uint64_t*) {
   if (in.size() > gpulink::kScalars) return -1;
   if (!in.empty() && !out.empty()) {
     out.front() = in.front();

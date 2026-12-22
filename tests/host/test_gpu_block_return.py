@@ -35,6 +35,7 @@ struct Client {
   std::condition_variable wakes_changed;
 };
 struct RgfxBlockRelease { uint64_t offset, size; };
+constexpr uint64_t RGFX_CONTEXT_ALLOCATIONS_OFFSET = 4 << 20;
 constexpr int RGFX_EVT_COMPLETE = 1, RGFX_STATUS_OK = 0;
 struct Host {
   struct Waiter { bool done = false; };
