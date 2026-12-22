@@ -62,6 +62,7 @@ bundle-retain-command-buffer-handlers-via-_Block_cop.patch
 Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
 test-model-single-sample-2D-render-attachments-in-th.patch
 linux-wayland-and-mac15-sdk-compat.patch
+cider-linux-window-identity.patch
 
 linux-present-copied-notice.patch
 linux-window-title-fps-counter.patch

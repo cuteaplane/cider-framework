@@ -511,6 +511,15 @@ fi
 # 步骤 6：检查可选 Wayland 面板与运行时工具
 # ---------------------------------------------------------------------------
 log_step "步骤 6/6：检查 Wayland 面板与运行时依赖"
+# run-macos-desktop.sh and the launcher infer the panel from the ports build.
+# Keep the legacy workspace link too, but never require an old checkout's panel.
+if [[ "$DO_BUILD" == 1 && ! -x "$BUILD_DIR/host/linux/panel/cider-panel-wayland" ]]; then
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "[dry-run] 将编译 Wayland 面板: cmake --build $BUILD_DIR --target cider-panel-wayland"
+  elif ! cmake --build "$BUILD_DIR" --target cider-panel-wayland; then
+    log_warn "无法编译 Wayland 面板，请检查 Wayland 和 xkbcommon 开发包"
+  fi
+fi
 panel_status="未找到"
 if [[ -x "$PANEL_BIN" ]]; then
   log_skip "Wayland 面板已存在: $PANEL_BIN"

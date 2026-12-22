@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Cider Framework launcher helper for the Quickshell UI.
+
+``check`` emits one JSON line; ``restore`` prepares the repository's desktop
+environment; ``run`` revalidates before executing the desktop script or CLI.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_KEYS = frozenset(
+    (
+        "mode",
+        "rootDir",
+        "runner",
+        "stateDir",
+        "resolution",
+        "graphics",
+        "command",
+        "audio",
+        "network",
+        "battery",
+        "components",
+        "refreshHz",
+        "windowTitle",
+        "keepSession",
+        "verbose",
+        "timeoutMinutes",
+        "profile",
+        "seedDir",
+    )
+)
+COMPONENTS = {
+    "CIDER_PANEL_BIN",
+    "CIDER_AUDIO_BIN",
+    "CIDER_GPU_HOST",
+    "CIDER_GPU_BUNDLE",
+    "CIDER_AUDIO_HAL",
+    "CIDER_IDROID_DNS_BIN",
+}
+DEFAULT_STAGE = "/tmp/cider-m3-ws/stage"
+DEFAULT_GPU_DIR = Path("/tmp/cider-m3-ws/gpu-linux")
+DEFAULT_AUDIO_HAL = "/tmp/cider-p2f-hal/iDroidAudio.driver"
+PANEL_REL = "host/linux/panel/cider-panel-wayland"
+AUDIO_REL = "host/linux/audio/cider-audio-linux"
+RES_RE = re.compile(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})")
+STOP_GRACE = 5
+
+
+def _executable(path):
+    return isinstance(path, str) and bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _within(path, base):
+    return Path(path).resolve().is_relative_to(Path(base).resolve())
+
+
+def _infer_tool(runner, relative):
+    if not isinstance(runner, str) or not runner:
+        return None
+    parent = os.path.dirname(runner)
+    root = os.path.dirname(parent) if os.path.basename(parent) == "upstream" else parent
+    candidate = os.path.join(root, relative)
+    return candidate if os.path.basename(parent) == "upstream" or os.path.exists(candidate) else None
+
+
+def _desktop_settings(config, issues):
+    """Translate only UI-owned options; never pass arbitrary settings into env."""
+    refresh = config.get("refreshHz", 0)
+    timeout = config.get("timeoutMinutes", 0)
+    if type(refresh) is not int or (refresh != 0 and not 15 <= refresh <= 240):
+        issues.append("刷新率应为自动或 15–240 Hz")
+    if type(timeout) is not int or timeout < 0:
+        issues.append("自动停止时间应为非负整数")
+    result = {
+        "CIDER_REFRESH_HZ": str(refresh) if refresh else "",
+        "CIDER_TIMEOUT": f"{timeout}m" if timeout else "",
+        "CIDER_KEEP_SESSION": "1" if config.get("keepSession") or config.get("verbose") else "0",
+        "CIDER_PANEL_STATS": "1" if config.get("verbose") else "0",
+        "CIDER_GPU_VERBOSE": "1" if config.get("verbose") else "0",
+        "CIDER_TITLE": config.get("windowTitle") or "Cider macOS Desktop",
+    }
+    profile = config.get("profile")
+    if profile:
+        if profile != "MacBookPro16,2":
+            issues.append("请选择受支持的 Intel 机型")
+        result["CIDER_PLATFORM_PROFILE"] = profile
+    seed = config.get("seedDir")
+    if seed:
+        if not os.path.isabs(seed):
+            issues.append("种子目录必须是绝对路径")
+        elif not all((Path(seed) / name).is_file() for name in ("identity", "registry.bin")):
+            issues.append("种子目录缺少 identity 或 registry.bin")
+        elif profile and not (Path(seed) / "platform").is_file():
+            issues.append("指定机型时种子目录必须包含 platform")
+        result["CIDER_IDROID_SEED"] = seed
+    for key, path in config.get("components", {}).items():
+        if key not in COMPONENTS or not isinstance(path, str) or not os.path.isabs(path):
+            issues.append(f"组件路径无效: {key}")
+        else:
+            result[key] = path
+    return result
+
+
+def restore_device(config, env):
+    """Offer the repository's restore workflow only for its own mount and build."""
+    if not isinstance(config, dict) or config.get("mode") != "desktop":
+        return ""
+    root = Path(env.get("CIDER_FULLROOT") or "/tmp/mnt/fullroot")
+    build = Path(env.get("CIDER_PORTS_BUILD_DIR") or "/tmp/cider-ports-build")
+    if config.get("rootDir") != str(root) or config.get("runner") != str(build / "upstream/cider"):
+        return ""
+    if not root.is_absolute() or not build.is_absolute() or _within(build, root):
+        return ""
+    # Never mount over an extracted image or follow a redirected mountpoint.
+    if root.is_symlink():
+        return ""
+    if not root.is_mount():
+        try:
+            if root.exists() and (not root.is_dir() or any(root.iterdir())):
+                return ""
+        except OSError:
+            return ""
+    elif _executable(config["runner"]) and (
+        config.get("graphics") == "direct" or env.get("CIDER_PANEL_BIN")
+        or config.get("components", {}).get("CIDER_PANEL_BIN") or _executable(str(build / PANEL_REL))
+    ):
+        return ""
+    device = env.get("CIDER_APFS_DEV") or "/dev/nvme0n1p5"
+    return device if os.access(device, os.R_OK) else ""
+
+
+def prepare(config, environ=None, repo_root=None):
+    """Validate config once and build the command, environment and preview."""
+    env = dict(os.environ if environ is None else environ)
+    repo = Path(REPO_ROOT if repo_root is None else repo_root).resolve()
+    if not isinstance(config, dict):
+        return ["配置必须是 JSON 对象"], "", None, None
+    issues = [f"未知配置项: {key}" for key in config if key not in CONFIG_KEYS]
+    mode, root, runner = config.get("mode"), config.get("rootDir"), config.get("runner")
+    state = config.get("stateDir") if mode == "desktop" else None
+    if mode not in ("desktop", "cli"):
+        issues.append("模式必须为 desktop 或 cli")
+    paths = [("根目录", root), ("运行器", runner)] + ([("状态目录", state)] if mode == "desktop" else [])
+    for label, value in paths:
+        if not isinstance(value, str) or not value:
+            issues.append(f"{label}不能为空")
+        elif not os.path.isabs(value):
+            issues.append(f"{label}必须是绝对路径")
+    if isinstance(root, str) and os.path.isabs(root):
+        if not os.path.isdir(root):
+            issues.append(f"根目录不存在或不是目录: {root}")
+        elif mode == "cli" and not os.path.isfile(f"{root}/usr/lib/dyld"):
+            issues.append(f"根目录不是有效的 macOS 用户态根（缺少 usr/lib/dyld）: {root}")
+        elif mode == "desktop" and not (
+            os.path.isdir(f"{root}/System/Library/dyld") and os.path.isfile(f"{root}/sbin/launchd")
+        ):
+            issues.append(
+                f"根目录不是有效的 macOS 桌面根（缺少 System/Library/dyld 或 sbin/launchd）: {root}"
+            )
+    if isinstance(runner, str) and os.path.isabs(runner) and not _executable(runner):
+        issues.append(f"运行器不存在或不可执行: {runner}")
+
+    if mode == "cli":
+        command = config.get("command")
+        try:
+            guest = shlex.split(command) if isinstance(command, str) else []
+        except ValueError:
+            return ["命令无法解析，请检查引号和转义字符", *issues], "", None, env
+        if not guest:
+            return ["命令不能为空", *issues], "", None, env
+        if not guest[0].startswith("/"):
+            return ["请使用 macOS 程序的绝对路径", *issues], "", None, env
+        cmd = None
+        if isinstance(runner, str) and isinstance(root, str):
+            if os.path.ismount(root):
+                # The legacy --root mirror would copy a whole FUSE volume into
+                # /tmp. Use the same private overlay model as the desktop.
+                if shutil.which("bwrap", path=env.get("PATH")) is None:
+                    issues.append("挂载的 macOS 根目录需要 bubblewrap 才能创建临时写入层")
+                session = "/run/cider-cli"
+                cmd = [
+                    "bwrap", "--die-with-parent", "--unshare-user", "--uid", "0", "--gid", "0",
+                    "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--proc", "/proc",
+                    "--dev", "/dev", "--tmpfs", "/run", "--perms", "0700", "--dir", session,
+                    "--overlay-src", root, "--tmp-overlay", f"{session}/root",
+                    "--tmpfs", f"{session}/root/Users",
+                    runner, "--session-dir", session, "--dyld", "--", *guest,
+                ]
+            else:
+                cmd = [runner, "--root", root, "--dyld", "--", *guest]
+        return issues, shlex.join(cmd) if cmd else "", cmd, env
+    if mode != "desktop":
+        return issues, "", None, None
+    if env.get("CIDER_UI_DISPLAY"):
+        env["WAYLAND_DISPLAY"] = env["CIDER_UI_DISPLAY"]
+        env.pop("WAYLAND_SOCKET", None)
+        env["CIDER_HEADLESS"] = "0"
+
+    resolution = config.get("resolution")
+    match = RES_RE.fullmatch(resolution) if isinstance(resolution, str) else None
+    width = height = None
+    if match:
+        width, height = match.groups()
+        if not (320 <= int(width) <= 7680 and 200 <= int(height) <= 4320):
+            issues.append("分辨率超出范围，请在桌面选项中设置 320x200 至 7680x4320")
+    else:
+        issues.append(
+            "分辨率必须是字符串"
+            if not isinstance(resolution, str)
+            else f"分辨率格式无效（应为 宽x高，如 1440x900）: {resolution}"
+        )
+    graphics = config.get("graphics")
+    if graphics not in ("panel", "gpu", "direct"):
+        issues.append("图形模式必须为 panel、gpu 或 direct")
+    for key, label in (
+        ("audio", "音频"),
+        ("network", "网络"),
+        ("battery", "电池"),
+        ("verbose", "详细日志"),
+        ("keepSession", "保留会话"),
+    ):
+        if type(config.get(key, False)) is not bool:
+            issues.append(f"{label}开关必须是布尔值")
+
+    overrides = {
+        "CIDER_FULLROOT": root,
+        "CIDER_BIN": runner,
+        "CIDER_STATE_DIR": state,
+        "CIDER_WIDTH": width,
+        "CIDER_HEIGHT": height,
+        "CIDER_GPU": "1" if graphics in ("gpu", "direct") else "0",
+        "CIDER_GPU_DIRECT": "1" if graphics == "direct" else "0",
+        "CIDER_NET": "1" if config.get("network") is True else "0",
+        "CIDER_AUDIO": "1" if config.get("audio") is True else "0",
+        "CIDER_BATTERY": "1" if config.get("battery") is True else "0",
+    }
+    overrides = {key: value for key, value in overrides.items() if isinstance(value, str) and value}
+    overrides.update(_desktop_settings(config, issues))
+    for variable, relative in (("CIDER_PANEL_BIN", PANEL_REL), ("CIDER_AUDIO_BIN", AUDIO_REL)):
+        value = overrides.get(variable) or env.get(variable) or _infer_tool(runner, relative)
+        if value:
+            overrides[variable] = value
+    env.update(overrides)
+    script = repo / "scripts" / "run-macos-desktop.sh"
+    preview = shlex.join(["env", *(f"{key}={value}" for key, value in overrides.items()), str(script)])
+
+    for label, directory in (("状态目录", state), ("暂存目录", env.get("CIDER_STAGE_DIR") or DEFAULT_STAGE)):
+        if not isinstance(directory, str) or not directory:
+            continue
+        if os.path.lexists(directory) and not os.path.isdir(directory):
+            issues.append(f"{label}不是可用目录: {directory}")
+        elif isinstance(root, str) and os.path.isabs(root) and _within(directory, root):
+            issues.append(f"{label}不能位于 macOS 根目录内: {directory}")
+    if not _executable(str(script)):
+        issues.append(f"桌面启动脚本不存在或不可执行: {script}")
+    if shutil.which("bwrap", path=env.get("PATH")) is None:
+        issues.append("未找到 bwrap（桌面模式需要 bubblewrap）")
+    if graphics in ("panel", "gpu") and env.get("CIDER_HEADLESS") != "1":
+        panel = env.get("CIDER_PANEL_BIN") or f"/tmp/cider-ports-build/{PANEL_REL}"
+        if not _executable(panel):
+            issues.append(f"未找到可执行的 Wayland 面板: {panel}")
+    if graphics in ("gpu", "direct"):
+        gpu_dir = Path(env.get("CIDER_GPU_LINUX_OUT") or DEFAULT_GPU_DIR)
+        local_gpu = repo / "build/gpu-linux"
+        if (not env.get("CIDER_GPU_LINUX_OUT") and not _executable(str(gpu_dir / "bin/gpu-host"))
+                and _executable(str(local_gpu / "bin/gpu-host"))):
+            gpu_dir = local_gpu
+        gpu_host = env.get("CIDER_GPU_HOST") or str(gpu_dir / "bin/gpu-host")
+        if not _executable(gpu_host):
+            issues.append(f"未找到可执行 GPU 宿主程序: {gpu_host}")
+        gpu_bundle = env.get("CIDER_GPU_BUNDLE") or str(gpu_dir / "reims-graphics.bundle")
+        if not os.path.isfile(f"{gpu_bundle}/Contents/MacOS/reims-graphics"):
+            issues.append(f"未找到 GPU 资源包: {gpu_bundle}")
+    if config.get("audio") is True:
+        audio_bin = env.get("CIDER_AUDIO_BIN") or f"/tmp/cider-ports-build/{AUDIO_REL}"
+        if not _executable(audio_bin):
+            issues.append(f"未找到可执行的音频后端: {audio_bin}")
+        audio_hal = env.get("CIDER_AUDIO_HAL") or DEFAULT_AUDIO_HAL
+        if not os.path.isdir(audio_hal):
+            issues.append(f"未找到 iDroidAudio 驱动目录: {audio_hal}")
+    if config.get("network") is True:
+        dns = env.get("CIDER_IDROID_DNS_BIN") or str(repo / "build" / "guest-dns" / "idroid-dns-x86_64")
+        if not _executable(dns) and "CIDER_IDROID_DNS_BIN" in config.get("components", {}):
+            issues.append(f"指定的 DNS 桥不存在或不可执行: {dns}")
+        elif not _executable(dns) and isinstance(root, str) and _within(dns, root):
+            issues.append("不能在 macOS 根目录内构建 DNS 桥")
+        elif not _executable(dns) and not _executable(str(repo / "scripts" / "build-idroid-dns-x86_64.sh")):
+            issues.append(f"未找到 idroid-dns，且无法自动构建: {dns}")
+    return issues, preview, [str(script)], env
+
+
+def _run_process(cmd, env):
+    # The desktop script waits on bwrap and has its own EXIT cleanup. Signal the
+    # entire launch group so neither that wait nor a guest child can outlive Stop.
+    proc = None
+    stopping = False
+
+    def send(signum):
+        try:
+            os.killpg(proc.pid, signum)
+        except ProcessLookupError:
+            pass
+
+    def stop(signum, frame):
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            if proc is not None:
+                send(signal.SIGTERM)
+                signal.alarm(STOP_GRACE)
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGALRM, lambda *_: send(signal.SIGKILL))
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+    if stopping:
+        send(signal.SIGTERM)
+        signal.alarm(STOP_GRACE)
+    rc = proc.wait()
+    signal.alarm(0)
+    if stopping:
+        send(signal.SIGKILL)
+    return 128 - rc if rc < 0 else rc
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ("check", "restore", "run"):
+        print("用法: launcher.py check|restore|run <json-string>", file=sys.stderr)
+        return 2
+    config = None
+    try:
+        config = json.loads(sys.argv[2])
+    except json.JSONDecodeError as exc:
+        issues, preview = [f"配置 JSON 无效: {exc}"], ""
+    else:
+        issues, preview, cmd, env = prepare(config)
+    if sys.argv[1] == "check":
+        from system_facts import facts
+
+        root = config.get("rootDir") if isinstance(config, dict) else None
+        details = facts(root if isinstance(root, str) and os.path.isabs(root) else "")
+        device = restore_device(config, os.environ) if issues else ""
+        print(json.dumps({"issues": issues, "preview": preview, "facts": details, "restoreDevice": device}))
+        return 0
+    if sys.argv[1] == "restore" and restore_device(config, os.environ):
+        # Restore only the standard, environment-selected paths. Never feed
+        # editable component outputs to the build or install stages.
+        return _run_process([str(REPO_ROOT / "scripts/restore-dev-env.sh")], os.environ)
+    if issues:
+        for issue in issues:
+            print(f"错误: {issue}", file=sys.stderr)
+        return 2
+    if sys.argv[1] == "restore":
+        return 0
+    try:
+        return _run_process(cmd, env)
+    except OSError as exc:
+        print(f"错误: 无法执行: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

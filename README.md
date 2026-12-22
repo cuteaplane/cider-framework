@@ -172,6 +172,37 @@ ports/upstream/tests/run_g3.sh both
 ./build/ports/upstream/cider --root /path/to/macos-rootfs --dyld -- /bin/sh -c '/usr/bin/uname -m | /bin/cat'
 ```
 
+### 5. 使用 Cider 图形启动器（可选）
+
+在 Linux 图形会话中运行 `./scripts/cider-ui.sh`。启动器使用 Qt Quick、Quickshell 和
+[dux-qml-common](https://github.com/duxlabs-dev/dux-qml-common) 的 Material 3 Expressive 控件，
+不需要重新编译 `cider`。需要 Python 3、`qs`、Qt 6 Quick Controls / Dialogs / Layouts / Shapes / Effects
+以及 Qt SVG。已安装 Dux Shell 的系统默认使用 `/usr/share/quickshell/dms/quickshell/DCommon`；
+也可以直接指定共享组件目录：
+
+```bash
+CIDER_DCOMMON_DIR=/path/to/dux-qml-common/DCommon ./scripts/cider-ui.sh
+```
+
+桌面窗口还需要与 Qt 版本匹配的 **Qt Wayland Compositor**（Debian / Ubuntu：`qml6-module-qtwayland-compositor`）。仅运行命令行不需要这个模块。
+要跳过启动台，直接运行 `./scripts/cider-ui.sh --desktop`。它会切换到桌面模式，必要时执行下面的只读恢复流程。配置有误时会打开设置，不会重复启动。
+
+- **启动台**：桌面调用 `scripts/run-macos-desktop.sh`，共享宿主网络默认关闭。使用脚本默认路径时，如果环境尚未恢复且 APFS 设备可读，会显示「准备并启动」和设备路径。点击后调用 `scripts/restore-dev-env.sh` 只读挂载、准备运行器、面板和 registry，再启动桌面。设备默认 `/dev/nvme0n1p5`，可用 `CIDER_APFS_DEV` 指定。已有合并根可以直接选择，正常打开启动器时不会挂载。
+- **桌面窗口**：Wayland 面板和 GPU 直出都在独立的 Cider 窗口中显示，可最小化、最大化、切换全屏（`Ctrl+Alt+F`）或返回调试页。关闭时需确认停止会话；仅最小化不会停止。
+- **命令行**：适合非交互程序，不通过宿主 shell 执行。普通目录沿用 `cider --root`。根目录是挂载点时，通过 `bwrap` 的临时 overlay 和 `--session-dir` 运行，避免复制整个 APFS 卷；不共享网络或原盘的 `/Users`，退出即丢弃写入。
+- **设置**：也可以直接点击启动台的环境或显示摘要，进入对应选项。
+  - **运行环境**：选择只读根、运行器和独立的桌面状态目录，查看系统版本、宿主信息和启动命令。首次使用可通过 `CIDER_FULLROOT`、`CIDER_BIN`、`CIDER_STATE_DIR` 指定路径。展开「桌面组件路径」可指定面板、GPU、音频和 DNS 组件。
+  - **桌面选项**：自定义分辨率、刷新率、面板标题、宿主连接、Intel 平台、种子目录和超时。3K 预设使用 2880 × 1800、GPU 直出和 60 Hz 目标刷新率。
+- **调试**：复制环境诊断，搜索、筛选或复制最近约 2,000 行脚本或命令输出，查看耗时与退出码，也可以停止会话。在启动桌面前打开「桌面详细日志」可启用 GPU 详细输出和面板统计，并保留会话临时目录。通过「日志目录」查看 `boot.err`、`panel.err` 或 `gpu-host.log` 等文件。临时目录与桌面状态目录不同，保留后可能占用较多磁盘空间。
+
+`Ctrl+1` 至 `Ctrl+3` 切换上述页面。`Ctrl+M` 最小化窗口，不会停止正在运行的会话。
+
+**GPU 直出**：需要 `scripts/build-gpu-linux.sh` 生成的宿主和资源包，以及 Qt Wayland 的 `linux-dmabuf-unstable-v1` 合成器插件。若发行版未打包该插件，安装 Qt 6 Base、Declarative、Wayland 的开发包和私有头文件、Wayland 协议与开发工具、libdrm、EGL 和 OpenGL 开发包，然后运行 `./scripts/build-cider-dmabuf.sh /path/to/qtwayland`（传入与本机 Qt 版本一致的 [Qt Wayland 源码](https://github.com/qt/qtwayland)）。产物位于 `build/cider-ui-qt/plugins/`，启动器自动加载，无须修改系统目录。普通 Wayland 面板不需要此插件。
+
+启动模式、主题、路径和桌面参数修改后立即保存到 `${XDG_CONFIG_HOME:-$HOME/.config}/cider-framework/launcher.json`，重启时自动恢复。在「设置 → 运行环境」可复制文件路径，也可以用 `CIDER_UI_CONFIG=/绝对路径/配置.json ./scripts/cider-ui.sh` 使用独立配置。命令内容、共享网络、详细日志和保留会话开关仅在本次运行期间有效。
+
+首次启动时，若 JSON 文件不存在，会自动导入同目录的同名 `.ini`，不改动原文件。手动编辑 JSON 请先退出启动器；格式错误时启动器会提示并暂停写入，避免覆盖原配置。
+
 ## 目录结构
 
 ```text

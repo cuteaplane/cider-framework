@@ -41,8 +41,12 @@ if [[ "$ENABLE_GPU_DIRECT" == "1" ]]; then
   ENABLE_GPU=1
 fi
 ENABLE_NET="${CIDER_NET:-0}"
-GPU_HOST="${CIDER_GPU_HOST:-/tmp/cider-m3-ws/gpu-linux/bin/gpu-host}"
-GPU_BUNDLE="${CIDER_GPU_BUNDLE:-/tmp/cider-m3-ws/gpu-linux/reims-graphics.bundle}"
+gpu_dir="${CIDER_GPU_LINUX_OUT:-/tmp/cider-m3-ws/gpu-linux}"
+if [[ -z ${CIDER_GPU_LINUX_OUT:-} && ! -x "$gpu_dir/bin/gpu-host" && -x "$REPO_ROOT/build/gpu-linux/bin/gpu-host" ]]; then
+  gpu_dir="$REPO_ROOT/build/gpu-linux"
+fi
+GPU_HOST="${CIDER_GPU_HOST:-$gpu_dir/bin/gpu-host}"
+GPU_BUNDLE="${CIDER_GPU_BUNDLE:-$gpu_dir/reims-graphics.bundle}"
 GPU_SURFACE_RAM="${CIDER_GPU_SURFACE_RAM:-512}"
 GPU_VERBOSE="${CIDER_GPU_VERBOSE:-0}"
 REFRESH_HZ="${CIDER_REFRESH_HZ:-}"
@@ -730,7 +734,7 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
     export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
     gpu_host_args+=(--mode "${WIDTH}x${HEIGHT}" --display "direct:$S/sockets/panel.sock")
   fi
-  "$GPU_HOST" "${gpu_host_args[@]}" \
+  CIDER_TITLE="$TITLE" "$GPU_HOST" "${gpu_host_args[@]}" \
     "$S/sockets/gpu.sock" >"$L/gpu-host.log" 2>&1 &
   gpu_pid=$!
   for _ in $(seq 1 50); do
@@ -756,6 +760,11 @@ if [[ -n "$TIMEOUT" ]]; then
   timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?
 else
   "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?
+fi
+if ((rc != 0)); then
+  # Forward the diagnostic before EXIT removes the private session.
+  tail -n 12 "$L/boot.err" >&2
+  if [[ -s "$L/panel.err" ]]; then tail -n 6 "$L/panel.err" >&2; fi
 fi
 echo "runner=$rc" | tee "$L/status"
 exit 0

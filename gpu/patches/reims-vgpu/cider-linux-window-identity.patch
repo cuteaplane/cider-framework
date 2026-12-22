@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Tue, 22 Dec 2026 19:56:12 +0800
+Subject: [PATCH] feat: show Cider identity in the Linux window and stop dialog
+
+For standalone GPU direct Linux sessions from scripts/run-macos-desktop.sh,
+stop showing upstream reims-vgpu's VM persona in the visible window. On
+Linux the window title takes CIDER_TITLE when nonempty, else "Cider macOS
+Desktop", keeping the port suffix and live FPS; the Wayland application ID
+is cider-desktop; and the close question, detail and button use clear
+English Cider session stop wording that the ASCII question dialog and
+zenity/SDL message box can render. macOS and Windows keep upstream's
+Reims vGPU title, application ID and VM wording.
+
+Upstream-Status: Inappropriate [iDroid's Cider Linux desktop identity]
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu-window/src/close.rs         | 16 +++++-
+ crates/reims-vgpu-window/src/grab.rs          | 10 ++--
+ crates/reims-vgpu-window/src/handle.rs        | 52 +++++++++++++++----
+ .../src/native/sdl_thread/dialog.rs           | 13 +++--
+ .../src/native/sdl_thread/question.rs         | 32 ++++++------
+ .../src/native/sdl_thread/ui.rs               | 14 +++--
+ 6 files changed, 97 insertions(+), 40 deletions(-)
+
+diff --git a/crates/reims-vgpu-window/src/close.rs b/crates/reims-vgpu-window/src/close.rs
+index 2a6ef768fff431d6b100e4e42e3fcdec4aa9025a..ec25d5176d75f364178bd0e9dc4927e41f52f1d4 100644
+--- a/crates/reims-vgpu-window/src/close.rs
++++ b/crates/reims-vgpu-window/src/close.rs
+@@ -25,14 +25,26 @@
+ 
+ use std::cell::RefCell;
+ 
+-/// The question, the dialog's title (an alert's message on macOS).
++/// The question, the dialog's title (an alert's message on macOS). On Linux Cider's standalone
++/// desktop owns the window, so it asks about stopping the Cider session; elsewhere it keeps
++/// upstream's VM wording.
++#[cfg(target_os = "linux")]
++pub(crate) const QUESTION: &str = "Stop this Cider session?";
++#[cfg(not(target_os = "linux"))]
+ pub(crate) const QUESTION: &str = "Turn off the VM?";
+ 
+-/// What the question says the close does: the host powers the VM off with no word to the guest.
++/// What the question says the close does: on Linux the host stops the Cider session at once, and
++/// elsewhere it powers the VM off, with no word to the guest.
++#[cfg(target_os = "linux")]
++pub(crate) const DETAIL: &str = "The Cider session stops at once.\nUnsaved work in macOS is lost.";
++#[cfg(not(target_os = "linux"))]
+ pub(crate) const DETAIL: &str =
+     "The VM turns off at once, as if its power were cut.\nUnsaved work in it is lost.";
+ 
+ /// The answer that tells the host.
++#[cfg(target_os = "linux")]
++pub(crate) const TURN_OFF: &str = "Stop Cider";
++#[cfg(not(target_os = "linux"))]
+ pub(crate) const TURN_OFF: &str = "Turn Off";
+ 
+ /// The answer that keeps the VM running, the default.
+diff --git a/crates/reims-vgpu-window/src/grab.rs b/crates/reims-vgpu-window/src/grab.rs
+index bfbb10b7e3aa72223ddec4ad664d7dd797050213..fa77c251786625f3e3187809902ebfce450e940b 100644
+--- a/crates/reims-vgpu-window/src/grab.rs
++++ b/crates/reims-vgpu-window/src/grab.rs
+@@ -70,7 +70,7 @@ pub fn chord_name(host: HostOs) -> &'static str {
+ /// lock holds (`pointer`), or both: the release chord, and what it lets go. Nothing while
+ /// neither holds.
+ ///
+-/// Every suffix is ASCII on Linux and Windows, as the window's title before it is
++/// Every suffix is ASCII on Linux and Windows, as the default window title before it is
+ /// (`handle::title`): SDL sets an X11 window's `WM_NAME` through `XmbTextListToTextProperty`, in
+ /// the process's locale, which is C under QEMU, so a character past ASCII, an em dash among them,
+ /// reaches the window manager as other bytes, or, where the locale has no such character, SDL
+@@ -320,9 +320,9 @@ mod tests {
+         }
+     }
+ 
+-    /// Every title the window sets is ASCII on Linux and Windows, where SDL sets it: the window's
+-    /// title for any port, then each suffix; on macOS, only the release chord's ⌃⌥⌘ are past
+-    /// ASCII ([`held_suffix`])
++    /// The default title the window sets is ASCII on Linux and Windows, where SDL sets it: the
++    /// window's title for any port, then each suffix; on macOS, only the release chord's ⌃⌥⌘ are
++    /// past ASCII ([`held_suffix`])
+     #[test]
+     fn every_title_is_ascii_but_macos_s_chord() {
+         for host in HOSTS {
+@@ -330,7 +330,7 @@ mod tests {
+             {
+                 for port in [0, 1, 7] {
+                     let suffix = held_suffix(host, keyboard, pointer);
+-                    let title = format!("{}{suffix}", crate::handle::title(port));
++                    let title = format!("{}{suffix}", crate::handle::title_with(port, None));
+                     let past = match host {
+                         HostOs::MacOs => title.replace(chord_name(HostOs::MacOs), ""),
+                         HostOs::Linux | HostOs::Windows => title.clone(),
+diff --git a/crates/reims-vgpu-window/src/handle.rs b/crates/reims-vgpu-window/src/handle.rs
+index 695a446c3dc6cd6421c5c662dd7ff71706cc1aaa..fc82d71b7b0d29a9fdc01bf3f93cf61c7c89ca01 100644
+--- a/crates/reims-vgpu-window/src/handle.rs
++++ b/crates/reims-vgpu-window/src/handle.rs
+@@ -61,19 +61,35 @@ use crate::screens::HostScreen;
+ /// The next window's id.
+ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+ 
+-/// What a window's title starts with.
++/// What a window's title starts with: Cider's default on Linux, upstream's elsewhere.
++#[cfg(target_os = "linux")]
++pub const TITLE: &str = "Cider macOS Desktop";
++#[cfg(not(target_os = "linux"))]
+ pub const TITLE: &str = "Reims vGPU";
+ 
+-/// The title of the window of the display on `port`: [`TITLE`], then " (port N)" for a port N
+-/// other than 0. The display's name is not in it.
+-pub fn title(port: u64) -> String {
++/// The title of the window of the display on `port`: `configured` when nonempty, else [`TITLE`],
++/// then " (port N)" for a port N other than 0. The display's name is not in it.
++pub(crate) fn title_with(port: u64, configured: Option<&str>) -> String {
++    let base = configured
++        .filter(|title| !title.is_empty())
++        .unwrap_or(TITLE);
+     if port == 0 {
+-        TITLE.to_owned()
++        base.to_owned()
+     } else {
+-        format!("{TITLE} (port {port})")
++        format!("{base} (port {port})")
+     }
+ }
+ 
++/// The title of the window of the display on `port` ([`title_with`]): on Linux, `CIDER_TITLE`
++/// when set and nonempty; elsewhere upstream's title.
++pub fn title(port: u64) -> String {
++    #[cfg(target_os = "linux")]
++    let configured = std::env::var("CIDER_TITLE").ok();
++    #[cfg(not(target_os = "linux"))]
++    let configured: Option<String> = None;
++    title_with(port, configured.as_deref())
++}
++
+ /// A rectangle in a drawable's pixels.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct PixelRect {
+@@ -750,12 +766,26 @@ impl Window {
+ mod tests {
+     use super::*;
+ 
+-    /// "Reims vGPU", then the port when it is not 0
++    /// Cider's title on Linux, from `CIDER_TITLE` when nonempty, then the port when it is not 0;
++    /// upstream's title elsewhere
+     #[test]
+-    fn a_window_s_title_is_reims_vgpu_and_its_port() {
+-        assert_eq!(title(0), "Reims vGPU");
+-        assert_eq!(title(1), "Reims vGPU (port 1)");
+-        assert_eq!(title(7), "Reims vGPU (port 7)");
++    fn a_window_s_title_is_cider_on_linux_and_its_port() {
++        #[cfg(target_os = "linux")]
++        {
++            assert_eq!(title_with(0, None), "Cider macOS Desktop");
++            assert_eq!(title_with(0, Some("")), "Cider macOS Desktop");
++            assert_eq!(title_with(0, Some("Workstation A")), "Workstation A");
++            assert_eq!(title_with(1, None), "Cider macOS Desktop (port 1)");
++            assert_eq!(
++                title_with(7, Some("Workstation A")),
++                "Workstation A (port 7)"
++            );
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            assert_eq!(title(0), "Reims vGPU");
++            assert_eq!(title(1), "Reims vGPU (port 1)");
++        }
+     }
+ 
+     /// The screen a window is on is the one the OS's side last told, titled or borderless: a
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/dialog.rs b/crates/reims-vgpu-window/src/native/sdl_thread/dialog.rs
+index 0107a5baf31d6a51cd0d83edfe4bb8f6b84b4612..0c542175fb4633018bdcd8d91b7b18668de272ff 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/dialog.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/dialog.rs
+@@ -375,16 +375,20 @@ mod tests {
+         assert_eq!(zenity_icon_flag("3.x"), None);
+     }
+ 
+-    /// zenity's answer is Turn Off only by its button's label; another label, none (dismissed) or
++    /// zenity's answer is the stop button only by its label; another label, none (dismissed) or
+     /// its OK is Cancel; its failure (255) or a signal is a question not shown
+     #[cfg(target_os = "linux")]
+     #[test]
+     fn zenity_s_answer_is_turn_off_only_by_its_button() {
+-        assert_eq!(zenity_answer(Some(1), b"Turn Off\n"), Some(Answer::TurnOff));
++        let stop = format!("{TURN_OFF}\n");
++        assert_eq!(
++            zenity_answer(Some(1), stop.as_bytes()),
++            Some(Answer::TurnOff)
++        );
+         assert_eq!(zenity_answer(Some(1), b"Cancel\n"), Some(Answer::Cancel));
+         assert_eq!(zenity_answer(Some(1), b""), Some(Answer::Cancel));
+         assert_eq!(zenity_answer(Some(0), b""), Some(Answer::Cancel));
+-        assert_eq!(zenity_answer(Some(255), b"Turn Off\n"), None);
++        assert_eq!(zenity_answer(Some(255), stop.as_bytes()), None);
+         assert_eq!(zenity_answer(None, b""), None);
+     }
+ 
+@@ -438,7 +442,8 @@ mod tests {
+     #[test]
+     fn zenity_asks_with_sdl_s_arguments_and_its_stdout_answers() {
+         let _serial = SERIAL.lock();
+-        let turn_off = FakeZenity::new("turnoff", "echo 'Turn Off'; exit 1");
++        let stop = format!("echo '{TURN_OFF}'; exit 1");
++        let turn_off = FakeZenity::new("turnoff", &stop);
+         DIALOGS.lock().opened(1);
+         assert_eq!(
+             zenity(turn_off.program().as_os_str(), 1),
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/question.rs b/crates/reims-vgpu-window/src/native/sdl_thread/question.rs
+index 14fb873e73ba7799ff0e846eac7443c38bb1d4b5..ace564c67482464a009e1b145333d7b9a4cc6727 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/question.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/question.rs
+@@ -7,10 +7,11 @@
+ //! thread draws over the frame ([`DrawnOverlay`], `super::render`), and takes the window's keys
+ //! and clicks while it is open (`super::sdl`).
+ //!
+-//! **What it shows**: macOS's words and buttons ([`close::QUESTION`], [`close::DETAIL`],
+-//! [`close::TURN_OFF`], [`close::CANCEL`]), in ASCII: the title over the detail, wrapped at a
+-//! word to at most [`MAX_COLUMNS`] characters a line, then the buttons at the right, Cancel left
+-//! of Turn Off as GNOME's and KDE's dialogs place them, on a dark panel centred in the drawable.
++//! **What it shows**: the close question's words and buttons ([`close::QUESTION`],
++//! [`close::DETAIL`], [`close::TURN_OFF`], [`close::CANCEL`]), in ASCII: the title over the
++//! detail, wrapped at a word to at most [`MAX_COLUMNS`] characters a line, then the buttons at
++//! the right, Cancel left of the stop button as GNOME's and KDE's dialogs place them, on a dark
++//! panel centred in the drawable.
+ //! Cancel, the default, is filled with the accent colour, and the button with the focus has a
+ //! ring, Cancel's at first.
+ //!
+@@ -146,7 +147,7 @@ const LEADING: u32 = 4;
+ /// The room between the detail and the buttons, in the font's pixels.
+ const BUTTONS_GAP: u32 = 16;
+ /// A button's height, then its width, in the font's pixels: room around its label, the longer
+-/// one (Turn Off) setting both buttons' width.
++/// one (Stop Cider) setting both buttons' width.
+ const BUTTON: (u32, u32) = (24, 96);
+ /// The room between the buttons, in the font's pixels.
+ const BUTTON_GAP: u32 = 8;
+@@ -575,9 +576,10 @@ mod tests {
+         )
+     }
+ 
+-    /// The question says macOS's words, in ASCII, every character of them one the font draws
++    /// The question says Cider's words on Linux, in ASCII, every character of them one the font
++    /// draws
+     #[test]
+-    fn the_question_s_words_are_macos_s_in_the_font() {
++    fn the_question_s_words_are_cider_s_in_the_font() {
+         for text in [
+             close::QUESTION,
+             close::DETAIL,
+@@ -598,9 +600,8 @@ mod tests {
+         assert_eq!(
+             shape.lines,
+             [
+-                "The VM turns off at once, as if its",
+-                "power were cut.",
+-                "Unsaved work in it is lost."
++                "The Cider session stops at once.",
++                "Unsaved work in macOS is lost."
+             ]
+         );
+     }
+@@ -647,7 +648,7 @@ mod tests {
+     }
+ 
+     /// The image is the panel at the shape's size, each font pixel a square of the scale's pixels:
+-    /// the edge at the corner, the title's first glyph (T) in its colour, the default button
++    /// the edge at the corner, the title's first glyph (S) in its colour, the default button
+     /// filled with the accent and the focus's ring around it
+     #[test]
+     fn the_question_is_drawn_in_squares_of_the_scale() {
+@@ -662,11 +663,12 @@ mod tests {
+         };
+         assert_eq!(pixel(0, 0), EDGE);
+         assert_eq!(pixel(s, s), PANEL);
+-        // T's first row is its left six pixels.
+-        for x in 0..6 * s {
+-            assert_eq!(pixel(PAD * s + x, PAD * s), BRIGHT, "{x}");
++        // S's first row is its middle four pixels.
++        assert_eq!(pixel(PAD * s, PAD * s), PANEL);
++        for x in 1..5 {
++            assert_eq!(pixel((PAD + x) * s, PAD * s), BRIGHT, "{x}");
+         }
+-        assert_eq!(pixel((PAD + 6) * s, PAD * s), PANEL);
++        assert_eq!(pixel((PAD + 5) * s, PAD * s), PANEL);
+         let (left, top, ..) = q.shape.button(Button::Cancel);
+         assert_eq!(pixel(left * s, top * s), ACCENT);
+         assert_eq!(pixel((left - 2) * s, (top - 2) * s), RING);
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs b/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
+index fdddffb7237385208f3f0afda4a1535dcce28937..47b31693fcae50636554eecc509cdda59804b055 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
+@@ -29,8 +29,9 @@
+ //!
+ //! **SDL's settings**, before its video starts: no signal handlers of its own (the host's stay
+ //! the host's), the screen saver allowed (the windows keep the host from sleeping no more than
+-//! any other window), `reims-vgpu` the windows' application ID (the task bar's entry on Wayland;
+-//! SDL 3.4.18's Windows driver does not read it), cursors drawn at the size they are given (no
++//! any other window), `cider-desktop` the windows' application ID on Linux (the task bar's entry
++//! on Wayland; upstream's `reims-vgpu` elsewhere, which SDL 3.4.18's Windows driver does not
++//! read), cursors drawn at the size they are given (no
+ //! `SDL_MOUSE_DPI_SCALE_CURSORS`, which SDL 3.4.18's Windows driver alone reads: the window gives
+ //! a cursor's image in SDL's sizes, pixels there, which the hint would scale again by the
+ //! monitor's content scale; [`crate::sdl::cursor`]), no quit event when the last window closes,
+@@ -292,11 +293,18 @@ fn ask_for_events() {
+     ANSWERED.wait_while_for(&mut queue, |queue| queue.answered < ask, ASK_WAIT);
+ }
+ 
++/// The windows' application ID (the task bar's entry on Wayland): Cider's on Linux, upstream's
++/// elsewhere (SDL 3.4.18's Windows driver does not read it).
++#[cfg(target_os = "linux")]
++const APP_ID: &CStr = c"cider-desktop";
++#[cfg(not(target_os = "linux"))]
++const APP_ID: &CStr = c"reims-vgpu";
++
+ /// SDL's settings (the module doc).
+ const HINTS: [(&CStr, &CStr); 7] = [
+     (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
+     (c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1"),
+-    (c"SDL_APP_ID", c"reims-vgpu"),
++    (c"SDL_APP_ID", APP_ID),
+     (c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0"),
+     (c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1"),
+     (c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE", c"1"),
