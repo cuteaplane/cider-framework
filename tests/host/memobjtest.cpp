@@ -343,7 +343,13 @@ static std::atomic<int> g_cow_write_faults{0};
 static void segv_handler(int sig, siginfo_t* si, void* ctx) {
   uint64_t fault = reinterpret_cast<uint64_t>(si->si_addr);
   if (memobj::on_remote_fault(fault)) return;
+#if defined(__aarch64__)
   uint64_t pc = static_cast<ucontext_t*>(ctx)->uc_mcontext.pc;
+#elif defined(__x86_64__)
+  uint64_t pc = static_cast<uint64_t>(static_cast<ucontext_t*>(ctx)->uc_mcontext.gregs[REG_RIP]);
+#else
+  uint64_t pc = 0;
+#endif
   if (memobj::handle_write_fault(sig, si->si_code, pc, fault)) {
     g_cow_write_faults.fetch_add(1, std::memory_order_relaxed);
     return;

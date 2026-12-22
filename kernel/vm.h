@@ -261,14 +261,6 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd = -1);
 bool share_at(uint64_t src, uint64_t len, uint64_t dst);
 bool write_held(uint64_t addr);
 
-// 进程内 VM 操作可在同一线程嵌套。先获取此锁，再获取 memobj 本地映射锁。
-struct ApiGuard {
-  ApiGuard();
-  ~ApiGuard();
-  ApiGuard(const ApiGuard&) = delete;
-  ApiGuard& operator=(const ApiGuard&) = delete;
-};
-
 // Managed mapping hooks used by x86_64 kernel/memobj.cpp so the A4 sparse
 // ledger stays authoritative for direct MAP_FIXED/mprotect/mremap paths.
 // `host_map_at` accepts Linux MAP_* flags (including MAP_FIXED) and replaces
@@ -293,5 +285,13 @@ bool host_protect_at(uint64_t addr, uint64_t len, int prot);
 void* host_move_at(uint64_t dst, uint64_t src_staging, uint64_t len, int prot);
 
 #endif  // architecture
+
+// 进程内 VM 操作可在同一线程嵌套。先获取此锁，再获取 memobj 本地映射锁。
+struct ApiGuard {
+  ApiGuard();
+  ~ApiGuard();
+  ApiGuard(const ApiGuard&) = delete;
+  ApiGuard& operator=(const ApiGuard&) = delete;
+};
 
 }  // namespace idroid::vm

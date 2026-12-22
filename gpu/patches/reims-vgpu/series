@@ -64,4 +64,4 @@ test-model-single-sample-2D-render-attachments-in-th.patch
 build-allow-a-Wayland-only-SDL-build-and-compile-the.patch
 perf-notify-Linux-presents-copied-early.patch
 feat-show-live-frame-rate-in-the-Linux-window-title.patch
-cider-linux-window-identity.patch
+feat-show-Cider-identity-in-the-Linux-window-and-sto.patch

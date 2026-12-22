@@ -2859,9 +2859,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         close(cfd);
         static int n_routined_exit = 0;
         if (nr > 0 && strncmp(comm, "routined", 8) == 0 && n_routined_exit++ < 50) {
+#if defined(__x86_64__)
           uint64_t rip = static_cast<uint64_t>(c.uc->uc_mcontext.gregs[REG_RIP]);
           uint64_t rsp = static_cast<uint64_t>(c.uc->uc_mcontext.gregs[REG_RSP]);
           uint64_t rbp = static_cast<uint64_t>(c.uc->uc_mcontext.gregs[REG_RBP]);
+#elif defined(__aarch64__)
+          uint64_t rip = static_cast<uint64_t>(c.uc->uc_mcontext.pc);
+          uint64_t rsp = static_cast<uint64_t>(c.uc->uc_mcontext.sp);
+          uint64_t rbp = static_cast<uint64_t>(c.uc->uc_mcontext.regs[29]);
+#else
+          uint64_t rip = 0, rsp = 0, rbp = 0;
+#endif
           logf("routined-dbg: do_exit status=%d hostpid=%d rip=%#llx rsp=%#llx rbp=%#llx",
                static_cast<int>(a[0]), static_cast<int>(getpid()),
                static_cast<unsigned long long>(rip), static_cast<unsigned long long>(rsp),
