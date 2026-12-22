@@ -234,7 +234,7 @@ FAIL/SKIP results for required tests, and (guest) digest or marker mismatches.
    - `fork`: fork + pipe byte + `waitpid` observes normal exit code 42.
 2. `cider --help` (unprivileged): exit 0, **stdout empty**, stderr begins with
    the exact three-line official banner
-   (`ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.1.<hash> !\n`)
+   (`ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.2.<hash> !\n`)
    and each fragment occurs exactly once (no duplicate banner in launcher,
    driver, or `/init`), followed by the usage text.
 3. Explicit guest request without a guest image:

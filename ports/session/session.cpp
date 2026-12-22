@@ -1017,7 +1017,7 @@ bool tcp_port_open(int port, int timeout_ms) {
 
 std::size_t count_banner_occurrences(const std::string& text) {
   static constexpr std::string_view kNeedle =
-      "Welcome to Cider Framework Environment alpha 0.1.";
+      "Welcome to Cider Framework Environment alpha 0.2.";
   std::size_t count = 0;
   std::size_t pos = 0;
   while ((pos = text.find(kNeedle, pos)) != std::string::npos) {

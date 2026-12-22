@@ -479,14 +479,14 @@ static size_t count_substr(const char* hay, size_t haylen, const char* needle) {
  * Expected:
  *   ALL Drivers OK!\n
  *   Hooray!\n
- *   Welcome to Cider Framework Environment alpha 0.1.<CIDER_GIT_HASH> !\n
+ *   Welcome to Cider Framework Environment alpha 0.2.<CIDER_GIT_HASH> !\n
  */
 static int check_banner(const char* err, size_t errlen, char* hash_out,
                         size_t hash_sz, int* occurrences_out) {
   static const char kHead[] =
       "ALL Drivers OK!\n"
       "Hooray!\n"
-      "Welcome to Cider Framework Environment alpha 0.1.";
+      "Welcome to Cider Framework Environment alpha 0.2.";
   const size_t headlen = sizeof(kHead) - 1;
   if (occurrences_out != NULL) *occurrences_out = 0;
   if (err == NULL || errlen < headlen) return 0;
@@ -495,7 +495,7 @@ static int check_banner(const char* err, size_t errlen, char* hash_out,
   const size_t c1 = count_substr(err, errlen, "ALL Drivers OK!");
   const size_t c2 = count_substr(err, errlen, "Hooray!");
   const size_t c3 =
-      count_substr(err, errlen, "Welcome to Cider Framework Environment alpha 0.1.");
+      count_substr(err, errlen, "Welcome to Cider Framework Environment alpha 0.2.");
   const size_t c4 = count_substr(err, errlen, "Welcome to Cider Framework");
   if (occurrences_out != NULL) *occurrences_out = (int)c1;
   if (c1 != 1 || c2 != 1 || c3 != 1 || c4 != 1) return 0;
@@ -600,7 +600,7 @@ static void run_boot_mode(void) {
       const size_t c1 = count_substr(r.err, r.err_len, "ALL Drivers OK!");
       const size_t c2 = count_substr(r.err, r.err_len, "Hooray!");
       const size_t c3 = count_substr(r.err, r.err_len,
-                                     "Welcome to Cider Framework Environment alpha 0.1.");
+                                     "Welcome to Cider Framework Environment alpha 0.2.");
       banner_pass = (banner_ok && c1 == 1 && c2 == 1 && c3 == 1);
     }
     char bdetail[300];

@@ -627,7 +627,7 @@ bool case_banner_once(std::string& detail) {
     detail = "welcome banner occurred other than once";
     return false;
   }
-  const std::string head = "ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.1.";
+  const std::string head = "ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.2.";
   if (text.rfind(head, 0) != 0) {
     detail = "stderr does not start with the official three-line banner";
     return false;

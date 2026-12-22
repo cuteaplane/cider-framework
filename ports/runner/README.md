@@ -27,7 +27,7 @@
     `cider[dyld-trace]` 脱敏诊断环形缓冲（映像/相对 PC/类别/调用号/结果/CF/动作），
     handler 内仅固定数组写入 + 无锁原子计数（零分配零锁）。
 - 启动时始终先向 **stderr** 输出 `ports/runner/banner.h` 的官方 3 行欢迎语
-  （`ALL Drivers OK!` / `Hooray!` / `Welcome to Cider Framework Environment alpha 0.1.<CIDER_GIT_HASH> !`），
+  （`ALL Drivers OK!` / `Hooray!` / `Welcome to Cider Framework Environment alpha 0.2.<CIDER_GIT_HASH> !`），
   **绝不污染客户 `stdout`**；成功运行时的 `stderr` 仅包含这 3 行，`stdout` 完全由客户 `write` 产生。
 - `--load-only` 仅执行加载并校验（成功时 `stderr` 为 3 行欢迎语、`stdout` 为空、退出码 0）。
 - 退出码：`0` 正常、镜像/加载错误 `1`、用法/`--root` 错误 `2`、执行/陷阱拒绝/清理失败 `4`；

@@ -18,7 +18,7 @@
 namespace {
 
 constexpr std::string_view kExpectedHead =
-    "ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.1.";
+    "ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.2.";
 constexpr std::string_view kExpectedTail = " !\n";
 
 bool test_exact_three_lines_for_injected_hash() {

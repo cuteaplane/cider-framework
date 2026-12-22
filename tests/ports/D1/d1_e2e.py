@@ -30,7 +30,7 @@ SUCCESS_STDOUT = b"D1-DYLINKER-MARKER main_mh=0x100000000 argc=3\n"
 BANNER_RE = re.compile(
     r"^ALL Drivers OK!\n"
     r"Hooray!\n"
-    r"Welcome to Cider Framework Environment alpha 0\.1\.([0-9a-f]+|dev) !\n"
+    r"Welcome to Cider Framework Environment alpha 0\.2\.([0-9a-f]+|dev) !\n"
 )
 
 

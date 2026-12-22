@@ -29,7 +29,7 @@ endif()
 add_test(NAME banner_test COMMAND banner_test)
 set_tests_properties(banner_test PROPERTIES
   TIMEOUT 10
-  PASS_REGULAR_EXPRESSION "Welcome to Cider Framework Environment alpha 0\\.1\\.${CIDER_GIT_HASH} !"
+  PASS_REGULAR_EXPRESSION "Welcome to Cider Framework Environment alpha 0\\.2\\.${CIDER_GIT_HASH} !"
 )
 
 # Verified component tests mounted by the integrator.

@@ -20,7 +20,7 @@ task touches those areas.
   commpages, and the dyld shared-cache loader beside the unmodified `kernel/*.cpp`.
 - **Firmware preparation:** `tools/fwprep` (Go) prepares the dyld shared cache, builds the
   Intel IOKit registry, verifies the launchd job database, and lays out the guest root.
-- **Current stage:** `alpha 0.1`. Original Intel macOS 15.8.3 binaries (`dyld`, `uname`,
+- **Current stage:** `alpha 0.2`. Original Intel macOS 15.8.3 binaries (`dyld`, `uname`,
   `cat`, `sh`) run in host CLI mode. Desktop display, audio, GPU acceleration, and the
   bootable Linux Base are planned; see [README.md](README.md#当前实测状态与路线图).
 

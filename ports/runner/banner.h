@@ -6,7 +6,7 @@
 // have loaded and the Cider runner starts:
 //   ALL Drivers OK!
 //   Hooray!
-//   Welcome to Cider Framework Environment alpha 0.1.<CIDER_GIT_HASH> !
+//   Welcome to Cider Framework Environment alpha 0.2.<CIDER_GIT_HASH> !
 //
 // CIDER_GIT_HASH is defined by ports/CMakeLists.txt from
 // `git rev-parse --short HEAD` (falling back to `dev` when no commit exists).
@@ -26,7 +26,7 @@
 namespace cider::runner {
 
 inline constexpr std::string_view kBannerHead =
-    "ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.1.";
+    "ALL Drivers OK!\nHooray!\nWelcome to Cider Framework Environment alpha 0.2.";
 inline constexpr std::string_view kBannerTail = " !\n";
 inline constexpr std::string_view kCommitHash = CIDER_GIT_HASH;
 
