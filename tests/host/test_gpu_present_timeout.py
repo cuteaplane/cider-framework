@@ -153,7 +153,8 @@ __PRESENTED__
   std::vector<Posted> posted;
   uint64_t posted_seqno = 0;
 
-  uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr) {
+  uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr,
+                        uint32_t swap = 0) {
     std::lock_guard<std::mutex> hold(posted_mu);
     const uint64_t seqno = ++posted_seqno;
     Posted p;
@@ -167,7 +168,7 @@ __PRESENTED__
       p.flags = signal->flags;
     }
     posted.push_back(p);
-    presents_[seqno] = Presented{surface};
+    presents_[seqno] = Presented{surface, swap};
     shown_surface_ = surface;
     shown_seqno_ = seqno;
     shown_block_ = surface ? 0x5000 : 0;

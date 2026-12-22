@@ -3930,8 +3930,7 @@ class Host {
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
-    const uint64_t seqno = stage.posted(post_present(surface, signal));
-    if (auto posted = presents_.find(seqno); posted != presents_.end()) posted->second.swap = swap;
+    const uint64_t seqno = stage.posted(post_present(surface, signal, swap));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     const int drawn_ms = present_drawn_ms_ + (signal ? std::max(0, render_ms) : 0);
     copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
@@ -4001,7 +4000,8 @@ class Host {
   // `signal`, where given, goes after the generation's place, and says so where the surface is
   // not in place and has none (RGFX_PRESENT_WAIT_NO_GEN): a generation of 0 would still fill a
   // cache that holds none yet.
-  uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr) {  // present_lock_ held
+  uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr,
+                        uint32_t swap = 0) {  // present_lock_ held
     struct {
       RgfxPresentSurface show;
       RgfxPresentSurfaceGen gen;
@@ -4033,7 +4033,7 @@ class Host {
     const size_t size = signal ? sizeof message : cached ? RGFX_PRESENT_SURFACE_WAIT_OFFSET : sizeof message.show;
     post(ControlMessage{reinterpret_cast<const uint8_t*>(&message), size},
          0, nullptr, &seqno, [] { return false; });
-    presents_[seqno] = Presented{surface};
+    presents_[seqno] = Presented{surface, swap};
     shown_surface_ = surface;
     shown_seqno_ = seqno;
     return seqno;

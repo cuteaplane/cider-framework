@@ -195,7 +195,7 @@ int main(){
 def host_program(source):
     method = function(source, '  int32_t present(uint32_t surface,')
     # Real lifecycle/pacing/publishing prefix, before copy-wait/reporting machinery.
-    end = method.index('    const uint64_t seqno = stage.posted(post_present(surface, signal));')
+    end = method.index('    const uint64_t seqno = stage.posted(post_present(surface, signal, swap));')
     prefix = method[:end]
     prefix += ('    stage.posted(post_present(surface));\n    (void)since_ns;\n    (void)render_ms;\n'
                '    (void)signal;\n    return kIOReturnSuccess;\n  }\n')
