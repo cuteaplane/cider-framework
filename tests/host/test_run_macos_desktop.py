@@ -454,7 +454,7 @@ sys.exit(0)
         self.assertNotIn("gpu_direct=", result.stdout)
 
         _, cmd = self.cider_call()
-        self.assertEqual(self.opt(cmd, "--panel"), "1440x900")
+        self.assertEqual(self.opt(cmd, "--panel"), "1440x900@140")
         for option in (
             "--refresh",
             "--gpu",
@@ -522,7 +522,7 @@ sys.exit(0)
             str(session / "root" / "System" / "Library" / "Extensions"),
         ]
         self.assertIn(" ".join(overlay), " ".join(full_call))
-        self.assertEqual(self.opt(cmd, "--panel"), "2880x1800")
+        self.assertEqual(self.opt(cmd, "--panel"), "2880x1800@140")
         self.assertEqual(self.opt(cmd, "--refresh"), "60")
         self.assertTrue(self.opt(cmd, "--gpu").endswith("/gpu.sock"))
 
@@ -538,7 +538,7 @@ sys.exit(0)
                 ["--refresh-hz", "120", "--3k60"],
                 {"CIDER_GPU_SURFACE_RAM": "768"},
                 "2880x1800",
-                "120",
+                "60",
             ),
             (
                 [],
@@ -565,7 +565,7 @@ sys.exit(0)
                 expected_ram = extra_env.get("CIDER_GPU_SURFACE_RAM", "512")
                 self.assertEqual(gpu_args[gpu_args.index("--surface-ram") + 1], expected_ram)
                 _, cmd = self.cider_call()
-                self.assertEqual(self.opt(cmd, "--panel"), geometry)
+                self.assertEqual(self.opt(cmd, "--panel"), geometry + "@140")
                 self.assertEqual(self.opt(cmd, "--refresh"), hz)
 
         # Explicit CIDER_FPS_FILE is honored rather than the session default.
@@ -587,9 +587,35 @@ sys.exit(0)
         gpu_args = self.read_json("gpu-host.args")["args"]
         self.assertEqual(gpu_args[gpu_args.index("--mode") + 1], "1440x900")
         _, cmd = self.cider_call()
-        self.assertEqual(self.opt(cmd, "--panel"), "1440x900")
+        self.assertEqual(self.opt(cmd, "--panel"), "1440x900@140")
         self.assertNotIn("--refresh", cmd)
         self.assertNotIn("refresh_target_hz=", result.stdout)
+
+    def test_edid_pixel_clock_caps_guest_refresh(self):
+        result = self.run_launcher(
+            "--3k60", "--refresh-hz", "120",
+            env={"MOCK_EXPECT_FILES": "gpu-host.args"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--refresh", self.cider_call()[1])
+        self.assertEqual(self.opt(self.cider_call()[1], "--refresh"), "60")
+        self.assertIn("刷新率调整为 60 Hz", result.stderr)
+
+    def test_hidpi_scale_expands_guest_backing_and_ppi(self):
+        result = self.run_launcher(
+            env={
+                "MOCK_EXPECT_FILES": "panel.args",
+                "CIDER_UI_SCALE": "2",
+                "CIDER_UI_HIDPI": "1",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, cmd = self.cider_call()
+        self.assertEqual(self.opt(cmd, "--panel"), "2880x1800@280")
+        panel = self.read_json("panel.args")
+        # The Wayland surface stays at the logical size; its buffers scale.
+        self.assertEqual(panel[panel.index("--width") + 1], "1440")
+        self.assertEqual(panel[panel.index("--height") + 1], "900")
 
     def test_3k60_does_not_require_panel_binary(self):
         result = self.run_launcher(

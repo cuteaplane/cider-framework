@@ -21,7 +21,8 @@ FileView {
     readonly property var preferences: ({
         mode: options.mode, dark: options.dark,
         rootDir: options.rootDir, runner: options.runner, stateDir: options.stateDir,
-        graphics: options.graphics, resolution: options.resolution, refreshHz: options.refreshHz,
+        graphics: options.graphics, resolution: options.resolution, renderScale: options.renderScale,
+        refreshHz: options.refreshHz,
         windowTitle: options.windowTitle, audio: options.audio, battery: options.battery,
         profile: options.profile, seedDir: options.seedDir, timeoutMinutes: options.timeoutMinutes,
         components: options.components

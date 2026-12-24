@@ -20,10 +20,34 @@ Item {
     readonly property string profile: config.profile || ""
     readonly property string seedDir: config.seedDir || ""
     readonly property bool keepSession: !!config.keepSession
-    readonly property bool presetActive: config.mode === "desktop" && config.resolution === "2880x1800" && graphics === "direct" && refreshHz === 60
+    readonly property int renderScale: config.renderScale || 0
+    readonly property var displayInfo: session.display || ({})
+    readonly property string backingSummary: {
+        const d = root.displayInfo;
+        if (!d.backingWidth || !d.backingHeight) return "";
+        const mode = d.scale > 1 ? d.scale + "× HiDPI" : "1× 原始像素";
+        return "实际渲染 " + d.backingWidth + " × " + d.backingHeight
+            + "（" + mode + "，" + (d.ppi || 140) + " PPI）";
+    }
+    readonly property string refreshWarning: {
+        const d = root.displayInfo;
+        if (!d.refreshLimited || !root.refreshHz) return "";
+        return "当前 " + d.backingWidth + " × " + d.backingHeight + " 下 " + root.refreshHz
+            + " Hz 超出 EDID 上限，启动时将按 " + (d.effectiveRefreshHz || 60) + " Hz 运行。";
+    }
+    readonly property real hostScale: session.screenScale > 0 ? session.screenScale : 1
+    readonly property string hostScaleText: String(Math.round(root.hostScale * 100) / 100)
+    readonly property int presetScale: root.hostScale > 1.01
+        ? Math.min(4, Math.ceil(root.hostScale - 0.01)) : 1
+    readonly property string presetResolution: Math.round(2880 / root.presetScale)
+        + "x" + Math.round(1800 / root.presetScale)
+    readonly property bool presetActive: config.mode === "desktop"
+        && config.resolution === root.presetResolution && root.renderScale === 0
+        && graphics === "direct" && refreshHz === 60
     readonly property bool dirty: refreshHz !== 0 || config.windowTitle !== "Cider macOS Desktop"
         || keepSession || timeoutMinutes !== 0 || profile !== "" || seedDir !== ""
-        || config.graphics !== "panel" || config.resolution !== "1440x900" || config.audio || config.battery || config.network
+        || config.graphics !== "panel" || config.resolution !== "1440x900" || root.renderScale !== 0
+        || config.audio || config.battery || config.network
     readonly property var dimensions: ["1280x800", "1440x900", "1920x1080", "2560x1600", "2880x1800"]
     readonly property var refreshRates: [0, 60, 90, 120, 144]
     readonly property var refreshLabels: refreshRates.map(v => v === 0 ? "自动" : v + " Hz")
@@ -41,8 +65,8 @@ Item {
     }
     function applyPreset() {
         if (locked) return;
-        setField("mode", "desktop"); setField("resolution", "2880x1800");
-        setField("graphics", "direct"); setField("refreshHz", 60);
+        setField("mode", "desktop"); setField("resolution", root.presetResolution);
+        setField("renderScale", 0); setField("graphics", "direct"); setField("refreshHz", 60);
         session.home();
     }
     function resetDefaults() {
@@ -50,7 +74,7 @@ Item {
         setField("refreshHz", 0); setField("windowTitle", "Cider macOS Desktop");
         setField("keepSession", false); setField("timeoutMinutes", 0);
         setField("profile", ""); setField("seedDir", "");
-        setField("resolution", "1440x900"); setField("graphics", "panel");
+        setField("resolution", "1440x900"); setField("renderScale", 0); setField("graphics", "panel");
         setField("audio", false); setField("network", false); setField("battery", false);
     }
 
@@ -141,7 +165,9 @@ Item {
                 Hint { text: root.locked ? "会话结束后可编辑" : "仅用于桌面模式" }
                 DButton {
                     text: "3K / 60 Hz"; iconName: "desktop_windows"; variant: root.presetActive ? "filled" : "tonal"
-                    enabled: !root.locked; tooltipText: "桌面 · 2880×1800 · GPU 直出 · 60 Hz，应用后返回启动台"
+                    enabled: !root.locked
+                    tooltipText: "逻辑 " + root.presetResolution.replace("x", " × ")
+                        + " + 自动缩放 → 实际 2880 × 1800 · GPU 直出 · 60 Hz，应用后返回启动台"
                     Accessible.name: "应用 3K 60 Hz 桌面预设"
                     onClicked: root.applyPreset()
                 }
@@ -163,7 +189,7 @@ Item {
                     values: ["panel", "gpu", "direct"]
                     model: ["Wayland 面板", "GPU 加速", "GPU 直出"]
                 }
-                Label { text: "分辨率" }
+                Label { text: "分辨率（逻辑像素）" }
                 Segments {
                     Layout.fillWidth: true
                     field: "resolution"
@@ -176,8 +202,8 @@ Item {
                     expressive: true
                     enabled: !root.locked
                     leftIconName: "aspect_ratio"
-                    Accessible.name: "自定义分辨率"
-                    placeholderText: "自定义分辨率，例如 3072x1920"
+                    Accessible.name: "自定义逻辑分辨率"
+                    placeholderText: "自定义逻辑分辨率，例如 1440x900"
                     isError: !/^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$/.test(text)
                         || Number(text.split("x")[0]) < 320 || Number(text.split("x")[0]) > 7680
                         || Number(text.split("x")[1]) < 200 || Number(text.split("x")[1]) > 4320
@@ -185,11 +211,25 @@ Item {
                     onTextEdited: root.setField("resolution", dimensionField.text)
                 }
                 Binding { target: dimensionField; property: "text"; value: root.config.resolution; restoreMode: Binding.RestoreNone }
+                Hint { visible: root.backingSummary !== ""; text: root.backingSummary }
+
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 6
+                    Label { text: "渲染缩放" }
+                    Segments {
+                        Layout.fillWidth: true
+                        field: "renderScale"
+                        values: [0, 1, 2, 3, 4]
+                        model: ["自动", "1×", "2×", "3×", "4×"]
+                    }
+                    Hint { text: "自动跟随宿主缩放（当前 " + root.hostScaleText + "×）；1× 按逻辑分辨率直接渲染，更高倍率生成对应 backing 像素（上限 4096×2160）。" }
+                }
 
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 6
                     Label { text: "刷新率" }
                     Segments { Layout.fillWidth: true; field: "refreshHz"; values: root.refreshRates; model: root.refreshLabels }
+                    Hint { visible: root.refreshWarning !== ""; text: root.refreshWarning }
                 }
 
                 ColumnLayout {

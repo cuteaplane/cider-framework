@@ -584,14 +584,29 @@ class PanelWindow {
     static_cast<Slot*>(data)->busy = false;
     if (g_window != nullptr) g_window->pump();
   }
-  static void frame_done(void* data, wl_callback* callback, uint32_t callback_data) {
-    (void)callback_data;
-    auto* window = static_cast<PanelWindow*>(data);
-    if (window->frame_cb_ == callback) window->frame_cb_ = nullptr;
-    wl_callback_destroy(callback);
-    window->frame_ready_ = true;
-    window->pump();
-  }
+   static void frame_done(void* data, wl_callback* callback, uint32_t callback_data) {
+     (void)callback_data;
+     auto* window = static_cast<PanelWindow*>(data);
+     if (window->frame_cb_ == callback) window->frame_cb_ = nullptr;
+     wl_callback_destroy(callback);
+     window->frame_ready_ = true;
+     window->pump();
+   }
+   static void output_geometry(void* data, wl_output* output, int32_t x, int32_t y,
+                               int32_t physical_width, int32_t physical_height, int32_t subpixel,
+                               const char* make, const char* model, int32_t transform) {
+     (void)data; (void)output; (void)x; (void)y; (void)physical_width; (void)physical_height;
+     (void)subpixel; (void)make; (void)model; (void)transform;
+   }
+   static void output_mode(void* data, wl_output* output, uint32_t flags, int32_t width,
+                           int32_t height, int32_t refresh) {
+     (void)data; (void)output; (void)flags; (void)width; (void)height; (void)refresh;
+   }
+   static void output_done(void* data, wl_output* output) { (void)data; (void)output; }
+   static void output_scale(void* data, wl_output* output, int32_t factor) {
+     (void)output;
+     static_cast<PanelWindow*>(data)->handle_output_scale(factor);
+   }
 
   // ---- Global / surface setup ----
 
@@ -601,6 +616,12 @@ class PanelWindow {
       compositor_version_ = std::min(version, 4u);
       compositor_ = static_cast<wl_compositor*>(
           wl_registry_bind(registry, name, &wl_compositor_interface, compositor_version_));
+    } else if (std::strcmp(interface, wl_output_interface.name) == 0 && output_ == nullptr) {
+      output_version_ = std::min(version, 2u);
+      output_name_ = name;
+      output_ = static_cast<wl_output*>(
+          wl_registry_bind(registry, name, &wl_output_interface, output_version_));
+      wl_output_add_listener(output_, &s_output_listener, this);
     } else if (std::strcmp(interface, wl_shm_interface.name) == 0) {
       shm_ = static_cast<wl_shm*>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
     } else if (std::strcmp(interface, xdg_wm_base_interface.name) == 0) {
@@ -620,9 +641,47 @@ class PanelWindow {
     }
   }
 
-  void handle_global_remove(uint32_t name) {
-    if (seat_ != nullptr && name == seat_name_) handle_seat_removed();
-  }
+   void handle_global_remove(uint32_t name) {
+     if (seat_ != nullptr && name == seat_name_) handle_seat_removed();
+     if (output_ != nullptr && name == output_name_) destroy_output();
+   }
+
+   void destroy_output() {
+     if (output_ == nullptr) return;
+     if (output_version_ >= 3) {
+       wl_output_release(output_);
+     } else {
+       wl_output_destroy(output_);
+     }
+     output_ = nullptr;
+     output_name_ = 0;
+     output_version_ = 0;
+   }
+
+   // The output scale is the buffer scale the compositor expects for this
+   // surface.  A HiDPI output advertises scale 2, so the client renders
+   // window_width*2 x window_height*2 buffers and attaches them with
+   // wl_surface_set_buffer_scale(2); the compositor maps them back to the
+   // logical surface size.  Without this, a crisp 2880x1800 panel buffer is
+   // stretched and blurred on a 2x host desktop.
+   void handle_output_scale(int32_t factor) {
+     if (factor < 1) factor = 1;
+     if (factor > 8) factor = 8;
+     if (factor == buffer_scale_) return;
+     buffer_scale_ = factor;
+     if (surface_ != nullptr && compositor_version_ >= 3) {
+       wl_surface_set_buffer_scale(surface_, buffer_scale_);
+     }
+     if (surface_ == nullptr) return;
+     if (has_busy_slot()) {
+       slots_dirty_ = true;
+     } else {
+       destroy_slots();
+     }
+     shm_force_full_ = true;
+     dirty_ = have_latest_ || shm_have_frame_;
+     pump();
+   }
 
   void handle_seat_removed() {
     if (seat_ == nullptr) return;
@@ -708,7 +767,7 @@ class PanelWindow {
 
   void create_surface() {
     surface_ = wl_compositor_create_surface(compositor_);
-    if (compositor_version_ >= 3) wl_surface_set_buffer_scale(surface_, 1);
+    if (compositor_version_ >= 3) wl_surface_set_buffer_scale(surface_, buffer_scale_);
     xdg_surface_ = xdg_wm_base_get_xdg_surface(wm_base_, surface_);
     xdg_surface_add_listener(xdg_surface_, &s_xdg_surface_listener, this);
     toplevel_ = xdg_surface_get_toplevel(xdg_surface_);
@@ -799,9 +858,34 @@ class PanelWindow {
     input_->pointer_enter(wl_fixed_to_double(sx), wl_fixed_to_double(sy));
   }
 
-  // ---- Buffer slots / rendering ----
+   // ---- Buffer slots / rendering ----
 
-  void set_window_size(int width, int height) {
+   uint32_t buffer_width() const {
+     return static_cast<uint32_t>(window_width_) * static_cast<uint32_t>(buffer_scale_);
+   }
+
+   uint32_t buffer_height() const {
+     return static_cast<uint32_t>(window_height_) * static_cast<uint32_t>(buffer_scale_);
+   }
+
+   // Damage is reported in buffer pixels (wl_surface.damage_buffer); older
+   // compositors take surface-local coordinates, which divide the buffer by
+   // the buffer scale.
+   void damage_surface(int32_t x, int32_t y, int32_t width, int32_t height) {
+     if (compositor_version_ >= 4) {
+       wl_surface_damage_buffer(surface_, x, y, width, height);
+       return;
+     }
+     const int32_t scale = std::max<int32_t>(1, buffer_scale_);
+     const int32_t x0 = x / scale;
+     const int32_t y0 = y / scale;
+     const int32_t x1 = (x + width + scale - 1) / scale;
+     const int32_t y1 = (y + height + scale - 1) / scale;
+     wl_surface_damage(surface_, x0, y0, std::max<int32_t>(1, x1 - x0),
+                       std::max<int32_t>(1, y1 - y0));
+   }
+
+   void set_window_size(int width, int height) {
     if (width <= 0 || height <= 0) return;
     if (width == window_width_ && height == window_height_) return;
     window_width_ = width;
@@ -873,14 +957,13 @@ class PanelWindow {
   }
 
   bool ensure_slots() {
-    if (!slots_.empty() && slots_width_ == static_cast<uint32_t>(window_width_) &&
-        slots_height_ == static_cast<uint32_t>(window_height_)) {
+    if (!slots_.empty() && slots_width_ == buffer_width() && slots_height_ == buffer_height()) {
       return true;
     }
     if (has_busy_slot()) return false;
     destroy_slots();
-    const uint32_t width = static_cast<uint32_t>(window_width_);
-    const uint32_t height = static_cast<uint32_t>(window_height_);
+    const uint32_t width = buffer_width();
+    const uint32_t height = buffer_height();
     const size_t stride = static_cast<size_t>(width) * 4;
     const size_t size = stride * height;
     slots_.reserve(static_cast<size_t>(options_.buffer_count));
@@ -930,12 +1013,14 @@ class PanelWindow {
 
   bool render_latest(Slot* slot) {
     if (!have_latest_ && !shm_have_frame_) return false;
-    const uint32_t stride = static_cast<uint32_t>(window_width_) * 4;
+    const uint32_t dst_width = buffer_width();
+    const uint32_t dst_height = buffer_height();
+    const uint32_t stride = dst_width * 4;
     if (!screen_on_) {
       // A dark panel: fill the whole client area with opaque black.
-      for (int y = 0; y < window_height_; ++y) {
+      for (uint32_t y = 0; y < dst_height; ++y) {
         uint8_t* row = slot->pixels + static_cast<size_t>(y) * stride;
-        for (int x = 0; x < window_width_; ++x) {
+        for (uint32_t x = 0; x < dst_width; ++x) {
           uint8_t* p = row + static_cast<size_t>(x) * 4;
           p[0] = 0;
           p[1] = 0;
@@ -950,13 +1035,12 @@ class PanelWindow {
       const uint8_t* src = shm_ring_.base + static_cast<size_t>(shm_latest_slot_) * slot_bytes;
       return cider::panel::render_xrgb_letterbox_xrgb(
           src, shm_ring_.width, shm_ring_.height, shm_ring_.stride, slot->pixels, slot->size,
-          static_cast<uint32_t>(window_width_), static_cast<uint32_t>(window_height_), stride);
+          dst_width, dst_height, stride);
     }
     if (!have_latest_) return false;
     return cider::panel::render_rgba_letterbox_xrgb(
         latest_.data(), latest_width_, latest_height_, latest_width_ * 4, slot->pixels,
-        slot->size, static_cast<uint32_t>(window_width_), static_cast<uint32_t>(window_height_),
-        stride);
+        slot->size, dst_width, dst_height, stride);
   }
 
   void pump() {
@@ -967,9 +1051,10 @@ class PanelWindow {
     // 并仅上报精确脏矩形 damage，彻底消除像素拷贝与格式转换。
     if (screen_on_ && shm_have_frame_ && shm_ring_.valid() &&
         shm_latest_slot_ < shm_ring_.buffers.size() &&
-        static_cast<uint32_t>(window_width_) == shm_ring_.width &&
-        static_cast<uint32_t>(window_height_) == shm_ring_.height) {
-      int32_t dx = 0, dy = 0, dw = window_width_, dh = window_height_;
+        buffer_width() == shm_ring_.width &&
+        buffer_height() == shm_ring_.height) {
+      int32_t dx = 0, dy = 0, dw = static_cast<int32_t>(buffer_width()),
+              dh = static_cast<int32_t>(buffer_height());
       if (!shm_force_full_ && shm_dirty_valid_ && shm_dirty_x1_ > shm_dirty_x0_ &&
           shm_dirty_y1_ > shm_dirty_y0_) {
         dx = static_cast<int32_t>(shm_dirty_x0_);
@@ -978,14 +1063,11 @@ class PanelWindow {
         dh = static_cast<int32_t>(shm_dirty_y1_ - shm_dirty_y0_);
       }
       wl_surface_attach(surface_, shm_ring_.buffers[shm_latest_slot_], 0, 0);
-      if (compositor_version_ >= 4) {
-        wl_surface_damage_buffer(surface_, dx, dy, dw, dh);
-      } else {
-        wl_surface_damage(surface_, dx, dy, dw, dh);
-      }
+      damage_surface(dx, dy, dw, dh);
       request_frame_callback();
       wl_surface_commit(surface_);
-      record_present(dw, dh, window_width_, window_height_);
+      record_present(static_cast<uint32_t>(dw), static_cast<uint32_t>(dh),
+                     buffer_width(), buffer_height());
       dirty_ = false;
       frame_ready_ = false;
       shm_force_full_ = false;
@@ -1006,14 +1088,11 @@ class PanelWindow {
     if (!render_latest(free_slot)) return;
     free_slot->busy = true;
     wl_surface_attach(surface_, free_slot->buffer, 0, 0);
-    if (compositor_version_ >= 4) {
-      wl_surface_damage_buffer(surface_, 0, 0, window_width_, window_height_);
-    } else {
-      wl_surface_damage(surface_, 0, 0, window_width_, window_height_);
-    }
+    damage_surface(0, 0, static_cast<int32_t>(buffer_width()),
+                   static_cast<int32_t>(buffer_height()));
     request_frame_callback();
     wl_surface_commit(surface_);
-    record_present(window_width_, window_height_, window_width_, window_height_);
+    record_present(buffer_width(), buffer_height(), buffer_width(), buffer_height());
     dirty_ = false;
     frame_ready_ = false;
     shm_force_full_ = false;
@@ -1311,6 +1390,7 @@ class PanelWindow {
       wl_compositor_destroy(compositor_);
       compositor_ = nullptr;
     }
+    destroy_output();
     if (registry_ != nullptr) {
       wl_registry_destroy(registry_);
       registry_ = nullptr;
@@ -1365,6 +1445,15 @@ class PanelWindow {
   };
   static constexpr wl_buffer_listener s_buffer_listener = {buffer_release};
   static constexpr wl_callback_listener s_frame_listener = {frame_done};
+  static constexpr wl_output_listener s_output_listener = {
+      output_geometry, output_mode, output_done, output_scale,
+#if defined(WL_OUTPUT_NAME_SINCE_VERSION)
+      nullptr,
+#endif
+#if defined(WL_OUTPUT_DESCRIPTION_SINCE_VERSION)
+      nullptr,
+#endif
+  };
 
   bool stats_enabled_ = false;
   uint64_t fps_window_start_ms_ = 0;
@@ -1392,6 +1481,10 @@ class PanelWindow {
   wl_shm* shm_ = nullptr;
   xdg_wm_base* wm_base_ = nullptr;
   wl_seat* seat_ = nullptr;
+  wl_output* output_ = nullptr;
+  uint32_t output_name_ = 0;
+  uint32_t output_version_ = 0;
+  int buffer_scale_ = 1;
   uint32_t seat_version_ = 0;
   uint32_t seat_name_ = 0;
   uint32_t pointer_version_ = 0;

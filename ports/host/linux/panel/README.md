@@ -98,10 +98,14 @@ CPU pixels.
 
 `cider-panel-wayland`:
 
-- binds `wl_compositor`, `wl_shm`, `xdg_wm_base` and `wl_seat` (seat version
+- binds `wl_compositor`, `wl_shm`, `xdg_wm_base`, `wl_output` and `wl_seat` (seat version
   capped at 9: gains pointer `axis_relative_direction` without the unrelated
   v10 keyboard repeated state); creates an `xdg-shell` toplevel and commits
   its first buffer only after the first `xdg_surface.configure`;
+- honours the output scale (`wl_output.scale`): a HiDPI output (scale 2) gets
+  `wl_shm` buffers of `client_width * scale` by `client_height * scale`, attached
+  with `wl_surface.set_buffer_scale`, with buffer-pixel damage; a 2880x1800 panel
+  backing is therefore shown pixel-for-pixel instead of being upscaled;
 - allocates 2-3 `wl_shm` slots with `WL_SHM_FORMAT_XRGB8888` (the memory bytes
   are `B,G,R,X`; X is written as `0xFF`), honours `wl_buffer.release`, paces
   with `wl_surface.frame`, and when every slot is busy only overwrites the

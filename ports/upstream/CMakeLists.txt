@@ -189,6 +189,10 @@ add_library(cider_upstream_kernel_objs OBJECT ${CIDER_KERNEL_SOURCE_PATHS})
 set_target_properties(cider_upstream_kernel_objs PROPERTIES
   CXX_EXTENSIONS ON
 )
+# Full Cider builds link the display MIG adapter as a static archive; strong
+# references in kernel/mig.cpp keep the adapter member in the link. Standalone
+# Android/Docker kernels leave this undefined and use weak references.
+target_compile_definitions(cider_upstream_kernel_objs PRIVATE CIDER_FULL_DISPLAY_MIG=1)
 target_include_directories(cider_upstream_kernel_objs PRIVATE
   "${CIDER_UPSTREAM_KERNEL_DIR}")
 target_compile_features(cider_upstream_kernel_objs PRIVATE cxx_std_20)

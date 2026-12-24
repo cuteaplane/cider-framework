@@ -300,6 +300,61 @@ class LauncherTest(unittest.TestCase):
         *_, cli = launcher.prepare(self.config, env, repo)
         self.assertEqual(cli, env)
 
+    def test_hidpi_resolution_backing_scale(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        cases = (
+            ("1440x900", 2, "2", "1"),
+            ("2880x1800", 2, "1", "0"),
+            ("1440x900", 1, "1", "0"),
+            ("1440x900", 1.5, "2", "1"),
+        )
+        for resolution, screen_scale, scale, hidpi in cases:
+            with self.subTest(resolution=resolution, screenScale=screen_scale):
+                issues, _preview, _cmd, out = launcher.prepare(
+                    dict(cfg, resolution=resolution, screenScale=screen_scale), env, repo
+                )
+                self.assertEqual(issues, [])
+                self.assertEqual((out["CIDER_WIDTH"], out["CIDER_HEIGHT"]), tuple(resolution.split("x")))
+                self.assertEqual((out["CIDER_UI_SCALE"], out["CIDER_UI_HIDPI"]), (scale, hidpi))
+        for resolution, screen_scale, render_scale, scale, hidpi in (
+            ("1440x900", 2, 1, "1", "0"),
+            ("1440x900", 2, 2, "2", "1"),
+            ("1440x900", 1, 2, "2", "1"),
+        ):
+            with self.subTest(resolution=resolution, screenScale=screen_scale, renderScale=render_scale):
+                issues, _preview, _cmd, out = launcher.prepare(
+                    dict(cfg, resolution=resolution, screenScale=screen_scale, renderScale=render_scale), env, repo
+                )
+                self.assertEqual(issues, [])
+                self.assertEqual((out["CIDER_UI_SCALE"], out["CIDER_UI_HIDPI"]), (scale, hidpi))
+        for invalid in (0, -1, "2", True, float("nan")):
+            with self.subTest(invalid=invalid):
+                self.assertTrue(launcher.prepare(dict(cfg, screenScale=invalid), env, repo)[0])
+        for invalid in (-1, 5, "2", True):
+            with self.subTest(renderScale=invalid):
+                self.assertTrue(launcher.prepare(dict(cfg, renderScale=invalid), env, repo)[0])
+        self.assertTrue(launcher.prepare(
+            dict(cfg, resolution="2560x1600", screenScale=1, renderScale=2), env, repo
+        )[0])
+        result = json.loads(run_launcher("check", json.dumps(dict(
+            cfg, resolution="1440x900", screenScale=2, refreshHz=120
+        ))).stdout)
+        self.assertEqual(result["guestScale"], 2)
+        display = result["display"]
+        self.assertEqual((display["logicalWidth"], display["logicalHeight"]), (1440, 900))
+        self.assertEqual((display["backingWidth"], display["backingHeight"]), (2880, 1800))
+        self.assertEqual((display["scale"], display["hidpi"], display["ppi"]), (2, True, 280))
+        self.assertTrue(display["refreshLimited"])
+        self.assertEqual(display["effectiveRefreshHz"], 60)
+        result = json.loads(run_launcher("check", json.dumps(dict(
+            cfg, resolution="1440x900", screenScale=2, renderScale=1, refreshHz=120
+        ))).stdout)
+        display = result["display"]
+        self.assertEqual((display["backingWidth"], display["backingHeight"]), (1440, 900))
+        self.assertEqual((display["scale"], display["hidpi"], display["ppi"]), (1, False, 140))
+        self.assertFalse(display["refreshLimited"])
+        self.assertEqual(display["effectiveRefreshHz"], 120)
+
     def test_custom_display_and_debug(self):
         cfg, env, repo, *_ = self.make_desktop()
         for resolution in ("320x200", "3072x1920", "7680x4320"):

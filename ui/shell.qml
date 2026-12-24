@@ -82,6 +82,7 @@ ShellRoot {
     ApplicationWindow {
         id: window
         property bool quitAfterStop: false
+        Binding { target: controller; property: "screenScale"; value: Screen.devicePixelRatio }
         readonly property bool compact: width < 910
         width: 1040
         height: 680

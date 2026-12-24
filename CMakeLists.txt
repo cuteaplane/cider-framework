@@ -3,9 +3,6 @@
 cmake_minimum_required(VERSION 3.22)
 project(idroid LANGUAGES CXX ASM)
 
-# The standalone Android/Docker kernel has no x86_64 display MIG adapter.
-add_compile_definitions(CIDER_STANDALONE_KERNEL=1)
-
 # Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -1475,18 +1475,19 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     // reply and port right is handed to iokit::serve unchanged below. Turned off
     // with CIDER_DISPLAY_MIG=0, restoring the pre-existing path verbatim.
     {
-#if defined(CIDER_STANDALONE_KERNEL)
-      // Android/Docker standalone kernels have no x86_64 display adapter.
+#if defined(CIDER_FULL_DISPLAY_MIG)
+      // The full Cider build links the display MIG adapter as a static archive;
+      // strong references keep its archive member in the link.
+      extern bool cider_display_mig_enabled();
+      extern bool cider_display_mig_serve(Kobj, const Request&, ReplySpec&);
+      const bool display_mig_available = true;
+#else
+      // Android/Docker standalone kernels have no x86_64 display adapter; weak
+      // references let them link and skip the pre-dispatch when it is absent.
       extern bool cider_display_mig_enabled() __attribute__((weak));
       extern bool cider_display_mig_serve(Kobj, const Request&, ReplySpec&) __attribute__((weak));
       const bool display_mig_available =
           cider_display_mig_enabled != nullptr && cider_display_mig_serve != nullptr;
-#else
-      // Keep strong references in the full Cider build so the static display
-      // adapter archive member is pulled in rather than silently skipped.
-      extern bool cider_display_mig_enabled();
-      extern bool cider_display_mig_serve(Kobj, const Request&, ReplySpec&);
-      const bool display_mig_available = true;
 #endif
       if (display_mig_available && cider_display_mig_enabled()) {
         ReplySpec dp;

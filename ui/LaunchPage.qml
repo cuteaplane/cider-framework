@@ -24,6 +24,17 @@ Item {
     readonly property bool canRestore: !isCli && hasIssues && !!session.restoreDevice
     readonly property var config: session.config
     readonly property string graphicsName: ({panel: "Wayland 面板", gpu: "GPU 加速", direct: "GPU 直出"})[config.graphics]
+    readonly property string displaySummary: {
+        const d = session.display || {};
+        let screen = (config.resolution || "").replace("x", " × ");
+        if (d.backingWidth && d.backingHeight
+                && (d.backingWidth !== d.logicalWidth || d.backingHeight !== d.logicalHeight))
+            screen += " → " + d.backingWidth + " × " + d.backingHeight + " (" + d.scale + "×)";
+        let refresh = config.refreshHz ? config.refreshHz + " Hz" : "自动刷新率";
+        if (config.refreshHz && d.refreshLimited && d.effectiveRefreshHz)
+            refresh = config.refreshHz + " Hz → " + d.effectiveRefreshHz + " Hz";
+        return root.graphicsName + " · " + screen + " · " + refresh;
+    }
     readonly property var presets: [
         { label: "uname -m", command: "/usr/bin/uname -m" },
         { label: "uname -s", command: "/usr/bin/uname -s" },
@@ -51,7 +62,13 @@ Item {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 4
-                StyledText { text: row.title; font.weight: Font.DemiBold; font.pixelSize: 15 }
+                StyledText {
+                    Layout.fillWidth: true
+                    text: row.title
+                    font.weight: Font.DemiBold
+                    font.pixelSize: 15
+                    elide: Text.ElideRight
+                }
                 StyledText {
                     Layout.fillWidth: true
                     text: row.value
@@ -273,8 +290,7 @@ Item {
                     }
                     SummaryRow {
                         visible: !root.isCli
-                        title: root.graphicsName + "   ·   " + root.config.resolution.replace("x", " × ")
-                            + "   ·   " + (root.config.refreshHz ? root.config.refreshHz + " Hz" : "自动刷新率")
+                        title: root.displaySummary
                         value: [root.config.audio ? "音频开启" : "静音", root.config.network ? "共享网络" : "网络隔离",
                                 root.config.battery ? "同步电量" : "电池关闭",
                                 root.config.timeoutMinutes ? root.config.timeoutMinutes + " 分钟后停止" : "不限时"].join("    ·    ")

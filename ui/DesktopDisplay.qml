@@ -38,6 +38,7 @@ WaylandCompositor {
     WaylandOutput {
         id: desktopOutput
         sizeFollowsWindow: true
+        scaleFactor: display.session.guestScale
         window: DesktopFrame {
             id: frame
             launcher: display.launcher

@@ -33,7 +33,8 @@ constexpr const char* kUsage =
     "                      the writable guest root copy, shm, logs and sockets\n"
     "  --panel-socket PATH Unix panel socket inside the session directory\n"
     "  --audio-socket PATH Unix audio socket inside the session directory\n"
-    "  --battery-socket PATH Unix battery socket inside the session directory\n";
+    "  --battery-socket PATH Unix battery socket inside the session directory\n"
+    "  --panel WxH[@PPI]   guest framebuffer resolution and physical PPI\n";
 
 // Validates and canonicalizes a directory argument for the named option.
 bool canonicalize_dir(const char* option, const std::string& raw, std::string& canonical,
@@ -496,12 +497,28 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
 
   uint32_t panel_width = 0;
   uint32_t panel_height = 0;
+  uint32_t panel_ppi = 0;
+  bool has_panel_ppi = false;
   if (has_panel) {
+    const std::string::size_type at = panel_arg.find('@');
+    const std::string geometry = at == std::string::npos ? panel_arg : panel_arg.substr(0, at);
     unsigned pw = 0, ph = 0;
     char trailing = '\0';
-    if (std::sscanf(panel_arg.c_str(), "%ux%u%c", &pw, &ph, &trailing) != 2 ||
-        pw < 320 || pw > 7680 || ph < 200 || ph > 4320) {
-      std::fprintf(stderr, "cider: invalid --panel value: %s (expected WxH, e.g. 2880x1800)\n",
+    bool valid = std::sscanf(geometry.c_str(), "%ux%u%c", &pw, &ph, &trailing) == 2 &&
+                 pw >= 320 && pw <= 7680 && ph >= 200 && ph <= 4320;
+    if (valid && at != std::string::npos) {
+      const std::string suffix = panel_arg.substr(at + 1);
+      unsigned ppi = 0;
+      valid = !suffix.empty() && std::sscanf(suffix.c_str(), "%u%c", &ppi, &trailing) == 1 &&
+              ppi >= 120 && ppi <= 1000;
+      if (valid) {
+        panel_ppi = ppi;
+        has_panel_ppi = true;
+      }
+    }
+    if (!valid) {
+      std::fprintf(stderr,
+                   "cider: invalid --panel value: %s (expected WxH or WxH@PPI, e.g. 2880x1800@280)\n",
                    panel_arg.c_str());
       print_usage(stderr);
       exit_code = kExitUsage;
@@ -537,6 +554,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.has_panel_size = has_panel;
   out.panel_width = panel_width;
   out.panel_height = panel_height;
+  out.has_panel_ppi = has_panel_ppi;
+  out.panel_ppi = panel_ppi;
   exit_code = kExitOk;
   return true;
 }

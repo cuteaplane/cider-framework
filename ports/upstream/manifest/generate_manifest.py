@@ -188,7 +188,7 @@ SOURCES = [
         "name": "mig.cpp",
         "classification": "patched",
         "owner": "K4",
-        "patch_reason": "改 kb / 16、整段预留扣减、CPU 类型及子类型、host_page_size 和 note_copy；x86_64 下 MIG 202 返回 4096 与正确架构。",
+        "patch_reason": "改 kb / 16、整段预留扣减、CPU 类型及子类型、host_page_size 和 note_copy；x86_64 下 MIG 202 返回 4096 与正确架构；2800-2899 段增加 Cider 显示 MIG 预分发钩子（完整 Cider 构建以强引用链接显示适配器，独立内核用弱引用在无适配器时跳过）。",
         "verification_focus": "验证 MIG 202 页面/CPU 字段与 host/task MIG 服务。",
     },
     {

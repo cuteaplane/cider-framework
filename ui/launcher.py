@@ -8,6 +8,7 @@ environment; ``run`` revalidates before executing the desktop script or CLI.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -38,6 +39,8 @@ CONFIG_KEYS = frozenset(
         "timeoutMinutes",
         "profile",
         "seedDir",
+        "screenScale",
+        "renderScale",
     )
 )
 COMPONENTS = {
@@ -55,6 +58,13 @@ PANEL_REL = "host/linux/panel/cider-panel-wayland"
 AUDIO_REL = "host/linux/audio/cider-audio-linux"
 RES_RE = re.compile(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})")
 STOP_GRACE = 5
+# Guest framebuffers above this cannot pass kernel --panel or the panel client.
+PANEL_MAX_WIDTH = 4096
+PANEL_MAX_HEIGHT = 2160
+# Guest EDID has one detailed timing with a 16-bit 10 kHz pixel clock.
+EDID_MAX_PIXEL_CLOCK = 65535 * 10000
+DEFAULT_PPI = 140
+HIDPI_PPI = 280
 
 
 def _executable(path):
@@ -74,6 +84,73 @@ def _infer_tool(runner, relative):
     return candidate if os.path.basename(parent) == "upstream" or os.path.exists(candidate) else None
 
 
+def _host_device_scale(config):
+    dpr = config.get("screenScale", 1) if isinstance(config, dict) else 1
+    if isinstance(dpr, bool) or not isinstance(dpr, (int, float)) or not math.isfinite(dpr):
+        return 1.0
+    return float(dpr)
+
+
+def _resolution_size(config):
+    resolution = config.get("resolution") if isinstance(config, dict) else None
+    match = RES_RE.fullmatch(resolution) if isinstance(resolution, str) else None
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def display_metrics_for(config):
+    """Logical/backing display layout and EDID refresh limit for the GUI."""
+    dpr = _host_device_scale(config)
+    explicit = config.get("renderScale", 0) if isinstance(config, dict) else 0
+    auto = not (type(explicit) is int and 1 <= explicit <= 4)
+    if auto:
+        scale = 1 if dpr <= 1.01 else min(4, int(math.ceil(dpr - 0.01)))
+    else:
+        scale = explicit
+    size = _resolution_size(config)
+    width, height = size if size else (0, 0)
+    # Automatic scaling falls back to native pixels when the backing would
+    # exceed the guest attachment limit; explicit scales are validated by the
+    # caller instead so the GUI can report the conflict.
+    if (auto and size
+            and (width * scale > PANEL_MAX_WIDTH or height * scale > PANEL_MAX_HEIGHT)):
+        scale = 1
+    backing_width, backing_height = width * scale, height * scale
+    hidpi = scale > 1
+    max_refresh = 0
+    if backing_width and backing_height:
+        slot = (backing_width + 464) * (backing_height + 34)
+        if slot:
+            max_refresh = EDID_MAX_PIXEL_CLOCK // slot
+    refresh = config.get("refreshHz", 0) if isinstance(config, dict) else 0
+    requested = refresh if type(refresh) is int and 15 <= refresh <= 240 else 0
+    effective = requested
+    limited = False
+    if requested and max_refresh and requested > max_refresh:
+        effective = 60 if max_refresh >= 60 else 30
+        limited = effective != requested
+    return {
+        "logicalWidth": width,
+        "logicalHeight": height,
+        "backingWidth": backing_width,
+        "backingHeight": backing_height,
+        "scale": scale,
+        "hidpi": hidpi,
+        "ppi": HIDPI_PPI if hidpi else DEFAULT_PPI,
+        "maxRefreshHz": max_refresh,
+        "effectiveRefreshHz": effective,
+        "refreshLimited": limited,
+        "renderScaleAuto": auto,
+    }
+
+
+def display_scale_for(config):
+    """Host devicePixelRatio/renderScale -> (guest backing scale, HiDPI mode)."""
+    metrics = display_metrics_for(config)
+    return metrics["scale"], metrics["hidpi"]
+
+
 def _desktop_settings(config, issues):
     """Translate only UI-owned options; never pass arbitrary settings into env."""
     refresh = config.get("refreshHz", 0)
@@ -82,6 +159,22 @@ def _desktop_settings(config, issues):
         issues.append("刷新率应为自动或 15–240 Hz")
     if type(timeout) is not int or timeout < 0:
         issues.append("自动停止时间应为非负整数")
+    screen_scale = config.get("screenScale", 1)
+    if (isinstance(screen_scale, bool) or not isinstance(screen_scale, (int, float))
+            or not math.isfinite(screen_scale) or not 0.5 <= screen_scale <= 8):
+        issues.append("显示缩放必须为 0.5 至 8")
+    render_scale = config.get("renderScale", 0)
+    if type(render_scale) is not int or not 0 <= render_scale <= 4:
+        issues.append("渲染缩放应为自动(0)或 1–4 倍")
+    display = display_metrics_for(config)
+    if (type(render_scale) is int and render_scale > 0 and display["logicalWidth"]
+            and (display["backingWidth"] > PANEL_MAX_WIDTH
+                 or display["backingHeight"] > PANEL_MAX_HEIGHT)):
+        issues.append(
+            f"渲染缩放 {render_scale}× 超出显示上限 "
+            f"{PANEL_MAX_WIDTH}x{PANEL_MAX_HEIGHT}"
+        )
+    guest_scale, hidpi = display["scale"], display["hidpi"]
     result = {
         "CIDER_REFRESH_HZ": str(refresh) if refresh else "",
         "CIDER_TIMEOUT": f"{timeout}m" if timeout else "",
@@ -89,6 +182,8 @@ def _desktop_settings(config, issues):
         "CIDER_PANEL_STATS": "1" if config.get("verbose") else "0",
         "CIDER_GPU_VERBOSE": "1" if config.get("verbose") else "0",
         "CIDER_TITLE": config.get("windowTitle") or "Cider macOS Desktop",
+        "CIDER_UI_SCALE": str(guest_scale),
+        "CIDER_UI_HIDPI": "1" if hidpi else "0",
     }
     profile = config.get("profile")
     if profile:
@@ -351,7 +446,10 @@ def main():
         root = config.get("rootDir") if isinstance(config, dict) else None
         details = facts(root if isinstance(root, str) and os.path.isabs(root) else "")
         device = restore_device(config, os.environ) if issues else ""
-        print(json.dumps({"issues": issues, "preview": preview, "facts": details, "restoreDevice": device}))
+        display = display_metrics_for(config)
+        print(json.dumps({"issues": issues, "preview": preview, "facts": details,
+                          "restoreDevice": device, "guestScale": display["scale"],
+                          "display": display}))
         return 0
     if sys.argv[1] == "restore" and restore_device(config, os.environ):
         # Restore only the standard, environment-selected paths. Never feed

@@ -684,6 +684,9 @@ bool apply_device_links(const cider::runner::CliOptions& options, std::string& e
   if (options.has_panel_size && options.panel_width > 0 && options.panel_height > 0) {
     idroid::iokit::g_panel_width = options.panel_width;
     idroid::iokit::g_panel_height = options.panel_height;
+    if (options.has_panel_ppi && options.panel_ppi >= 120 && options.panel_ppi <= 1000) {
+      idroid::iokit::g_panel_ppi = options.panel_ppi;
+    }
   }
   if (!options.has_panel_socket && !options.has_audio_socket &&
       !options.has_battery_socket) {

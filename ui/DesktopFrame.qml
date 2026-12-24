@@ -21,6 +21,12 @@ ApplicationWindow {
     readonly property real headerHeight: 52
     readonly property string displayTitle: session.config.windowTitle || "Cider macOS Desktop"
     readonly property string resolutionText: session.config.resolution
+    readonly property string displayText: {
+        const d = session.display || {};
+        const logical = d.logicalWidth && d.logicalHeight
+            ? d.logicalWidth + " × " + d.logicalHeight : resolutionText.replace("x", " × ");
+        return d.scale > 1 ? logical + " · " + d.scale + "× HiDPI" : logical;
+    }
     readonly property string graphicsName: ({
         panel: "Wayland 面板",
         gpu: "GPU 加速",
@@ -30,8 +36,19 @@ ApplicationWindow {
         const dimensions = resolutionText.split("x").map(Number);
         return Qt.size(dimensions[0], dimensions[1]);
     }
-    readonly property real initialScale: Math.min(1, Screen.desktopAvailableWidth * 0.88 / frameSize.width,
-                                                 (Screen.desktopAvailableHeight * 0.88 - headerHeight) / frameSize.height)
+    // The configured resolution is the guest desktop's logical size. The
+    // guest framebuffer is backed at the host scale, and the window is sized
+    // in physical pixels so the image maps 1:1 instead of being stretched.
+    readonly property real hostDpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
+    readonly property size backingSize: Qt.size(Math.round(frameSize.width * session.guestScale),
+                                                Math.round(frameSize.height * session.guestScale))
+    readonly property real initialScale: {
+        const availableWidth = Screen.desktopAvailableWidth * hostDpr;
+        const availableHeight = Screen.desktopAvailableHeight * hostDpr;
+        const headerPixels = headerHeight * hostDpr;
+        return Math.min(1, availableWidth * 0.88 / backingSize.width,
+                        Math.max(0.1, availableHeight * 0.88 - headerPixels) / backingSize.height);
+    }
     readonly property string loadingStatus: session.stopping ? "正在停止 Cider 桌面"
         : session.running ? "正在启动 macOS 桌面" : "正在准备 macOS 桌面"
 
@@ -40,10 +57,10 @@ ApplicationWindow {
 
     title: displayTitle
     visible: true
-    width: Math.round(frameSize.width * initialScale)
-    height: Math.round(frameSize.height * initialScale) + headerHeight
-    minimumWidth: 720
-    minimumHeight: 480
+    width: Math.round(backingSize.width * initialScale / hostDpr)
+    height: Math.round(backingSize.height * initialScale / hostDpr) + headerHeight
+    minimumWidth: Math.min(720, Math.round(backingSize.width / hostDpr))
+    minimumHeight: Math.min(480, Math.round(backingSize.height / hostDpr) + headerHeight)
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
     color: Style.surface
 
@@ -193,7 +210,7 @@ ApplicationWindow {
             }
             StyledText {
                 Layout.alignment: Qt.AlignHCenter
-                text: window.resolutionText + "  ·  " + window.graphicsName
+                text: window.displayText + "  ·  " + window.graphicsName
                 font.pixelSize: 12
                 color: Style.surfaceVariantText
             }
@@ -294,7 +311,7 @@ ApplicationWindow {
                         Layout.alignment: Qt.AlignVCenter
                     }
                     StyledText {
-                        text: window.resolutionText
+                        text: window.displayText
                         font.pixelSize: 12
                         color: Style.surfaceVariantText
                         Layout.alignment: Qt.AlignVCenter

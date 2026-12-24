@@ -118,6 +118,14 @@ endif()
 # never links the legacy B5/D3/D4/minimal bridge.
 cider_add_optional_subdirectory("upstream")
 
+option(CIDER_BUILD_UNROSETTA2 "Build the experimental static ARM64 Mach-O runner" OFF)
+if(CIDER_BUILD_UNROSETTA2)
+  if(NOT CIDER_UPSTREAM_MOUNT_ADAPTERS)
+    message(FATAL_ERROR "UnRosetta2 requires CIDER_UPSTREAM_MOUNT_ADAPTERS=ON")
+  endif()
+  add_subdirectory(unrosetta2)
+endif()
+
 if(CIDER_BUILD_TESTS)
   if(EXISTS "${CIDER_REPO_ROOT}/tests/ports/CMakeLists.txt")
     add_subdirectory("${CIDER_REPO_ROOT}/tests/ports" "${CMAKE_BINARY_DIR}/tests/ports")

@@ -17,6 +17,9 @@ Scope {
     required property var openDesktop
     property string restoreDevice: ""
     property bool restoring: false
+    property real screenScale: 1
+    property int guestScale: 1
+    property var display: ({})
     signal finished()
     readonly property alias config: options
     readonly property alias logs: output
@@ -54,7 +57,8 @@ Scope {
         graphics: options.graphics, audio: options.audio, network: options.network, battery: options.battery,
         refreshHz: options.refreshHz, windowTitle: options.windowTitle, keepSession: options.keepSession,
         timeoutMinutes: options.timeoutMinutes, profile: options.profile, seedDir: options.seedDir,
-        components: options.components, verbose: options.verbose
+        components: options.components, verbose: options.verbose, screenScale: root.screenScale,
+        renderScale: options.renderScale
     })
     onRequestChanged: check()
     property bool startDesktop: Quickshell.env("CIDER_UI_START_DESKTOP") === "1"
@@ -73,6 +77,7 @@ Scope {
         property string runner: Quickshell.env("CIDER_BIN")
         property string stateDir: Quickshell.env("CIDER_STATE_DIR") || (Quickshell.env("CIDER_STAGE_DIR") || "/tmp/cider-m3-ws/stage") + "/state"
         property string resolution: "1440x900"
+        property int renderScale: 0
         property string graphics: "panel"
         property bool audio: false
         property bool battery: false
@@ -134,6 +139,8 @@ Scope {
                 root.restoreDevice = data.restoreDevice;
                 root.preview = data.preview;
                 root.facts = data.facts;
+                root.display = data.display && typeof data.display === "object" ? data.display : ({});
+                root.guestScale = Number(data.guestScale) || Number(root.display.scale) || 1;
             } catch (error) {
                 root.issues = ["无法检查运行环境：" + (errorOutput.text.trim() || "退出码 " + code)];
                 root.facts = {};

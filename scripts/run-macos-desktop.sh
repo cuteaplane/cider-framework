@@ -160,6 +160,47 @@ fi
 if [[ -z "$WIDTH" ]]; then WIDTH=1440; fi
 if [[ -z "$HEIGHT" ]]; then HEIGHT=900; fi
 
+# The configured resolution is the guest desktop's logical size. On a HiDPI
+# host the guest renders at a scaled backing (e.g. 1440x900 -> 2880x1800) and
+# macOS picks the matching Retina/HiDPI display mode via the reported PPI.
+UI_SCALE="${CIDER_UI_SCALE:-1}"
+UI_HIDPI="${CIDER_UI_HIDPI:-0}"
+case "$UI_SCALE" in
+  1|2|3|4) ;;
+  *) echo "ERROR: CIDER_UI_SCALE 必须为 1 至 4: $UI_SCALE" >&2; exit 2 ;;
+esac
+case "$UI_HIDPI" in
+  0|1) ;;
+  *) echo "ERROR: CIDER_UI_HIDPI 必须为 0 或 1: $UI_HIDPI" >&2; exit 2 ;;
+esac
+PANEL_WIDTH=$((WIDTH * UI_SCALE))
+PANEL_HEIGHT=$((HEIGHT * UI_SCALE))
+if ((PANEL_WIDTH > 4096 || PANEL_HEIGHT > 4096)); then
+  UI_SCALE=1
+  PANEL_WIDTH=$WIDTH
+  PANEL_HEIGHT=$HEIGHT
+fi
+if [[ "$UI_HIDPI" == "1" ]]; then PANEL_PPI=280; else PANEL_PPI=140; fi
+
+# The guest EDID carries one detailed timing whose pixel clock is a 16-bit
+# 10 kHz value (655.35 MHz max) and the guest CVT formula uses fixed blanking.
+# A 3K backing at 120 Hz exceeds that (e.g. 2880x1800 -> 736 MHz), leaving
+# the guest EDID empty.  Keep invalid user values verbatim so the runner can
+# reject them, and fall back to 60 Hz (or 30 Hz for very large modes) when a
+# valid request cannot be encoded.
+GUEST_REFRESH_HZ="$REFRESH_HZ"
+if [[ "$REFRESH_HZ" =~ ^[0-9]{1,3}$ ]] && (( REFRESH_HZ >= 15 && REFRESH_HZ <= 240 )); then
+  edid_max_clock=$((65535 * 10000))
+  if (( (PANEL_WIDTH + 464) * (PANEL_HEIGHT + 34) * REFRESH_HZ > edid_max_clock )); then
+    if (( (PANEL_WIDTH + 464) * (PANEL_HEIGHT + 34) * 60 <= edid_max_clock )); then
+      GUEST_REFRESH_HZ=60
+    else
+      GUEST_REFRESH_HZ=30
+    fi
+    echo "WARNING: ${PANEL_WIDTH}x${PANEL_HEIGHT} 的客体 EDID 不支持 ${REFRESH_HZ} Hz，刷新率调整为 ${GUEST_REFRESH_HZ} Hz" >&2
+  fi
+fi
+
 [[ -d "$FR/System" && -e "$FR/System/Library/dyld" ]] || {
   echo "ERROR: 需要已挂载的只读合并根 CIDER_FULLROOT=$FR" >&2
   exit 2
@@ -329,8 +370,8 @@ echo "session=$S"
 echo "state=$STATE_DIR"
 if [[ "$ENABLE_GPU_DIRECT" == "1" ]]; then
   echo "gpu_direct=${WIDTH}x${HEIGHT}"
-  if [[ -n "$REFRESH_HZ" ]]; then
-    echo "refresh_target_hz=$REFRESH_HZ"
+  if [[ -n "$GUEST_REFRESH_HZ" ]]; then
+    echo "refresh_target_hz=$GUEST_REFRESH_HZ"
   fi
   if [[ -n "$FPS_FILE" ]]; then
     echo "fps_file=$FPS_FILE"
@@ -1289,7 +1330,7 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
   if [[ "$ENABLE_GPU_DIRECT" == "1" ]]; then
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
-    gpu_host_args+=(--mode "${WIDTH}x${HEIGHT}" --display "direct:$S/sockets/panel.sock")
+    gpu_host_args+=(--mode "${PANEL_WIDTH}x${PANEL_HEIGHT}" --display "direct:$S/sockets/panel.sock")
   fi
   CIDER_TITLE="$TITLE" "$GPU_HOST" "${gpu_host_args[@]}" \
     "$S/sockets/gpu.sock" >"$L/gpu-host.log" 2>&1 &
@@ -1307,8 +1348,8 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
 fi
 
 refresh_args=()
-if [[ -n "$REFRESH_HZ" ]]; then
-  refresh_args=(--refresh "$REFRESH_HZ")
+if [[ -n "$GUEST_REFRESH_HZ" ]]; then
+  refresh_args=(--refresh "$GUEST_REFRESH_HZ")
 fi
 
 audio_args=()
@@ -1327,7 +1368,7 @@ if [[ "$ENABLE_BATTERY" == "1" ]]; then
   battery_args=(--battery-socket "$S/sockets/battery.sock")
 fi
 
-cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --panel "${WIDTH}x${HEIGHT}" "${refresh_args[@]}" "${gpu_args[@]}" "${audio_args[@]}" "${battery_args[@]}" --dyld -- /sbin/launchd)
+cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --panel "${PANEL_WIDTH}x${PANEL_HEIGHT}@${PANEL_PPI}" "${refresh_args[@]}" "${gpu_args[@]}" "${audio_args[@]}" "${battery_args[@]}" --dyld -- /sbin/launchd)
 rc=0
 if [[ -n "$TIMEOUT" ]]; then
   timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?

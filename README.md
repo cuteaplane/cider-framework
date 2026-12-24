@@ -106,6 +106,35 @@ ctest --test-dir build/ports --output-on-failure
 
 早期的独立兼容桥仍保留在仓库中，主要用于开发和对照测试。如果需要构建它，请在配置 CMake 时加入 `-DCIDER_BUILD_LEGACY_BRIDGE=ON`。
 
+### UnRosetta2（实验性 ARM64 执行器）
+
+独立命令 `unrosetta2 <Mach-O> [参数...]` 执行自制的静态 ARM64 程序，复用 Cider 的 Darwin `write`（仅标准输出和标准错误）和 `exit`。默认构建不启用它。启用时可在构建阶段选择一个后端，均不需要 Apple 固件或 SDK。
+
+**Dynarmic JIT**：参考 [WSM 的 A64 执行器](https://github.com/teamCreating/wsm/blob/main/docs/05-tradeoffs.md)，使用 [x86sim/dynarmic](https://github.com/x86sim/dynarmic) 将 ARM64 指令即时编译为 x86_64 代码。需要 Git、C 编译器和 Boost 开发头文件（如 `libboost-dev`），无需 Unicorn。首次配置会下载固定版本及所需子模块；若已有对应源码和子模块，可追加 `-DFETCHCONTENT_SOURCE_DIR_DYNARMIC=/绝对路径/dynarmic` 离线构建。
+
+```bash
+cmake -S ports -B build/arm64-jit -G Ninja -DCMAKE_CXX_COMPILER=clang++-21 \
+    -DCMAKE_BUILD_TYPE=Release -DCIDER_BUILD_UNROSETTA2=ON -DCIDER_UNROSETTA2_BACKEND=dynarmic
+cmake --build build/arm64-jit --target unrosetta2
+python3 -B tests/ports/UnRosetta2/guest.py --out build/arm64-jit/hello.macho
+build/arm64-jit/unrosetta2/unrosetta2 build/arm64-jit/hello.macho
+ctest --test-dir build/arm64-jit -R '^unrosetta2_' --output-on-failure
+```
+
+**[Unicorn 2](https://github.com/unicorn-engine/unicorn)**（启用 UnRosetta2 时的默认后端）：也可直接安装带 ARM64 支持的 Unicorn 2 开发包，省略 pip 和 `CMAKE_PREFIX_PATH`。
+
+```bash
+python3 -m pip install --target build/unrosetta2-deps --only-binary=:all: --no-deps unicorn==2.1.4
+cmake -S ports -B build/arm64-clang -G Ninja -DCMAKE_CXX_COMPILER=clang++-21 \
+    -DCIDER_BUILD_UNROSETTA2=ON -DCMAKE_PREFIX_PATH="$PWD/build/unrosetta2-deps/unicorn"
+cmake --build build/arm64-clang --target unrosetta2
+python3 -B tests/ports/UnRosetta2/guest.py --out build/arm64-clang/hello.macho
+build/arm64-clang/unrosetta2/unrosetta2 build/arm64-clang/hello.macho
+ctest --test-dir build/arm64-clang -R '^unrosetta2_' --output-on-failure
+```
+
+两个示例都应输出 `Hello, UnRosetta2!`，退出码为 0。仅用于可信、单线程测试程序，要求单架构、16 KiB 对齐的静态映像和 `LC_UNIXTHREAD` 入口；不支持 arm64e、dyld 或 macOS 27 系统启动。
+
 ## 运行 macOS 程序
 
 假设你已经准备好了 Intel macOS 根文件系统，可以尝试运行：
@@ -152,6 +181,8 @@ CIDER_DCOMMON_DIR=/path/to/dux-qml-common/DCommon \
 启动器需要 Python 3、Quickshell、Qt 6 Quick Controls、Dialogs、Layouts、Shapes、Effects 和 Qt SVG。
 
 显示 macOS 桌面还需要与本机 Qt 版本匹配的 Qt Wayland Compositor。在 Debian 和 Ubuntu 上，对应的软件包为 `qml6-module-qtwayland-compositor`。
+
+分辨率按桌面逻辑像素计；在 HiDPI 宿主（如 2× 缩放）上，启动器会为客体生成对应倍数的 backing 像素并让 macOS 以 HiDPI 模式渲染（例如逻辑 1440x900 对应 2880x1800 backing），窗口按物理像素映射显示（放得下时 1:1，超出屏幕才等比缩小），避免把低分辨率画面拉伸变糊。启动器中的“渲染缩放”可设为自动或 1×–4×：选 1× 时严格按所选逻辑分辨率直接渲染，过高倍率超出 4096×2160 会被拒绝。现有客体 EDID 像素时钟上限为 655.35 MHz，超过该上限的刷新率（如 2880x1800@120）会自动回退到 60 Hz。
 
 启动器提供三个页面：
 
