@@ -10,7 +10,7 @@
 
 #include <ucontext.h>
 
-#include "proc.h"
+#include "upstream/dispatch/proc_compat.h"
 #include "signals.h"
 #include "trap.h"
 

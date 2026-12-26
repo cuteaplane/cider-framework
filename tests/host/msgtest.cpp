@@ -483,6 +483,8 @@ static void descriptor_validation(uint32_t port) {
       memcpy(&addr, d, 8);
       memcpy(&count, d + 12, 4);
       check(count == 1 && addr && reinterpret_cast<const uint32_t*>(addr)[0] == 0, "...holding its one null name");
+      check(d[8] == 1 && d[9] == 1 && d[10] == 17,
+            "...OOL ports receiver descriptor is deallocate+virtual with MOVE_SEND disposition");
       if (addr) vm::deallocate(addr, count * 4ull);
     };
     uint32_t size = build(kMaxPorts + 1, false);

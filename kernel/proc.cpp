@@ -2555,10 +2555,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pslot = -1;
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used && !g->procs[k].cleanup_pending) { pslot = k; break; }
-    if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (pslot < 0) {
+      if (std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY")) std::fprintf(stderr, "unrosetta2: spawn EAGAIN pslot\n");
+      return trap::Sys::fail(d::EAGAIN_);
+    }
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
-    if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
+    if (slot < 0) {
+      if (std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY")) std::fprintf(stderr, "unrosetta2: spawn EAGAIN task pid=%d\n", pid);
+      return trap::Sys::fail(d::EAGAIN_);
+    }
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
@@ -2635,6 +2641,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) {
     int e = errno;
+    if (std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY")) std::fprintf(stderr, "unrosetta2: spawn fork failed errno=%d pid=%d\n", e, pid);
     discard_child(pslot, slot, pid);
     return finish(trap::Sys::fail(d::err(e)));
   }

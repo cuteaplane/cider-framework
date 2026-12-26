@@ -4,6 +4,7 @@
 
 #include "runner/cli.h"
 
+#include <array>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -11,6 +12,8 @@
 #include <cstring>
 #include <string_view>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <utility>
 
 #include "runner/banner.h"
@@ -27,6 +30,11 @@ constexpr const char* kUsage =
     "             [--panel-socket <path>] [--audio-socket <path>]\n"
     "             [--battery-socket <path>]\n"
     "             --root <rootfs-dir> --dyld -- <guest-path> [args...]\n"
+    "       cider --arch arm64e --root <rootfs-dir> --dyld -- /guest/program [args...]\n"
+    "       cider --arch arm64e --session-dir <private-dir> -- /static-arm64.macho [args...]\n"
+    "  --arch x86_64|arm64e  guest ABI / experimental translated mode (default x86_64)\n"
+    "  --require-pointer-authentication  require genuine pointer authentication\n"
+    "                      currently unsupported; fail before guest execution (exit 2)\n"
     "  --boot-mode cli     single guest program as guest PID 100 (default)\n"
     "  --boot-mode launchd guest /sbin/launchd as guest PID 1\n"
     "  --session-dir DIR   prepared private session directory (0700) holding\n"
@@ -104,6 +112,15 @@ void print_usage(std::FILE* stream) noexcept {
   std::fprintf(stream, "%s", kUsage);
 }
 
+const char* guest_arch_name(GuestArch arch) noexcept {
+  return arch == GuestArch::kArm64e ? "arm64e" : "x86_64";
+}
+bool parse_guest_arch(std::string_view text, GuestArch& arch) noexcept {
+  if (text == "x86_64") { arch = GuestArch::kX86_64; return true; }
+  if (text == "arm64e") { arch = GuestArch::kArm64e; return true; }
+  return false;
+}
+
 const char* boot_mode_name(BootMode mode) noexcept {
   switch (mode) {
     case BootMode::kCli:
@@ -157,6 +174,84 @@ bool canonicalize_session_dir(const std::string& raw, std::string& canonical,
   return canonicalize_dir("--session-dir", raw, canonical, error);
 }
 
+bool read_session_material(const std::string& session_dir, GuestArch arch,
+                           std::optional<SessionMaterial>& out, std::string& error) {
+  out.reset();
+  error.clear();
+  if (!session::check_session_dir(session_dir, error)) return false;
+  int dir = ::open(session_dir.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir < 0) { error = "cannot open session material directory"; return false; }
+  int fd = ::openat(dir, "guest.materials", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  const int open_error = errno;
+  ::close(dir);
+  if (fd < 0) {
+    if (open_error == ENOENT) return true;
+    error = "cannot open private session guest.materials";
+    return false;
+  }
+  struct stat st{};
+  std::array<char, 256> bytes{};
+  bool valid = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+      st.st_uid == ::geteuid() && st.st_nlink == 1 && (st.st_mode & 0777) == 0600 &&
+      st.st_size > 0 && st.st_size < static_cast<off_t>(bytes.size());
+  size_t done = 0;
+  if (valid) {
+    // Bounded, exact read on the opened object; reject concurrent changes.
+    while (done < static_cast<size_t>(st.st_size)) {
+      const ssize_t n = ::pread(fd, bytes.data() + done, st.st_size - done, done);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) { valid = false; break; }
+      done += static_cast<size_t>(n);
+    }
+    char extra = 0;
+    valid = valid && ::pread(fd, &extra, 1, done) == 0;
+  }
+  ::close(fd);
+  auto bad = [&] { error = "invalid private session guest.materials descriptor"; return false; };
+  if (!valid) return bad();
+  std::string_view remaining(bytes.data(), done);
+  auto field = [&](std::string_view key, std::string_view& value) {
+    const size_t end = remaining.find('\n');
+    if (end == std::string_view::npos || !remaining.starts_with(key) || end < key.size())
+      return false;
+    value = remaining.substr(key.size(), end - key.size());
+    remaining.remove_prefix(end + 1);
+    return true;
+  };
+  std::string_view version, architecture, build, subtype, uuid, digest;
+  if (!field("version=", version) || version != "1" ||
+      !field("arch=", architecture) || architecture != "arm64e" ||
+      !field("build=", build) || build.empty() || build.size() > 64 ||
+      !field("dyld_subtype=", subtype) || (subtype != "0" && subtype != "2") ||
+      !field("cache_uuid=", uuid) || uuid.size() != 36 ||
+      !field("version_sha256=", digest) || digest.size() != 64 || !remaining.empty()) return bad();
+  for (unsigned char c : build) {
+    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+          (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == '.')) return bad();
+  }
+  bool nonzero = false;
+  for (size_t i = 0; i < uuid.size(); ++i) {
+    const char c = uuid[i];
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (c != '-') return bad();
+    } else {
+      if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return bad();
+      nonzero |= c != '0';
+    }
+  }
+  if (!nonzero) return bad();
+  for (char c : digest)
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return bad();
+  if (arch != GuestArch::kArm64e) {
+    error = "session material architecture arm64e conflicts with requested x86_64";
+    return false;
+  }
+  out.emplace(SessionMaterial{GuestArch::kArm64e, std::string(build),
+                              subtype == "2" ? 2u : 0u, std::string(uuid),
+                              std::string(digest)});
+  return true;
+}
+
 bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   exit_code = kExitOk;
 
@@ -176,6 +271,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   bool dyld_mode = false;
   bool raw_args = false;
   std::string root_arg;
+  bool has_arch = false;
+  std::string arch_arg;
   bool has_boot_mode = false;
   std::string boot_mode_arg;
   bool has_session_dir = false;
@@ -202,6 +299,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     bool* seen;
   };
   const ValueOption value_options[] = {
+      {"--arch", &arch_arg, &has_arch},
       {"--boot-mode", &boot_mode_arg, &has_boot_mode},
       {"--session-dir", &session_dir_arg, &has_session_dir},
       {"--panel-socket", &panel_socket_arg, &has_panel_socket},
@@ -226,6 +324,11 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     if (arg == "--help" || arg == "-h") {
       print_usage(stderr);
       exit_code = kExitOk;
+      return false;
+    }
+    if (arg == kRequirePointerAuthentication) {
+      std::fprintf(stderr, "cider: %s\n", kPointerAuthenticationUnsupported);
+      exit_code = kExitUsage;
       return false;
     }
     if (arg == "--load-only") {
@@ -269,6 +372,11 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
         } else {
           value = std::string(arg.substr(name.size() + 1));
         }
+        if (option.seen == &has_arch && has_arch) {
+          std::fprintf(stderr, "cider: repeated --arch\n");
+          exit_code = kExitUsage;
+          return false;
+        }
         *option.value = std::move(value);
         *option.seen = true;
         handled_value = true;
@@ -290,10 +398,18 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       return false;
     }
     positional.emplace_back(raw);
-    if (dyld_mode) {
+    if (dyld_mode || (has_arch && arch_arg == "arm64e")) {
       // Remaining tokens after the guest path belong verbatim to the guest.
       raw_args = true;
     }
+  }
+
+  GuestArch arch = GuestArch::kX86_64;
+  if (has_arch && !parse_guest_arch(arch_arg, arch)) {
+    std::fprintf(stderr, "cider: invalid --arch %s (expected x86_64 or arm64e)\n",
+                 arch_arg.c_str());
+    exit_code = kExitUsage;
+    return false;
   }
 
   BootMode boot_mode = BootMode::kCli;
@@ -333,12 +449,25 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     }
     guest_args.assign(positional.begin() + 1, positional.end());
   } else {
-    if (positional.size() != 1) {
+    if (positional.size() != 1 && arch != GuestArch::kArm64e) {
       std::fprintf(stderr, "cider: expected exactly one Mach-O path\n");
       exit_code = kExitUsage;
       return false;
     }
     macho_path = positional.front();
+    if (arch == GuestArch::kArm64e) {
+      if (has_root) {
+        std::fprintf(stderr, "cider: ARM64e --root requires --dyld; static programs use --session-dir\n");
+        exit_code = kExitUsage;
+        return false;
+      }
+      if (has_session_dir && (macho_path.empty() || macho_path.front() != '/')) {
+        std::fprintf(stderr, "cider: static ARM64e program must be an absolute session-root path\n");
+        exit_code = kExitUsage;
+        return false;
+      }
+      guest_args.assign(positional.begin() + 1, positional.end());
+    }
     if (macho_path.empty()) {
       std::fprintf(stderr, "cider: missing Mach-O path\n");
       print_usage(stderr);
@@ -529,6 +658,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   }
 
   out = CliOptions{};
+  out.arch = arch;
   out.load_only = load_only;
   out.has_root = has_root;
   out.dyld_mode = dyld_mode;

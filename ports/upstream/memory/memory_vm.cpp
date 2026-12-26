@@ -16,6 +16,7 @@
 
 #include "vm.h"
 #include "memobj.h"
+#include "api/guest_memory_provider.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -1781,6 +1782,44 @@ void release(uint64_t addr, uint64_t len) {
 
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
              int prot) {
+  // MIG may be servicing a translated address space. A host reservation
+  // there would return success without publishing any guest mapping.
+  if (auto* memory = cider::api::current_guest_memory_provider()) {
+    namespace api = cider::api;
+    if (!addr || !size || (prot & ~7)) return kKernInvalidArgument;
+    const uint64_t page = memory->page_size();
+    if (!page || (page & (page - 1)) || size > UINT64_MAX - (page - 1))
+      return kKernInvalidArgument;
+    const uint64_t rounded = (size + page - 1) & ~(page - 1);
+    const bool fixed = !(flags & 1u);
+    const bool overwrite = (flags & 0x4000u) != 0;
+    if (fixed ? ((*addr & (page - 1)) || (*addr & mask)) : mask >= page)
+      return kKernInvalidArgument;
+    if (fixed && overwrite) {
+      // VM_FLAGS_OVERWRITE replaces an already mapped fixed range after
+      // unmapping it. XNU requires the range to be fully covered.
+      if (*addr > UINT64_MAX - rounded) return kKernInvalidArgument;
+      api::VmError unmap_error{};
+      const auto unmapped = memory->deallocate({*addr, *addr + rounded}, unmap_error);
+      if (unmapped != api::VmStatus::ok)
+        return (unmapped == api::VmStatus::invalid_argument ||
+                unmapped == api::VmStatus::misaligned)
+                   ? kKernInvalidArgument
+                   : kKernNoSpace;
+      flags &= ~0x4000u;
+    } else if (!fixed && overwrite) {
+      flags &= ~0x4000u;
+    }
+    api::GuestAllocation allocation{};
+    api::VmError error{};
+    const auto status = memory->allocate_anonymous(
+        *addr, size, static_cast<api::MemoryProtection>(prot), fixed, allocation, error);
+    if (status != api::VmStatus::ok)
+      return status == api::VmStatus::invalid_argument || status == api::VmStatus::misaligned
+                 ? kKernInvalidArgument : kKernNoSpace;
+    *addr = allocation.range.start;
+    return 0;
+  }
   ApiGuard guard;
   return map_anon_internal(addr, size, mask, flags, prot);
 }

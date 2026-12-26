@@ -118,7 +118,7 @@ endif()
 # never links the legacy B5/D3/D4/minimal bridge.
 cider_add_optional_subdirectory("upstream")
 
-option(CIDER_BUILD_UNROSETTA2 "Build the experimental static ARM64 Mach-O runner" OFF)
+option(CIDER_BUILD_UNROSETTA2 "Enable experimental ARM64e execution in cider (+ compatibility runner)" OFF)
 if(CIDER_BUILD_UNROSETTA2)
   if(NOT CIDER_UPSTREAM_MOUNT_ADAPTERS)
     message(FATAL_ERROR "UnRosetta2 requires CIDER_UPSTREAM_MOUNT_ADAPTERS=ON")
@@ -127,6 +127,15 @@ if(CIDER_BUILD_UNROSETTA2)
 endif()
 
 if(CIDER_BUILD_TESTS)
+  include("${CIDER_PORTS_DIR}/upstream/tests/bsd_file_abi.cmake")
+  if(TARGET cider AND CIDER_UPSTREAM_MOUNT_ADAPTERS)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME cider_guest_arch_entry
+      COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_PORTS_DIR}/runner/arm64e_entry_test.py"
+              --runner $<TARGET_FILE:cider> --arm $<IF:$<BOOL:${CIDER_BUILD_UNROSETTA2}>,ON,OFF>
+              --session-tool $<TARGET_FILE:cider_session_test>)
+    set_tests_properties(cider_guest_arch_entry PROPERTIES TIMEOUT 120)
+  endif()
   if(EXISTS "${CIDER_REPO_ROOT}/tests/ports/CMakeLists.txt")
     add_subdirectory("${CIDER_REPO_ROOT}/tests/ports" "${CMAKE_BINARY_DIR}/tests/ports")
   else()

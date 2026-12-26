@@ -44,6 +44,8 @@
 #include "signals.h"
 #include "threads.h"
 #include "gen/trap_names.inc"
+#include "../ports/upstream/bsd/file_abi.h"
+#include "../ports/upstream/bsd/host_result.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
@@ -55,7 +57,7 @@ namespace d = idroid::darwin;
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
-Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
+Sys host(long r) { return cider::upstream::bsd_abi::host_result_as<Sys>(r); }
 
 // ---- mounts ---------------------------------------------------------------------------
 
@@ -415,9 +417,7 @@ struct AttrOut {
 
 // Fixed sizes of the attributes in each group, by bit (0: variable, attrreference).
 uint32_t cmn_size(int bit) {
-  static const uint8_t k[32] = {8 /*NAME ref*/, 4, 8, 4, 4, 8, 8, 8, 4, 16, 16, 16, 16, 16, 32, 4,
-                                4, 4, 4, 4, 4, 4, 8 /*EXT_SEC ref*/, 16, 16, 8, 8, 8 /*FULLPATH ref*/, 16, 4, 4, 20};
-  return k[bit];
+  return cider::upstream::bsd_abi::common_attr_size(static_cast<unsigned>(bit));
 }
 
 // The trap stack has 248 KiB. A parent needs none of these buffers while
@@ -551,14 +551,7 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
 }
 
 uint32_t vnode_type(mode_t m) {
-  if (S_ISREG(m)) return 1;
-  if (S_ISDIR(m)) return 2;
-  if (S_ISBLK(m)) return 3;
-  if (S_ISCHR(m)) return 4;
-  if (S_ISLNK(m)) return 5;
-  if (S_ISSOCK(m)) return 6;
-  if (S_ISFIFO(m)) return 7;
-  return 0;
+  return cider::upstream::bsd_abi::vnode_type(static_cast<uint32_t>(m));
 }
 
 // Shared (fsid, inode) -> guest path cache in shm, populated by getattrlist and

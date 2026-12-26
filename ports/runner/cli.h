@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +23,13 @@ inline constexpr int kExitOk = 0;
 inline constexpr int kExitImageError = 1;
 inline constexpr int kExitUsage = 2;
 inline constexpr int kExitExecutionError = 4;
+
+// A requirement, never a compatibility override. No current execution
+// backend establishes genuine ARM pointer-authentication semantics.
+inline constexpr char kRequirePointerAuthentication[] =
+    "--require-pointer-authentication";
+inline constexpr char kPointerAuthenticationUnsupported[] =
+    "genuine pointer authentication is unsupported by the current execution backends";
 
 // How the guest's first process is started.
 //   kCli:     one guest program, guest PID 100 (the G6 command line).
@@ -41,7 +49,27 @@ int32_t first_guest_pid(BootMode mode) noexcept;
 // 仅 CLI 继承宿主终端类型。空字符串表示省略该环境变量。
 std::string guest_term_env(BootMode mode, const char* term);
 
+// The default native Intel ABI is independent of optional translated guests.
+enum class GuestArch { kX86_64, kArm64e };
+const char* guest_arch_name(GuestArch arch) noexcept;
+bool parse_guest_arch(std::string_view text, GuestArch& arch) noexcept;
+
+// A versioned private-session descriptor written by fwprep after checking
+// source and session material identities. It contains no executable paths.
+struct SessionMaterial {
+  GuestArch arch = GuestArch::kArm64e;
+  std::string build;
+  uint32_t dyld_subtype = 0;
+  std::string cache_uuid;  // canonical uppercase, hyphenated UUID
+  std::string version_sha256;  // lower-case SHA256 of the verified version plist
+};
+// Must be called while holding the existing session lock. Missing descriptor
+// is the legacy case; a present but malformed/conflicting one is an error.
+bool read_session_material(const std::string& session_dir, GuestArch arch,
+                           std::optional<SessionMaterial>& out, std::string& error);
+
 struct CliOptions {
+  GuestArch arch = GuestArch::kX86_64;
   bool load_only = false;
   bool has_root = false;
   bool dyld_mode = false;

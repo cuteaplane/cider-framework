@@ -4,6 +4,7 @@
 // launch plan construction.
 
 #include "dyld_load.h"
+#include "api/image_geometry.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -121,13 +122,6 @@ bool is_known_dylib_command(uint32_t cmd, DylibKind* kind) {
   }
 }
 
-bool segment_contains(const ImageSegment& seg, uint64_t address) {
-  if (seg.vmsize == 0) {
-    return false;
-  }
-  return address >= seg.vm_addr && address - seg.vm_addr < seg.vmsize;
-}
-
 ImageStatus validate_segments_and_entry(DynamicLoadPlan& plan,
                                         DynamicLoadError* error) {
   bool has_zero_fill = false;
@@ -149,7 +143,8 @@ ImageStatus validate_segments_and_entry(DynamicLoadPlan& plan,
     if (seg.file_size > seg.vmsize) {
       return fail(error, ImageStatus::invalid_zero_fill, 0, i);
     }
-    if (seg.vmsize > std::numeric_limits<uint64_t>::max() - seg.vm_addr) {
+    cider::api::GuestRange mapped;
+    if (!cider::api::checked_image_range(seg.vm_addr, seg.vmsize, UINT64_MAX, mapped)) {
       return fail(error, ImageStatus::bounds_violation, 0, i);
     }
     const bool zero_fill = seg.vmsize > seg.file_size;
@@ -160,18 +155,11 @@ ImageStatus validate_segments_and_entry(DynamicLoadPlan& plan,
     if (zero_fill) {
       has_zero_fill = true;
     }
-    if (seg.vmsize > 0) {
-      const uint64_t seg_end = seg.vm_addr + seg.vmsize;
-      for (uint32_t j = 0; j < i; ++j) {
-        const ImageSegment& prev = plan.segments[j];
-        if (prev.vmsize == 0) {
-          continue;
-        }
-        const uint64_t prev_end = prev.vm_addr + prev.vmsize;
-        if (seg.vm_addr < prev_end && prev.vm_addr < seg_end) {
-          return fail(error, ImageStatus::segment_overlap, 0, i);
-        }
-      }
+    for (uint32_t j = 0; j < i; ++j) {
+      const ImageSegment& prev = plan.segments[j];
+      // Previous segments were already checked before forming their ends.
+      if (mapped.overlaps({prev.vm_addr, prev.vm_end()}))
+        return fail(error, ImageStatus::segment_overlap, 0, i);
     }
   }
   if (has_zero_fill) {
@@ -198,20 +186,9 @@ ImageStatus validate_segments_and_entry(DynamicLoadPlan& plan,
     return fail(error, ImageStatus::no_entry, 0, 0);
   }
 
-  bool in_segment = false;
-  bool executable = false;
-  for (uint32_t i = 0; i < plan.segment_count; ++i) {
-    const ImageSegment& seg = plan.segments[i];
-    if (!segment_contains(seg, entry_rip)) {
-      continue;
-    }
-    in_segment = true;
-    if (cider::api::has_protection(seg.initial_protection,
-                                   MemoryProtection::execute)) {
-      executable = true;
-    }
-  }
-  if (!in_segment || !executable) {
+  if (cider::api::classify_image_entry(
+          std::span(plan.segments).first(plan.segment_count), entry_rip,
+          {1, 1, false}) != ImageStatus::ok) {
     return fail(error, ImageStatus::non_executable_entry, 0, entry_rip);
   }
   plan.entry_rip = entry_rip;
@@ -356,20 +333,7 @@ ImageStatus parse_dynamic_macho(const uint8_t* bytes, std::size_t size,
         seg.initial_protection = static_cast<MemoryProtection>(initprot & kVmProtMask);
         seg.maximum_protection = static_cast<MemoryProtection>(maxprot & kVmProtMask);
         seg.segment_index = static_cast<uint16_t>(out.segment_count);
-        uint32_t seg_flags = cider::api::kSegmentFlagNone;
-        if (vmsize > filesize) {
-          seg_flags |= cider::api::kSegmentFlagZeroFill;
-        }
-        if (cider::api::has_protection(seg.initial_protection,
-                                       MemoryProtection::read) &&
-            !cider::api::has_protection(seg.initial_protection,
-                                        MemoryProtection::write)) {
-          seg_flags |= cider::api::kSegmentFlagReadOnly;
-        }
-        if (cider::api::has_protection(seg.initial_protection,
-                                       MemoryProtection::execute)) {
-          seg_flags |= cider::api::kSegmentFlagExecutable;
-        }
+        uint32_t seg_flags = cider::api::derived_segment_flags(seg);
         if ((segment_flags & 0x8u) != 0) {  // SG_PROTECTED_VERSION_1
           seg_flags |= cider::api::kSegmentFlagProtected;
         }
@@ -843,20 +807,7 @@ ImageStatus parse_dyld_linker(const uint8_t* bytes, std::size_t size,
         seg.initial_protection = static_cast<MemoryProtection>(initprot & kVmProtMask);
         seg.maximum_protection = static_cast<MemoryProtection>(maxprot & kVmProtMask);
         seg.segment_index = static_cast<uint16_t>(out.segment_count);
-        uint32_t seg_flags = cider::api::kSegmentFlagNone;
-        if (vmsize > filesize) {
-          seg_flags |= cider::api::kSegmentFlagZeroFill;
-        }
-        if (cider::api::has_protection(seg.initial_protection,
-                                       MemoryProtection::read) &&
-            !cider::api::has_protection(seg.initial_protection,
-                                        MemoryProtection::write)) {
-          seg_flags |= cider::api::kSegmentFlagReadOnly;
-        }
-        if (cider::api::has_protection(seg.initial_protection,
-                                       MemoryProtection::execute)) {
-          seg_flags |= cider::api::kSegmentFlagExecutable;
-        }
+        uint32_t seg_flags = cider::api::derived_segment_flags(seg);
         if ((segment_flags & 0x8u) != 0) {  // SG_PROTECTED_VERSION_1
           seg_flags |= cider::api::kSegmentFlagProtected;
         }
@@ -950,37 +901,20 @@ ImageStatus parse_dyld_linker(const uint8_t* bytes, std::size_t size,
     if (seg.file_size > seg.vmsize) {
       return fail(error, ImageStatus::invalid_zero_fill, 0, i);
     }
-    if (seg.vmsize > std::numeric_limits<uint64_t>::max() - seg.vm_addr) {
+    cider::api::GuestRange mapped;
+    if (!cider::api::checked_image_range(seg.vm_addr, seg.vmsize, UINT64_MAX, mapped)) {
       return fail(error, ImageStatus::bounds_violation, 0, i);
     }
-    if (seg.vmsize > 0) {
-      const uint64_t seg_end = seg.vm_addr + seg.vmsize;
-      for (uint32_t j = 0; j < i; ++j) {
-        const ImageSegment& prev = out.segments[j];
-        if (prev.vmsize == 0) continue;
-        const uint64_t prev_end = prev.vm_addr + prev.vmsize;
-        if (seg.vm_addr < prev_end && prev.vm_addr < seg_end) {
-          return fail(error, ImageStatus::segment_overlap, 0, i);
-        }
-      }
+    for (uint32_t j = 0; j < i; ++j) {
+      const ImageSegment& prev = out.segments[j];
+      // Previous segments were already checked before forming their ends.
+      if (mapped.overlaps({prev.vm_addr, prev.vm_end()}))
+        return fail(error, ImageStatus::segment_overlap, 0, i);
     }
   }
-  bool entry_in_exec = false;
-  for (uint32_t i = 0; i < out.segment_count; ++i) {
-    const ImageSegment& seg = out.segments[i];
-    if (seg.vmsize > 0 && out.entry_rip >= seg.vm_addr &&
-        out.entry_rip - seg.vm_addr < seg.vmsize) {
-      if (!cider::api::has_protection(seg.initial_protection,
-                                      MemoryProtection::execute)) {
-        return fail(error, ImageStatus::non_executable_entry, 0, out.entry_rip);
-      }
-      entry_in_exec = true;
-      break;
-    }
-  }
-  if (!entry_in_exec) {
-    return fail(error, ImageStatus::no_entry, 0, out.entry_rip);
-  }
+  const ImageStatus entry = cider::api::classify_image_entry(
+      std::span(out.segments).first(out.segment_count), out.entry_rip, {1, 1, false});
+  if (entry != ImageStatus::ok) return fail(error, entry, 0, out.entry_rip);
   return ImageStatus::ok;
 }
 

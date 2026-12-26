@@ -3,9 +3,16 @@
 
 #include <span>
 
-namespace cider::unrosetta2 {
-struct Image;
+namespace cider::runner { struct CliOptions; struct SessionMaterial; }
 
-// One guest per process. A successful Darwin exit terminates the runner in ikernel.
-int run(Image& image, std::span<char*> argv);
+namespace cider::unrosetta2 {
+
+// Both modes use a pinned O_PATH guest root and an absolute guest argv[0].
+// Static mode is selected explicitly by the CLI and requires a validated
+// private session root. Dynamic mode also accepts a direct self-supplied root.
+// `material` is the dynamic private-session descriptor written by fwprep.
+int run(int root_fd, std::span<char*> argv,
+        const runner::SessionMaterial* material = nullptr,
+        const runner::CliOptions* cli = nullptr);
+
 }  // namespace cider::unrosetta2

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "iosurface.h"
+#include "../ports/api/guest_memory_provider.h"
 
 #include <mutex>
 #include <new>
@@ -1402,6 +1403,9 @@ static int32_t remove_bulk_attachments(uint32_t id, uint64_t changed) {
 
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
+  // Local and SurfacePin carry host-identity shared state pointers. The
+  // current translated provider has no shared/pinned backing capability.
+  if (cider::api::current_guest_access()) return kIOReturnUnsupported;
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
@@ -1642,6 +1646,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
 }
 
 uint64_t trap(uint32_t index, const uint64_t* p) {
+  if (cider::api::current_guest_access()) return static_cast<uint32_t>(kIOReturnUnsupported);
   uint32_t id = static_cast<uint32_t>(p[0]);
   switch (index) {
     case 0: case 1: {  // increment / decrement the global use count (id, category)
@@ -1694,6 +1699,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
 }
 
 bool hold(uint32_t id, Props* layout_out, void** base) {
+  if (cider::api::current_guest_access()) return false;
   Props p;
   bool in_ram;
   uint64_t ram_at;

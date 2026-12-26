@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "iokit.h"
+#include "../ports/upstream/memory/device_guest_access.h"
 
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -62,6 +63,7 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::iokit {
+namespace dm = cider::upstream::device_memory;
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
 uint32_t g_panel_width = 0;
@@ -2193,6 +2195,38 @@ uint32_t iterator_port(const std::vector<int>& nodes) {
 }
 
 // ---- request reading ----------------------------------------------------------------------
+
+// The provider-enabled read-only subset consumes the same existing wire
+// layout. Validate the complete inline shape before passing it to Reader;
+// do not decode an unsupported translated client's private/async fields.
+bool translated_strings_fit(const Request& rq, unsigned strings, size_t tail) {
+  if (!rq.data) return false;
+  size_t position = 0;
+  for (unsigned i = 0; i < strings; ++i) {
+    if (rq.data_size - position < 8) return false;
+    uint32_t length;
+    memcpy(&length, rq.data + position + 4, 4);
+    position += 8;
+    const uint64_t padded = (uint64_t{length} + 3) & ~uint64_t{3};
+    if (padded > rq.data_size - position) return false;
+    position += static_cast<size_t>(padded);
+  }
+  return tail <= rq.data_size - position;
+}
+
+bool translated_method_fits(const Request& rq) {
+  if (!rq.data || rq.data_size < 12) return false;
+  uint32_t count, length;
+  memcpy(&count, rq.data + 4, 4);
+  if (count > gpulink::kScalars) return false;
+  const size_t inband = 8 + size_t{count} * 8;
+  if (inband > rq.data_size || rq.data_size - inband < 4) return false;
+  memcpy(&length, rq.data + inband, 4);
+  const uint64_t padded = (uint64_t{length} + 3) & ~uint64_t{3};
+  if (length > (64u << 20) || padded > rq.data_size - inband - 4) return false;
+  // ool_input/address length, inband/scalar output caps, ool_output/address length.
+  return rq.data_size - inband - 4 - padded >= 40;
+}
 
 class Reader {
  public:
@@ -5518,6 +5552,7 @@ uint64_t user_client_trap(const uint64_t* a) {
   uint64_t data = 0;
   const Connection* conn = ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) == Kobj::kIoConnect ? g_conns.at(data) : nullptr;
   if (!conn) return static_cast<uint32_t>(kIOReturnBadArgument);
+  if (dm::translated()) return static_cast<uint32_t>(kIOReturnUnsupported);
   const std::string& cls = g_nodes[conn->node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
   if (g_nodes[conn->node].socket.empty() && conforms(g_nodes[conn->node], gpu::kServiceClass)) {
@@ -5812,6 +5847,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // get_property (XML, by name), get_property_bin(plane, name, options),
       // get_property_bin_buf(plane, name, options, buf, bufsize), get_property_recursively
       if (!need_node()) return true;
+      if (dm::translated() && rq.id == 2889 && !translated_strings_fit(rq, 2, 20)) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
       std::string plane, nm;
       uint32_t options = 0;
       if (rq.id == 2805) {
@@ -5867,7 +5906,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2889) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (!dm::copy_out(buf, bytes.data(), bytes.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -5884,6 +5926,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
+      if (dm::translated() && rq.id == 2888 && (!rq.data || rq.data_size < 16)) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
       Value snapshot;
       Value all = node_properties(node, snapshot, &object_generation);
       if (all.t != Value::kDict) all.t = Value::kDict;
@@ -5899,7 +5945,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2888) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (!dm::copy_out(buf, bytes.data(), bytes.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -5916,6 +5965,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
       if (!conn) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
+      // These connection memories are long-lived shared queues or host
+      // mappings. The translated provider currently owns only private
+      // synchronous buffers; no stable cross-worker shared alias exists.
+      if (dm::translated()) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -6076,6 +6132,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
         if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService"))) {
+          // The legacy mutable device-property handler consumes a raw
+          // descriptor address and can call a host device. It is outside
+          // the synchronous read-only provider subset.
+          if (dm::translated()) {
+            out.ret = kIOReturnUnsupported;
+            return true;
+          }
           uint32_t generation = rq.id == 2828 ? rq.kobj_data >> 32 : conn->generation;
           service_properties(n, generation, rq);
         }
@@ -6092,8 +6155,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
+      if (dm::translated() && (!rq.data || rq.data_size < 4)) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      if (dm::translated() && conforms(g_nodes[node], gpu::kServiceClass)) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -6186,6 +6257,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       bool async = rq.id == 2866;
+      // The Intel display adapter handles its own synchronous metadata
+      // subset before here. Do not decode unreviewed translated clients.
+      if (dm::translated()) {
+        if (async || !conn || event_port || gpu_client ||
+            g_nodes[conn->node].cls != "AppleAPFSContainer" ||
+            !g_nodes[conn->node].socket.empty()) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        if (!translated_method_fits(rq)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+      }
       uint32_t async_wake_port = 0;
       uint32_t async_ref_count = 0;
       uint64_t async_refs[8] = {};
@@ -6196,9 +6281,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         for (uint32_t k = 0; k < async_ref_count && k < 8; ++k) async_refs[k] = rd.u64();
       }
       uint32_t selector = rd.u32();
+      // Only this ordinary synchronous metadata method is verified here
+      // with nonidentity guest addresses. Intel display metadata has its
+      // own checked pre-dispatch. Other user clients may retain pointers,
+      // own shared device memory or interpret scalar addresses privately.
+      if (dm::translated() && selector != 9) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
       // GPU calls carry at most kScalars words on the link. Copy from the (possibly
       // unaligned) message as before, keeping larger calls on the ordinary path.
       const uint32_t input_count = rd.u32();
+      if (dm::translated() && input_count > gpulink::kScalars) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
       uint64_t words[gpulink::kScalars];
       std::vector<uint64_t> scalars;
       const bool local = (event_port || gpu_client) && input_count <= gpulink::kScalars;
@@ -6211,6 +6308,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
       uint64_t ool_out = rd.u64();
+      if (dm::translated() && (inband_out > (64u << 20) || scalar_out > gpulink::kScalars)) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
       uint64_t ool_written = 0;
       auto method_reply = [&](const void* data, uint32_t size, std::span<const uint64_t> values) {
         out.method_output(data, size, values.data(), scalar_out, ool_written);
@@ -6231,12 +6332,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (ool_in_size) {
         // Validate the guest range before resizing inband (up to 64 MiB) on an invalid pointer.
-        if (!ool_in || ool_in_size > (64u << 20) || !vm::range_in_guest(ool_in, ool_in_size)) {
+        if (!ool_in || ool_in_size > (64u << 20) || !dm::accessible(ool_in, ool_in_size, cider::api::MemoryProtection::read)) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
         inband.resize(ool_in_size);
-        if (!trap::copy_in(inband.data(), ool_in, ool_in_size)) {
+        if (!dm::copy_in(inband.data(), ool_in, ool_in_size)) {
           out.ret = kIOReturnBadArgument;
           return true;
         }

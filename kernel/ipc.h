@@ -10,7 +10,22 @@
 #include "mig.h"
 #include "trap.h"
 
+namespace cider::api {
+class GuestMemoryProvider;
+}
+
 namespace idroid::ipc {
+
+// The ARM64e runtime marshals kevent_qos data buffers through host vectors and
+// binds this scope while dispatching: messages written into the host data
+// buffer still allocate their out-of-line payloads in the translated guest VM.
+struct TranslatedKeventReceive {
+  cider::api::GuestMemoryProvider* provider = nullptr;
+  uint64_t host_data_begin = 0;
+  uint64_t host_data_end = 0;
+};
+const TranslatedKeventReceive* set_translated_kevent_receive(
+    const TranslatedKeventReceive* context);
 
 // Fixed names of this task's kernel-object ports (as XNU hands them out at exec).
 inline constexpr uint32_t kTaskName = 0x103;
@@ -223,6 +238,8 @@ bool port_is_receive(uint32_t name);
 int port_receive_waiters(int task, uint32_t name);
 // Threads blocked sending to a full port `name` in task's space (-1: not a live port name).
 int port_send_waiters(int task, uint32_t name);
+// True when a send with `bits` to `name` in task's space must wait for queue space.
+bool port_send_queue_full(int task, uint32_t name, uint32_t bits);
 
 // --- messages ----------------------------------------------------------------------
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.

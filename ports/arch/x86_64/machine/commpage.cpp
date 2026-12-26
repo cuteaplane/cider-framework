@@ -34,6 +34,7 @@
 #include <thread>
 
 #include "upstream/machine/machine_abi.h"
+#include "host/linux/platform_clock.h"
 
 namespace cider::arch::x86_64::machine {
 namespace {
@@ -795,15 +796,12 @@ void fill_commpage(uint8_t* page, const MachineInfo& info) noexcept {
   put_value<uint64_t>(page, kOffsetDyldFlags, 0);
   put_value<uint32_t>(page, kOffsetMemoryPressure, 0);
 
-  struct timespec realtime {};
-  if (clock_gettime(CLOCK_REALTIME, &realtime) == 0) {
-    const uint64_t now_wall_us =
-        static_cast<uint64_t>(realtime.tv_sec) * 1000000ULL +
-        static_cast<uint64_t>(realtime.tv_nsec) / 1000ULL;
-    const uint64_t now_mono_us = monotonic_raw_now_ns() / 1000ULL;
-    const uint64_t boot_us =
-        now_wall_us >= now_mono_us ? now_wall_us - now_mono_us : 0;
-    put_value<uint64_t>(page, kOffsetBoottimeUsec, boot_us);
+  uint64_t realtime_ns = 0;
+  if (cider::host::linux_clock::read_ns(CLOCK_REALTIME, realtime_ns)) {
+    const uint64_t mono_ns = monotonic_raw_now_ns();
+    if (mono_ns && realtime_ns >= mono_ns)
+      put_value<uint64_t>(page, kOffsetBoottimeUsec,
+                          realtime_ns / 1000ULL - mono_ns / 1000ULL);
   }
 
   // _COMM_PAGE_NEWTIMEOFDAY_DATA (0xD0-0xF8): a wall-clock snapshot the guest
@@ -814,21 +812,19 @@ void fill_commpage(uint8_t* page, const MachineInfo& info) noexcept {
   {
     const uint64_t scale = kNewTimeOfDayScale;
     const uint64_t tick0 = commpage_tick_now(info);
-    struct timespec rt {};
-    const bool rt_ok = clock_gettime(CLOCK_REALTIME, &rt) == 0;
+    uint64_t realtime_ns = 0;
+    const bool rt_ok = cider::host::linux_clock::read_ns(CLOCK_REALTIME, realtime_ns);
     const uint64_t tick1 = commpage_tick_now(info);
-    const uint64_t tick = tick0 + (tick1 >= tick0 ? (tick1 - tick0) / 2ULL : 0ULL);
-    uint64_t sec = 0;
-    uint64_t frac = 0;
-    if (rt_ok && rt.tv_sec >= 0 && rt.tv_nsec >= 0) {
-      sec = static_cast<uint64_t>(rt.tv_sec);
-      frac = static_cast<uint64_t>(rt.tv_nsec) * scale;
-    }
+    const bool valid = rt_ok && tick0 && tick1 >= tick0;
+    const uint64_t tick = valid ? tick0 + (tick1 - tick0) / 2ULL : 0;
+    const uint64_t sec = valid ? realtime_ns / kNsecPerSec : 0;
+    const uint64_t frac = valid ? (realtime_ns % kNsecPerSec) * scale : 0;
     put_value<uint64_t>(page, kOffsetNewTimeOfDayTick, tick);
     put_value<uint64_t>(page, kOffsetNewTimeOfDaySec, sec);
     put_value<uint64_t>(page, kOffsetNewTimeOfDayFrac, frac);
     put_value<uint64_t>(page, kOffsetNewTimeOfDayScale, scale);
-    put_value<uint64_t>(page, kOffsetNewTimeOfDayValid, kNewTimeOfDayValidTicks);
+    put_value<uint64_t>(page, kOffsetNewTimeOfDayValid,
+                        valid ? kNewTimeOfDayValidTicks : 0);
   }
 }
 
@@ -1177,17 +1173,7 @@ uint64_t rdtsc_ordered() noexcept {
 }
 
 uint64_t monotonic_raw_now_ns() noexcept {
-  struct timespec ts {};
-  if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) != 0) {
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-      return 0;
-    }
-  }
-  if (ts.tv_sec < 0 || ts.tv_nsec < 0) {
-    return 0;
-  }
-  return static_cast<uint64_t>(ts.tv_sec) * kNsecPerSec +
-         static_cast<uint64_t>(ts.tv_nsec);
+  return cider::host::linux_clock::monotonic_raw_ns();
 }
 
 ClockCalibration make_fallback_calibration() noexcept {

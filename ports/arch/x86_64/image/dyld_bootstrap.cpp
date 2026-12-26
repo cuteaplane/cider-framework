@@ -3,6 +3,8 @@
 // Cider Framework Phase 1B (dyld): XNU load_dylinker bootstrap helpers.
 
 #include "arch/x86_64/image/dyld_bootstrap.h"
+#include "api/exec_stack.h"
+#include "api/image_geometry.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -197,37 +199,24 @@ ImageStatus build_kernel_args_stack(const KernelArgsSpec& spec,
   }
 
   // KernelArgs layout: [main_mh][argc][argv...][NULL][envp...][NULL][apple...][NULL]
-  const uint64_t apple_total = static_cast<uint64_t>(apple.size());
-  const uint64_t words = 2ull + static_cast<uint64_t>(spec.argc) + 1ull +
-                         static_cast<uint64_t>(spec.envc) + 1ull +
-                         apple_total + 1ull;
-  if (words > std::numeric_limits<uint64_t>::max() / 8ull) {
-    return stack_fail(31);
-  }
-  const uint64_t table_bytes = words * 8ull;
+  const uint64_t apple_total = apple.size();
   const uint64_t top = spec.stack_base + spec.stack_size;
-  if (total_strings > spec.stack_size) {
-    return stack_fail(32);
+  api::ExecStack64 frame;
+  using S = api::ExecStackStatus;
+  switch (api::plan_exec_stack64(spec.stack_base, top, true,
+                                 {spec.argc, spec.envc, apple_total}, total_strings,
+                                 kKernelArgsRedZone, UINT64_MAX, frame)) {
+    case S::ok: break;
+    case S::count_overflow: return stack_fail(31);
+    case S::strings_do_not_fit: return stack_fail(32);
+    case S::invalid_range: return stack_fail(33);
+    case S::table_does_not_fit:
+    case S::payload_limit: return stack_fail(34);
+    case S::alignment_does_not_fit: return stack_fail(35);
+    case S::insufficient_headroom: return stack_fail(36);
   }
-  const uint64_t after_strings = top - total_strings;
-  if (after_strings < spec.stack_base) {
-    return stack_fail(33);
-  }
-  const uint64_t avail = after_strings - spec.stack_base;
-  if (table_bytes > avail) {
-    return stack_fail(34);
-  }
-  const uint64_t raw_table = after_strings - table_bytes;
-  const uint64_t table_addr = raw_table & ~uint64_t{15};
-  if (table_addr < spec.stack_base) {
-    return stack_fail(35);
-  }
-  if (table_addr - spec.stack_base < kKernelArgsRedZone) {
-    return stack_fail(36);
-  }
-  if (top - table_addr < 8) {
-    return stack_fail(37);
-  }
+  const uint64_t table_addr = frame.sp;
+  const uint64_t table_bytes = frame.table_bytes;
 
   std::memset(spec.stack_backing, 0, static_cast<std::size_t>(spec.stack_size));
 
@@ -362,22 +351,9 @@ ImageStatus make_dyld_image_plan(const DyldLinkerPlan& linker,
   }
   out.cache_dependency_count = 0;
   out.entry_rip = linker.entry_rip;
-  bool entry_in_exec = false;
-  for (uint32_t i = 0; i < out.segment_count; ++i) {
-    const cider::api::ImageSegment& seg = out.segments[i];
-    if (seg.vmsize > 0 && out.entry_rip >= seg.vm_addr &&
-        out.entry_rip - seg.vm_addr < seg.vmsize) {
-      if (!cider::api::has_protection(seg.initial_protection,
-                                      cider::api::MemoryProtection::execute)) {
-        return fail(error, ImageStatus::non_executable_entry, 0, out.entry_rip);
-      }
-      entry_in_exec = true;
-      break;
-    }
-  }
-  if (!entry_in_exec) {
-    return fail(error, ImageStatus::no_entry, 0, out.entry_rip);
-  }
+  const auto entry = api::classify_image_entry(
+      std::span(out.segments).first(out.segment_count), out.entry_rip, {1, 1, false});
+  if (entry != ImageStatus::ok) return fail(error, entry, 0, out.entry_rip);
   return ImageStatus::ok;
 }
 

@@ -44,6 +44,7 @@
 #include "lock.h"
 #include "log.h"
 #include "signals.h"
+#include "upstream/threads/pthread_start_abi.h"
 #include "upstream/threads/threads_adapter.h"
 #include "vm.h"
 
@@ -336,6 +337,9 @@ constexpr uint32_t kFlagManager = 0x00100000;  // WQ_FLAG_THREAD_EVENT_MANAGER
 constexpr uint64_t kKeventListLen = 16, kKevSize = 72, kKeventDataSize = 32 * 1024;
 std::atomic<bool> g_kevent_requested[2];  // [0] normal, [1] manager
 std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
+// Set by the ARM64 runtime: the guest runs its own thread service, so Cider's
+// x86 host workqueue workers must not be spawned.
+std::atomic<bool> g_host_workqueue_suspended{false};
 std::atomic<uint64_t> g_workers_started{0};
 std::atomic<uint64_t> g_worker_start_failures{0};
 bool g_pending_exec = false;  // kill_others() ran; reset_after_fork() clears the old TSD
@@ -538,6 +542,10 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     if ((flags & (kFlagKevent | kFlagWorkloop)) == kFlagKevent)
       g_kevent_requested[(flags & kFlagManager) != 0].store(false);
   };
+  if (g_host_workqueue_suspended.load(std::memory_order_acquire)) {
+    ILOG(kTrap, "ikernel: workqueue: request refused while host workqueue suspended");
+    return discard_request();
+  }
   if (g_wq_draining.load(std::memory_order_acquire)) {
     // kill_others() is retiring the old image: a request of the new image must
     // not wake an idle worker whose guest stack the exec is about to unmap.
@@ -882,6 +890,7 @@ int worker_count() {
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
   // being served when a thread collects it).
+  if (g_host_workqueue_suspended.load(std::memory_order_acquire)) return;
   uint32_t q = 4;
   uint32_t qos_bits = static_cast<uint32_t>((static_cast<uint32_t>(qos) >> 8) & 0x3fff);
   if (qos_bits) q = static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1;
@@ -999,6 +1008,7 @@ void kill_others() {
 }
 
 void kevent_request(bool manager) {
+  if (g_host_workqueue_suspended.load(std::memory_order_acquire)) return;
   if (manager && g_manager_busy.load()) return;  // the busy manager collects on return
   bool expected = false;
   if (!g_kevent_requested[manager].compare_exchange_strong(expected, true)) return;
@@ -1100,24 +1110,19 @@ trap::Sys bsdthread_register(trap::Ctx& c, const uint64_t* a) {
 // bsdthread_create(func, func_arg, stack, pthread, flags)
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   (void)c;
-  uint32_t flags = static_cast<uint32_t>(a[4]);
-  if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
-  const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
-  flags &= ~0x20000000u;
-  flags |= 0x10000000;                                                 // TSD_BASE_SET
+  namespace ps = cider::upstream::pthread_start;
+  const ps::Flags flags{static_cast<uint32_t>(a[4])};
+  if (!flags.custom()) return trap::Sys::fail(darwin::EINVAL_);
+  const bool suspended = flags.suspended();
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
   GuestRegs r{};
   r.pc = g_reg.thread_start;
-  r.x[0] = a[3];  // rdi: pthread_t
-  r.x[1] = port;  // rsi: thread port
-  r.x[2] = a[0];  // rdx: func
-  r.x[3] = a[1];  // rcx: arg
-  r.x[4] = a[2];  // r8: stack
-  r.x[5] = flags; // r9: flags
+  const auto entry = ps::arguments(a[3], port, a[0], a[1], a[2], flags);
+  for (size_t i = 0; i < entry.size(); ++i) r.x[i] = entry[i];
   r.sp = a[2];
   r.gs_base = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx flags %#x", port,
-       (unsigned long long)a[3], flags);
+       (unsigned long long)a[3], flags.upcall());
   if (int err = spawn(r, port, suspended)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
@@ -1303,6 +1308,11 @@ KillStats kill_stats() noexcept {
 void set_kill_timeout_ms(uint32_t ms) noexcept {
   using namespace idroid::threads;
   g_kill_timeout_ms.store(ms == 0 ? 1 : ms, std::memory_order_relaxed);
+}
+
+void set_host_workqueue_suspended(bool suspended) noexcept {
+  using namespace idroid::threads;
+  g_host_workqueue_suspended.store(suspended, std::memory_order_release);
 }
 
 int debug_set_active_workers(int active) noexcept {

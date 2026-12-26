@@ -108,9 +108,27 @@ ctest --test-dir build/ports --output-on-failure
 
 ### UnRosetta2（实验性 ARM64 执行器）
 
-独立命令 `unrosetta2 <Mach-O> [参数...]` 执行自制的静态 ARM64 程序，复用 Cider 的 Darwin `write`（仅标准输出和标准错误）和 `exit`。默认构建不启用它。启用时可在构建阶段选择一个后端，均不需要 Apple 固件或 SDK。
+默认构建不启用它。启用时可在构建阶段选择一个后端，均不需要 Apple 固件或 SDK。目前有两种运行方式：
 
-**Dynarmic JIT**：参考 [WSM 的 A64 执行器](https://github.com/teamCreating/wsm/blob/main/docs/05-tradeoffs.md)，使用 [x86sim/dynarmic](https://github.com/x86sim/dynarmic) 将 ARM64 指令即时编译为 x86_64 代码。需要 Git、C 编译器和 Boost 开发头文件（如 `libboost-dev`），无需 Unicorn。首次配置会下载固定版本及所需子模块；若已有对应源码和子模块，可追加 `-DFETCHCONTENT_SOURCE_DIR_DYNARMIC=/绝对路径/dynarmic` 离线构建。
+- `unrosetta2 <Mach-O> [参数...]`：执行自制的静态 ARM64 程序（薄镜像、`LC_UNIXTHREAD`）。
+- `unrosetta2 --root DIR -- /bin/app [参数...]`：在只读根目录 `DIR` 中装载并运行动态 ARM64/ARM64e 程序。需要 `DIR/usr/lib/dyld`；若 `DIR/System/Library/dyld/dyld_shared_cache_arm64e` 或 `DIR/System/Cryptexes/OS/System/Library/dyld/...` 存在，则按 WSM 准备好的 slide-zero 布局映射主缓存、校验子缓存 UUID，并合成只读 v4 动态区域。主程序与 dyld 支持薄镜像、FAT 和 FAT64，优先选择 arm64e 切片（忽略架构条目中的能力位）。启动时映射 16 KiB 客体页、`0x180000000` 附近的共享缓存、`0x170000000` 顶部带 guard 的 8 MiB 栈和 ARM64 Darwin Commpage v3，并按 `[main_mh][argc][argv...][envp...][apple...]` 构造启动栈。只读文件段和共享缓存直接 `mmap`，不整块复制。
+
+Runtime 保留 Cider ikernel 处理 `exit`、`shared_region_check_np`（支持缓存基址查询，无缓存返回 `ENOMEM`）和平台调用 `x16=0x80000000` 的 set/get cthread（x18 与 `TPIDRRO_EL0`）。新增的 Darwin 服务层包括：
+
+- 只读 Guest VFS（`vfs.{h,cpp}` / `bsd.{h,cpp}`）：512 项 FD 表、stdio、根目录 `openat2(RESOLVE_IN_ROOT)` 路径隔离、`open/read/write/close/lseek/pread/dup/dup2/fcntl`、`stat64/fstat64/lstat64`（Darwin arm64 144 字节布局）、`access/readlink/getcwd/chdir`、`getentropy/gettimeofday`、基本身份与 `getdirentries64`；根内写入返回 `EROFS`，`/dev/null` 与随机设备单独合成。
+- BSD 内存（`bsd_memory.{h,cpp}`、`Guest::map_file`）：匿名与只读文件型 `mmap`、`mprotect`、`munmap`、`madvise`；文件映射通过 VFS 只读 backing fd 导出与 `MAP_PRIVATE` 复制。
+- Mach 服务（`mach_service.{h,cpp}`）：`_kernelrpc_mach_vm_allocate/deallocate/protect/map_trap`、端口分配/构造/引用、`mach_reply_port`、自省陷阱、`mach_timebase_info_trap`（24 MHz，125/3）；`mach_msg`/`mach_msg2` 转发到 Cider ikernel 的 IPC/MIG，并镜像 deferred reclamation buffer。
+- 元数据服务（`darwin_info.{h,cpp}`）：`sysctl` / `sysctlbyname`（arm64e/macOS 27 风格值）、`csops` 状态/CDHASH、AMFI dyld policy。
+- 线程/同步服务（`thread_service.{h,cpp}`、`thread_scheduler.{h,cpp}`）：`bsdthread_register/ctl`、`ulock_*`、`psynch_*` 单线程快路径、信号掩码/动作/返回帧、`workq_open`，以及最多 64 个虚拟线程的协作轮转调度；默认关闭，设置 `UNROSETTA2_ENABLE_SCHEDULER=1` 启用，后端完整保存/恢复 GPR、SP、PC、NZCV、FPCR/FPSR、Q 向量与 TLS。
+- 映像替换（`exec_service.{h,cpp}`）：BSD `execve(59)` 的只读路径校验、参数/环境准备、独立 `Guest` 构建与失败回滚、CLOEXEC 关闭、原子后端/上下文切换。
+- MIG 查询（`mach_query.{h,cpp}`）：经 Cider `idroid::mig::serve` 的合法端口分派路径提供 `host_kernel_version(201)`；`__mac_syscall` 的 AMFI 策略查询也在运行时处理。
+- 文件枚举与可写视图：BSD `getattrlistbulk(461)` 支持目录游标与属性集；设置 `UNROSETTA2_WRITABLE_TMP=1` 时运行时新建独立的 0700 临时目录并仅映射到 guest 的 `/tmp`、`/private/tmp`，未启用时保持只读 `EROFS`。
+
+尚未实现的 BSD/Mach 调用返回 `ENOSYS` 或 `KERN_NOT_SUPPORTED`。设置 `UNROSETTA2_TRACE_SYSCALLS=1` 可跟踪 BSD/Mach 调用与 MIG 消息编号。
+
+已在自备的 macOS 27.2.1 ARM64e 根目录（原版 dyld、`dyld_shared_cache_arm64e` + 81 个子缓存、`/bin/echo` 等）上实际验证：`/bin/echo`、`/usr/bin/printf`、`/usr/bin/uname -a`（报告 `Darwin ... arm64e`）、`/bin/pwd`、`/usr/bin/id`、`/usr/bin/env`、`/bin/cat`、`/bin/date`、`/usr/bin/true`、`/bin/ls /`（完整枚举输出，退出 0）以及 `/bin/sh -c 'echo from_sh'`（经 `execve` 进入 `/bin/bash` 并退出 0）均正常运行；`UNROSETTA2_WRITABLE_TMP=1` 下 `/bin/sh` 可读写 guest `/tmp`，退出后临时目录被清理。Apple 固件、dyld 和缓存均放在仓库外。
+
+**Dynarmic JIT**：参考 [WSM 的 A64 执行器](https://github.com/teamCreating/wsm/blob/main/docs/05-tradeoffs.md)，使用 [x86sim/dynarmic](https://github.com/x86sim/dynarmic) 将 ARM64 指令即时编译为 x86_64 代码。可写页走 4 KiB 页表内联快路径，只读/执行页和权限故障走受检回调；当前后端没有经过验证的真正指针认证能力；ARM64e ABI 兼容测试的成功不能作为认证或安全语义已经实现的证据。需要 Git、C 编译器和 Boost 开发头文件（如 `libboost-dev`），无需 Unicorn。首次配置会下载固定版本及所需子模块；若已有对应源码和子模块，可追加 `-DFETCHCONTENT_SOURCE_DIR_DYNARMIC=/绝对路径/dynarmic` 离线构建。
 
 ```bash
 cmake -S ports -B build/arm64-jit -G Ninja -DCMAKE_CXX_COMPILER=clang++-21 \
@@ -121,7 +139,8 @@ build/arm64-jit/unrosetta2/unrosetta2 build/arm64-jit/hello.macho
 ctest --test-dir build/arm64-jit -R '^unrosetta2_' --output-on-failure
 ```
 
-**[Unicorn 2](https://github.com/unicorn-engine/unicorn)**（启用 UnRosetta2 时的默认后端）：也可直接安装带 ARM64 支持的 Unicorn 2 开发包，省略 pip 和 `CMAKE_PREFIX_PATH`。
+**[Unicorn 2](https://github.com/unicorn-engine/unicorn)**（启用 UnRosetta2 时的默认后端）：也可直接安装带 ARM64 支持的 Unicorn 2 开发包，省略 pip 和 `CMAKE_PREFIX_PATH`。Unicorn 2.1.4 不提供可验证的 ARMv8.3 指针认证语义；它不能作为真正指针认证能力的验收后端。它作为指令级对照后端，主性能路径使用 Dynarmic。需要真正指针认证能力的调用方可指定
+`--require-pointer-authentication`；当前两后端均会在客体执行前明确拒绝（退出码 2）。
 
 ```bash
 python3 -m pip install --target build/unrosetta2-deps --only-binary=:all: --no-deps unicorn==2.1.4
@@ -133,7 +152,7 @@ build/arm64-clang/unrosetta2/unrosetta2 build/arm64-clang/hello.macho
 ctest --test-dir build/arm64-clang -R '^unrosetta2_' --output-on-failure
 ```
 
-两个示例都应输出 `Hello, UnRosetta2!`，退出码为 0。仅用于可信、单线程测试程序，要求单架构、16 KiB 对齐的静态映像和 `LC_UNIXTHREAD` 入口；不支持 arm64e、dyld 或 macOS 27 系统启动。
+两个示例都应输出 `Hello, UnRosetta2!`，退出码为 0。`guest.py` 覆盖静态路径；`dynamic.py` 用自制 dyld、Mach-O 与共享缓存夹具验证动态链；`file_mmap.py` 覆盖 VFS backing fd 与文件型 `mmap`；`bsd_fs.py` 验证只读 VFS 文件操作；`attr_bulk.py` 验证 `getattrlistbulk`；`services.py` 验证 Mach VM/timebase、匿名 `mmap`、`sysctl` 和 `csops`；`thread_sync.py` 验证线程注册、ulock、psynch 与信号状态；`thread_scheduler.py` 和 `exec_service.py`、`mach_query.py` 是主机侧编译回归；`runtime_sched.py` 在 `UNROSETTA2_ENABLE_SCHEDULER=1` 下验证真实后端的双线程上下文切换；`platform.py` 可跨后端验证 x18/TPIDRRO_EL0 与 arm64e 返回探针（把另一后端路径传给 `-DCIDER_UNROSETTA2_COMPARE_RUNNER=...` 可加入 CTest）。当前调度器为单宿主线程协作调度，尚未实现 `fork`/`posix_spawn`/wait、完整阻塞等待与信号交付、完整 Mach 服务或 macOS 27 桌面启动；不得把 Apple 固件、dyld 或共享缓存提交进仓库，也不支持未配对的 4 KiB 客体页。
 
 ## 运行 macOS 程序
 

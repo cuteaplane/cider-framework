@@ -88,6 +88,8 @@
 #include "trap.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
+#include "../ports/upstream/bsd/wall_clock.h"
+#include "../ports/upstream/bsd/host_result.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
@@ -120,7 +122,7 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 
-Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
+Sys host(long r) { return cider::upstream::bsd_abi::host_result_as<Sys>(r); }
 
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
@@ -3656,11 +3658,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_gettimeofday: {
-      struct timeval tv;
-      gettimeofday(&tv, nullptr);
+      cider::upstream::bsd_abi::WallTimeval tv{};
+      // Preserve this native trap's existing return-value policy.
+      (void)cider::upstream::bsd_abi::sample_wall_time(tv);
       if (a[0]) {
-        int64_t v[2] = {tv.tv_sec, tv.tv_usec};
-        memcpy(gp<uint8_t>(a[0]), v, 16);
+        memcpy(gp<uint8_t>(a[0]), &tv, sizeof tv);
       }
       if (a[2]) {
         uint64_t t = commpage::absolute_time();
@@ -3913,6 +3915,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
               }
             }
           }
+        }
+        if (std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY")) {
+          char op_dbg[64] = {};
+          uint64_t raw_op = 0;
+          uint64_t raw[3] = {};
+          (void)copy_in(raw, a[2], sizeof raw);
+          if (raw[2]) (void)copy_in_str(raw[2], op_dbg, sizeof op_dbg);
+          std::fprintf(stderr, "sandbox-check raw=%#llx/%#llx/%#llx op=%s pid=%d result=%llu\n",
+                       static_cast<unsigned long long>(raw[0]),
+                       static_cast<unsigned long long>(raw[1]),
+                       static_cast<unsigned long long>(raw[2]), op_dbg,
+                       target_pid, static_cast<unsigned long long>(result));
         }
         if (!copy_out(args[0], &result, sizeof result)) return Sys::fail(d::EFAULT_);
         return Sys::ok();

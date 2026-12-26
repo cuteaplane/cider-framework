@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "api/exec_stack.h"
 #include "api/image.h"
 
 namespace cider::image {
@@ -142,34 +143,22 @@ ImageStatus build_initial_stack(const StackSpec& spec, uint8_t* backing,
   }
 
   // argc, argv[], NULL, envp[], NULL, apple[], NULL.
-  const uint64_t words = 1ull + static_cast<uint64_t>(spec.argc) + 1ull +
-                         static_cast<uint64_t>(spec.envc) + 1ull +
-                         static_cast<uint64_t>(spec.apple_count) + 1ull;
-  if (words > UINT64_MAX / 8ull) {
-    return fail(error, 12);
-  }
-  const uint64_t table_bytes = words * 8ull;
   const uint64_t top = spec.base + spec.size;
-
-  if (total_strings > spec.size) {
-    return fail(error, 13);
+  api::ExecStack64 frame;
+  using S = api::ExecStackStatus;
+  switch (api::plan_exec_stack64(spec.base, top, false,
+                                 {spec.argc, spec.envc, spec.apple_count}, total_strings,
+                                 kRedZone, UINT64_MAX, frame)) {
+    case S::ok: break;
+    case S::count_overflow: return fail(error, 12);
+    case S::invalid_range:
+    case S::strings_do_not_fit: return fail(error, 13);
+    case S::table_does_not_fit:
+    case S::payload_limit: return fail(error, 14);
+    case S::alignment_does_not_fit: return fail(error, 15);
+    case S::insufficient_headroom: return fail(error, 16);
   }
-  const uint64_t after_strings = top - total_strings;
-  const uint64_t avail = after_strings - spec.base;
-  if (table_bytes > avail) {
-    return fail(error, 14);
-  }
-  const uint64_t raw_table = after_strings - table_bytes;
-  const uint64_t table_addr = raw_table & ~uint64_t(15);
-  if (table_addr < spec.base) {
-    return fail(error, 15);
-  }
-  if (table_addr - spec.base < kRedZone) {
-    return fail(error, 16);
-  }
-  if (top - table_addr < 8) {
-    return fail(error, 17);
-  }
+  const uint64_t table_addr = frame.sp;
 
   // kStackFlagZeroFill: initialize the whole guest stack range to zero so
   // padding, red zone and untouched stack pages are deterministic.

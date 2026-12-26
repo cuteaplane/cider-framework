@@ -23,6 +23,18 @@ void put_u64(std::vector<uint8_t>& b, std::size_t at, uint64_t v) {
   if (at + 8 <= b.size()) std::memcpy(b.data() + at, &v, 8);
 }
 
+uint8_t* memory_view(FbState& fb, uint64_t addr, uint64_t bytes) {
+  if (!addr || !bytes) return nullptr;
+  if (fb.memory.view) return fb.memory.view(fb.memory.ctx, addr, bytes);
+  return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(addr));
+}
+
+bool memory_live(const FbState& fb, uint64_t addr, uint64_t bytes) {
+  if (!addr || !bytes) return false;
+  if (!fb.memory.valid) return true;
+  return fb.memory.valid(fb.memory.ctx, addr, bytes);
+}
+
 }  // namespace
 
 int32_t fb_default_alloc(void*, uint64_t bytes, uint64_t* addr) {
@@ -70,16 +82,25 @@ int32_t fb_ensure(FbState& fb, uint32_t width, uint32_t height) {
   const uint64_t bytes = fb_vram_bytes(width, height, &ok);
   if (!ok) return kIOReturnBadArgument;
   if (fb.vram_addr) {
-    if (fb.width == width && fb.height == height && fb.vram_bytes == bytes) return kIOReturnSuccess;
-    return kIOReturnBadArgument;  // the one mode is fixed once allocated
+    if (fb.width != width || fb.height != height || fb.vram_bytes != bytes)
+      return kIOReturnBadArgument;  // the one mode is fixed once allocated
+    if (!memory_live(fb, fb.vram_addr, fb.vram_bytes)) return kIOReturnNoMemory;
+    if (!fb.vram_view) fb.vram_view = memory_view(fb, fb.vram_addr, fb.vram_bytes);
+    return fb.vram_view ? kIOReturnSuccess : kIOReturnNoMemory;
   }
   if (!fb.memory.alloc) return kIOReturnNoMemory;
   uint64_t addr = 0;
   if (fb.memory.alloc(fb.memory.ctx, bytes, &addr) != kIOReturnSuccess || !addr) return kIOReturnNoMemory;
+  auto* view = memory_view(fb, addr, bytes);
+  if (!view) {
+    if (fb.memory.free) fb.memory.free(fb.memory.ctx, addr, bytes);
+    return kIOReturnNoMemory;
+  }
   fb.width = width;
   fb.height = height;
   fb.vram_addr = addr;
   fb.vram_bytes = bytes;
+  fb.vram_view = view;
   return kIOReturnSuccess;
 }
 
@@ -88,6 +109,8 @@ void fb_release(FbState& fb) {
   if (fb.cursor_addr && fb.memory.free) fb.memory.free(fb.memory.ctx, fb.cursor_addr, fb.cursor_bytes);
   fb.vram_addr = fb.vram_bytes = 0;
   fb.cursor_addr = fb.cursor_bytes = 0;
+  fb.vram_view = nullptr;
+  fb.cursor_view = nullptr;
   fb.cursor_version = 0;
   fb.window_server_active = 0;
   fb.virtual_bounds = {};
@@ -113,17 +136,25 @@ int32_t create_shared_cursor(FbState& fb, const std::vector<uint64_t>& scalars) 
     // A repeated create may not grow the shared cursor allocation, as the driver's
     // header cannot move: the request fails with NoMemory instead of re-mapping.
     if (fb.cursor_bytes < bytes) return kIOReturnNoMemory;
+    if (!memory_live(fb, fb.cursor_addr, fb.cursor_bytes)) return kIOReturnNoMemory;
+    if (!fb.cursor_view) fb.cursor_view = memory_view(fb, fb.cursor_addr, fb.cursor_bytes);
   } else {
     if (!fb.memory.alloc) return kIOReturnNoMemory;
     uint64_t addr = 0;
     if (fb.memory.alloc(fb.memory.ctx, bytes, &addr) != kIOReturnSuccess || !addr) return kIOReturnNoMemory;
+    auto* view = memory_view(fb, addr, bytes);
+    if (!view) {
+      if (fb.memory.free) fb.memory.free(fb.memory.ctx, addr, bytes);
+      return kIOReturnNoMemory;
+    }
     fb.cursor_addr = addr;
     fb.cursor_bytes = bytes;
+    fb.cursor_view = view;
     fb.cursor_version = version;
     fb.cursor_width = max_w;
     fb.cursor_height = max_h;
   }
-  auto* m = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(fb.cursor_addr));
+  auto* m = fb.cursor_view;
   if (!m) return kIOReturnNoMemory;
   // The header's fields are what the WindowServer reads: the screen bounds as four
   // int16 (minx, maxx, miny, maxy), the version and the total struct size.
@@ -239,7 +270,16 @@ int32_t fb_method(FbState& fb, uint32_t selector, const std::vector<uint64_t>& s
         return reply.ret;
       }
       if (!fb.cursor_addr) return kIOReturnSuccess;
-      auto* header = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(fb.cursor_addr));
+      if (!memory_live(fb, fb.cursor_addr, fb.cursor_bytes)) {
+        reply.ret = kIOReturnNoMemory;
+        return reply.ret;
+      }
+      if (!fb.cursor_view) fb.cursor_view = memory_view(fb, fb.cursor_addr, fb.cursor_bytes);
+      auto* header = fb.cursor_view;
+      if (!header) {
+        reply.ret = kIOReturnNoMemory;
+        return reply.ret;
+      }
       FbBounds previous, next, saved;
       std::memcpy(&previous, header + kFbCursorScreenBoundsOffset, sizeof previous);
       std::memcpy(&saved, header + kFbCursorSaveRectOffset, sizeof saved);
@@ -305,12 +345,17 @@ int32_t fb_map_memory(FbState& fb, uint32_t memory_type, uint64_t* addr, uint64_
   if (ensured != kIOReturnSuccess) return ensured;
   if (memory_type == kFbCursorMemory) {
     if (!fb.cursor_addr) return kIOReturnNoMemory;
+    if (!memory_live(fb, fb.cursor_addr, fb.cursor_bytes)) return kIOReturnNoMemory;
+    if (!fb.cursor_view) fb.cursor_view = memory_view(fb, fb.cursor_addr, fb.cursor_bytes);
+    if (!fb.cursor_view) return kIOReturnNoMemory;
     ++fb.cursor_maps;
     *addr = fb.cursor_addr;
     *size = fb.cursor_bytes;
     return kIOReturnSuccess;
   }
   if (memory_type == kFbVramMemory || memory_type == 0) {
+    if (!fb.vram_view) fb.vram_view = memory_view(fb, fb.vram_addr, fb.vram_bytes);
+    if (!fb.vram_view) return kIOReturnNoMemory;
     ++fb.vram_maps;
     *addr = fb.vram_addr;
     *size = fb.vram_bytes;
@@ -320,8 +365,8 @@ int32_t fb_map_memory(FbState& fb, uint32_t memory_type, uint64_t* addr, uint64_
 }
 
 bool fb_lock(FbState& fb, FbPicture* out) {
-  if (!out || !fb.vram_addr) return false;
-  out->pixels = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(fb.vram_addr));
+  if (!out || !fb.vram_addr || !fb.vram_view) return false;
+  out->pixels = fb.vram_view;
   out->width = fb.width;
   out->height = fb.height;
   out->bytes_per_row = static_cast<uint64_t>(fb.width) * kIntelDisplayBytesPerPixel;

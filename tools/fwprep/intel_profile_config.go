@@ -530,7 +530,8 @@ type ciderPreparedMarkerFile struct {
 // prepareSessionCmd implements `fwprep prepare-session`.
 func prepareSessionCmd(args []string) error {
 	fl := flag.NewFlagSet("prepare-session", flag.ContinueOnError)
-	root := fl.String("root", "", "verified read-only Intel macOS source root (never written)")
+	arch := fl.String("arch", "x86_64", "x86_64: Intel preparation; arm64e: CLI material preflight + private descriptor")
+	root := fl.String("root", "", "verified read-only macOS source root (never written)")
 	sessionDir := fl.String("session-dir", "", "private session directory to prepare")
 	expectBuild := fl.String("expect-build", "", "require this ProductBuildVersion in the source root")
 	loginwindowBin := fl.String("loginwindow-bin", "", "optional open-source session program copied to Library/Application Support/Cider/loginwindow and wired into the loginwindow job (session root only)")
@@ -549,6 +550,29 @@ func prepareSessionCmd(args []string) error {
 	}
 	if *root == "" || *sessionDir == "" {
 		return fmt.Errorf("prepare-session: -root and -session-dir are required")
+	}
+	if *arch == "arm64e" {
+		// ARM64e sessions do not have the Intel platform/registry/launchd
+		// preparation semantics. Do not silently reuse the Intel transformations.
+		var unsupported []string
+		fl.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "arch", "root", "session-dir", "expect-build":
+			default:
+				unsupported = append(unsupported, "-"+f.Name)
+			}
+		})
+		if len(unsupported) != 0 {
+			return fmt.Errorf("prepare-session: ARM64e CLI preflight does not support %s", strings.Join(unsupported, ", "))
+		}
+		if err := PrepareArm64eSession(*root, *sessionDir, *expectBuild); err != nil {
+			return err
+		}
+		fmt.Println("ARM64e CLI material preflight passed; guest.materials recorded in private session (no system material changes or desktop marker).")
+		return nil
+	}
+	if *arch != "x86_64" {
+		return fmt.Errorf("prepare-session: unknown architecture %q", *arch)
 	}
 	if *loginwindowBin == "" && *loginwindowUser != intelLoginwindowDefaultUser {
 		return fmt.Errorf("prepare-session: -loginwindow-user requires -loginwindow-bin")
@@ -630,6 +654,13 @@ func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, 
 
 	sessResolved, targetRoot, err := validatePrepareSessionDir(sessionDir, srcResolved)
 	if err != nil {
+		return err
+	}
+	// A translated session descriptor cannot be reinterpreted as Intel data.
+	// Missing metadata is the existing Intel session behavior.
+	if _, err := os.Lstat(filepath.Join(sessResolved, guestMaterialFile)); err == nil {
+		return fmt.Errorf("prepare-session: guest.materials identifies a translated session; use a fresh Intel session")
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if tbuild, _, terr := readIntelBuild(targetRoot); terr == nil && build != "" && tbuild != "" && tbuild != build {

@@ -25,6 +25,7 @@ add_subdirectory("${CIDER_PORTS_DIR}" "${CMAKE_BINARY_DIR}/ports_build")
 
 find_package(Threads REQUIRED)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/bsd_file_abi.cmake")
 
 add_executable(g3_services_test g3_services_test.cpp)
 target_sources(g3_services_test PRIVATE
@@ -99,3 +100,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_test(NAME lsd_fault_regression_test COMMAND lsd_fault_regression_test)
+
+# Display adapter regression with the same real kernel objects as G3.
+# This is also available from the display module's standalone project; no
+# additional kernel compilation or physical display/GPU is needed here.
+add_executable(surface_display_test "${CIDER_PORTS_DIR}/upstream/devices/display/surface_display_test.cpp")
+target_sources(surface_display_test PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+target_link_libraries(surface_display_test PRIVATE
+  cider_kernel_adapters cider_runner_cli Threads::Threads)
+target_include_directories(surface_display_test PRIVATE
+  "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}" "${CIDER_PORTS_DIR}/upstream")
+target_compile_features(surface_display_test PRIVATE cxx_std_20)
+set_target_properties(surface_display_test PROPERTIES CXX_EXTENSIONS ON)
+target_compile_options(surface_display_test PRIVATE
+  -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+add_test(NAME surface_display_test COMMAND surface_display_test)
+set_tests_properties(surface_display_test PROPERTIES TIMEOUT 120)

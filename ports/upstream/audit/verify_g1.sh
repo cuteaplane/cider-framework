@@ -56,12 +56,13 @@ run_toolchain() {
   local targets
   targets="$(ninja -C "$bdir" -t targets all 2>/dev/null || true)"
   local have_objs=0 exe_target=""
-  echo "$targets" | grep -q '^cider_upstream_kernel_objs:' && have_objs=1
+  # Avoid a producer SIGPIPE when grep -q stops early under pipefail.
+  grep -q '^cider_upstream_kernel_objs:' <<< "$targets" && have_objs=1
   # G6 makes `cider` (35 upstream kernel objects + adapters) the default runner;
   # `cider-upstream` is the legacy name. Prefer `cider`, fall back to the old one.
-  if echo "$targets" | grep -q '^cider:'; then
+  if grep -q '^cider:' <<< "$targets"; then
     exe_target="cider"
-  elif echo "$targets" | grep -q '^cider-upstream:'; then
+  elif grep -q '^cider-upstream:' <<< "$targets"; then
     exe_target="cider-upstream"
   fi
 

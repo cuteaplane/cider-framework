@@ -20,7 +20,7 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "log.h"
-#include "proc.h"
+#include "upstream/dispatch/proc_compat.h"
 #include "signals.h"
 #include "trap.h"
 #include "upstream/dispatch/dispatch_bridge.h"

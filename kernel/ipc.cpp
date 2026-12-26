@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 #include <ctime>
 
@@ -26,9 +28,11 @@
 #include "shm.h"
 #include "threads.h"
 #include "vm.h"
+#include "../ports/api/guest_memory_provider.h"
 
 namespace idroid::ipc {
 namespace {
+thread_local const TranslatedKeventReceive* t_translated_kevent_receive = nullptr;
 
 // ---- shared tables ---------------------------------------------------------------------
 
@@ -1421,6 +1425,15 @@ constexpr uint32_t kMaxSendSize = 48u * 1024 * 1024 - 68;
 
 // The most ports one message may carry, in port, guarded-port and out-of-line port descriptors together.
 constexpr uint64_t kMaxMsgPorts = 16383;
+constexpr uint32_t kMaxOolSize = 256u << 20;
+constexpr uint64_t kMachSendInvalidMemory = 0x1000000cu;
+constexpr uint64_t kMachSendNoBuffer = 0x1000000du;
+
+using cider::api::GuestAllocation;
+using cider::api::GuestMemoryProvider;
+using cider::api::MemoryProtection;
+using cider::api::VmError;
+using cider::api::VmStatus;
 
 uint32_t msg_size(const Msg* m) {
   uint32_t s = 24 + m->body_len;
@@ -1438,13 +1451,27 @@ struct DeallocList {
   Range items[kInline];
   int n = 0;
   std::vector<Range> extra;
+  GuestMemoryProvider* provider = nullptr;
   void add(uint64_t addr, uint64_t size) {
     if (n < kInline) items[n++] = {addr, size};
     else extra.push_back({addr, size});
   }
+  void release_range(uint64_t addr, uint64_t size) {
+    if (!provider) {
+      vm::deallocate(addr, size);
+      return;
+    }
+    const uint64_t page = provider->page_size();
+    if (!page || (page & (page - 1)) || addr > UINT64_MAX - size) return;
+    const uint64_t start = addr & ~(page - 1);
+    if (size > UINT64_MAX - (page - 1)) return;
+    const uint64_t end = (addr + size + page - 1) & ~(page - 1);
+    VmError error{};
+    if (end > start) (void)provider->deallocate({start, end}, error);
+  }
   void run() {
-    for (int i = 0; i < n; ++i) vm::deallocate(items[i].addr, items[i].size);
-    for (const auto& r : extra) vm::deallocate(r.addr, r.size);
+    for (int i = 0; i < n; ++i) release_range(items[i].addr, items[i].size);
+    for (const auto& r : extra) release_range(r.addr, r.size);
     n = 0;
     extra.clear();
   }
@@ -1496,8 +1523,73 @@ uint64_t scan_msg_descriptors(const uint8_t* buf, uint32_t size, uint32_t bits,
   return MACH_MSG_SUCCESS;
 }
 
+// A translated task's message bytes and ordinary OOL inputs are copied into
+// trusted host staging before the IPC lock or any right transfer. The native
+// path and kernel-created replies keep their existing address domain.
+struct PreparedOol {
+  uint32_t index;
+  size_t size;
+  std::unique_ptr<uint8_t[]> bytes;
+};
+struct TranslatedSend {
+  std::unique_ptr<uint8_t[]> inline_bytes;
+  std::vector<PreparedOol> ool;
+  bool has_ool_descriptor = false;
+
+  const uint8_t* take(uint32_t index, size_t size, size_t& cursor) const {
+    if (cursor >= ool.size() || ool[cursor].index != index || ool[cursor].size != size)
+      return nullptr;
+    return ool[cursor++].bytes.get();
+  }
+};
+
+uint64_t prepare_translated_send(GuestMemoryProvider& provider, const MsgArgs& a,
+                                TranslatedSend& staged) {
+  staged.inline_bytes.reset(new (std::nothrow) uint8_t[a.send_size]);
+  if (!staged.inline_bytes) return kMachSendNoBuffer;
+  VmError error{};
+  if (provider.copy_in(staged.inline_bytes.get(), a.buf, a.send_size, error) != VmStatus::ok)
+    return MACH_SEND_INVALID_DATA;
+  const auto* buf = staged.inline_bytes.get();
+  uint32_t count = 0;
+  if (uint64_t rc = scan_msg_descriptors(buf, a.send_size, a.bits, &count,
+                                          nullptr, nullptr, nullptr)) return rc;
+  if (!count) return MACH_MSG_SUCCESS;
+
+  const uint8_t* raw = buf + 28;
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint8_t type = raw[11];
+    if (type >= 1 && type <= 3) {
+      staged.has_ool_descriptor = true;
+      uint64_t addr = 0;
+      uint32_t count_or_size = 0;
+      memcpy(&addr, raw, 8);
+      memcpy(&count_or_size, raw + 12, 4);
+      const uint64_t size = type == 2 ? uint64_t{count_or_size} * 4 : count_or_size;
+      if (size) {
+        // The sender's deallocate flag is handled by copyin_msg's DeallocList
+        // (using the guest provider) once the message is submitted.
+        if (size > kMaxOolSize || size > kMaxOolSize - total ||
+            size > UINT64_MAX - addr) return kMachSendInvalidMemory;
+        total += size;
+        PreparedOol entry{i, static_cast<size_t>(size),
+                          std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[size])};
+        if (!entry.bytes) return kMachSendNoBuffer;
+        if (provider.copy_in(entry.bytes.get(), addr, entry.size, error) != VmStatus::ok)
+          return kMachSendInvalidMemory;
+        staged.ool.push_back(std::move(entry));
+      }
+    }
+    raw += desc_size(type);
+  }
+  return MACH_MSG_SUCCESS;
+}
+
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
-                    Sender sender, Msg** out, DeallocList* deallocs = nullptr) {
+                    Sender sender, Msg** out, DeallocList* deallocs = nullptr,
+                    const TranslatedSend* translated = nullptr) {
+  size_t ool_cursor = 0;
   Msg* m = shm::make<Msg>();
   m->bits = bits & 0x80000000u;
   m->id = id;
@@ -1571,8 +1663,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         if (sz) {
           // XNU 在拷贝 OOL 描述符时对非法地址/超大长度返回 MACH_SEND_INVALID_MEMORY，
           // 而非直接解引用触发内核 SIGSEGV。
-          constexpr uint32_t kMaxOolSize = 256u << 20;
-          if (addr < 0x10000ull || sz > kMaxOolSize || addr + sz < addr) {
+          if (!translated && (addr < 0x10000ull || sz > kMaxOolSize || addr + sz < addr)) {
             logf("ipc: copyin_msg invalid OOL (pid=%d id=%#x desc=%u/%u addr=%#llx sz=%#x)",
                  g->tasks[g_task].pid, id, i, count,
                  static_cast<unsigned long long>(addr), sz);
@@ -1580,13 +1671,20 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
             destroy_msg(m);
             return 0x1000000cu;  // MACH_SEND_INVALID_MEMORY
           }
+          const uint8_t* data = translated
+              ? translated->take(i, sz, ool_cursor) : reinterpret_cast<const uint8_t*>(addr);
+          if (translated && !data) {
+            m->ndesc = i;
+            destroy_msg(m);
+            return kMachSendInvalidMemory;
+          }
           d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
           if (!d.data) {
             m->ndesc = i;
             destroy_msg(m);
             return 0x1000000du;  // MACH_SEND_NO_BUFFER
           }
-          memcpy(d.data, reinterpret_cast<void*>(addr), sz);
+          memcpy(d.data, data, sz);
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
             else vm::deallocate(addr, sz);
@@ -1599,11 +1697,24 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         memcpy(&cnt, raw + 12, 4);
         d.dealloc = raw[8];
         d.count = cnt;
+        const uint8_t* name_bytes = translated && cnt
+            ? translated->take(i, cnt * 4ull, ool_cursor) : nullptr;
+        if (translated && cnt && !name_bytes) {
+          m->ndesc = i;
+          destroy_msg(m);
+          return kMachSendInvalidMemory;
+        }
         d.ports = shm::make<uint32_t>(cnt ? cnt : 1);
         d.rights = shm::make<uint8_t>(cnt ? cnt : 1);
-        const uint32_t* nm = reinterpret_cast<const uint32_t*>(addr);
+        // Preserve the mapped receive disposition even for a zero-length array,
+        // as XNU's ool_ports copyout deflates kdesc->disposition.
+        d.rights[0] = result_type(raw[10]);
+        const uint32_t* nm = translated ? nullptr : reinterpret_cast<const uint32_t*>(addr);
         for (uint32_t k = 0; k < cnt; ++k) {
-          if (!copyin(nm[k], raw[10], &d.ports[k], &d.rights[k])) {
+          uint32_t name = 0;
+          if (translated) memcpy(&name, name_bytes + k * 4ull, 4);
+          else name = nm[k];
+          if (!copyin(name, raw[10], &d.ports[k], &d.rights[k])) {
             // The names before this one were taken: they go with the message.
             d.count = k;
             m->ndesc = i + 1;
@@ -1825,25 +1936,77 @@ void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, 
 // buffer, map/copy OOL buffers, and free arena storage. A receive buffer the guest left
 // unmapped or read-only is MACH_RCV_INVALID_DATA, as XNU's copyout returns, not a fault in
 // ikernel.
-uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options,
-                            uint64_t aux) {
+uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint64_t out_addr, uint64_t options,
+                            uint64_t aux, GuestMemoryProvider* provider = nullptr,
+                            bool host_out = false) {
+  const bool guest_out = provider && !host_out;
   struct MappedRange {
     uint64_t addr, len;
   };
   std::vector<MappedRange> mapped;
+  std::vector<GuestAllocation> guest_allocations;
   auto fail = [&]() -> uint64_t {
-    for (const MappedRange& r : mapped) vm::deallocate(r.addr, r.len);
+    if (provider) {
+      for (auto it = guest_allocations.rbegin(); it != guest_allocations.rend(); ++it) {
+        VmError error{};
+        if (provider->release(*it, error) != VmStatus::ok)
+          logf("ipc: translated OOL rollback could not release its allocation");
+      }
+    } else {
+      for (const MappedRange& r : mapped) vm::deallocate(r.addr, r.len);
+    }
     undo_copyout_rights(meta.undo);
     free_msg_storage(m);
     return MACH_RCV_INVALID_DATA;
   };
+  const uint32_t tsize = trailer_size(options);
+  const size_t total = static_cast<size_t>(meta.size) + tsize;
+  std::unique_ptr<uint8_t[]> staging;
+  uint8_t* out = nullptr;
+  if (guest_out) {
+    if (aux) return fail();  // translated vector auxiliary buffers are not enabled
+    staging.reset(new (std::nothrow) uint8_t[total]);
+    if (!staging) return fail();
+    out = staging.get();
+  } else {
+    out = reinterpret_cast<uint8_t*>(out_addr);
+  }
+  auto write = [&](uint8_t* dst, const void* src, size_t size) {
+    if (guest_out || host_out) {
+      memcpy(dst, src, size);
+      return true;
+    }
+    return idroid_guest_write(dst, src, size) == 0;
+  };
+  auto copy_ool = [&](uint64_t& addr, const void* data, size_t size, bool region) {
+    if (!provider) {
+      if (vm::map_anon(&addr, size, 0, 1, 3) != 0) return false;
+      if (region) memobj::note_region(addr, size);
+      mapped.push_back({addr, size});
+      memcpy(reinterpret_cast<void*>(addr), data, size);
+      return true;
+    }
+    GuestAllocation allocation{};
+    VmError error{};
+    if (provider->allocate_anonymous(0, size, MemoryProtection::read | MemoryProtection::write,
+                                     false, allocation, error) != VmStatus::ok) return false;
+    guest_allocations.push_back(allocation);
+    addr = allocation.range.start;
+    if (std::getenv("UNROSETTA2_TRACE_MEM_ENTRY"))
+      std::fprintf(stderr, "ool-alloc task=%d pid=%d addr=%#llx size=%#zx range=%#llx\n",
+                   g_task, g && g->tasks[g_task].used ? g->tasks[g_task].pid : -1,
+                   static_cast<unsigned long long>(addr), size,
+                   static_cast<unsigned long long>(allocation.range.size()));
+    if (!addr || allocation.range.size() < size) return false;
+    return provider->copy_out(addr, data, size, error) == VmStatus::ok;
+  };
   uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
   uint32_t h[6] = {bits, meta.size, meta.reply_name, meta.local_name, 0, m->id};
-  if (idroid_guest_write(out, h, sizeof h) != 0) return fail();
+  if (!write(out, h, sizeof h)) return fail();
   uint8_t* p = out + 24;
   if (m->bits & 0x80000000u) {
-    if (idroid_guest_write(p, &m->ndesc, sizeof m->ndesc) != 0) return fail();
+    if (!write(p, &m->ndesc, sizeof m->ndesc)) return fail();
     p += 4;
     for (uint32_t i = 0; i < m->ndesc; ++i) {
       Desc& d = m->descs[i];
@@ -1863,10 +2026,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
       } else if (d.type == 1 || d.type == 3) {
         uint64_t addr = 0;
         if (d.size) {
-          if (vm::map_anon(&addr, d.size, 0, 1, 3) != 0) return fail();
-          memobj::note_region(addr, d.size);
-          mapped.push_back({addr, d.size});
-          memcpy(reinterpret_cast<void*>(addr), d.data, d.size);
+          if (!copy_ool(addr, d.data, d.size, true)) return fail();
         }
         uint32_t sz = static_cast<uint32_t>(d.size);
         memcpy(raw, &addr, 8);
@@ -1878,27 +2038,88 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
         uint64_t addr = 0;
         if (d.count) {
           const uint64_t len = d.count * 4ull;
-          if (vm::map_anon(&addr, len, 0, 1, 3) != 0) return fail();
-          mapped.push_back({addr, len});
-          memcpy(reinterpret_cast<void*>(addr), d.ports, len);
+          if (!copy_ool(addr, d.ports, len, false)) return fail();
         }
         memcpy(raw, &addr, 8);
-        raw[10] = d.count ? d.rights[0] : static_cast<uint8_t>(R_SEND);
+        // XNU ipc_kmsg_deflate_port_array_descriptor marks the receiver's
+        // kernel-allocated name array as deallocate=true, virtual copy, with
+        // the mapped receive disposition. Preserve those fields instead of
+        // handing XPC a physically-copied, non-owned array descriptor.
+        raw[8] = 1;
+        raw[9] = 1;  // MACH_MSG_VIRTUAL_COPY
+        raw[10] = d.rights[0];
         raw[11] = 2;
         memcpy(raw + 12, &d.count, 4);
       }
-      if (idroid_guest_write(p, raw, desc_size(d.type)) != 0) return fail();
+      if (!write(p, raw, desc_size(d.type))) return fail();
       p += desc_size(d.type);
     }
   }
-  if (m->body_len && idroid_guest_write(p, m->body, m->body_len) != 0) return fail();
+  if (m->body_len && !write(p, m->body, m->body_len)) return fail();
   uint8_t tr[68];
-  uint32_t tsize = trailer_size(options);
   fill_trailer(tr, m, tsize, meta.seqno, meta.context);
-  if (tsize && idroid_guest_write(out + meta.size, tr, tsize) != 0) return fail();
+  if (tsize && !write(out + meta.size, tr, tsize)) return fail();
+  if (std::getenv("UNROSETTA2_TRACE_XPC") && g && g_task >= 0 && g_task < kMaxTasks &&
+      g->tasks[g_task].used && g->tasks[g_task].pid == 1 && m->id == 0x40000193) {
+    uint32_t tb = tsize;
+    int32_t apid = 0;
+    if (tsize >= 52) std::memcpy(&apid, tr + 20 + 20, 4);
+    std::fprintf(stderr, "xpc-trailer pid=1 id=%u sender_pid=%d tsize=%u audit_pid=%d options=%#llx\n",
+                 m->id, m->sender_pid, tb, apid, static_cast<unsigned long long>(options));
+  }
   if (aux) {
     static constexpr uint8_t kEmptyAux[8] = {};
     if (idroid_guest_write(reinterpret_cast<void*>(aux), kEmptyAux, sizeof kEmptyAux) != 0) return fail();
+  }
+  if (guest_out) {
+    if (std::getenv("UNROSETTA2_TRACE_XPC") && g && g_task >= 0 && g_task < kMaxTasks &&
+        g->tasks[g_task].used && total >= 24) {
+      uint32_t hbits = 0, hid = 0;
+      std::memcpy(&hbits, out, 4);
+      std::memcpy(&hid, out + 20, 4);
+      if ((hid >= 0x40000000u && hid < 0x50000000u) || (hid == 0x20000000u && g->tasks[g_task].pid != 1))
+        std::fprintf(stderr, "xpc-boot-recv pid=%d id=%#x hdr=%#x size=%zu\n",
+                     g->tasks[g_task].pid, hid, hbits, total);
+    }
+    if (std::getenv("UNROSETTA2_TRACE_XPC_BODY") && g && g_task >= 0 && g_task < kMaxTasks &&
+        g->tasks[g_task].used &&
+       (g->tasks[g_task].pid == 52 || g->tasks[g_task].pid == 53 || g->tasks[g_task].pid == 57 || g->tasks[g_task].pid == 61 ||
+         g->tasks[g_task].pid == 64 || g->tasks[g_task].pid == 66 || g->tasks[g_task].pid == 72)) {
+      uint32_t hbits = 0, hsize = 0, hid = 0;
+      if (total >= 24) {
+        std::memcpy(&hbits, out, 4);
+        std::memcpy(&hsize, out + 4, 4);
+        std::memcpy(&hid, out + 20, 4);
+      }
+      char line[1024];
+      int n = std::snprintf(line, sizeof line, "xpc-recv pid=%d hdr=%#x/%u/id=%u size=%zu:",
+                            g->tasks[g_task].pid, hbits, hsize, hid, total);
+      for (size_t i = 0; i < total && i < 160 && n + 4 < static_cast<int>(sizeof line); ++i)
+        n += std::snprintf(line + n, sizeof line - n, " %02x", out[i]);
+      if (n + 2 < static_cast<int>(sizeof line)) { line[n++] = '\n'; line[n] = 0; std::fputs(line, stderr); }
+    }
+    VmError error{};
+    // Publish the full reply only after every OOL allocation and payload
+    // succeeded; a failed publication rolls back allocations and rights.
+    if (provider->copy_out(out_addr, staging.get(), total, error) != VmStatus::ok) return fail();
+  }
+  if (host_out && std::getenv("UNROSETTA2_TRACE_XPC_BODY") && g && g_task >= 0 &&
+      g_task < kMaxTasks && g->tasks[g_task].used) {
+    const int trace_pid = g->tasks[g_task].pid;
+    if (trace_pid == 52 || trace_pid == 53 || trace_pid == 57 || trace_pid == 61 || trace_pid == 64 || trace_pid == 66 || trace_pid == 72) {
+      uint32_t hbits = 0, hsize = 0, hid = 0;
+      if (total >= 24) {
+        std::memcpy(&hbits, out, 4);
+        std::memcpy(&hsize, out + 4, 4);
+        std::memcpy(&hid, out + 20, 4);
+      }
+      char line[1024];
+      int n = std::snprintf(line, sizeof line, "xpc-hrecv pid=%d hdr=%#x/%u/id=%u size=%zu:",
+                            trace_pid, hbits, hsize, hid, total);
+      for (size_t i = 0; i < total && i < 240 && n + 4 < static_cast<int>(sizeof line); ++i)
+        n += std::snprintf(line + n, sizeof line - n, " %02x", out[i]);
+      if (n + 2 < static_cast<int>(sizeof line)) { line[n++] = '\n'; line[n] = 0; std::fputs(line, stderr); }
+    }
   }
   if (log_on(Log::kTrap)) {
     char hex[3 * 96 + 1] = {};
@@ -1950,9 +2171,11 @@ uint32_t ready_port(uint32_t name, bool* bad, uint64_t key = 0) {
   return g->ports[e->port].head ? e->port : 0;
 }
 
-uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
+uint64_t receive(uint32_t name, uint64_t options, uint64_t buf_addr, uint32_t cap, int64_t timeout_ms,
                  uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
-                 uint64_t key = 0, uint64_t aux = 0) {
+                 uint64_t key = 0, uint64_t aux = 0, GuestMemoryProvider* provider = nullptr,
+                 bool host_out = false) {
+  uint8_t* buf = (provider && !host_out) ? nullptr : reinterpret_cast<uint8_t*>(buf_addr);
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1976,6 +2199,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
     CopyoutMeta meta{};
+    bool staged_large = false;
+    uint32_t large_need = 0, large_name = 0;
     {
       IpcHold h;
       if (slept_on) {
@@ -2009,39 +2234,52 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
             // The message stays queued. The header gets the size to come back with
             // (trailer included) and, with MACH_RCV_LARGE_IDENTITY, the name of the
             // port it waits on: a receiver on a port set retries on that port.
-            if (cap >= 8) memcpy(buf + 4, &need, 4);
-            if ((options & 0x8) && cap >= 16) {
+            if (provider && !host_out) {
+              staged_large = true;
+              large_need = need;
               uint32_t idx = rev(g_task)[id];
-              uint32_t on = idx ? name_of(idx) : 0;
-              memcpy(buf + 12, &on, 4);
+              large_name = idx ? name_of(idx) : 0;
+            } else {
+              if (cap >= 8) memcpy(buf + 4, &need, 4);
+              if ((options & 0x8) && cap >= 16) {
+                uint32_t idx = rev(g_task)[id];
+                uint32_t on = idx ? name_of(idx) : 0;
+                memcpy(buf + 12, &on, 4);
+              }
+              *out_size = need;
+              if (out_more) *out_more = true;
+              return MACH_RCV_TOO_LARGE;
             }
-            *out_size = need;
-            if (out_more) *out_more = true;
+          } else {
+            p.head = m->next;
+            if (!p.head) p.tail = nullptr;
+            --p.count;
+            if (!p.head) port_clear_ready(p);
+            if (p.count < p.qlimit) on_queue_space(id);
+            destroy_msg(m);
+            if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
             return MACH_RCV_TOO_LARGE;
           }
+        }
+        if (!staged_large) {
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
           if (!p.head) port_clear_ready(p);
           if (p.count < p.qlimit) on_queue_space(id);
-          destroy_msg(m);
+          meta = prepare_copyout_msg(m, id);
+          meta.size = msg_bytes;
+          *out_size = meta.size;
+          got = m;
           if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
-          return MACH_RCV_TOO_LARGE;
         }
-        p.head = m->next;
-        if (!p.head) p.tail = nullptr;
-        --p.count;
-        if (!p.head) port_clear_ready(p);
-        if (p.count < p.qlimit) on_queue_space(id);
-        meta = prepare_copyout_msg(m, id);
-        meta.size = msg_bytes;
-        *out_size = meta.size;
-        got = m;
-        if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
       } else {
         if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
+        // The translated provider is scoped to a stopped synchronous guest.
+        // A wait would block its only vCPU, not park the virtual thread.
+        if (provider) return MACH_RCV_INTERRUPTED;
         waitp_ptr = &waitp;
         slept_on = e->port;
         slept_gen = waitp.gen;
@@ -2050,8 +2288,29 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    if (staged_large) {
+      // The message was left queued. Copy the two optional header fields
+      // outside the IPC lock, as one bounded publication if both are needed.
+      VmError error{};
+      if ((options & 0x8) && cap >= 16) {
+        uint8_t fields[12]{};
+        if (provider->copy_in(fields, buf_addr + 4, sizeof fields, error) != VmStatus::ok)
+          return MACH_RCV_INVALID_DATA;
+        memcpy(fields, &large_need, 4);
+        memcpy(fields + 8, &large_name, 4);
+        if (provider->copy_out(buf_addr + 4, fields, sizeof fields, error) != VmStatus::ok)
+          return MACH_RCV_INVALID_DATA;
+      } else if (cap >= 8 &&
+                 provider->copy_out(buf_addr + 4, &large_need, 4, error) != VmStatus::ok) {
+        return MACH_RCV_INVALID_DATA;
+      }
+      *out_size = large_need;
+      if (out_more) *out_more = true;
+      return MACH_RCV_TOO_LARGE;
+    }
     if (got) {
-      if (uint64_t err = finish_copyout_msg(got, meta, buf, options, aux)) return err;
+      if (uint64_t err = finish_copyout_msg(got, meta, buf_addr, options, aux, provider, host_out))
+        return err;
       if (meta.io_interest) {
         IpcHold h;
         activate_io_interest(meta.io_interest);
@@ -2534,6 +2793,13 @@ int special_port_get(int t, int which, uint32_t* name) {
   uint32_t id = key ? port_for_key(key) : 0;
   // Retained rights die with their receiver, not with its reusable table slot.
   if (key && !id) id = kDead;
+  // TASK_BOOTSTRAP_PORT falls back to the host bootstrap port (22) when the
+  // task has not installed its own override. launchd sets HOST_BOOTSTRAP_PORT
+  // and clears its per-task slot so children inherit the host bootstrap right.
+  if (which == 4 && !id) {
+    const uint32_t host_id = g->host_special[22];
+    if (host_id && host_id != kDead && g->ports[host_id].alive) id = host_id;
+  }
   // TASK_KERNEL_PORT (1), TASK_INSPECT_PORT (5), TASK_READ_PORT (6): the task port;
   // TASK_NAME_PORT (3): the restricted task_name port.
   if (which == 1 || which == 5 || which == 6) id = g->tasks[t].task_port;
@@ -2556,6 +2822,9 @@ int special_port_set(int t, int which, uint32_t name) {
     id = e->port;
     g->ports[id].srights++;
   }
+  if (which == 4 && std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY"))
+    std::fprintf(stderr, "unrosetta2: special_port_set t=%d pid=%d which=%d name=%#x\n",
+                 t, g->tasks[t].pid, which, name);
   drop_send(port_for_key(g->tasks[t].special[which]));
   g->tasks[t].special[which] = id ? port_key(id) : 0;
   return 0;
@@ -2586,6 +2855,8 @@ int host_special_set(int which, uint32_t name) {
     id = e->port;
     g->ports[id].srights++;
   }
+  if (std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY"))
+    std::fprintf(stderr, "unrosetta2: host_special_set which=%d name=%#x\n", which, name);
   drop_send(g->host_special[which]);
   g->host_special[which] = id;
   return 0;
@@ -3978,7 +4249,8 @@ int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_ty
 int port_get_context(uint32_t name, uint64_t* context) {
   IpcHold h;
   Entry* e = entry(name);
-  if (!e || !e->recv) return 15;
+  if (!e) return 15;          // KERN_INVALID_NAME
+  if (!e->recv) return 17;    // KERN_INVALID_RIGHT: not a receive right
   *context = g->ports[e->port].context;
   return 0;
 }
@@ -3986,7 +4258,8 @@ int port_get_context(uint32_t name, uint64_t* context) {
 int port_set_context(uint32_t name, uint64_t context) {
   IpcHold h;
   Entry* e = entry(name);
-  if (!e || !e->recv) return 15;
+  if (!e) return 15;          // KERN_INVALID_NAME
+  if (!e->recv) return 17;    // KERN_INVALID_RIGHT: not a receive right
   g->ports[e->port].context = context;
   return 0;
 }
@@ -4005,6 +4278,19 @@ int port_send_waiters(int task, uint32_t name) {
   Entry* e = entry_in(task, name);
   if (!e || e->dead_urefs || e->port == kDead || !port_alive(e->port, e->port_gen)) return -1;
   return static_cast<int>(g->ports[e->port].send_waiters.load(std::memory_order_relaxed));
+}
+
+bool port_send_queue_full(int task, uint32_t name, uint32_t bits) {
+  IpcHold h;
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return false;
+  Entry* e = entry_in(task, name);
+  if (!e || e->dead_urefs || e->port == kDead || !port_alive(e->port, e->port_gen)) return false;
+  Port& p = g->ports[e->port];
+  if (p.kind != Kind::kNormal) return false;
+  const uint32_t disp = bits & 0x1Fu;
+  if (disp != 17 && disp != 19 && disp != 20) return false;
+  const bool has_right = (disp == 20 ? e->recv : e->send_urefs > 0);
+  return has_right && p.count >= p.qlimit;
 }
 
 bool port_is_receive(uint32_t name) {
@@ -4123,6 +4409,12 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
   rq.kobj_data = kdata;
   rq.kobj_pid = kpid;
   if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
+  if (a.id == 3410 && std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY")) {
+    uint32_t dc = 0;
+    if (a.send_size >= 28) memcpy(&dc, buf + 24, 4);
+    std::fprintf(stderr, "unrosetta2: mig3410 bits=%#x size=%u dc=%u nports=%u port0=%#x\n",
+                 a.bits, a.send_size, dc, rq.nports, rq.nports ? rq.ports[0] : 0);
+  }
   uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
   uint32_t rsize = 0;
   uint64_t reply_notifier = 0;
@@ -4162,10 +4454,96 @@ void arm_send_possible_on_timeout(int t, Entry* re, Port& p, uint32_t name) {
 }  // namespace
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
+  GuestMemoryProvider* provider = cider::api::current_guest_memory_provider();
+  if (!provider && cider::api::current_guest_access())
+    return (a.options & 1) ? MACH_SEND_INVALID_DATA : MACH_RCV_INVALID_DATA;
+  if (provider && (a.options & 2)) {
+    VmError error{};
+    if (a.aux || a.rcv_size > kMaxSendSize + 68 ||
+        (a.rcv_size && provider->accessible(a.buf, a.rcv_size, MemoryProtection::write, error)
+                           != VmStatus::ok)) return MACH_RCV_INVALID_DATA;
+  }
   if (a.options & 1) {
     if (a.send_size > kMaxSendSize) return MACH_SEND_TOO_LARGE;
     if (a.send_size < 24) return MACH_SEND_MSG_TOO_SMALL;
-    uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
+    TranslatedSend staged;
+    uint8_t* buf = nullptr;
+    if (provider) {
+      if (std::getenv("UNROSETTA2_TRACE_XPC") && g && g_task >= 0 && g_task < kMaxTasks &&
+          g->tasks[g_task].used && a.id >= 0x40000000u && a.id < 0x50000000u) {
+        std::fprintf(stderr, "xpc-boot-send pid=%d id=%#x remote=%#x size=%u opt=%#llx\n",
+                     g->tasks[g_task].pid, a.id, a.remote, a.send_size,
+                     static_cast<unsigned long long>(a.options));
+      }
+      if (std::getenv("UNROSETTA2_TRACE_XPC_BODY") && g && g_task >= 0 && g_task < kMaxTasks &&
+          g->tasks[g_task].used) {
+        const int trace_pid = g->tasks[g_task].pid;
+        if (trace_pid == 52 || trace_pid == 53 || trace_pid == 57 || trace_pid == 61 || trace_pid == 64 || trace_pid == 66 || trace_pid == 72) {
+          std::vector<uint8_t> raw(a.send_size < 512 ? a.send_size : 512);
+          VmError trace_error{};
+          if (provider->copy_in(raw.data(), a.buf, raw.size(), trace_error) == VmStatus::ok) {
+            uint32_t hbits = 0, hsize = 0, hid = 0;
+            if (raw.size() >= 24) {
+              std::memcpy(&hbits, raw.data(), 4);
+              std::memcpy(&hsize, raw.data() + 4, 4);
+              std::memcpy(&hid, raw.data() + 20, 4);
+            }
+            char line[1024];
+            int n = std::snprintf(line, sizeof line,
+                                  "xpc-send pid=%d remote=%#x bits=%#x hdr=%#x/%u/id=%u size=%u:",
+                                  trace_pid, a.remote, a.bits, hbits, hsize, hid, a.send_size);
+            for (size_t i = 0; i < raw.size() && i < 160 && n + 4 < static_cast<int>(sizeof line); ++i)
+              n += std::snprintf(line + n, sizeof line - n, " %02x", raw[i]);
+            if (n + 2 < static_cast<int>(sizeof line)) { line[n++] = '\n'; line[n] = 0; std::fputs(line, stderr); }
+            if (trace_pid == 57 && hid == 11601) {
+              static std::atomic<int> s11601{0};
+              int k = s11601.fetch_add(1, std::memory_order_relaxed);
+              if (k < 5 || k % 1000 == 0) {
+                Entry* pe = entry_in(g_task, a.remote);
+                int dest_pid = -1, recv_task = -1;
+                uint64_t dest_port = 0;
+                if (pe) {
+                  dest_port = pe->port;
+                  recv_task = g->ports[dest_port].recv_task;
+                  if (recv_task >= 0 && recv_task < kMaxTasks && g->tasks[recv_task].used)
+                    dest_pid = g->tasks[recv_task].pid;
+                }
+                std::fprintf(stderr,
+                             "od-11601 k=%d remote=%#x entry=%d port=%#llx recv_task=%d recv_pid=%d local=%#x tid=%d\n",
+                             k, a.remote, pe ? 1 : 0, (unsigned long long)dest_port, recv_task,
+                             dest_pid, a.local, static_cast<int>(g_task));
+              }
+            }
+          }
+        }
+      }
+      if (uint64_t err = prepare_translated_send(*provider, a, staged)) {
+        if (g && g_task >= 0 && g_task < kMaxTasks && g->tasks[g_task].used &&
+            g->tasks[g_task].pid == 57 && a.id == 11601) {
+          static std::atomic<int> odprep{0};
+          int k = odprep.fetch_add(1, std::memory_order_relaxed);
+          if (k < 5 || k % 1000 == 0)
+            std::fprintf(stderr, "od-11601-prepare k=%d err=%#llx remote=%#x bits=%#x local=%#x size=%u\n",
+                         k, (unsigned long long)err, a.remote, a.bits, a.local, a.send_size);
+        }
+        if (err == MACH_SEND_INVALID_TYPE && std::getenv("UNROSETTA2_TRACE_SEND_TYPE")) {
+          int pid = g && g_task >= 0 && g_task < kMaxTasks && g->tasks[g_task].used
+                        ? g->tasks[g_task].pid : -1;
+          std::fprintf(stderr, "send-invalid-type pid=%d err=%#llx remote=%#x local=%#x id=%#x bits=%#x size=%u:",
+                       pid, static_cast<unsigned long long>(err), a.remote, a.local, a.id,
+                       a.bits, a.send_size);
+          if (staged.inline_bytes) {
+            for (uint32_t i = 0; i < a.send_size && i < 160; ++i)
+              std::fprintf(stderr, " %02x", staged.inline_bytes[i]);
+          }
+          std::fputc('\n', stderr);
+        }
+        return err;
+      }
+      buf = staged.inline_bytes.get();
+    } else {
+      buf = reinterpret_cast<uint8_t*>(a.buf);
+    }
     uint32_t remote_disp = a.bits & 0x1F;
     const bool has_send_timeout = (a.options & 0x10 /*MACH_SEND_TIMEOUT*/) != 0;
     const bool send_notify = (a.options & 0x80 /*MACH_SEND_NOTIFY*/) != 0;
@@ -4191,9 +4569,41 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       Port* waitp = nullptr;
       uint32_t sseq = 0;
       DeallocList deallocs;
+      deallocs.provider = provider;
       {
         IpcHold h;
         Entry* re = entry(a.remote);
+        const int owner_pid = g->tasks[g_task].used ? g->tasks[g_task].pid : -1;
+        const bool xpc_bootstrap_id =
+            (a.id & 0xffff0000u) == 0x40000000u && (a.id & 0xffffu) <= 0x400u;
+        const bool xpc_bootstrap_reply = owner_pid == 1 && a.id == 0x20000000;
+        if (std::getenv("UNROSETTA2_TRACE_XPC") &&
+            (a.id == 11600 || a.id == 1012 || xpc_bootstrap_id || xpc_bootstrap_reply) &&
+            g && re && re->port < kMaxPorts) {
+          static std::atomic<int> route_1012{0}, route_11600{0}, route_bootstrap{0},
+              route_reply{0};
+          const int route_seen = a.id == 1012 ? route_1012.fetch_add(1)
+                                : a.id == 11600 ? route_11600.fetch_add(1)
+                                : xpc_bootstrap_reply ? route_reply.fetch_add(1)
+                                                      : route_bootstrap.fetch_add(1);
+          if (route_seen < (a.id == 1012 ? 8 : a.id == 11600 ? 16
+                                          : xpc_bootstrap_reply ? 64 : 12)) {
+            Port& rp = g->ports[re->port];
+            const int32_t rpid = (rp.recv_task >= 0 && rp.recv_task < kMaxTasks &&
+                                  g->tasks[rp.recv_task].used)
+                                     ? g->tasks[rp.recv_task].pid : -1;
+            Entry* le = a.local ? entry(a.local) : nullptr;
+            const uint32_t lport = le && le->port < kMaxPorts ? le->port : 0;
+            std::fprintf(stderr,
+                         "xpc-route pid=%d id=%#x remote=%#x port=%u kind=%u kobj=%u rtask=%d rpid=%d count=%u qlimit=%u recv=%d send_urefs=%u local=%#x lport=%u hook_task=%d hook_posted=%d ring_overflow=%d hook_cookie=%#llx hook_name=%#x\n",
+                         owner_pid, a.id, a.remote, re->port,
+                         static_cast<unsigned>(rp.kind), static_cast<unsigned>(rp.kobj),
+                         rp.recv_task, rpid, rp.count, rp.qlimit, re->recv,
+                         re->send_urefs, a.local, lport, rp.hook_task, rp.hook_posted,
+                         g->tasks[rp.hook_task >= 0 && rp.hook_task < kMaxTasks ? rp.hook_task : g_task].ring_overflow,
+                         static_cast<unsigned long long>(rp.hook_cookie), rp.hook_name);
+          }
+        }
         if (waited_port) {
           // Never redirect a blocked send if the caller's name was freed or rebound.
           const bool same_target = re && !re->dead_urefs && re->port == waited_port &&
@@ -4231,6 +4641,29 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               if (send_notify) arm_send_possible_on_timeout(g_task, re, g->ports[re->port], a.remote);
               return MACH_SEND_TIMED_OUT;
             }
+            // A translated synchronous call cannot park a virtual guest
+            // thread. Immediate sends and explicit timeout=0 keep their
+            // normal outcomes; a send requiring a real wait is interrupted.
+            if (g && g_task >= 0 && g_task < kMaxTasks && g->tasks[g_task].used &&
+                g->tasks[g_task].pid == 57 && a.id == 11601) {
+              static std::atomic<int> odfull{0};
+              int k = odfull.fetch_add(1, std::memory_order_relaxed);
+              if (k < 5) {
+                const Msg* qh = g->ports[re->port].head;
+                const Port& qp = g->ports[re->port];
+                int hp = -1;
+                if (qp.hook_task >= 0 && qp.hook_task < kMaxTasks && g->tasks[qp.hook_task].used)
+                  hp = g->tasks[qp.hook_task].pid;
+                const int hov = qp.hook_task >= 0 && qp.hook_task < kMaxTasks
+                                     ? (g->tasks[qp.hook_task].ring_overflow ? 1 : 0) : -1;
+                std::fprintf(stderr, "od-11601-full k=%d port=%u count=%u qlimit=%u opts=%#llx timeout=%u qid=%u hook_task=%d hook_pid=%d hook_posted=%d hook_name=%#x hook_cookie=%#llx overflow=%d nset=%u\n",
+                             k, re->port, qp.count, qp.qlimit,
+                             (unsigned long long)a.options, a.timeout_ms, qh ? qh->id : 0,
+                             qp.hook_task, hp, qp.hook_posted ? 1 : 0, qp.hook_name,
+                             (unsigned long long)qp.hook_cookie, hov, qp.nsets);
+              }
+            }
+            if (provider) return MACH_SEND_INTERRUPTED;
             waited_port = re->port;
             waited_gen = re->port_gen;
             waitp = &g->ports[re->port];
@@ -4249,7 +4682,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               send_err = MACH_SEND_INVALID_DEST;
             } else {
               Msg* m;
-              send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, Sender::kTask, &m, &deallocs);
+              send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, Sender::kTask, &m, &deallocs,
+                                    provider ? &staged : nullptr);
               if (!send_err) {
                 m->dest_right = right == R_RECEIVE ? static_cast<uint8_t>(R_SEND) : right;
                 if (right == R_SEND) m->dest_send_port = dest_id;
@@ -4308,10 +4742,25 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         continue;
       }
       deallocs.run();
-      if (send_err) return send_err;
+      if (send_err) {
+        if (g && g_task >= 0 && g_task < kMaxTasks && g->tasks[g_task].used &&
+            g->tasks[g_task].pid == 57 && a.id == 11601) {
+          static std::atomic<int> odserr{0};
+          int k = odserr.fetch_add(1, std::memory_order_relaxed);
+          if (k < 5 || k % 1000 == 0)
+            std::fprintf(stderr, "od-11601-senderr k=%d err=%#llx remote=%#x opts=%#llx\n",
+                         k, (unsigned long long)send_err, a.remote,
+                         (unsigned long long)a.options);
+        }
+        return send_err;
+      }
       break;
     }
     if (kind != mig::Kobj::kNone) {
+      // OOL inputs were already snapshotted into staged.inline_bytes. kobject
+      // MIG handlers consume only inline descriptors/data (or reject the
+      // operation in translated mode), so let the shared dispatcher answer
+      // instead of failing the whole send with MACH_SEND_INVALID_TYPE.
       uint64_t reply_err = serve_kobject_message(c, a, kind, kdata, kpid, buf);
       if (reply_err) return reply_err;
     }
@@ -4319,8 +4768,15 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size,
-                   nullptr, nullptr, 0, a.aux);
+    const uint64_t rc = receive(a.rcv_name, a.options, a.buf, a.rcv_size, timeout, &out_size,
+                                nullptr, nullptr, 0, a.aux, provider);
+    if (std::getenv("UNROSETTA2_TRACE_XPC") && g && g_task >= 0 && g_task < kMaxTasks &&
+        g->tasks[g_task].used && (a.id & 0xffff0000u) == 0x40000000u &&
+        (a.id & 0xffffu) <= 0x400u)
+      std::fprintf(stderr, "xpc-boot-result pid=%d id=%#x rcv=%#x timeout=%lld -> %#llx size=%u\n",
+                   g->tasks[g_task].pid, a.id, a.rcv_name,
+                   static_cast<long long>(timeout), static_cast<unsigned long long>(rc), out_size);
+    return rc;
   }
   return MACH_MSG_SUCCESS;
 }
@@ -4338,10 +4794,33 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
   return true;
 }
 
+const TranslatedKeventReceive* set_translated_kevent_receive(
+    const TranslatedKeventReceive* context) {
+  const TranslatedKeventReceive* previous = t_translated_kevent_receive;
+  t_translated_kevent_receive = context;
+  return previous;
+}
+
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,
                       uint32_t* out_member, bool* out_more, uint64_t key) {
-  return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size, out_member,
-                 out_more, key);
+  GuestMemoryProvider* provider = cider::api::current_guest_memory_provider();
+  bool host_out = false;
+  if (const TranslatedKeventReceive* context = t_translated_kevent_receive;
+      context && context->provider) {
+    provider = context->provider;
+    host_out = context->host_data_begin && buf >= context->host_data_begin &&
+               buf < context->host_data_end;
+  } else if (!provider && cider::api::current_guest_access()) {
+    return MACH_RCV_INVALID_DATA;
+  }
+  if (size > kMaxSendSize + 68) return MACH_RCV_INVALID_DATA;
+  if (provider && !host_out && size) {
+    VmError error{};
+    if (provider->accessible(buf, size, MemoryProtection::write, error) != VmStatus::ok)
+      return MACH_RCV_INVALID_DATA;
+  }
+  return receive(name, options, buf, size, 0, out_size, out_member, out_more, key, 0, provider,
+                 host_out);
 }
 
 void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::memory_order_release); }

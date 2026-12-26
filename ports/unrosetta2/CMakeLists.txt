@@ -1,14 +1,50 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+include("${CIDER_PORTS_DIR}/upstream/bsd/guest_bsd.cmake")
+include("${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cmake")
 set(CIDER_UNROSETTA2_BACKEND "unicorn" CACHE STRING "ARM64 execution engine")
 set_property(CACHE CIDER_UNROSETTA2_BACKEND PROPERTY STRINGS unicorn dynarmic)
+set(CIDER_UNROSETTA2_COMPARE_RUNNER "" CACHE FILEPATH
+    "Optional runner of the other backend for cross-backend platform probes")
 
-add_executable(unrosetta2 main.cpp image.cpp runtime.cpp)
-target_sources(unrosetta2 PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
-target_include_directories(unrosetta2 PRIVATE "${CIDER_REPO_ROOT}/kernel")
-target_link_libraries(unrosetta2 PRIVATE cider_kernel_adapters cider_runner_cli cider_image Threads::Threads)
-target_compile_options(unrosetta2 PRIVATE -Wall -Wextra -Wpedantic)
+# The architecture-specific VM, BSD memory and contract adapters share one compiled
+# implementation between the optional runner and the synthetic MAP_FIXED
+# regression. Neither needs a CPU engine itself. This whole target graph is
+# absent from an Intel-only configuration.
+add_library(cider_arm64_vm STATIC
+  ../arch/arm64/vm/guest_memory.cpp
+  ../arch/arm64/vm/bsd_memory.cpp
+  ../arch/arm64/contract/adapter.cpp
+  ../arch/arm64/contract/guest_memory_provider.cpp)
+target_include_directories(cider_arm64_vm PRIVATE "${CIDER_REPO_ROOT}/kernel")
+target_link_libraries(cider_arm64_vm PUBLIC cider_guest_vfs cider_ports_api cider_host_shared_buffer)
+target_compile_features(cider_arm64_vm PUBLIC cxx_std_20)
+target_compile_options(cider_arm64_vm PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(cider_unrosetta2_core OBJECT
+  runtime.cpp bsd.cpp
+  ../host/linux/image/guest_input.cpp
+  # Architecture implementations live in their canonical ARM64 tree; the
+  # old headers are compatibility forwards, not duplicate sources.
+  ../arch/arm64/image/image.cpp
+  ../arch/arm64/image/cache.cpp
+  ../arch/arm64/exec/exec_service.cpp
+  ../arch/arm64/exec/spawn_actions.cpp
+  ../arch/arm64/threads/thread_service.cpp
+  ../arch/arm64/threads/thread_scheduler.cpp
+  ../arch/arm64/dispatch/mach_service.cpp
+  ../arch/arm64/dispatch/mach_query.cpp
+  ../arch/arm64/dispatch/mach_query_adapter.cpp
+  ../arch/arm64/machine/commpage.cpp
+  ../arch/arm64/machine/darwin_info.cpp
+  ../arch/arm64/machine/volume_info.cpp
+  ../upstream/boot/desktop_services.cpp
+  ../runner/arm64e.cpp)
+target_include_directories(cider_unrosetta2_core PRIVATE "${CIDER_REPO_ROOT}/kernel")
+target_link_libraries(cider_unrosetta2_core PRIVATE cider_kernel_adapters cider_runner_cli cider_image cider_session cider_guest_bsd cider_arm64_vm Threads::Threads OpenSSL::Crypto)
+target_compile_options(cider_unrosetta2_core PRIVATE -Wall -Wextra -Wpedantic)
 
 if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
   # WSM uses the x86sim fork. In particular, its LSE callback ABI differs
@@ -26,23 +62,345 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
   set(DYNARMIC_USE_BUNDLED_EXTERNALS ON)
   set(DYNARMIC_USE_LLVM OFF)
   FetchContent_MakeAvailable(dynarmic)
-  target_sources(unrosetta2 PRIVATE dynarmic.cpp)
-  target_link_libraries(unrosetta2 PRIVATE dynarmic)
+  target_sources(cider_unrosetta2_core PRIVATE ../arch/arm64/exec/dynarmic.cpp)
+  target_link_libraries(cider_unrosetta2_core PRIVATE dynarmic)
 elseif(CIDER_UNROSETTA2_BACKEND STREQUAL "unicorn")
   find_path(UNICORN_INCLUDE_DIR NAMES unicorn/unicorn.h REQUIRED)
   # The Linux wheel ships the versioned shared library without a .so symlink.
   find_library(UNICORN_LIBRARY NAMES libunicorn.so.2 unicorn NAMES_PER_DIR REQUIRED)
-  target_sources(unrosetta2 PRIVATE unicorn.cpp)
-  target_include_directories(unrosetta2 PRIVATE "${UNICORN_INCLUDE_DIR}")
-  target_link_libraries(unrosetta2 PRIVATE "${UNICORN_LIBRARY}")
+  target_sources(cider_unrosetta2_core PRIVATE ../arch/arm64/exec/unicorn.cpp)
+  target_include_directories(cider_unrosetta2_core PRIVATE "${UNICORN_INCLUDE_DIR}")
+  target_link_libraries(cider_unrosetta2_core PRIVATE "${UNICORN_LIBRARY}")
 else()
   message(FATAL_ERROR "CIDER_UNROSETTA2_BACKEND must be unicorn or dynarmic")
 endif()
 
+# Link the same translated-guest objects into the primary runner. The native
+# default path neither creates this target nor searches for an ARM engine.
+target_link_libraries(cider PRIVATE cider_unrosetta2_core)
+target_compile_definitions(cider PRIVATE CIDER_HAS_UNROSETTA2=1)
+
+# Compatibility frontend used by the existing synthetic test suites.
+add_executable(unrosetta2 main.cpp)
+target_sources(unrosetta2 PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+target_link_libraries(unrosetta2 PRIVATE cider_unrosetta2_core cider_kernel_adapters
+  cider_runner_cli cider_session cider_image Threads::Threads)
+target_include_directories(unrosetta2 PRIVATE "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
 if(CIDER_BUILD_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME unrosetta2_static_guest
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/guest.py"
             --runner $<TARGET_FILE:unrosetta2>)
   set_tests_properties(unrosetta2_static_guest PROPERTIES TIMEOUT 30)
+  add_test(NAME unrosetta2_dynamic_guest
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/dynamic.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_dynamic_guest PROPERTIES TIMEOUT 60)
+  add_test(NAME unrosetta2_file_mmap
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/file_mmap.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_file_mmap PROPERTIES TIMEOUT 60)
+  add_test(NAME unrosetta2_thread_sync
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/thread_sync.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_thread_sync PROPERTIES TIMEOUT 60)
+  add_test(NAME unrosetta2_bsd_fs
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/bsd_fs.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_bsd_fs PROPERTIES TIMEOUT 30)
+  add_test(NAME unrosetta2_services
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/services.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_services PROPERTIES TIMEOUT 30)
+  add_test(NAME unrosetta2_attr_bulk
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/attr_bulk.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_attr_bulk PROPERTIES TIMEOUT 30)
+  add_test(NAME unrosetta2_exec_service
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/exec_service.py"
+            --cxx "${CMAKE_CXX_COMPILER}")
+  set_tests_properties(unrosetta2_exec_service PROPERTIES TIMEOUT 60)
+  add_test(NAME unrosetta2_thread_scheduler
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/thread_scheduler.py"
+            --cxx "${CMAKE_CXX_COMPILER}")
+  set_tests_properties(unrosetta2_thread_scheduler PROPERTIES TIMEOUT 120)
+  # Thread memory provider fixture supplies its own Guest::translate; do
+  # not link the translated backend or VM implementation into this unit.
+  add_executable(unrosetta2_thread_memory
+    "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/thread_memory_test.cpp")
+  target_include_directories(unrosetta2_thread_memory PRIVATE "${CIDER_REPO_ROOT}/kernel")
+  target_link_libraries(unrosetta2_thread_memory PRIVATE cider_ports_api)
+  target_compile_features(unrosetta2_thread_memory PRIVATE cxx_std_20)
+  target_compile_options(unrosetta2_thread_memory PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  add_test(NAME unrosetta2_thread_memory COMMAND unrosetta2_thread_memory)
+  set_tests_properties(unrosetta2_thread_memory PROPERTIES TIMEOUT 30)
+  # Link the actual VM/adapter library rather than rebuilding its sources
+  # or linking the translated runner/engine into this isolated fixture.
+  add_executable(unrosetta2_bsd_fixed_mmap
+    "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/bsd_fixed_mmap_test.cpp")
+  target_sources(unrosetta2_bsd_fixed_mmap PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+  target_include_directories(unrosetta2_bsd_fixed_mmap PRIVATE
+    "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
+  target_link_libraries(unrosetta2_bsd_fixed_mmap PRIVATE
+    cider_arm64_vm cider_kernel_adapters cider_runner_cli Threads::Threads)
+  target_compile_features(unrosetta2_bsd_fixed_mmap PRIVATE cxx_std_20)
+  target_compile_options(unrosetta2_bsd_fixed_mmap PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  add_test(NAME unrosetta2_bsd_fixed_mmap COMMAND unrosetta2_bsd_fixed_mmap)
+  set_tests_properties(unrosetta2_bsd_fixed_mmap PROPERTIES TIMEOUT 30)
+  # Exercise the actual scoped ARM memory provider with the shared VM
+  # archive. No CPU engine or guest system image is linked or loaded.
+  add_executable(unrosetta2_guest_memory_provider
+    "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/guest_memory_provider_test.cpp")
+  target_sources(unrosetta2_guest_memory_provider PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+  target_include_directories(unrosetta2_guest_memory_provider PRIVATE
+    "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
+  target_link_libraries(unrosetta2_guest_memory_provider PRIVATE
+    cider_arm64_vm cider_kernel_adapters cider_runner_cli Threads::Threads)
+  target_compile_features(unrosetta2_guest_memory_provider PRIVATE cxx_std_20)
+  target_compile_options(unrosetta2_guest_memory_provider PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  add_test(NAME unrosetta2_guest_memory_provider COMMAND unrosetta2_guest_memory_provider)
+  set_tests_properties(unrosetta2_guest_memory_provider PROPERTIES TIMEOUT 30)
+  # A local host-created data alias through the real ARM VM/provider. The
+  # fixture supplies its own ordinary errno mapping, so no kernel objects
+  # or CPU engine are linked into this test executable.
+  add_executable(unrosetta2_guest_shared_provider
+    "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/guest_shared_provider_test.cpp")
+  target_include_directories(unrosetta2_guest_shared_provider PRIVATE "${CIDER_REPO_ROOT}/kernel")
+  target_link_libraries(unrosetta2_guest_shared_provider PRIVATE cider_arm64_vm)
+  target_compile_features(unrosetta2_guest_shared_provider PRIVATE cxx_std_20)
+  target_compile_options(unrosetta2_guest_shared_provider PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  add_test(NAME unrosetta2_guest_shared_provider COMMAND unrosetta2_guest_shared_provider)
+  set_tests_properties(unrosetta2_guest_shared_provider PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+  # Real translated dispatch/engine tests use the same core objects as the
+  # optional runner, with their own synthetic main functions and no OS image.
+  function(cider_add_arm_synthetic_test name source)
+    add_executable(${name} "${source}")
+    target_sources(${name} PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+    target_link_libraries(${name} PRIVATE cider_unrosetta2_core cider_kernel_adapters
+      cider_runner_cli cider_session cider_image Threads::Threads)
+    target_include_directories(${name} PRIVATE "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
+    target_compile_features(${name} PRIVATE cxx_std_20)
+    target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 30)
+  endfunction()
+  cider_add_arm_synthetic_test(unrosetta2_mach_msg2_vector
+    "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/mach_msg2_vector_test.cpp")
+  cider_add_arm_synthetic_test(cider_arm_shared_backend
+    "${CIDER_PORTS_DIR}/upstream/tests/arm_shared_backend_test.cpp")
+  set_tests_properties(cider_arm_shared_backend PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME unrosetta2_contracts
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/contracts.py"
+            --cxx "${CMAKE_CXX_COMPILER}")
+  set_tests_properties(unrosetta2_contracts PROPERTIES TIMEOUT 120)
+  add_test(NAME unrosetta2_mach_query
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/mach_query.py")
+  set_tests_properties(unrosetta2_mach_query PROPERTIES TIMEOUT 60
+    ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+  add_test(NAME unrosetta2_runtime_sched
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/runtime_sched.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_runtime_sched PROPERTIES TIMEOUT 30)
+  # Exercise both ordinary GPR failure orders on the actual static runner.
+  foreach(_gpr_priority IN ITEMS 29 30)
+    add_test(NAME unrosetta2_gpr_context_x${_gpr_priority}
+      COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/deowt_gpr_context.py"
+              --runner $<TARGET_FILE:unrosetta2> --priority ${_gpr_priority})
+    set_tests_properties(unrosetta2_gpr_context_x${_gpr_priority} PROPERTIES TIMEOUT 30)
+  endforeach()
+  add_test(NAME unrosetta2_runtime_wait
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/runtime_wait.py"
+            --runner $<TARGET_FILE:unrosetta2>)
+  set_tests_properties(unrosetta2_runtime_wait PROPERTIES TIMEOUT 120)
+  if(CIDER_UNROSETTA2_COMPARE_RUNNER)
+    if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
+      set(_unrosetta2_platform_args
+        --dynarmic $<TARGET_FILE:unrosetta2> --unicorn "${CIDER_UNROSETTA2_COMPARE_RUNNER}")
+    else()
+      set(_unrosetta2_platform_args
+        --unicorn $<TARGET_FILE:unrosetta2> --dynarmic "${CIDER_UNROSETTA2_COMPARE_RUNNER}")
+    endif()
+    add_test(NAME unrosetta2_platform_probes
+      COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/platform.py"
+              ${_unrosetta2_platform_args})
+    set_tests_properties(unrosetta2_platform_probes PROPERTIES TIMEOUT 90)
+  endif()
+
+  # Standalone ARM64 model tests: synthetic fixtures plus only the model
+  # sources each fixture exercises. No CPU engine, kernel objects or OS image.
+  function(cider_add_arm_model_test name source)
+    add_executable(${name} "${source}" ${ARGN})
+    target_include_directories(${name} PRIVATE
+      "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
+    target_link_libraries(${name} PRIVATE cider_ports_api Threads::Threads)
+    target_compile_features(${name} PRIVATE cxx_std_20)
+    target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+  endfunction()
+
+  # Isolated guest-service/VFS fixtures reuse the canonical kernel objects and
+  # the shared guest libraries, without a CPU backend or guest image.
+  function(cider_add_arm_kernel_test name library)
+    add_executable(${name} ${ARGN})
+    target_sources(${name} PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+    target_include_directories(${name} PRIVATE
+      "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
+    target_link_libraries(${name} PRIVATE
+      ${library} cider_kernel_adapters cider_runner_cli Threads::Threads)
+    target_compile_features(${name} PRIVATE cxx_std_20)
+    target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+  endfunction()
+
+  set(_unrosetta2_test_src "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2")
+  set(_unrosetta2_arm_src "${CIDER_PORTS_DIR}/arch/arm64")
+
+  cider_add_arm_model_test(unrosetta2_bootstrap_service
+    "${_unrosetta2_test_src}/bootstrap_service_test.cpp"
+    "${_unrosetta2_arm_src}/dispatch/bootstrap_service.cpp")
+  cider_add_arm_model_test(unrosetta2_darwin_proc_info
+    "${_unrosetta2_test_src}/darwin_proc_info_test.cpp"
+    "${_unrosetta2_arm_src}/machine/darwin_proc_info.cpp")
+  cider_add_arm_model_test(unrosetta2_darwin_sysctl_regression
+    "${_unrosetta2_test_src}/darwin_sysctl_regression_test.cpp"
+    "${_unrosetta2_arm_src}/machine/darwin_info.cpp")
+  cider_add_arm_model_test(unrosetta2_deowt_event_wait
+    "${_unrosetta2_test_src}/deowt_event_wait_test.cpp")
+  cider_add_arm_model_test(unrosetta2_event_readiness_scan
+    "${_unrosetta2_test_src}/event_readiness_scan_test.cpp"
+    "${_unrosetta2_arm_src}/threads/event_readiness_scan.cpp")
+  cider_add_arm_kernel_test(unrosetta2_guest_memory_bounds_regression cider_arm64_vm
+    "${_unrosetta2_test_src}/guest_memory_bounds_regression_test.cpp")
+  # This fixture supplies its own kernel stubs, so link only the event kernel
+  # source it exercises alongside the runtime errno/rusage helpers.
+  cider_add_arm_model_test(unrosetta2_guest_ordinary_event_regression
+    "${_unrosetta2_test_src}/guest_ordinary_event_regression_test.cpp"
+    "${CIDER_REPO_ROOT}/kernel/kevent.cpp"
+    "${CIDER_REPO_ROOT}/kernel/darwin.cpp"
+    "${CIDER_REPO_ROOT}/kernel/path.cpp")
+  target_include_directories(unrosetta2_guest_ordinary_event_regression PRIVATE
+    "${CIDER_REPO_ROOT}")
+  cider_add_arm_kernel_test(unrosetta2_guest_vfs_adversarial cider_guest_vfs
+    "${_unrosetta2_test_src}/guest_vfs_adversarial_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_guest_vfs_security_regression cider_guest_vfs
+    "${_unrosetta2_test_src}/guest_vfs_security_regression_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_guest_dir_enumeration cider_guest_bsd
+    "${_unrosetta2_test_src}/guest_dir_enumeration_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_guest_document_fileops cider_guest_bsd
+    "${_unrosetta2_test_src}/guest_document_fileops_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_guest_fd_socket_lifecycle cider_guest_bsd
+    "${_unrosetta2_test_src}/guest_fd_socket_lifecycle_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_guest_large_io_regression cider_guest_bsd
+    "${_unrosetta2_test_src}/guest_large_io_regression_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_guest_service_socket_basic cider_guest_bsd
+    "${_unrosetta2_test_src}/guest_service_socket_basic_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_proc_info_abi_regression cider_guest_bsd
+    "${_unrosetta2_test_src}/proc_info_abi_regression_test.cpp")
+  cider_add_arm_model_test(unrosetta2_kevent_compat
+    "${_unrosetta2_test_src}/kevent_compat_test.cpp"
+    "${_unrosetta2_arm_src}/threads/kevent_compat.cpp")
+  cider_add_arm_model_test(unrosetta2_launchd_profile_filter
+    "${_unrosetta2_test_src}/launchd_profile_filter_test.cpp"
+    "${_unrosetta2_arm_src}/machine/launchd_profile_filter.cpp")
+  cider_add_arm_model_test(unrosetta2_mach_ool_port_transfer
+    "${_unrosetta2_test_src}/mach_ool_port_transfer_test.cpp"
+    "${_unrosetta2_arm_src}/dispatch/mach_port_compat.cpp")
+  cider_add_arm_model_test(unrosetta2_mach_port_compat
+    "${_unrosetta2_test_src}/mach_port_compat_test.cpp"
+    "${_unrosetta2_arm_src}/dispatch/mach_port_compat.cpp")
+  cider_add_arm_model_test(unrosetta2_posix_spawn_actions
+    "${_unrosetta2_test_src}/posix_spawn_actions_test.cpp"
+    "${_unrosetta2_arm_src}/exec/spawn_actions.cpp")
+  cider_add_arm_model_test(unrosetta2_spawn_actions_edge
+    "${_unrosetta2_test_src}/spawn_actions_edge_test.cpp"
+    "${_unrosetta2_arm_src}/exec/spawn_actions.cpp")
+  cider_add_arm_model_test(unrosetta2_socket_abi
+    "${_unrosetta2_test_src}/socket_abi_test.cpp"
+    "${CIDER_PORTS_DIR}/upstream/bsd/socket_abi.cpp")
+  cider_add_arm_model_test(unrosetta2_socket_io_adapter
+    "${_unrosetta2_test_src}/socket_io_adapter_test.cpp"
+    "${CIDER_PORTS_DIR}/upstream/bsd/socket_io_adapter.cpp"
+    "${CIDER_PORTS_DIR}/upstream/bsd/socket_abi.cpp")
+  cider_add_arm_model_test(unrosetta2_surface_lifecycle
+    "${_unrosetta2_test_src}/surface_lifecycle_test.cpp"
+    "${_unrosetta2_arm_src}/gpu/surface_lifecycle.cpp")
+  cider_add_arm_model_test(unrosetta2_synthetic_event_pipeline
+    "${_unrosetta2_test_src}/synthetic_event_pipeline_test.cpp"
+    "${_unrosetta2_arm_src}/threads/event_readiness_scan.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_event_provider.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_return_state.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_worker_pool.cpp")
+  cider_add_arm_model_test(unrosetta2_ulock_completion_abi
+    "${_unrosetta2_test_src}/ulock_completion_abi_test.cpp")
+  cider_add_arm_kernel_test(unrosetta2_volume_attr_integration cider_guest_vfs
+    "${_unrosetta2_test_src}/volume_attr_integration_test.cpp"
+    "${_unrosetta2_arm_src}/machine/volume_info.cpp")
+  cider_add_arm_model_test(unrosetta2_volume_info
+    "${_unrosetta2_test_src}/volume_info_test.cpp"
+    "${_unrosetta2_arm_src}/machine/volume_info.cpp")
+  cider_add_arm_kernel_test(unrosetta2_wait4_lifecycle_regression cider_ports_api
+    "${_unrosetta2_test_src}/wait4_lifecycle_regression_test.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_return_state.cpp")
+  cider_add_arm_model_test(unrosetta2_workloop_event_provider
+    "${_unrosetta2_test_src}/workloop_event_provider_test.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_event_provider.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_return_state.cpp")
+  target_compile_definitions(unrosetta2_workloop_event_provider PRIVATE
+    DEOWT_TEST_WORKLOOP_RETURN_PAIR=1)
+  cider_add_arm_model_test(unrosetta2_workloop_return_state
+    "${_unrosetta2_test_src}/workloop_return_state_test.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_return_state.cpp")
+  cider_add_arm_model_test(unrosetta2_workloop_sync
+    "${_unrosetta2_test_src}/workloop_sync_test.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_sync.cpp")
+  cider_add_arm_model_test(unrosetta2_workloop_worker_pool
+    "${_unrosetta2_test_src}/workloop_worker_pool_test.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_worker_pool.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_event_provider.cpp"
+    "${_unrosetta2_arm_src}/threads/workloop_return_state.cpp")
+  target_compile_definitions(unrosetta2_workloop_worker_pool PRIVATE
+    DEOWT_TEST_WORKLOOP_POOL_PAIR=1)
+
+  # Bounded six-thread scheduler stress against both real static runners.
+  add_test(NAME cider_scheduler_stress
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/deowt_scheduler_stress.py"
+            --runner $<TARGET_FILE:cider> --entry cider)
+  set_tests_properties(cider_scheduler_stress PROPERTIES TIMEOUT 60)
+  add_test(NAME unrosetta2_scheduler_stress
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/deowt_scheduler_stress.py"
+            --runner $<TARGET_FILE:unrosetta2> --entry wrapper)
+  set_tests_properties(unrosetta2_scheduler_stress PROPERTIES TIMEOUT 60)
+
+  # Private ordinary USER/TIMER queue waits exercise the actual static
+  # runner, including the delayed producer and descriptor/mapping lifetime.
+  foreach(_entry IN ITEMS cider unrosetta2)
+    if(_entry STREQUAL "cider")
+      set(_queue_cli cider)
+    else()
+      set(_queue_cli wrapper)
+    endif()
+    add_test(NAME ${_entry}_ordinary_queue_lifecycle
+      COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/deowt_queue_lifecycle.py"
+              --runner $<TARGET_FILE:${_entry}> --entry ${_queue_cli} --repeat 2)
+    add_test(NAME ${_entry}_ordinary_queue_edges
+      COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/deowt_queue_edges.py"
+              --runner $<TARGET_FILE:${_entry}> --entry ${_queue_cli})
+    set_tests_properties(${_entry}_ordinary_queue_lifecycle ${_entry}_ordinary_queue_edges
+      PROPERTIES TIMEOUT 60)
+  endforeach()
+
+  # CI suite labels used by .github/workflows/ports.yml. `ord` selects the
+  # ordinary guest/regression tests (`ctest -L ord`); `disp` marks the synthetic
+  # display surface-lifecycle model (`ctest -L disp`). The model also carries
+  # `ord` so a full UnRosetta2 build runs it with the ordinary suite. Neither
+  # label implies desktop acceptance.
+  get_directory_property(_cider_unrosetta2_tests TESTS)
+  if(_cider_unrosetta2_tests)
+    set_tests_properties(${_cider_unrosetta2_tests} PROPERTIES LABELS "ord")
+  endif()
+  if(TEST unrosetta2_surface_lifecycle)
+    set_tests_properties(unrosetta2_surface_lifecycle PROPERTIES LABELS "ord;disp")
+  endif()
 endif()

@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Private finite ulock waits through the real runtime on synthetic ARM64 code.
+
+No firmware, Apple libraries, external processes or host synchronization
+objects are used by the fixtures. Run against each translated backend:
+
+    python3 -B tests/ports/UnRosetta2/runtime_wait.py --runner PATH
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import guest
+from runtime_sched import add_reg, call, str64
+
+PAGE = 0x4000
+ETIMEDOUT, EFAULT, EINTR, ENOENT = 60, 14, 4, 2
+NOERRNO = 0x01000000
+WORD = 0x12345678
+MASK64 = (1 << 64) - 1
+
+
+def equal(a: guest.Arm64, reg: int, value: int) -> None:
+    a.mov_const(11, value)
+    a.cmp_reg(reg, 11)
+    a.b_cond(guest.COND_NE, "fail")
+
+
+def same(a: guest.Arm64, first: int, second: int) -> None:
+    a.cmp_reg(first, second)
+    a.b_cond(guest.COND_NE, "fail")
+
+
+def result(a: guest.Arm64, value: int = 0, *, error: bool = False) -> None:
+    a.b_cond(guest.COND_CC if error else guest.COND_CS, "fail")
+    equal(a, 0, value)
+
+
+def message(a: guest.Arm64, label: str) -> None:
+    a.movz(0, 1)
+    a.adr(1, label)
+    a.movz(2, 1)
+    call(a, 4)
+    result(a, 1)
+
+
+def finish(a: guest.Arm64) -> bytes:
+    a.label("fail")
+    # A child failure must show up even if the main guest has already exited.
+    a.movz(0, 1)
+    a.adr(1, "fail_msg")
+    a.movz(2, 1)
+    call(a, 4)
+    guest.emit_exit(a, 91)
+    a.label("main_msg")
+    a.raw(b"M")
+    a.label("child_msg")
+    a.raw(b"C")
+    a.label("fail_msg")
+    a.raw(b"!")
+    return guest.build_padded_arm64(a.assemble())
+
+
+def mapping(a: guest.Arm64, size: int, *, fixed_reg: int | None = None) -> None:
+    if fixed_reg is None:
+        a.movz(0, 0)
+    else:
+        a.mov_reg(0, fixed_reg)
+    a.mov_const(1, size)
+    a.movz(2, 3)
+    a.mov_const(3, 0x1002 if fixed_reg is None else 0x1012)
+    a.mov_const(4, MASK64)
+    a.movz(5, 0)
+    call(a, 197)
+    a.b_cond(guest.COND_CS, "fail")
+
+
+def wait(a: guest.Arm64, addr_reg: int, compare: int, usec: int, *, no_errno: bool = False) -> None:
+    a.mov_const(0, NOERRNO | 1 if no_errno else 1)
+    a.mov_reg(1, addr_reg)
+    a.mov_const(2, compare)
+    a.mov_const(3, usec)
+    call(a, 515)
+
+
+def wake(a: guest.Arm64, addr_reg: int) -> None:
+    a.movz(0, 1)
+    a.mov_reg(1, addr_reg)
+    a.movz(2, 0)
+    call(a, 516)
+
+
+def prepare_threads(a: guest.Arm64, *, signals: bool = False) -> None:
+    # Independent wait mapping; replacing it cannot affect either stack,
+    # the pthread object, or any output buffer.
+    mapping(a, 0x10000)
+    a.mov_reg(19, 0)
+    mapping(a, PAGE)
+    a.mov_reg(22, 0)
+    a.mov_const(6, WORD)
+    str64(a, 6, 22)
+    str64(a, 22, 19)
+    if signals:
+        call(a, (-27) & MASK64)  # guest Mach thread_self_trap
+        a.cmp_imm(0, 0)
+        a.b_cond(guest.COND_EQ, "fail")
+        str64(a, 0, 19, 8)
+        # Darwin LP64 sigaction(input) = handler,trampoline,mask,flags.
+        a.mov_const(6, 0x3000)
+        add_reg(a, 23, 19, 6)
+        a.adr(6, "handler")
+        str64(a, 6, 23, 0)
+        a.adr(6, "trampoline")
+        str64(a, 6, 23, 8)
+        a.mov_const(6, 64 << 32)  # SA_SIGINFO
+        str64(a, 6, 23, 16)
+        a.movz(0, 30)  # guest SIGUSR1
+        a.mov_reg(1, 23)
+        a.movz(2, 0)
+        call(a, 46)
+        result(a)
+
+    a.mov_const(6, 0x2000)
+    add_reg(a, 20, 19, 6)
+    a.movz(6, 56)
+    str64(a, 6, 20, 0)
+    a.adr(0, "child_start")
+    a.movz(1, 0)
+    a.mov_const(2, 0x100)
+    a.mov_reg(3, 20)
+    a.movz(4, 56)
+    a.movz(5, 0)
+    call(a, 366)
+    a.b_cond(guest.COND_CS, "fail")
+    a.mov_const(6, 0x1000)
+    add_reg(a, 21, 19, 6)
+    a.mov_const(6, 0xFFF0)
+    add_reg(a, 2, 19, 6)
+    a.adr(0, "child_start")
+    a.mov_reg(1, 19)  # pthread function arg = metadata, passed in child x3
+    a.mov_reg(3, 21)
+    a.mov_const(4, 0x01000000)
+    a.movz(5, 0)
+    call(a, 360)
+    a.b_cond(guest.COND_CS, "fail")
+    same(a, 0, 21)
+
+
+def child_entry(a: guest.Arm64) -> None:
+    a.label("child_start")
+    a.mov_reg(19, 3)
+    a.ldr64(22, 19, 0)
+    # Create returns by rotating to the child. Yield once at a benign
+    # syscall before it can wake/remap, so the main first parks its CPU.
+    call(a, 20)
+    result(a, 100)
+
+
+def main_child_finish(a: guest.Arm64, tag: str) -> None:
+    message(a, tag)
+    guest.emit_exit(a, 0)
+    a.b("fail")
+
+
+def wake_case() -> bytes:
+    a = guest.Arm64()
+    prepare_threads(a)
+    # Park immediately after child creation/yield.
+    wait(a, 22, WORD, 500_000)
+    result(a)
+    equal(a, 1, 0)
+    a.ldr64(6, 22)
+    equal(a, 6, WORD + 1)
+    main_child_finish(a, "main_msg")
+    child_entry(a)
+    a.mov_const(6, WORD + 1)
+    str64(a, 6, 22)
+    wake(a, 22)
+    result(a)
+    wake(a, 22)
+    result(a, ENOENT, error=True)
+    same(a, 1, 22)
+    main_child_finish(a, "child_msg")
+    return finish(a)
+
+
+def timeouts_case() -> bytes:
+    a = guest.Arm64()
+    prepare_threads(a)
+    wait(a, 22, WORD, 150_000, no_errno=True)
+    result(a, (-ETIMEDOUT) & MASK64)
+    equal(a, 1, 0)
+    main_child_finish(a, "main_msg")
+    child_entry(a)
+    wait(a, 22, WORD, 300_000)
+    result(a, ETIMEDOUT, error=True)
+    same(a, 1, 22)
+    main_child_finish(a, "child_msg")
+    return finish(a)
+
+
+def replacement_case() -> bytes:
+    a = guest.Arm64()
+    prepare_threads(a)
+    wait(a, 22, WORD, 500_000)
+    result(a, EFAULT, error=True)
+    same(a, 1, 22)
+    # Child used MAP_FIXED to replace the *wait word only*. A different
+    # mapping at the same VA is now empty and cannot claim the old waiter.
+    a.ldr64(6, 22)
+    equal(a, 6, 0)
+    wake(a, 22)
+    result(a, ENOENT, error=True)
+    main_child_finish(a, "main_msg")
+    child_entry(a)
+    mapping(a, PAGE, fixed_reg=22)
+    same(a, 0, 22)
+    main_child_finish(a, "child_msg")
+    return finish(a)
+
+
+def signal_case() -> bytes:
+    a = guest.Arm64()
+    prepare_threads(a, signals=True)
+    wait(a, 22, WORD, 500_000)
+    result(a, EINTR, error=True)
+    same(a, 1, 22)
+    main_child_finish(a, "main_msg")
+    child_entry(a)
+    a.ldr64(0, 19, 8)  # target is a real guest Mach thread port
+    a.movz(1, 30)
+    call(a, 328)  # guest pthread_kill, never host kill
+    result(a)
+    main_child_finish(a, "child_msg")
+    a.label("handler")
+    a.emit(0xD65F03C0)  # ret; synthetic trampoline checks args itself
+    a.label("trampoline")
+    # ARM64 signal frame must already carry the completed wait return
+    # (interrupted with EINTR and original unmodified x1).
+    a.mov_reg(24, 4)  # ucontext
+    a.ldr64(6, 4, 48)  # mcontext
+    a.ldr64(7, 6, 16)  # ARM threadstate x0
+    equal(a, 7, EINTR)
+    a.ldr64(7, 6, 24)  # x1: original waiting address
+    same(a, 7, 22)
+    a.mov_reg(0, 24)
+    a.movz(1, 30)  # UC_FLAVOR
+    a.movz(2, 0)
+    call(a, 184)
+    a.b("fail")  # successful sigreturn restores the interrupted context
+    return finish(a)
+
+
+def sole_idle_case() -> bytes:
+    a = guest.Arm64()
+    mapping(a, PAGE)
+    a.mov_reg(22, 0)
+    a.mov_const(6, WORD)
+    str64(a, 6, 22)
+    wait(a, 22, WORD + 1, 0)
+    result(a)  # mismatch never parks, even without a deadline
+    wait(a, 22, WORD, 20_000)
+    result(a, ETIMEDOUT, error=True)
+    same(a, 1, 22)
+    wait(a, 22, WORD, 10_000, no_errno=True)
+    result(a, (-ETIMEDOUT) & MASK64)
+    equal(a, 1, 0)
+    main_child_finish(a, "main_msg")
+    return finish(a)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runner", type=Path, required=True)
+    parser.add_argument("--ordinary-only", action="store_true",
+                        help="run only ordinary private-word wait fixtures, without the signal case")
+    args = parser.parse_args()
+    env = dict(os.environ)
+    env["UNROSETTA2_ENABLE_SCHEDULER"] = "1"
+    cases = [
+        ("wake", wake_case, (b"MC", b"CM")),
+        ("all_idle_deadlines", timeouts_case, (b"MC", b"CM")),
+        ("mapping_replacement", replacement_case, (b"MC", b"CM")),
+        ("signal_before_resume", signal_case, (b"MC", b"CM")),
+        ("sole_idle", sole_idle_case, (b"M",)),
+    ]
+    failures = 0
+    for name, make, outputs in cases:
+        if args.ordinary_only and name == "signal_before_resume":
+            print("SKIP runtime_wait/signal_before_resume")
+            continue
+        with tempfile.TemporaryDirectory(prefix="cider-runtime-wait-") as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir(mode=0o700)
+            path = root / (name + ".macho")
+            path.write_bytes(make())
+            try:
+                proc = subprocess.run(
+                    [str(args.runner.resolve()), "--session-dir", tmp, "--", "/" + path.name], env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=20, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"FAIL runtime_wait/{name}: host test deadline expired")
+                failures += 1
+                continue
+            if proc.returncode != 0 or proc.stdout not in outputs or proc.stderr:
+                failures += 1
+                print(f"FAIL runtime_wait/{name}: rc={proc.returncode} out={proc.stdout!r} "
+                      f"err={proc.stderr[-800:]!r}")
+            else:
+                print(f"PASS runtime_wait/{name}")
+    return bool(failures)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

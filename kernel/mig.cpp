@@ -32,6 +32,7 @@
 #include "signals.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
+#include "../ports/upstream/dispatch/mig_query.h"
 #if defined(__x86_64__)
 #include "../ports/upstream/machine/machine_abi.h"
 #endif
@@ -1024,6 +1025,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
+      if (rq.id == gen::MIG_host_info) {
+        ReplySpec sp;
+        if (cider::upstream::dispatch::mig_query::try_host_preferred_arch(kind, rq, sp)) {
+          n = r.spec(sp);
+          return 0;
+        }
+      }
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
@@ -1051,7 +1059,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, payload, 4 + got * 4);
       return 0;
     }
+    case gen::MIG_host_kernel_version: {
+      ReplySpec sp;
+      if (!cider::upstream::dispatch::mig_query::try_host_kernel_version(kind, rq, sp)) break;
+      n = r.spec(sp);
+      return 0;
+    }
     case gen::MIG_host_page_size: {
+      ReplySpec sp;
+      if (cider::upstream::dispatch::mig_query::try_host_page_size(kind, rq, sp)) {
+        n = r.spec(sp);
+        return 0;
+      }
       uint64_t ps = kGuestPage;
       n = r.simple(KERN_SUCCESS, &ps, 8);
       return 0;
@@ -2009,6 +2028,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
+      return 0;
+    }
+    case gen::MIG_mach_port_get_attributes_from_user: {
+      // (name: u32, flavor: i32, port_infoCnt: u32) ->
+      //   RetCode, port_infoCnt, port_info[cnt]: i32[] (MIG simple reply).
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 12) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint32_t name = arg<uint32_t>(rq, 0);
+      const int32_t flavor = arg<int32_t>(rq, 4);
+      uint32_t cnt = arg<uint32_t>(rq, 8);
+      if (cnt > 17 /*MACH_PORT_INFO_MAX*/) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      int32_t info[17] = {};
+      int kr = ipc::port_get_attributes(name, flavor, reinterpret_cast<uint64_t>(info),
+                                        reinterpret_cast<uint64_t>(&cnt));
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      uint32_t payload[18] = {};
+      payload[0] = cnt;
+      const uint32_t words = std::min<uint32_t>(cnt, 17);
+      std::memcpy(payload + 1, info, words * sizeof(int32_t));
+      n = r.simple(KERN_SUCCESS, payload, 4 + words * 4);
       return 0;
     }
     case gen::MIG_mach_port_set_attributes: {

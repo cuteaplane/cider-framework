@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 #include "log.h"
-#include "proc.h"
+#include "upstream/dispatch/proc_compat.h"
 #include "trap.h"
 
 namespace idroid::trap {

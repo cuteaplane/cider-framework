@@ -893,6 +893,13 @@ int boot_main(const cider::runner::CliOptions& options) {
       std::fprintf(stderr, "cider: %s\n", error.c_str());
       return cider::runner::kExitExecutionError;
     }
+    std::optional<cider::runner::SessionMaterial> material;
+    if (!cider::runner::read_session_material(options.session_dir,
+                                              cider::runner::GuestArch::kX86_64,
+                                              material, error)) {
+      std::fprintf(stderr, "cider: %s\n", error.c_str());
+      return cider::runner::kExitExecutionError;
+    }
     if (!prepare_session_view(options.session_dir, allow_identity_fallback,
                               view_base, view_root, runtime_identity, error)) {
       std::fprintf(stderr, "cider: session view failed: %s\n", error.c_str());

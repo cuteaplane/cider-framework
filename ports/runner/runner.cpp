@@ -2837,6 +2837,10 @@ int cider_main(int argc, char** argv) {
     return exit_code;
   }
 
+  if (options.arch != GuestArch::kX86_64) {
+    std::fprintf(stderr, "cider-legacy: --arch arm64e requires the upstream cider runner\n");
+    return kExitUsage;
+  }
   LoadedImage loaded{};
   std::string error;
   bool loaded_ok = false;

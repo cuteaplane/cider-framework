@@ -6,6 +6,62 @@
 `-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时构建为对照目标 `cider-legacy`（默认 `OFF`，
 不链接进默认构建）。以下旧 runner 说明保留作对照参考。
 
+## ARM64e 实验入口
+
+默认 `cider` 仍为原生 Intel 运行器。只有配置
+`-DCIDER_BUILD_UNROSETTA2=ON` 才编译并链接可选的 ARM64 翻译后端；
+`CIDER_UNROSETTA2_BACKEND=unicorn|dynarmic` 用于构建时选择执行引擎。
+
+```sh
+cider --arch arm64e --root /path/to/arm64e-root --dyld -- /bin/program arg
+cider --arch arm64e --session-dir /path/to/cider-session --dyld -- /bin/program arg
+```
+
+这里的 `--arch arm64e` 选择实验性的 ARM 翻译入口和 ABI，不代表硬件指针认证、
+系统可信启动或授权语义已经实现。现有执行后端没有可验证的真正指针认证能力。
+如果程序依赖该能力，应使用 `--require-pointer-authentication`（兼容 runner
+同样可将其作为首个参数）；目前会明确拒绝并返回 2，不进入客体。
+
+单独的 `unrosetta2` 命令仍保留，并使用同一个 ARM64e CLI 启动实现。
+不依赖 dyld 的自有静态程序也使用私有会话：会话目录须符合现有的
+`cider-*` 命名及 0700 权限要求，并包含真实、当前用户拥有的 `root/`。
+将静态程序放入该根目录后，使用客体绝对路径，例如：
+
+```sh
+cider --arch arm64e --session-dir /tmp/cider-local-fixture -- /fixture.macho
+unrosetta2 --session-dir /tmp/cider-local-fixture -- /fixture.macho
+```
+
+静态入口不接受裸宿主文件、`--root` 或固件 material 标记，并沿用原有会话
+锁、受限根目录装载、VFS 和 profile 初始化检查；初始化失败不会进入客体。
+源根路径由翻译运行器的受限 VFS 和根目录 fd 使用；提供会话时使用已准备的
+`root/` 和共享的会话互斥锁，不向 ARM64e 会话写入 Intel 设备配置。
+`fwprep prepare-session -arch arm64e` 对既有的合法系统材料作 CLI
+预检，并在私有会话外层写入 `guest.materials`（不改写系统材料、不生成 Intel 桌面标记），完整映射与子缓存检查仍由装载器处理。
+已有的 `cider_session_test run --session DIR -- cider --arch arm64e --session-dir DIR --dyld -- PROGRAM`
+会保留会话监督和日志输出；其中 `cider` 应使用实际的绝对路径。
+`ui/launcher.py` CLI JSON 配置也接受可选的 `"arch": "arm64e"` 和
+`"sessionDir": "/path/to/cider-session"`（提供会话时不再需要 `rootDir`）。
+如果需要由已有的管理器创建一次私有 CLI 会话（以下为合法、自备的系统材料路径，
+非下载或缓存修改步骤）：
+
+```sh
+SESSION=$(build/ports/session/cider_session_test create --source "$ARM64E_ROOT")
+fwprep prepare-session -arch arm64e -root "$ARM64E_ROOT" -session-dir "$SESSION"
+build/ports/session/cider_session_test run --session "$SESSION" -- \
+  "$(realpath build/ports/upstream/cider)" --arch arm64e --session-dir "$SESSION" --dyld -- /bin/program
+```
+
+预检要求源根和私有根的系统 build、所选 dyld CPU subtype 及主缓存 UUID 一致；
+不会把不同目录的缓存片段拼接，也不会为缺少的材料生成替代品。
+描述符存在时，所请求架构与描述符必须一致，并由实际 CLI 装载器再次核对映射的缓存
+UUID、dyld subtype 和预检过的 SystemVersion.plist 内容摘要；无标记的旧 Intel 会话仍按原方式启动。ARM64e 无标记会话仅作为
+显式选择架构的 CLI 兼容模式，不视为已完成材料预检。当前 Go 材料预检
+采用受限的文件打开语义，拒绝指向根外的符号链接。它不是签名或完整子缓存验收。
+
+ARM64e 的完整 launchd、交互桌面和 GPU 加速仍未验收。宿主面板及图形传输的
+独立测试通过不代表 ARM64 客体桌面已经可用；请勿把 CLI 验收当作桌面验收。
+
 ## CLI 与输出
 
 - 用法：

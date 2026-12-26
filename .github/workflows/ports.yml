@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Synthetic ports CI: two independent, non-desktop suites.
+#
+#   ORD  - ordinary guest/regression CTest group (`ctest -L ord`) in a ports
+#          build with CIDER_BUILD_UNROSETTA2=ON. No Apple firmware, guest
+#          image, or desktop session is used.
+#   DISP - synthetic display tests: the headless host panel (`panel`,
+#          `panel_e2e_test`) and standalone Intel display/surface tests
+#          (`intel_fb_test`, `surface_display_test`). The display build forces
+#          CIDER_BUILD_TESTS=OFF and CIDER_BUILD_UNROSETTA2=OFF; the Wayland
+#          window client is disabled. No compositor, GPU, or desktop service
+#          is started. The synthetic surface-lifecycle model
+#          (`unrosetta2_surface_lifecycle`) lives in the ORD build tree and
+#          carries the `ord;disp` labels (`ctest -L disp` there).
+#
+# Desktop acceptance (DESK) is deliberately not selected. On pull requests,
+# `plan` classifies changed paths with scripts/ci/ports_paths.py; pushes to
+# main/ci/** and manual dispatches run both suites unless dispatch inputs
+# turn them off. The workflow only uses read-only contents permissions and
+# never references secrets.
+name: Ports (ORD / DISP)
+
+on:
+  pull_request:
+    paths:
+      - 'ports/**'
+      - 'tests/ports/UnRosetta2/**'
+      - 'kernel/**'
+      - 'scripts/ci/**'
+      - '.github/workflows/ports.yml'
+  push:
+    branches: [main, 'ci/**']
+    paths:
+      - 'ports/**'
+      - 'tests/ports/UnRosetta2/**'
+      - 'kernel/**'
+      - 'scripts/ci/**'
+      - '.github/workflows/ports.yml'
+  workflow_dispatch:
+    inputs:
+      ord:
+        description: 'Run ORD ordinary regression suite'
+        type: boolean
+        default: true
+      disp:
+        description: 'Run DISP synthetic display suite'
+        type: boolean
+        default: true
+
+concurrency:
+  group: ports-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ord: ${{ steps.select.outputs.ord }}
+      disp: ${{ steps.select.outputs.disp }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_ORD: ${{ github.event.inputs.ord }}
+          INPUT_DISP: ${{ github.event.inputs.disp }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request)
+              if ! git rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
+                python3 scripts/ci/ports_paths.py --none --github-output "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              git diff --no-renames --name-only HEAD^1 HEAD \
+                | python3 scripts/ci/ports_paths.py --github-output "$GITHUB_OUTPUT"
+              ;;
+            workflow_dispatch)
+              case "${INPUT_ORD:-true}" in true|True|1) ord=true ;; *) ord=false ;; esac
+              case "${INPUT_DISP:-true}" in true|True|1) disp=true ;; *) disp=false ;; esac
+              echo "ord=$ord" | tee -a "$GITHUB_OUTPUT"
+              echo "disp=$disp" | tee -a "$GITHUB_OUTPUT"
+              echo "plan: workflow_dispatch ord=$ord disp=$disp"
+              ;;
+            *)
+              python3 scripts/ci/ports_paths.py --all --github-output "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+  ord:
+    needs: plan
+    if: needs.plan.outputs.ord == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencies (ORD)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build clang pkg-config libxkbcommon-dev libssl-dev libboost-dev
+      - name: Configure ORD ports build
+        run: |
+          cmake -S ports -B build/ports-ord -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCIDER_BUILD_TESTS=ON \
+            -DCIDER_BUILD_UNROSETTA2=ON \
+            -DCIDER_UNROSETTA2_BACKEND=dynarmic \
+            -DCIDER_BUILD_LEGACY_BRIDGE=OFF \
+            -DCIDER_UPSTREAM_MOUNT_ADAPTERS=ON \
+            -DCIDER_PANEL_BUILD_WAYLAND=OFF
+      - name: Check ORD test registration
+        run: |
+          ctest --test-dir build/ports-ord -N -L ord > ord-tests.txt
+          cat ord-tests.txt
+          grep -q 'Total Tests:' ord-tests.txt
+          ! grep -q 'Total Tests: 0' ord-tests.txt
+      - name: Build ORD targets
+        run: cmake --build build/ports-ord --parallel 4
+      - name: ORD ordinary regression tests
+        run: ctest --test-dir build/ports-ord -L ord --output-on-failure
+      - name: ORD CLI architecture entry regression
+        run: |
+          ctest --test-dir build/ports-ord -N -R '^cider_guest_arch_entry$' > entry-tests.txt
+          cat entry-tests.txt
+          if grep -q 'cider_guest_arch_entry' entry-tests.txt; then
+            ctest --test-dir build/ports-ord -R '^cider_guest_arch_entry$' --output-on-failure
+          else
+            echo "cider_guest_arch_entry is not registered; skipping"
+          fi
+
+  disp:
+    needs: plan
+    if: needs.plan.outputs.disp == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencies (DISP)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build clang pkg-config libxkbcommon-dev
+      - name: Configure headless panel tests (Wayland client OFF)
+        run: |
+          cmake -S ports/host/linux/panel -B build/ports-disp-panel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCIDER_PANEL_BUILD_WAYLAND=OFF
+      - name: Build headless panel tests
+        run: cmake --build build/ports-disp-panel --parallel 4
+      - name: DISP headless panel tests
+        run: |
+          ctest --test-dir build/ports-disp-panel -N -R '^(panel|panel_e2e_test)$' > panel-tests.txt
+          cat panel-tests.txt
+          grep -q 'panel_e2e_test' panel-tests.txt
+          grep -q 'Total Tests: 2' panel-tests.txt
+          ctest --test-dir build/ports-disp-panel -R '^(panel|panel_e2e_test)$' --output-on-failure
+      - name: Configure standalone display tests (no UnRosetta2, Wayland OFF)
+        run: |
+          cmake -S ports/upstream/devices/display -B build/ports-disp-display -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCIDER_PANEL_BUILD_WAYLAND=OFF \
+            -DCIDER_BUILD_UNROSETTA2=OFF \
+            -DCIDER_BUILD_TESTS=OFF \
+            -DCIDER_BUILD_LEGACY_BRIDGE=OFF
+      - name: Build standalone display tests
+        run: cmake --build build/ports-disp-display --parallel 4 --target intel_fb_test mobile_display_test hid_event_queue_test translated_fb_shared_test translated_surface_test surface_display_test
+      - name: DISP standalone display tests
+        run: |
+          ctest --test-dir build/ports-disp-display -N -R '^(intel_fb_test|mobile_display_test|hid_event_queue_test|translated_fb_shared_test|translated_surface_test|surface_display_test)$' > display-tests.txt
+          cat display-tests.txt
+          grep -q 'intel_fb_test' display-tests.txt
+          grep -q 'mobile_display_test' display-tests.txt
+          grep -q 'hid_event_queue_test' display-tests.txt
+          grep -q 'translated_fb_shared_test' display-tests.txt
+          grep -q 'translated_surface_test' display-tests.txt
+          grep -q 'surface_display_test' display-tests.txt
+          grep -q 'Total Tests: 6' display-tests.txt
+          ctest --test-dir build/ports-disp-display -R '^(intel_fb_test|mobile_display_test|hid_event_queue_test|translated_fb_shared_test|translated_surface_test|surface_display_test)$' --output-on-failure

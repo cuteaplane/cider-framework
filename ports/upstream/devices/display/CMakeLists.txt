@@ -63,6 +63,16 @@ add_library(cider_display_kernel_adapter STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/display_kernel_adapter.cpp"
 )
 target_link_libraries(cider_display_kernel_adapter PUBLIC cider_display_devices)
+if(CIDER_BUILD_UNROSETTA2)
+  include("${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cmake")
+  target_sources(cider_display_kernel_adapter PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/mobile_display.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/hid/hid_event_service.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/translated_surface.cpp"
+  )
+  target_link_libraries(cider_display_kernel_adapter PRIVATE cider_host_shared_buffer)
+  target_compile_definitions(cider_display_kernel_adapter PRIVATE CIDER_TRANSLATED_DISPLAY=1)
+endif()
 target_include_directories(cider_display_kernel_adapter PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CIDER_PORTS_DIR}"
@@ -93,6 +103,72 @@ if(CIDER_DISPLAY_STANDALONE)
   add_test(NAME intel_fb_test COMMAND intel_fb_test)
   set_tests_properties(intel_fb_test PROPERTIES TIMEOUT 60)
 
+  add_executable(mobile_display_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/mobile_display_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/mobile_display.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cpp"
+  )
+  target_include_directories(mobile_display_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CIDER_PORTS_DIR}"
+  )
+  target_compile_features(mobile_display_test PRIVATE cxx_std_20)
+  target_compile_options(mobile_display_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -frtti)
+  add_test(NAME mobile_display_test COMMAND mobile_display_test)
+  set_tests_properties(mobile_display_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+  add_executable(hid_event_queue_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/hid/hid_event_queue_test.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/vm/shared_mapping_provider.cpp"
+  )
+  target_include_directories(hid_event_queue_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/hid"
+    "${CIDER_PORTS_DIR}"
+  )
+  target_compile_features(hid_event_queue_test PRIVATE cxx_std_20)
+  target_compile_options(hid_event_queue_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -frtti)
+  add_test(NAME hid_event_queue_test COMMAND hid_event_queue_test)
+  set_tests_properties(hid_event_queue_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+  add_executable(translated_fb_shared_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/translated_fb_shared_test.cpp"
+    "${CIDER_PORTS_DIR}/arch/arm64/contract/guest_memory_provider.cpp"
+    "${CIDER_PORTS_DIR}/arch/arm64/contract/adapter.cpp"
+    "${CIDER_PORTS_DIR}/arch/arm64/vm/guest_memory.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/vm/shared_mapping_provider.cpp"
+  )
+  target_link_libraries(translated_fb_shared_test PRIVATE cider_display_devices)
+  target_include_directories(translated_fb_shared_test PRIVATE
+    "${CIDER_PORTS_DIR}"
+    "${CIDER_KERNEL_DIR}"
+  )
+  target_compile_features(translated_fb_shared_test PRIVATE cxx_std_20)
+  target_compile_options(translated_fb_shared_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -frtti)
+  add_test(NAME translated_fb_shared_test COMMAND translated_fb_shared_test)
+  set_tests_properties(translated_fb_shared_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+  add_executable(translated_surface_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/translated_surface_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/translated_surface.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/mobile_display.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/vm/shared_mapping_provider.cpp"
+  )
+  target_include_directories(translated_surface_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CIDER_PORTS_DIR}"
+  )
+  target_compile_features(translated_surface_test PRIVATE cxx_std_20)
+  target_compile_options(translated_surface_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -frtti)
+  add_test(NAME translated_surface_test COMMAND translated_surface_test)
+  set_tests_properties(translated_surface_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
   # The real upstream kernel objects + K1-K7 adapters, exactly as `cider` links
   # them.  Configure the ports build with adapters mounted and tests off, then
   # link the surface test against cider_upstream_kernel_objs.
@@ -114,8 +190,15 @@ if(CIDER_DISPLAY_STANDALONE)
   )
   target_compile_features(surface_display_test PRIVATE cxx_std_20)
   set_target_properties(surface_display_test PROPERTIES CXX_EXTENSIONS ON)
+  # RTTI stays enabled here so the optional GuestHostSharedMappingProvider
+  # capability lookup is safe for DeviceBufferGuest (which does not implement it).
   target_compile_options(surface_display_test PRIVATE
-    -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+    -fno-exceptions -Wall -Wextra -Wno-unused-parameter)
   add_test(NAME surface_display_test COMMAND surface_display_test)
   set_tests_properties(surface_display_test PROPERTIES TIMEOUT 120)
+
+  if(CIDER_BUILD_UNROSETTA2)
+    target_compile_definitions(surface_display_test PRIVATE CIDER_TRANSLATED_DISPLAY=1)
+    target_link_libraries(surface_display_test PRIVATE cider_unrosetta2_core cider_arm64_vm)
+  endif()
 endif()

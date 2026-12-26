@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "translated_thread.h"
 #include "signals.h"
 
 #include <atomic>
@@ -46,11 +47,13 @@
 #include "log.h"
 #include "mig.h"
 #include "signal_delivery.h"
+#include "guest_signal_state.h"
 #include "threads.h"
 #include "vm.h"
 
 namespace idroid {
 namespace d = darwin;
+namespace ss = cider::upstream::signal_state;
 
 // ---------------------------------------------------------------------------
 // Globals shared with the dispatch/entry layers.
@@ -209,7 +212,7 @@ int deliverable_linux_to_darwin(int lsig) {
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
 }
 
-constexpr uint32_t kUncatchableDarwinMask = (1u << (9 - 1)) | (1u << (17 - 1));
+constexpr uint32_t kUncatchableDarwinMask = ss::kUnblockable;
 
 void sync_host_sigmask(uint32_t dmask) {
   sigset_t add{}, del{};
@@ -379,15 +382,8 @@ static_assert(sizeof(X86MContext64) == 712);
 static_assert(__builtin_offsetof(X86MContext64, ss) == 16);
 static_assert(__builtin_offsetof(X86MContext64, fs) == 184);
 
-struct GuestSigAction {
-  uint64_t handler;  // 0 = SIG_DFL, 1 = SIG_IGN, else user handler
-  uint64_t tramp;    // trampoline address
-  uint32_t mask;     // Darwin 32-bit sa_mask
-  int32_t flags;     // Darwin SA_* flags
-};
-static_assert(sizeof(GuestSigAction) == 24);
-
-constexpr int kDarwinSaNodefer = 0x0010;
+using GuestSigAction = ss::Action;
+constexpr int kDarwinSaNodefer = ss::kNodefer;
 constexpr int kDarwinSaNocldwait = 0x0020;
 constexpr int kDarwinSaOnstack = 0x0001;
 constexpr int kDarwinSaRestart = 0x0002;
@@ -605,6 +601,7 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
 // ---------------------------------------------------------------------------
 
 ThreadHost* current_thread() {
+  if (auto* guest = ScopedTranslatedThread::current()) return guest;
   if (g_tls_th && g_tls_th->magic == ThreadHost::kMagic) return g_tls_th;
   return nullptr;
 }
@@ -1089,7 +1086,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
   if (nsa_addr) {
     const auto* src = reinterpret_cast<const uint8_t*>(nsa_addr);
     memcpy(&new_act.handler, src + 0, 8);
-    memcpy(&new_act.tramp, src + 8, 8);
+    memcpy(&new_act.trampoline, src + 8, 8);
     memcpy(&new_act.mask, src + 16, 4);
     memcpy(&new_act.flags, src + 20, 4);
     new_act.mask &= ~kUncatchableDarwinMask;
@@ -1113,7 +1110,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
           sigemptyset(&sa.sa_mask);
           if (dsig == 20 /*SIGCHLD*/) {
             bool autoreap = (new_act.handler == 1) || ((new_act.flags & kDarwinSaNocldwait) != 0);
-            bool caught = (new_act.handler > 1 && new_act.tramp && vm::in_guest(new_act.tramp));
+            bool caught = (new_act.handler > 1 && new_act.trampoline && vm::in_guest(new_act.trampoline));
             g_sigchld_autoreap.store(autoreap, std::memory_order_release);
             g_sigchld_caught.store(caught, std::memory_order_release);
             if (autoreap) __atomic_store_n(&g_need_reap_children, 1, __ATOMIC_RELEASE);
@@ -1130,7 +1127,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
           } else if (new_act.handler == 0 || new_act.handler == 1) {
             sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
             sigaction(lsig, &sa, nullptr);
-          } else if (new_act.tramp && vm::in_guest(new_act.tramp)) {
+          } else if (new_act.trampoline && vm::in_guest(new_act.trampoline)) {
             unsigned long flags = static_cast<unsigned long>(SA_SIGINFO | SA_ONSTACK);
             if (new_act.flags & kDarwinSaNodefer) flags |= SA_NODEFER;
             install_raw_sigaction(lsig, idroid_signal_entry, flags, new_act.mask);
@@ -1141,11 +1138,8 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
   }
 
   if (osa_addr) {
-    auto* dst = reinterpret_cast<uint8_t*>(osa_addr);
-    memset(dst, 0, 16);
-    memcpy(dst + 0, &old_act.handler, 8);
-    memcpy(dst + 8, &old_act.mask, 4);
-    memcpy(dst + 12, &old_act.flags, 4);
+    const auto result = ss::old_action(old_act);
+    memcpy(reinterpret_cast<void*>(osa_addr), &result, sizeof(result));
   }
   return 0;
 }
@@ -1153,17 +1147,14 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr) {
   if (oset_addr && !vm::range_in_guest(oset_addr, 4)) return d::EFAULT_;
   if (set_addr && !vm::range_in_guest(set_addr, 4)) return d::EFAULT_;
-  if (set_addr && how != 1 && how != 2 && how != 3) return d::EINVAL_;
+  if (set_addr && !ss::valid_mask_op(how)) return d::EINVAL_;
   uint32_t old = th ? th->guest_sigmask : read_host_sigmask_darwin();
   if (oset_addr) memcpy(reinterpret_cast<void*>(oset_addr), &old, 4);
   if (set_addr) {
     uint32_t dmask = 0;
     memcpy(&dmask, reinterpret_cast<const void*>(set_addr), 4);
-    dmask &= ~kUncatchableDarwinMask;
     uint32_t next = old;
-    if (how == 1 /*SIG_BLOCK*/) next = old | dmask;
-    else if (how == 2 /*SIG_UNBLOCK*/) next = old & ~dmask;
-    else next = dmask;
+    ss::update_mask(how, old, dmask, next);  // how validated above
     if (th) th->guest_sigmask = next;
     sync_host_sigmask(next);
   }
@@ -1379,7 +1370,7 @@ bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int inf
 bool guest_signal_is_caught(int dsig) {
   if (dsig < 1 || dsig > 31 || !is_deliverable_darwin_sig(dsig)) return false;
   SigActHold h;
-  return g_guest_actions[dsig].handler > 1 && g_guest_actions[dsig].tramp != 0;
+  return g_guest_actions[dsig].handler > 1 && g_guest_actions[dsig].trampoline != 0;
 }
 
 bool guest_signal_has_pending(ThreadHost* th) {
@@ -1463,7 +1454,7 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
       ls = g_pending_siginfo[dsig];
       sender_pid = g_pending_sender_pid[dsig];
     }
-    if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) continue;
+    if (act.handler <= 1 || !act.trampoline || !vm::in_guest(act.trampoline)) continue;
 
     const uint64_t frame_bytes = sizeof(arch_threads::DarwinSigFrame);
     bool use_alt = (act.flags & kDarwinSaOnstack) != 0 &&
@@ -1516,7 +1507,7 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
 
     arch_threads::SignalFrameBuildOptions opts{};
     opts.handler_rip = act.handler;
-    opts.trampoline_rip = act.tramp;
+    opts.trampoline_rip = act.trampoline;
     opts.sigreturn_token = 0;
     opts.guest_frame_address = frame_addr;
     opts.handler_sp = 0;  // frame_addr - 8: rsp % 16 == 8 at handler entry
@@ -1557,9 +1548,7 @@ bool deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc, bool from_host
              &zero, sizeof(uint64_t));
     }
 
-    uint32_t new_dmask = restore_mask | act.mask;
-    if (!(act.flags & kDarwinSaNodefer)) new_dmask |= bit;
-    new_dmask &= ~kUncatchableDarwinMask;
+    const uint32_t new_dmask = ss::handler_mask(restore_mask, act, dsig);
     th->guest_sigmask = new_dmask;
     if (use_alt) th->on_altstack = 1;
     apply_darwin_mask_to_sigset(new_dmask, &uc->uc_sigmask);

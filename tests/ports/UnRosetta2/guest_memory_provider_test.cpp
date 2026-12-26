@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Real ARM Guest memory provider, without CPU engine or system images.
+#include "arch/arm64/contract/guest_memory_provider.h"
+
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <unistd.h>
+
+namespace a = cider::api;
+namespace r = cider::unrosetta2;
+using Provider = r::contract::ArmGuestMemoryProvider;
+using P = a::MemoryProtection;
+using S = a::VmStatus;
+constexpr P RW = P::read | P::write;
+constexpr uint64_t Base=0x1'8000'0000ULL, Page=r::kPageSize;
+
+struct Observer final : r::MemoryObserver {
+  struct Entry { uint8_t* host; uint32_t protection; uint64_t epoch;
+    bool operator==(const Entry&) const = default;
+  };
+  std::map<uint64_t,Entry> entries;
+  bool fail_map = false;
+  unsigned fail_unmap_after = 0;
+  bool map(const r::Mapping& m) override {
+    if (fail_map) { fail_map=false; return false; }
+    for (uint64_t a=m.begin;a<m.end;a+=Page) assert(!entries.contains(a));
+    for (uint64_t a=m.begin;a<m.end;a+=Page)
+      entries.emplace(a,Entry{m.host+(a-m.begin),m.protection,m.epoch});
+    return true;
+  }
+  bool protect(uint64_t addr,uint64_t n,uint32_t prot) override {
+    for (uint64_t a=addr;a<addr+n;a+=Page) assert(entries.contains(a));
+    for (uint64_t a=addr;a<addr+n;a+=Page) entries.at(a).protection=prot;
+    return true;
+  }
+  bool unmap(uint64_t addr,uint64_t n) override {
+    if (fail_unmap_after && --fail_unmap_after == 0) return false;
+    for (uint64_t a=addr;a<addr+n;a+=Page) assert(entries.contains(a));
+    for (uint64_t a=addr;a<addr+n;a+=Page) entries.erase(a);
+    return true;
+  }
+};
+
+void anonymous_copy() {
+  Observer observer;
+  r::Guest guest;
+  guest.observer=&observer;
+  Provider provider(guest);
+  a::VmError error{};
+  assert(provider.page_size()==Page);
+  a::GuestAllocation first{}, second{}, exec_only{};
+  assert(provider.allocate_anonymous(Base,Page+3,RW,true,first,error)==S::ok);
+  assert(first.range.start==Base && first.range.size()==2*Page && first.lifetime);
+  assert(provider.allocate_anonymous(Base+2*Page,Page,RW,true,second,error)==S::ok);
+  assert(second.lifetime && second.lifetime!=first.lifetime);
+  assert(guest.mappings.size()==2 && observer.entries.size()==3);
+  const std::array<uint8_t,8> values{1,2,3,4,5,6,7,8};
+  const std::array<uint8_t,8> replacement{9,9,9,9,9,9,9,9};
+  std::array<uint8_t,8> output{};
+  const uint64_t across=Base+2*Page-4;
+  assert(provider.copy_out(across,values.data(),8,error)==S::ok);
+  assert(provider.copy_in(output.data(),across,8,error)==S::ok && output==values);
+  assert(provider.protect(second.range,P::read,error)==S::ok);
+  assert(provider.copy_out(across,replacement.data(),8,error)==S::permission_denied);
+  assert(provider.copy_in(output.data(),across,8,error)==S::ok && output==values);
+  assert(provider.protect(second.range,RW,error)==S::ok);
+  assert(provider.copy_in(output.data(),UINT64_MAX-3,8,error)!=S::ok && output==values);
+  assert(provider.copy_in(output.data(),Base+3*Page-4,8,error)!=S::ok && output==values);
+  assert(provider.copy_out(Base+3*Page-4,replacement.data(),8,error)!=S::ok);
+  assert(provider.allocate_anonymous(Base+4*Page,Page,P::execute,true,exec_only,error)==S::ok);
+  assert(provider.accessible(exec_only.range.start,1,P::execute,error)==S::ok);
+  assert(provider.copy_in(output.data(),exec_only.range.start,1,error)==S::permission_denied);
+  assert(provider.copy_out(exec_only.range.start,values.data(),1,error)==S::permission_denied);
+  assert(provider.release(exec_only,error)==S::ok);
+
+  a::GuestAllocation receipt=first;
+  const auto prior=observer.entries;
+  assert(provider.allocate_anonymous(Base,Page,RW,true,receipt,error)!=S::ok);
+  assert(receipt.range.start==first.range.start && receipt.lifetime==first.lifetime && observer.entries==prior);
+  observer.fail_map=true;
+  assert(provider.allocate_anonymous(Base+3*Page,Page,RW,true,receipt,error)!=S::ok);
+  assert(receipt.range.start==first.range.start && receipt.lifetime==first.lifetime && observer.entries==prior);
+  assert(guest.memory_consistent());
+  // Whole-range deallocate with a hole must leave all existing mappings; a
+  // later observer failure during a valid deallocate rolls its prefix back.
+  assert(provider.deallocate({Base,Base+4*Page},error)!=S::ok && observer.entries==prior);
+  observer.fail_unmap_after=2;
+  assert(provider.deallocate({Base,Base+3*Page},error)!=S::ok && observer.entries==prior);
+  assert(guest.memory_consistent() && provider.copy_in(output.data(),across,8,error)==S::ok && output==values);
+
+  // Change protection on part of a two-page allocation: release must accept
+  // its still-owned opaque epoch even after splitting the range metadata.
+  assert(provider.protect({Base,Base+Page},P::read,error)==S::ok);
+  assert(provider.mapping_lifetime(Base,1,P::read)==first.lifetime);
+  assert(provider.mapping_lifetime(Base+Page,1,P::read)==first.lifetime);
+  assert(provider.release(first,error)==S::ok && observer.entries.size()==1);
+  a::GuestAllocation fresh{};
+  assert(provider.allocate_anonymous(Base,Page,RW,true,fresh,error)==S::ok);
+  assert(fresh.lifetime!=first.lifetime);
+  assert(provider.copy_out(Base,values.data(),8,error)==S::ok);
+  assert(provider.release(first,error)!=S::ok);
+  assert(provider.copy_in(output.data(),Base,8,error)==S::ok && output==values);
+  assert(provider.release(fresh,error)==S::ok && provider.release(second,error)==S::ok);
+  assert(guest.mappings.empty() && observer.entries.empty());
+}
+
+void separate_guests() {
+  r::Guest first, second;
+  Provider a_provider(first), b_provider(second);
+  a::GuestAllocation x{}, y{};
+  a::VmError error{};
+  assert(a_provider.allocate_anonymous(Base,Page,RW,true,x,error)==S::ok);
+  assert(b_provider.allocate_anonymous(Base,Page,RW,true,y,error)==S::ok);
+  assert(x.range.start==y.range.start && x.lifetime!=y.lifetime);
+  uint8_t x_byte=17, y_byte=31, out=0;
+  assert(a_provider.copy_out(Base,&x_byte,1,error)==S::ok);
+  assert(b_provider.copy_out(Base,&y_byte,1,error)==S::ok);
+  assert(b_provider.release(x,error)!=S::ok && second.mappings.size()==1);
+  assert(a_provider.release(y,error)!=S::ok && first.mappings.size()==1);
+  assert(a::current_guest_memory_provider()==nullptr);
+  {
+    a::ScopedGuestMemoryProvider outer(a_provider);
+    assert(a::guest_access_or(b_provider).copy_in(&out,Base,1,error)==S::ok && out==x_byte);
+    {
+      a::ScopedGuestMemoryProvider nested(b_provider);
+      assert(a::guest_access_or(a_provider).copy_in(&out,Base,1,error)==S::ok && out==y_byte);
+    }
+    assert(a::current_guest_memory_provider()==&a_provider);
+    assert(a_provider.protect(x.range,P::read,error)==S::ok);
+    assert(a::guest_access_or(b_provider).copy_out(Base,&y_byte,1,error)==S::permission_denied);
+  }
+  assert(a::current_guest_memory_provider()==nullptr);
+  assert(a_provider.copy_in(&out,Base,1,error)==S::ok && out==x_byte);
+  assert(b_provider.copy_in(&out,Base,1,error)==S::ok && out==y_byte);
+  assert(a_provider.release(x,error)==S::ok && b_provider.release(y,error)==S::ok);
+}
+
+void synthetic_file_snapshot() {
+  // Only an explicit synthetic regular file created by this test; no Apple
+  // material, OS path lookup, device mapping, or permanent backing alias.
+  char path[]="/tmp/cider-provider-file-XXXXXX";
+  const int writable=::mkstemp(path);
+  assert(writable>=0);
+  const std::array<uint8_t,8> data{11,12,13,14,15,16,17,18};
+  assert(::write(writable,data.data(),data.size())==static_cast<ssize_t>(data.size()));
+  const int readonly=::open(path,O_RDONLY|O_CLOEXEC);
+  assert(readonly>=0 && ::unlink(path)==0);
+  r::Guest guest;
+  Provider provider(guest);
+  a::VmError error{};
+  a::GuestAllocation receipt{};
+  assert(provider.map_file(Base,Page,P::read,writable,data.size(),0,true,receipt,error)!=S::ok);
+  assert(guest.mappings.empty() && !receipt.lifetime);
+  assert(provider.map_file(Base,Page,P::read,readonly,data.size(),0,true,receipt,error)==S::ok);
+  assert(receipt.range.start==Base && receipt.range.size()==Page && receipt.lifetime);
+  std::array<uint8_t,8> output{};
+  assert(provider.copy_in(output.data(),Base,8,error)==S::ok && output==data);
+  output.fill(0xff);
+  assert((provider.copy_in(output.data(),Base+8,8,error)==S::ok && output==std::array<uint8_t,8>{}));
+  assert(provider.copy_out(Base,data.data(),8,error)==S::permission_denied);
+  const auto original=receipt;
+  assert(provider.map_file(Base,Page,P::read,readonly,data.size(),0,true,receipt,error)!=S::ok);
+  assert(receipt.lifetime==original.lifetime && receipt.range.start==original.range.start);
+  assert(provider.copy_in(output.data(),Base,8,error)==S::ok && output==data);
+  assert(provider.release(receipt,error)==S::ok && guest.mappings.empty());
+  output.fill(0);
+  assert(::pread(readonly,output.data(),8,0)==8 && output==data);
+  assert(::close(readonly)==0 && ::close(writable)==0);
+}
+int main() {
+  anonymous_copy();
+  separate_guests();
+  synthetic_file_snapshot();
+  std::puts("PASS ARM guest memory provider: actual VM copies, readonly snapshot, no-replace, receipt lifetime and transactional release");
+}

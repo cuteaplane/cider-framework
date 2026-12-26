@@ -98,6 +98,6 @@ func usage() {
        fwprep sileo list
        fwprep sileo tar DOWNLOADS > JB.tar
        fwprep inventory -root DIR [-profile cli|services|display|audio|all] [-expect-build BUILD] [-session-dir DIR] [-self-built NAME]
-       fwprep prepare-session -root RO_ROOT -session-dir DIR [-expect-build BUILD]`)
+       fwprep prepare-session -root RO_ROOT -session-dir DIR [-arch x86_64|arm64e] [-expect-build BUILD]`)
 	os.Exit(2)
 }

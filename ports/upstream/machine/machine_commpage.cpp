@@ -4,8 +4,9 @@
 //
 // Replaces upstream kernel/commpage.cpp (ARM commpages, CNTVCT_EL0 timebase and
 // HWCAP capability probing) with B3's x86_64 Commpage at 0x00007FFFFFE00000 and
-// its calibrated nanosecond clock.  Time is unified nanoseconds: timebase 1/1,
-// frequency 1 GHz, absolute_time() == clock_now_ns().
+// its calibrated nanosecond clock. Shared kernel units retain their internal
+// 1 GHz nanosecond ABI; translated guests select a different ns source and
+// convert the guest-visible counter/deadline at their own ABI boundary.
 
 #include "commpage.h"
 
@@ -20,6 +21,7 @@
 #include "threads.h"
 #include "upstream/machine/machine_abi.h"
 #include "upstream/machine/machine_diag.h"
+#include "upstream/machine/platform_clock.h"
 
 namespace idroid::commpage {
 namespace {
@@ -28,13 +30,19 @@ std::atomic<uint64_t> g_quiescent_counter{0};
 quiescent::Pace g_quiescent_pace{0};
 std::atomic<bool> g_installed{false};
 
+constexpr cider::upstream::platform_clock::Provider native_provider{
+    cider::api::kX86Clock, &cider::arch::x86_64::machine::clock_now_ns};
+
 uint64_t now_ns() {
-  return cider::arch::x86_64::machine::clock_now_ns();
+  return cider::upstream::platform_clock::current_or_bind(native_provider).read_internal_ns();
 }
 
 }  // namespace
 
-uint64_t frequency() { return machine::kFrequency; }
+// Keep all directly compiled ikernel time conversions and quiescent pace
+// coherent; this is internal frequency, not the translated guest ABI.
+static_assert(machine::kFrequency == cider::api::kInternalFrequencyHz);
+uint64_t frequency() { return cider::api::kInternalFrequencyHz; }
 
 uint64_t absolute_time() { return now_ns(); }
 
@@ -75,6 +83,8 @@ uint64_t quiescent_counter() noexcept {
 
 void install() {
   using namespace cider::arch::x86_64::machine;
+  if (!cider::upstream::platform_clock::bind(native_provider))
+    fatal("native commpage install requested in a different guest clock domain");
   CommpageError error{};
   const CommpageStatus status = install_commpage(&error);
   if (status != CommpageStatus::ok) {

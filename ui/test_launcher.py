@@ -100,6 +100,33 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(preview, "")
                 self.assertIsNone(cmd)
 
+    def test_arm64e_cli_uses_unified_runner(self):
+        cfg = dict(self.config, arch="arm64e", command="/bin/echo 'argument with spaces'")
+        issues, preview, cmd, _env = launcher.prepare(cfg, self.env)
+        expected = [str(self.runner), "--arch", "arm64e", "--root", str(self.root),
+                    "--dyld", "--", "/bin/echo", "argument with spaces"]
+        self.assertEqual(issues, [])
+        self.assertEqual(cmd, expected)
+        self.assertEqual(shlex.split(preview), expected)
+
+        session = self.tmp / "cider-prepared"
+        session.mkdir(mode=0o700)
+        (session / "root").mkdir()
+        cfg.update(sessionDir=str(session))
+        cfg.pop("rootDir")
+        issues, preview, cmd, _env = launcher.prepare(cfg, self.env)
+        expected = [str(self.runner), "--arch", "arm64e", "--session-dir", str(session),
+                    "--dyld", "--", "/bin/echo", "argument with spaces"]
+        self.assertEqual(issues, [])
+        self.assertEqual(cmd, expected)
+
+        issues, _preview, cmd, _env = launcher.prepare(dict(cfg, mode="desktop"), self.env)
+        self.assertTrue(any("ARM64e" in issue for issue in issues))
+        self.assertIsNone(cmd)
+        issues, _preview, cmd, _env = launcher.prepare(dict(cfg, arch="unknown"), self.env)
+        self.assertTrue(any("架构" in issue for issue in issues))
+        self.assertIsNone(cmd)
+
     def test_cli_does_not_require_desktop_fields(self):
         cfg = {
             "mode": "cli",

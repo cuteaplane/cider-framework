@@ -222,6 +222,9 @@ target_include_directories(cider_kernel_adapters INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_compile_features(cider_kernel_adapters INTERFACE cxx_std_20)
+# memobj is linked in both the Intel and translated runners.
+include("${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cmake")
+target_link_libraries(cider_kernel_adapters INTERFACE cider_host_shared_buffer)
 
 set(CIDER_UPSTREAM_OPTIONAL_ADAPTER_DIRS
   dispatch

@@ -12,6 +12,10 @@
 
 #include <cstdint>
 
+namespace idroid::trap {
+struct Ctx;
+}
+
 namespace idroid::mig {
 
 enum class Kobj : std::uint8_t;
@@ -31,5 +35,16 @@ bool cider_display_mig_serve(Kobj kind, const Request& rq, ReplySpec& out);
 // Stops scanout capture, revokes the hostlink callback, then releases the
 // managed VRAM/cursor mappings.  Idempotent; safe to call twice.
 void cider_display_mig_shutdown();
+
+
+// iokit_user_client_trap on a translated IOSurfaceRoot connection (the ARM
+// mach_service dispatches magnitude 100 here).  `connect` is the guest's user
+// client connection port name; `index` the trap number; `p` the six scalar
+// arguments.  Verifies under g_mu that the connection is a live IOSurfaceRoot
+// user client of the current task, then serves the store's trap ABI (traps
+// 0..9; lock/unlock seed outputs copy out through the current guest provider).
+// Anything else returns kIOReturnUnsupported / kIOReturnBadArgument honestly.
+uint64_t cider_display_iosurface_trap(trap::Ctx& c, uint32_t connect, uint32_t index,
+                                      const uint64_t* p);
 
 }  // namespace idroid::mig

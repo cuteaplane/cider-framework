@@ -18,6 +18,7 @@
 //   4. HID key/pointer injection through hostlink's input link into a real
 //      IOHIDEventService event queue: down/up ordering and disconnect cleanup.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -54,6 +55,12 @@
 #include "vm.h"
 
 #include "display_kernel_adapter.h"
+#include "api/guest_memory_provider.h"
+#ifdef CIDER_TRANSLATED_DISPLAY
+#include "arch/arm64/contract/guest_memory_provider.h"
+#include "arch/arm64/dispatch/mach_service.h"
+#endif
+#include "hid/hid_event_service.h"
 #include "intel_display.h"
 
 namespace dd = cider::devices::display;
@@ -705,13 +712,21 @@ std::vector<uint8_t> build_hid_registry() {
       Os::Field("planes", Os::Num(1)),
       Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("RgfxDeviceControl"))})),
   });
+  Os surface = Os::Dict({
+      Os::Field("name", Os::Sym("IOSurfaceRoot")),
+      Os::Field("class", Os::Sym("IOSurfaceRoot")),
+      Os::Field("chain", Os::Arr({Os::Sym("IOSurfaceRoot"), Os::Sym("IOService")})),
+      Os::Field("id", Os::Num(0x800)),
+      Os::Field("planes", Os::Num(1)),
+      Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("IOSurfaceRoot"))})),
+  });
   Os root = Os::Dict({
       Os::Field("name", Os::Sym("Root")),
       Os::Field("class", Os::Sym("IORegistryEntry")),
       Os::Field("chain", Os::Arr({Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
       Os::Field("id", Os::Num(0)),
       Os::Field("planes", Os::Num(3)),
-      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler, agdc})),
+      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler, agdc, surface})),
   });
   return serialize(root);
 }
@@ -937,14 +952,15 @@ uint32_t mig_first_port(const MigResp& r) {
 std::vector<uint8_t> method_req(uint32_t selector, const std::vector<uint64_t>& scalars,
                                 const std::vector<uint8_t>& inband, uint32_t inband_out,
                                 uint32_t scalar_out, uint64_t ool_addr = 0,
-                                uint64_t ool_out = 0) {
+                                uint64_t ool_out = 0, uint64_t ool_in = 0,
+                                uint64_t ool_in_size = 0) {
   MigWire m;
   m.u32(selector);
   m.u32(static_cast<uint32_t>(scalars.size()));
   for (uint64_t s : scalars) m.u64(s);
   m.inband(inband);
-  m.u64(0);  // ool_in
-  m.u64(0);  // ool_in_size
+  m.u64(ool_in);
+  m.u64(ool_in_size);
   m.u32(inband_out);
   m.u32(scalar_out);
   m.u64(ool_addr);
@@ -956,6 +972,155 @@ std::vector<uint8_t> map_req(uint32_t memory_type) {
   MigWire m;
   m.u32(memory_type);
   return m.d;
+}
+
+// A tiny nonidentity, stopped guest for direct synchronous device dispatch.
+// Unlike the full provider reference model, this fixture owns just two pages
+// and deliberately implements no mapping creation or shared-device aliases.
+// The display test target disables exceptions, so use fixed backing arrays.
+class DeviceBufferGuest final : public cider::api::GuestMemoryProvider {
+ public:
+  static constexpr uint64_t kPage = 16384;
+  static constexpr uint64_t kBase = 0x2'0000'0000ull;
+  using P=cider::api::MemoryProtection;
+  using S=cider::api::VmStatus;
+  std::array<uint8_t,kPage*2> bytes{};
+  bool second_writable=true;
+  bool second_mapped=true;
+
+  uint64_t page_size() const noexcept override { return kPage; }
+  S accessible(uint64_t addr,size_t n,P prot,cider::api::VmError&) const override {
+    if (addr<kBase || addr-kBase>bytes.size() || n>bytes.size()-(addr-kBase))
+      return S::unmapped;
+    if (!n) return S::ok;
+    if (addr-kBase+n>kPage && !second_mapped) return S::unmapped;
+    if (cider::api::has_protection(prot,P::execute) ||
+        (addr-kBase+n>kPage && !second_writable && cider::api::has_protection(prot,P::write)))
+      return S::permission_denied;
+    return S::ok;
+  }
+  S copy_in(void* dst,uint64_t addr,size_t n,cider::api::VmError& e) override {
+    if (auto r=accessible(addr,n,P::read,e);r!=S::ok) return r;
+    if (n) std::memcpy(dst,bytes.data()+addr-kBase,n);
+    return S::ok;
+  }
+  S copy_out(uint64_t addr,const void* src,size_t n,cider::api::VmError& e) override {
+    if (auto r=accessible(addr,n,P::write,e);r!=S::ok) return r;
+    if (n) std::memcpy(bytes.data()+addr-kBase,src,n);
+    return S::ok;
+  }
+  S allocate_anonymous(uint64_t,size_t,P,bool,cider::api::GuestAllocation&,
+                       cider::api::VmError&) override { return S::host_error; }
+  S map_file(uint64_t,size_t,P,int,uint64_t,uint64_t,bool,cider::api::GuestAllocation&,
+             cider::api::VmError&) override { return S::host_error; }
+  S protect(cider::api::GuestRange,P,cider::api::VmError&) override { return S::host_error; }
+  S deallocate(cider::api::GuestRange,cider::api::VmError&) override { return S::host_error; }
+  S release(const cider::api::GuestAllocation&,cider::api::VmError&) override { return S::host_error; }
+  cider::api::MappingLifetime mapping_lifetime(uint64_t,uint64_t,P) const noexcept override {
+    return {};
+  }
+};
+
+// Call the verified display adapter directly after opening genuine synthetic
+// registry connections. This tests the production embedded buffer path
+// without assuming the Mach transport has already selected a reply owner.
+void test_translated_device_buffers(uint64_t wr_conn,uint64_t fb_conn,
+                                    uint64_t native_obuf,int pci_node) {
+  using namespace cider::api;
+  DeviceBufferGuest memory;
+  constexpr auto B=DeviceBufferGuest::kBase, P=DeviceBufferGuest::kPage;
+  memory.bytes.fill(0x5a);
+  check(reinterpret_cast<uint64_t>(memory.bytes.data())!=B,"translated guest VA is not host backing");
+  ScopedGuestMemoryProvider scope(memory);
+
+  auto display=[&](uint64_t conn,uint32_t id,const std::vector<uint8_t>& payload) {
+    idroid::mig::Request rq{};
+    rq.id=id; rq.kobj_data=conn; rq.size=24+static_cast<uint32_t>(payload.size());
+    rq.data=payload.data(); rq.data_size=static_cast<uint32_t>(payload.size());
+    idroid::mig::ReplySpec reply;
+    check(idroid::mig::cider_display_mig_serve(idroid::mig::Kobj::kIoConnect,rq,reply),
+          "verified display adapter handles translated synthetic request");
+    return reply;
+  };
+
+  // A cross-page four-byte input is read from guest backing, echoed to
+  // another guest buffer and never interpreted as a host pointer.
+  const std::array<uint8_t,4> ver{3,1,0,0};
+  std::memcpy(memory.bytes.data()+P-2,ver.data(),ver.size());
+  auto echo=display(wr_conn,2865,method_req(dd::kGpuWranglerSetVersion,{}, {},4,0,
+                                            B+P+32,4,B+P-2,4));
+  check(echo.ret==0 && !std::memcmp(memory.bytes.data()+P+32,ver.data(),4),
+        "translated Wrangler OOL input/output echo crosses mappings");
+  auto cards_req=method_req(dd::kGpuWranglerCards,{}, {},4,0,B+P-64,dd::kGpuWranglerCardsBytes);
+  auto cards=display(wr_conn,2865,cards_req);
+  uint64_t written=0;
+  if (cards.payload.size()>=16) std::memcpy(&written,cards.payload.data()+8,8);
+  check(cards.ret==0 && written==dd::kGpuWranglerCardsBytes &&
+        !std::memcmp(memory.bytes.data()+P-64,reinterpret_cast<const void*>(native_obuf),
+                     dd::kGpuWranglerCardsBytes),
+        "translated Wrangler card bytes equal native synthetic card table");
+
+  // Fail a whole-range preflight on the second page: no partial output.
+  memory.bytes.fill(0x5a);
+  const auto before=memory.bytes;
+  memory.second_writable=false;
+  check(display(wr_conn,2865,cards_req).ret==dd::kIOReturnBadArgument &&
+        memory.bytes==before,"translated OOL read-only page rejects without partial write");
+  memory.second_writable=true;
+  memory.second_mapped=false;
+  check(display(wr_conn,2865,cards_req).ret==dd::kIOReturnBadArgument &&
+        memory.bytes==before,"translated OOL hole rejects without partial write");
+  check(display(wr_conn,2865,method_req(dd::kGpuWranglerSetVersion,{}, {},4,0,
+                                       B+32,4,B+P-2,4)).ret==dd::kIOReturnBadArgument,
+        "translated cross-page input hole rejects");
+  memory.second_mapped=true;
+
+  std::vector<uint8_t> native_before(dd::kGpuWranglerCardsBytes);
+  std::memcpy(native_before.data(),reinterpret_cast<const void*>(native_obuf),native_before.size());
+  check(display(wr_conn,2865,method_req(dd::kGpuWranglerCards,{}, {},4,0,native_obuf,
+                                       dd::kGpuWranglerCardsBytes)).ret==dd::kIOReturnBadArgument &&
+        !std::memcmp(native_before.data(),reinterpret_cast<const void*>(native_obuf),
+                     native_before.size()),
+        "active translated refusal never falls back to a valid native test buffer");
+
+  // The ordinary registry buffer path also consumes guest addresses through
+  // the provider; the host-owned serialized properties remain internal.
+  if (pci_node>=0) {
+    auto props_request=[&](uint64_t addr,uint64_t len) {
+      MigWire body; body.u64(addr); body.u64(len);
+      idroid::mig::Request rq{};
+      rq.id=2888; rq.kobj_data=static_cast<uint64_t>(pci_node);
+      rq.data=body.d.data(); rq.data_size=static_cast<uint32_t>(body.d.size());
+      idroid::mig::ReplySpec out;
+      check(idroid::iokit::serve(idroid::mig::Kobj::kIoObject,rq,out),
+            "registry metadata _bin_buf request handled");
+      return out;
+    };
+    auto props=props_request(B,2*P);
+    uint64_t n=0;
+    if (props.payload.size()>=8) std::memcpy(&n,props.payload.data(),8);
+    check(props.ret==0 && n>0 && n<=2*P && props.ool_len==0 && memory.bytes!=before,
+          "registry serialized bytes reach translated guest buffer");
+    auto copied=memory.bytes;
+    check(props_request(B+2*P-1,2*P).ret==dd::kIOReturnBadArgument &&
+          memory.bytes==copied,"registry unmapped destination rejects without partial data");
+  }
+
+  // DeviceBufferGuest implements no GuestHostSharedMappingProvider, so the
+  // translated framebuffer must fail explicitly without a host-identity or
+  // snapshot fallback. The capable-provider path is covered by
+  // translated_fb_shared_test (real Guest/ArmGuestMemoryProvider).
+  auto fb=display(fb_conn,2863,map_req(0));
+  check(fb.ret==dd::kIOReturnUnsupported && fb.payload.empty(),
+        "translated framebuffer map without shared capability exposes no native VRAM");
+  check(display(fb_conn,2865,method_req(2,{}, {},0,2)).ret==dd::kIOReturnUnsupported,
+        "translated framebuffer without shared capability enters no legacy path");
+  idroid::iosurface::Props p{};
+  p.width=16; p.height=8; p.pixel_format=0x42475241u; p.bytes_per_element=4;
+  std::vector<uint64_t> scalars;
+  std::vector<uint8_t> reply;
+  check(idroid::iosurface::method(0,{},std::string(),&p,scalars,reply)==dd::kIOReturnUnsupported &&
+        reply.empty(),"translated IOSurface create refuses unsupported shared backing");
 }
 
 struct MethodReply {
@@ -1085,6 +1250,143 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
           "2865 rejects a wrapping inband length as BadArgument");
   }
 
+#ifdef CIDER_TRANSLATED_DISPLAY
+  {
+    using namespace cider::unrosetta2;
+    Guest guest;
+    contract::ArmGuestMemoryProvider memory(guest);
+    cider::api::ScopedGuestMemoryProvider scope(memory);
+    // A small control block must still export a whole translated guest page.
+    using namespace cider::api;
+    GuestAllocation control{};
+    VmError error{};
+    check(memory.allocate_anonymous(0, 68, MemoryProtection::read | MemoryProtection::write,
+                                    false, control, error) == VmStatus::ok, "allocate ARM control block");
+    uint64_t size = 68;
+    uint32_t handle = 0;
+    check(idroid::memobj::make_entry(&size, control.range.start, 3, 0, &handle) == 0 &&
+              size == memory.page_size(), "memory entry rounds to the guest page size");
+    uint64_t data = 0;
+    if (handle && idroid::ipc::kobject_of(handle, &data) == idroid::mig::Kobj::kMemEntry) {
+      uint64_t alias = 0;
+      const auto index = idroid::memobj::entry_index(data);
+      check(idroid::memobj::map_entry(index, &alias, 68, 0, 1, 0, false, 3) == 0 &&
+                alias != control.range.start, "map a second alias for the short entry");
+      uint32_t value = 42, observed = 0;
+      check(memory.copy_out(alias + 64, &value, sizeof value, error) == VmStatus::ok &&
+                memory.copy_in(&observed, control.range.start + 64, sizeof observed, error) == VmStatus::ok &&
+                observed == value, "shared control word reaches the original guest page");
+      uint64_t remote = 0;
+      check(idroid::memobj::map_entry_remote(idroid::ipc::current_task(), index, &remote,
+                                             68, 0, 1, 0, false, 1) == 0,
+            "queue short read-only remote mapping");
+      uint32_t generation = 0;
+      idroid::memobj::sync_remote_maps(generation);
+      check(memory.copy_in(&observed, remote + 64, sizeof observed, error) == VmStatus::ok &&
+                observed == value && remote != alias, "remote guest reads the shared control word");
+      check(memory.copy_out(remote, &value, sizeof value, error) == VmStatus::permission_denied,
+            "remote alias preserves read-only protection");
+      idroid::ipc::port_deallocate(handle);
+    } else {
+      check(false, "control block exports a memory entry send right");
+    }
+    const int node = find_node_by_class("IOSurfaceRoot");
+    MigWire m;
+    m.u32(0);
+    const uint32_t port = mig_first_port(mig_call(ctx, idroid::mig::Kobj::kIoObject, node, 2862, m.d));
+    uint64_t conn = 0;
+    check(port && idroid::ipc::kobject_of(port, &conn) == idroid::mig::Kobj::kIoConnect,
+          "translated IOSurfaceRoot opens a connection");
+    const auto props = serialize(Os::Dict({
+        Os::Field("IOSurfaceWidth", Os::Num(16)), Os::Field("IOSurfaceHeight", Os::Num(8)),
+        Os::Field("IOSurfacePixelFormat", Os::Num(0x42475241)),
+        Os::Field("IOSurfaceBytesPerElement", Os::Num(4))}));
+    const auto reply = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2865,
+                                             method_req(0, {}, props, 0x400, 0)));
+    check(reply.ret == 0 && reply.inband.size() >= 0x20, "translated IOSurface create returns layout");
+    if (reply.inband.size() >= 0x20) {
+      uint32_t id = 0;
+      uint64_t pixels = 0;
+      std::memcpy(&id, reply.inband.data() + 0x18, sizeof id);
+      std::memcpy(&pixels, reply.inband.data() + 8, sizeof pixels);
+      mach::State state;
+      auto call = [&](uint32_t name, uint32_t index, uint64_t seed) {
+        uint64_t args[8] = {name, index, id, 0, seed};
+        return static_cast<int32_t>(mach::dispatch(guest, state, 100, args));
+      };
+      check(call(0, 2, 0) == dd::kIOReturnBadArgument, "trap refuses invalid connection port");
+      check(call(port, 2, pixels) == 0, "trap locks through guest connection name");
+      check(call(port, 3, pixels) == 0, "trap unlock writes new seed");
+      uint32_t seed = 0;
+      cider::api::VmError error{};
+      check(memory.copy_in(&seed, pixels, sizeof seed, error) == cider::api::VmStatus::ok && seed == 2,
+            "guest sees seed advanced by writer");
+      check(call(port, 2, UINT64_MAX) == dd::kIOReturnBadArgument, "trap rejects unmapped seed");
+      check(call(port, 4, 0) == 0 && call(port, 5, 0) == 0 &&
+                call(port, 2, 0) == dd::kIOReturnNotFound, "client end does not retain surface");
+    }
+    idroid::ipc::port_deallocate(port);
+  }
+#endif
+  // --- IOHIDSystem (IOHIDParamUserClient) keeps its native method ABI --------
+  // WindowServer opens IOHIDSystem under IOResources and issues synchronous
+  // 2865 open(0)/close(1); the translated guard in iokit::serve rejects them,
+  // so the adapter's IOHIDSystem restore path must answer them, or
+  // WindowServer exits at startup (pid64/84/94 regressions).
+  {
+    const int hs_node = find_node_by_class("IOHIDSystem");
+    check(hs_node >= 0, "registry has an IOHIDSystem node");
+    if (hs_node >= 0) {
+      MigWire m;
+      m.u32(0);
+      MigResp r = mig_call(ctx, idroid::mig::Kobj::kIoObject, static_cast<uint64_t>(hs_node), 2862, m.d);
+      const uint32_t hs_port = mig_first_port(r);
+      uint64_t hs_conn = ~0ull;
+      const bool opened =
+          hs_port != 0 && idroid::ipc::kobject_of(hs_port, &hs_conn) == idroid::mig::Kobj::kIoConnect;
+      check(opened, "open IOHIDSystem(2862) through mig::serve returns a kIoConnect");
+      if (opened) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+        {
+          DeviceBufferGuest memory;
+          cider::api::ScopedGuestMemoryProvider scope(memory);
+          const auto opened_hid = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect,
+                                                        hs_conn, 2865, method_req(0, {4}, {}, 0, 0)));
+          check(opened_hid.ret == 0, "translated WindowServer opens IOHIDSystem without IOHIDEventService conformance");
+        }
+#endif
+        // selector 0 open: success with zeroed outputs, exactly the native
+        // accepting("IOHIDSystem") reply (zeroed scalar/inband/OOL outputs).
+        MethodReply open_m = parse_method(mig_call(
+            ctx, idroid::mig::Kobj::kIoConnect, hs_conn, 2865,
+            method_req(0, {0}, {}, 0, 8)));
+        check(open_m.ret == 0 && open_m.scalars.size() == 8 &&
+                  open_m.inband.empty() && open_m.ool_written == 0 &&
+                  std::all_of(open_m.scalars.begin(), open_m.scalars.end(),
+                              [](uint64_t v) { return v == 0; }),
+              "IOHIDSystem 2865 open(selector 0) answers success with zeroed outputs");
+        // selector 1 close: same accepting reply.
+        MethodReply close_m = parse_method(mig_call(
+            ctx, idroid::mig::Kobj::kIoConnect, hs_conn, 2865,
+            method_req(1, {0}, {}, 4, 0)));
+        check(close_m.ret == 0 && close_m.inband.size() == 4 &&
+                  close_m.inband[0] == 0 && close_m.scalars.empty() && close_m.ool_written == 0,
+              "IOHIDSystem 2865 close(selector 1) answers success with zeroed outputs");
+        // No translated provider is active here, so this connection reaches the
+        // native accepting("IOHIDSystem") path, whose ABI answers every method
+        // with success and zeroed outputs of the sizes asked for.
+        MethodReply other_m = parse_method(mig_call(
+            ctx, idroid::mig::Kobj::kIoConnect, hs_conn, 2865,
+            method_req(7, {0}, {}, 0, 2)));
+        check(other_m.ret == 0 && other_m.scalars.size() == 2 && other_m.scalars[0] == 0 &&
+                  other_m.scalars[1] == 0,
+              "native IOHIDSystem 2865 answers selector 7 with zeroed outputs");
+        check(idroid::ipc::port_deallocate(hs_port) == 0,
+              "the IOHIDSystem connection port is released");
+      }
+    }
+  }
+
   // --- mode + pixel tables through 2865 --------------------------------------
   {
     MethodReply mr = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, fb_conn, 2865,
@@ -1184,6 +1486,7 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
                       obuf + dd::kGpuWranglerFirstRecordOffset + 32)),
                   8);
       check(crid == kPciId && fbid == kFbId, "card table carries the real PCI/FB Registry IDs");
+      test_translated_device_buffers(wr_conn,fb_conn,obuf,pci_node);
       idroid::vm::deallocate(obuf, 0x4000);
     }
   }

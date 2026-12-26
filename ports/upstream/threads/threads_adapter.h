@@ -39,6 +39,10 @@ struct KillStats {
 
 KillStats kill_stats() noexcept;
 void set_kill_timeout_ms(uint32_t ms) noexcept;
+// Process-wide switch used by the ARM64 runtime: while true, Cider's x86 host
+// workqueue worker spawning is suspended (workloop/kevent requests and worker
+// starts are refused, and request latches are released). Defaults to false.
+void set_host_workqueue_suspended(bool suspended) noexcept;
 // White-box diagnostic for the timeout path: set the live-worker count without a
 // real thread so the bounded wait can be exercised deterministically. Returns the
 // previous value.

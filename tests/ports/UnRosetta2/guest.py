@@ -754,8 +754,8 @@ def build_images() -> dict[str, bytes]:
     }
 
 
-def build_cases(root: Path) -> list[Case]:
-    stack_path = str(root / "stack_argc_argv.macho")
+def build_cases() -> list[Case]:
+    stack_path = "/stack_argc_argv.macho"
     stack_stdout = (
         "\n".join((stack_path,) + STACK_ARGS) + "\n"
     ).encode()
@@ -901,11 +901,14 @@ def build_cases(root: Path) -> list[Case]:
 
 
 def run_case(
-    runner: Path, root: Path, case: Case, timeout: float
+    runner: Path, session: Path | None, case: Case, timeout: float
 ) -> CaseResult:
     cmd = [str(runner)]
     if case.image is not None:
-        cmd.append(str(root / f"{case.image}.macho"))
+        assert session is not None
+        cmd.extend(
+            ["--session-dir", str(session), "--", f"/{case.image}.macho"]
+        )
     cmd.extend(case.guest_args)
     try:
         proc = subprocess.run(
@@ -951,12 +954,21 @@ def run_suite(runner: Path, timeout: float) -> int:
     images = build_images()
     with tempfile.TemporaryDirectory(prefix="unrosetta2-") as tmp:
         root = Path(tmp).resolve()
-        for name, data in images.items():
-            (root / f"{name}.macho").write_bytes(data)
-        cases = build_cases(root)
-        results = [
-            run_case(runner, root, case, timeout) for case in cases
-        ]
+        cases = build_cases()
+        results = []
+        for case in cases:
+            session: Path | None = None
+            if case.image is not None:
+                session = root / f"cider-guest-{case.name}"
+                session.mkdir(mode=0o700, exist_ok=True)
+                session.chmod(0o700)
+                guest_root = session / "root"
+                guest_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                guest_root.chmod(0o700)
+                (guest_root / f"{case.image}.macho").write_bytes(
+                    images[case.image]
+                )
+            results.append(run_case(runner, session, case, timeout))
 
     failed = 0
     for case, result in zip(cases, results):

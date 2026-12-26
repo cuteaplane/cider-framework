@@ -135,11 +135,19 @@ std::vector<uint8_t> make_intel_edid(uint32_t width = kIntelDisplayWidth,
 // installs a calloc/free allocator and reaches the bytes through the address.
 using FbAllocFn = int32_t (*)(void* ctx, uint64_t bytes, uint64_t* addr);
 using FbFreeFn = void (*)(void* ctx, uint64_t addr, uint64_t bytes);
+// Optional host-side view of an allocation. When absent, the allocated address
+// itself is directly dereferenceable (native/unit-test allocator). A translated
+// backend installs this so guest VAs are never cast to host pointers.
+using FbViewFn = uint8_t* (*)(void* ctx, uint64_t addr, uint64_t bytes);
+// Optional lifetime check for an already allocated guest address.
+using FbValidFn = bool (*)(void* ctx, uint64_t addr, uint64_t bytes);
 
 struct FbMemory {
   void* ctx = nullptr;
   FbAllocFn alloc = nullptr;
   FbFreeFn free = nullptr;
+  FbViewFn view = nullptr;
+  FbValidFn valid = nullptr;
 };
 
 // A zeroed default allocator (posix_memalign/free) for unit tests.
@@ -162,10 +170,15 @@ struct FbState {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t refresh_hz = kIntelDisplayRefreshHz;
+  // Guest-visible addresses (native host identity only when memory.view is null).
   uint64_t vram_addr = 0;
   uint64_t vram_bytes = 0;
   uint64_t cursor_addr = 0;
   uint64_t cursor_bytes = 0;
+  // Host-only views used by scanout and shared cursor-header updates. Never
+  // returned to the guest and never derived by casting a guest VA.
+  uint8_t* vram_view = nullptr;
+  uint8_t* cursor_view = nullptr;
   uint32_t cursor_version = 0;
   uint32_t cursor_width = 0;
   uint32_t cursor_height = 0;

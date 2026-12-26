@@ -22,6 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_KEYS = frozenset(
     (
         "mode",
+        "arch",
+        "sessionDir",
         "rootDir",
         "runner",
         "stateDir",
@@ -244,15 +246,33 @@ def prepare(config, environ=None, repo_root=None):
     issues = [f"未知配置项: {key}" for key in config if key not in CONFIG_KEYS]
     mode, root, runner = config.get("mode"), config.get("rootDir"), config.get("runner")
     state = config.get("stateDir") if mode == "desktop" else None
+    arch = config.get("arch", "x86_64")
+    session = config.get("sessionDir") or ""
+    if arch not in ("x86_64", "arm64e"):
+        return [*issues, "架构必须为 x86_64 或 arm64e"], "", None, env
+    if mode == "desktop" and arch == "arm64e":
+        return [*issues, "ARM64e 暂仅支持命令行，尚不支持 launchd / 图形桌面"], "", None, env
+    if session and mode != "cli":
+        return [*issues, "现成会话目录仅用于 CLI"], "", None, env
     if mode not in ("desktop", "cli"):
         issues.append("模式必须为 desktop 或 cli")
-    paths = [("根目录", root), ("运行器", runner)] + ([("状态目录", state)] if mode == "desktop" else [])
+    paths = [(("会话目录", session) if session else ("根目录", root)),
+             ("运行器", runner)] + ([("状态目录", state)] if mode == "desktop" else [])
     for label, value in paths:
         if not isinstance(value, str) or not value:
             issues.append(f"{label}不能为空")
         elif not os.path.isabs(value):
             issues.append(f"{label}必须是绝对路径")
-    if isinstance(root, str) and os.path.isabs(root):
+    if session and isinstance(session, str) and os.path.isabs(session):
+        # Reuse the caller's existing prepared session. The Cider runner owns
+        # the authoritative root/lock/permission validation. No new overlay,
+        # cache probing, copying, or Intel preparation here.
+        session_path = Path(session)
+        if (session_path.is_symlink() or not session_path.is_dir()
+                or (session_path / "root").is_symlink()
+                or not (session_path / "root").is_dir()):
+            issues.append(f"会话目录缺少独立 root/ 或使用了符号链接: {session}")
+    if not session and isinstance(root, str) and os.path.isabs(root):
         if not os.path.isdir(root):
             issues.append(f"根目录不存在或不是目录: {root}")
         elif mode == "cli" and not os.path.isfile(f"{root}/usr/lib/dyld"):
@@ -277,7 +297,10 @@ def prepare(config, environ=None, repo_root=None):
         if not guest[0].startswith("/"):
             return ["请使用 macOS 程序的绝对路径", *issues], "", None, env
         cmd = None
-        if isinstance(runner, str) and isinstance(root, str):
+        arch_args = ["--arch", "arm64e"] if arch == "arm64e" else []
+        if isinstance(runner, str) and isinstance(session, str) and session:
+            cmd = [runner, *arch_args, "--session-dir", session, "--dyld", "--", *guest]
+        elif isinstance(runner, str) and isinstance(root, str):
             if os.path.ismount(root):
                 # The legacy --root mirror would copy a whole FUSE volume into
                 # /tmp. Use the same private overlay model as the desktop.
@@ -290,10 +313,10 @@ def prepare(config, environ=None, repo_root=None):
                     "--dev", "/dev", "--tmpfs", "/run", "--perms", "0700", "--dir", session,
                     "--overlay-src", root, "--tmp-overlay", f"{session}/root",
                     "--tmpfs", f"{session}/root/Users",
-                    runner, "--session-dir", session, "--dyld", "--", *guest,
+                    runner, *arch_args, "--session-dir", session, "--dyld", "--", *guest,
                 ]
             else:
-                cmd = [runner, "--root", root, "--dyld", "--", *guest]
+                cmd = [runner, *arch_args, "--root", root, "--dyld", "--", *guest]
         return issues, shlex.join(cmd) if cmd else "", cmd, env
     if mode != "desktop":
         return issues, "", None, None

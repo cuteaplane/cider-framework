@@ -446,15 +446,21 @@ func inspectDyld(abs, rel string) (*IntelMachOInfo, error) {
 // load-command dependencies of the x86_64 slice when one is present. It does
 // not require x86_64; callers decide what architectures they accept.
 func inspectMachOFile(abs, rel string) (*IntelMachOInfo, error) {
+	f, err := os.Open(abs)
+	if err != nil {
+		return &IntelMachOInfo{Path: rel, Slices: []IntelMachOSlice{}}, fmt.Errorf("open: %w", err)
+	}
+	defer f.Close()
+	return inspectOpenedMachO(f, rel)
+}
+
+// Also used by ARM64e session preflight, whose file descriptor is confined
+// to an os.Root and must not be reopened by its pathname.
+func inspectOpenedMachO(f *os.File, rel string) (*IntelMachOInfo, error) {
 	info := &IntelMachOInfo{
 		Path:   rel,
 		Slices: []IntelMachOSlice{},
 	}
-	f, err := os.Open(abs)
-	if err != nil {
-		return info, fmt.Errorf("open: %w", err)
-	}
-	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
 		return info, fmt.Errorf("stat: %w", err)

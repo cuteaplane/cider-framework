@@ -57,6 +57,8 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr, uint64_t s
                      uint32_t flags, uint64_t offset, bool copy, int cur_prot);
 int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
                  uint64_t src, bool copy, int* cur, int* max, bool prot_inout = false);
+// At a translated CPU safe point, install pending mappings into the scoped guest.
+void sync_remote_maps(uint32_t& seen);
 // Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.
 bool on_remote_fault(uint64_t addr);
 // Releases any pending cross-task mappings owned by a dying task.

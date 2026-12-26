@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <new>
 #include <climits>
@@ -126,6 +127,7 @@ struct Kq {
   int32_t wl_qos;
   uint32_t owner;    // NOTE_WL_DISCOVER_OWNER: the thread holding the queue (no servicer
                      // is started for the thread request while another thread owns it)
+  uint64_t owner_key;  // kobject key of that thread port, to drop stale/reused owners
   bool held;         // made by kqueue_workloop_ctl and not destroyed yet
 };
 
@@ -461,6 +463,10 @@ void activate(int i) {
   Kq& q = g_kqs[k.kq];
   if (q.wl_id) {
     arm_wl_watchdog();
+    if (std::getenv("UNROSETTA2_TRACE_WORKLOOP") && k.kev.filter == EVFILT_MACHPORT)
+      std::fprintf(stderr, "unrosetta2: kev-activate-mach ident=%#llx wl=%#llx servicing=%d requested=%d owner=%#x\n",
+                   (unsigned long long)k.kev.ident, (unsigned long long)q.wl_id,
+                   q.servicing, q.requested, q.owner);
     if (!q.servicing && !q.requested && !q.owner) {
       q.requested = true;
       threads::workloop_request(q.wl_id, q.wl_qos);
@@ -492,6 +498,10 @@ void port_ready_locked(uint64_t cookie) {
   int i = static_cast<int>(cookie & 0xffffffffu);
   if (i < 0 || i >= kMaxKnotes) return;
   Knote& k = g_knotes[i];
+  if (std::getenv("UNROSETTA2_TRACE_WORKLOOP"))
+    std::fprintf(stderr, "unrosetta2: kev-port-ready cookie=%#llx i=%d used=%d dying=%d kc=%#llx filter=%d enabled=%d active=%d\n",
+                 (unsigned long long)cookie, i, k.used, k.dying,
+                 (unsigned long long)k.hook_cookie, k.kev.filter, k.enabled, k.active);
   if (!k.used || k.dying || k.hook_cookie != cookie) return;
   if (log_on(Log::kTrap)) {
     Kq& q = g_kqs[k.kq];
@@ -1592,6 +1602,32 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         uint32_t got = 0;
         bool more = false;
         uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more, key);
+        if (r == 0 && got >= 24 && std::getenv("UNROSETTA2_TRACE_KEVENT")) {
+          uint32_t hdr[6];
+          std::memcpy(hdr, reinterpret_cast<void*>(buf), sizeof hdr);
+          if ((hdr[0] & 0x80000000u) || hdr[5] == 0x4e39) {
+            std::fprintf(stderr, "kevent-recv name=%#x got=%u hdr=%#x/%u/%#x/%#x/%#x/%u:",
+                         name, got, hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5]);
+            for (uint32_t i = 0; i < got && i < 128; ++i)
+              std::fprintf(stderr, " %02x", reinterpret_cast<uint8_t*>(buf)[i]);
+            std::fputc('\n', stderr);
+            if (got >= 28) {
+              uint32_t count = 0;
+              std::memcpy(&count, reinterpret_cast<uint8_t*>(buf) + 24, 4);
+              for (uint32_t d = 0; d < count && d < 4; ++d) {
+                uint8_t desc[16];
+                std::memcpy(desc, reinterpret_cast<uint8_t*>(buf) + 28 + d * 16, sizeof desc);
+                uint64_t addr = 0;
+                uint32_t dsz = 0;
+                std::memcpy(&addr, desc, 8);
+                std::memcpy(&dsz, desc + 12, 4);
+                std::fprintf(stderr, "kevent-recv-desc name=%#x d=%u type=%u addr=%#llx sz=%u\n",
+                             name, d, desc[11], static_cast<unsigned long long>(addr), dsz);
+                (void)dsz;
+              }
+            }
+          }
+        }
         if (r == 0x10004003 || r == 0x10004002 || r == 0x10004009) {
           g_lock.lock();
           k.active = (r == 0x10004003) && (k.activations != seen);
@@ -1968,6 +2004,7 @@ int find_workloop(uint64_t id, bool create) {
       q.requested = false;
       q.wl_qos = 0;
       q.owner = 0;
+      q.owner_key = 0;
       q.held = false;
       if (i >= g_kq_end) g_kq_end = i + 1;
       wl_hash_insert(id, i);
@@ -1978,6 +2015,22 @@ int find_workloop(uint64_t id, bool create) {
   return -1;
 }
 
+
+// A workloop queue owner is a Mach thread port. Drop it when that thread has
+// exited or its port name was reused, so a stale dq_state owner cannot pin the
+// workloop forever.
+void prune_workloop_owner(Kq& q) {
+  if (!q.owner) return;
+  const uint64_t key = ipc::kobject_key(q.owner, mig::Kobj::kThread);
+  if (!key || (q.owner_key && key != q.owner_key)) {
+    if (std::getenv("UNROSETTA2_TRACE_WLPRUNE"))
+      std::fprintf(stderr, "wlprune pid=%d wl=%#llx owner=%#x oldkey=%#llx newkey=%#llx\n",
+                   proc::self_pid(), (unsigned long long)q.wl_id, q.owner,
+                   (unsigned long long)q.owner_key, (unsigned long long)key);
+    q.owner = 0;
+    q.owner_key = 0;
+  }
+}
 
 // EVFILT_WORKLOOP changes. Called with g_lock held; SYNC_WAIT drops it while waiting.
 int apply_workloop(int kq, const Kev& c) {
@@ -2009,6 +2062,7 @@ int apply_workloop(int kq, const Kev& c) {
       uint32_t owner = name | 3u;  // the low two bits are libdispatch's flags
       // XNU: if already tracked as servicer, don't also track as owner.
       q.owner = (q.servicing && q.servicer == owner) ? 0 : owner;
+      q.owner_key = q.owner ? ipc::kobject_key(owner, mig::Kobj::kThread) : 0;
       if (q.owner) arm_wl_watchdog();
     }
   }
@@ -2017,6 +2071,7 @@ int apply_workloop(int kq, const Kev& c) {
     ThreadHost* th = current_thread();
     if (th && q.owner == th->thread_port) {
       q.owner = 0;
+      q.owner_key = 0;
       arm_wl_watchdog();
     }
   }
@@ -2197,6 +2252,27 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
     ILOG(kTrap, "  wl %#llx deliver ident %#llx filter %d fflags %#x", (unsigned long long)id,
          (unsigned long long)evs[i].ident, evs[i].filter, evs[i].fflags);
   return n;
+}
+
+void prune_idle_workloops() {
+  KevHold h;
+  for (int i = 0; i < g_kq_end; ++i) {
+    Kq& q = g_kqs[i];
+    if (!q.used || !q.wl_id) continue;
+    prune_workloop_owner(q);
+  }
+}
+
+void debug_workloop_state(uint64_t id, uint32_t* owner, uint32_t* servicer,
+                          int* servicing, int* requested, uint16_t* active_head) {
+  KevHold h;
+  *owner = 0; *servicer = 0; *servicing = 0; *requested = 0; *active_head = 0;
+  int kq = find_workloop(id, false);
+  if (kq < 0) return;
+  const Kq& q = g_kqs[kq];
+  *owner = q.owner; *servicer = q.servicer;
+  *servicing = q.servicing ? 1 : 0; *requested = q.requested ? 1 : 0;
+  *active_head = q.active_head;
 }
 
 void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread) {
@@ -2444,6 +2520,7 @@ static void reset_queues(bool exec) {
         q.requested = false;
         q.wl_qos = 0;
         q.owner = 0;
+        q.owner_key = 0;
         q.held = false;
       }
       if (g_kq_end > 0) {

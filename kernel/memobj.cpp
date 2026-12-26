@@ -36,6 +36,10 @@
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
+#include "../ports/api/guest_memory_provider.h"
+#include "../ports/api/host_shared_buffer.h"
+
+#include <memory>
 
 namespace idroid::memobj {
 #if defined(CIDER_K3_LOCK_TEST_HOOKS)
@@ -140,6 +144,7 @@ struct Table {
   uint64_t collect_token;
   uint64_t remote_cursor;
   int32_t remote_hint;
+  std::atomic<uint32_t> remote_generation[ipc::kMaxTasks];
   Entry entries[kEntries];
   RemoteMap remote[kRemoteMaps];
 };
@@ -2246,9 +2251,18 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   return copy_bytes(src, size, dst, /*dst_checked=*/true);
 }
 
+// A memory entry covers whole pages in the caller's VM, including when the
+// ARM guest has larger pages than the native x86_64 VM ledger.
+static uint64_t entry_page_mask() {
+  const auto* provider = cider::api::current_guest_memory_provider();
+  return (provider ? provider->page_size() : vm::kPage) - 1;
+}
+
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name) {
   ensure_table();
-  uint64_t len = vm::round_up(*size);
+  const uint64_t page_mask = entry_page_mask();
+  if (*size > UINT64_MAX - page_mask) return 4;
+  uint64_t len = (*size + page_mask) & ~page_mask;
   if (!len) return 4;
   int prot = static_cast<int>(permission & 7);
   if (parent) {
@@ -2258,7 +2272,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     // mach_make_memory_entry); otherwise more than the parent gives is refused.
     if (permission & 0x40 /*VM_PROT_IS_MASK*/) prot &= entry_prot(pdata);
     if (prot & ~entry_prot(pdata)) return 2;  // KERN_PROTECTION_FAILURE
-    int idx = new_view(static_cast<int>(entry_index(pdata)), vm::round_down(offset), len, /*imm_filter=*/-1);
+    int idx = new_view(static_cast<int>(entry_index(pdata)), offset & ~page_mask, len, /*imm_filter=*/-1);
     if (idx < 0) return 4;
     *size = len;
     *name = port_for(idx, prot);
@@ -2268,6 +2282,107 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   const bool named_create = (permission & 0x020000 /*NAMED_CREATE*/) != 0;
   const bool want_copy = (permission & 0x200000 /*VM_COPY*/) != 0;
   uint64_t addr = 0;
+
+  // In the translated ARM64e runtime the guest address space is owned by the
+  // scoped GuestMemoryProvider, not by the host identity VMA ledger used by
+  // native guests. Share an existing guest range by moving its bytes into a
+  // memory-entry backing file and replacing the Guest mapping with a shared
+  // view of that file; a VM_COPY entry instead snapshots the bytes into an
+  // immutable backing file held by the memory-entry subsystem.
+  if (auto* provider = cider::api::current_guest_memory_provider(); provider && !named_create) {
+    namespace api = cider::api;
+    using api::MemoryProtection;
+    const uint64_t paddr = offset & ~page_mask;
+    const auto lifetime =
+        provider->mapping_lifetime(paddr, len, MemoryProtection::read);
+    if (lifetime) {
+      api::VmError verr{};
+      if (provider->accessible(paddr, len, MemoryProtection::read, verr) !=
+          api::VmStatus::ok) {
+        return 1;
+      }
+      if (len % api::HostOwnedSharedBuffer::kAlignment) return 1;
+      int idx = -1;
+      int fd = new_backing(len, &idx, /*immutable=*/want_copy, Ledger::kNone);
+      if (fd < 0) {
+        if (std::getenv("UNROSETTA2_TRACE_MEM_ENTRY")) {
+          errno = 0;
+          int mk = mkdir(path::shm_dir(), 0777);
+          int mke = errno;
+          std::fprintf(stderr,
+                       "provider-make-entry new_backing fail len=%#llx errno=%d shm='%s' mkdir=%d mke=%d\n",
+                       (unsigned long long)len, errno, path::shm_dir(), mk, mke);
+        }
+        return 6;
+      }
+      std::unique_ptr<api::HostOwnedSharedBuffer> buffer;
+      if (api::HostOwnedSharedBuffer::create_from_file(fd, len, buffer, verr) !=
+          api::VmStatus::ok) {
+        if (std::getenv("UNROSETTA2_TRACE_MEM_ENTRY"))
+          std::fprintf(stderr, "provider-make-entry shared-buffer fail len=%#llx status=%d errno=%d\n",
+                       (unsigned long long)len, static_cast<int>(verr.status), verr.host_errno);
+        close(fd);
+        discard_new_entry(idx);
+        return 6;
+      }
+      close(fd);
+      switch (provider->copy_in(buffer->host_bytes().data(), paddr, len, verr)) {
+        case api::VmStatus::ok:
+          break;
+        default:
+          discard_new_entry(idx);
+          return 1;
+      }
+      if (want_copy) {
+        *size = len;
+        *name = port_for(idx, prot);
+        ILOG(kVm, "memory entry %d: copied %#llx bytes from translated guest %#llx",
+             idx, (unsigned long long)len, (unsigned long long)paddr);
+        return 0;
+      }
+      bool can_write = provider->accessible(paddr, len, MemoryProtection::write, verr) ==
+                       api::VmStatus::ok;
+      bool can_exec = provider->accessible(paddr, len, MemoryProtection::execute, verr) ==
+                      api::VmStatus::ok;
+      if (can_exec) {
+        discard_new_entry(idx);
+        return 1;
+      }
+      MemoryProtection guest_prot = MemoryProtection::read;
+      if (can_write) guest_prot |= MemoryProtection::write;
+      if (provider->deallocate({paddr, paddr + len}, verr) != api::VmStatus::ok) {
+        discard_new_entry(idx);
+        return 1;
+      }
+      auto* shared = api::guest_host_shared_mapping_provider(provider);
+      api::GuestAllocation allocation{};
+      const api::VmStatus mapped =
+          shared ? shared->map_host_shared(*buffer, paddr, guest_prot, true, allocation, verr)
+                 : api::VmStatus::host_error;
+      if (mapped != api::VmStatus::ok) {
+        // Best effort: put the original anonymous mapping and bytes back.
+        api::GuestAllocation restored{};
+        if (provider->allocate_anonymous(paddr, len, guest_prot, true, restored, verr) ==
+            api::VmStatus::ok) {
+          (void)provider->copy_out(paddr, buffer->host_bytes().data(), len, verr);
+        }
+        discard_new_entry(idx);
+        return 1;
+      }
+      {
+        LocalGuard lg;
+        remove_overlap_locked(paddr, paddr + len);
+        (void)insert_slot_locked({paddr, paddr + len, idx, 0,
+                                  static_cast<int>(guest_prot), false, true, false});
+      }
+      bump_maps_gen(paddr, paddr + len);
+      *size = len;
+      *name = port_for(idx, prot);
+      ILOG(kVm, "memory entry %d: shared translated guest mapping %#llx+%#llx",
+           idx, (unsigned long long)paddr, (unsigned long long)len);
+      return 0;
+    }
+  }
 
   struct ShareSlice {
     uint64_t lo;
@@ -2280,7 +2395,13 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 
   if (!named_create) {
     addr = vm::round_down(offset);
-    if (!vm::range_in_guest(addr, len)) return 1;
+    if (!vm::range_in_guest(addr, len)) {
+      if (std::getenv("UNROSETTA2_TRACE_MEM_ENTRY"))
+        std::fprintf(stderr, "make-entry range-fail size=%#llx offset=%#llx perm=%#x len=%#llx\n",
+                     (unsigned long long)*size, (unsigned long long)offset, permission,
+                     (unsigned long long)len);
+      return 1;
+    }
 
     // Reuse local mappings before a /proc lookup or a new backing file. An immutable
     // snapshot can span distinct logical protections; shared extraction is unchanged.
@@ -2401,7 +2522,15 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           return 0;
         }
       }
-      if (!covered || cursor < end || slices.empty()) return 1;  // KERN_INVALID_ADDRESS
+      if (!covered || cursor < end || slices.empty()) {
+        if (std::getenv("UNROSETTA2_TRACE_MEM_ENTRY"))
+          std::fprintf(stderr, "make-entry maps-fail size=%#llx addr=%#llx len=%#llx covered=%d cursor=%#llx end=%#llx slices=%zu local=%d\n",
+                       (unsigned long long)*size, (unsigned long long)addr,
+                       (unsigned long long)len, covered ? 1 : 0,
+                       (unsigned long long)cursor, (unsigned long long)end, slices.size(),
+                       g_local_used);
+        return 1;  // KERN_INVALID_ADDRESS
+      }
     }
   }
 
@@ -2581,9 +2710,10 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     }
   }
   if (!e.used) return 4;
-  if (size > UINT64_MAX - (vm::kPage - 1)) return 4;
+  const uint64_t page_mask = entry_page_mask();
   if (!size) size = e.size > offset ? e.size - offset : 0;
-  uint64_t len = vm::round_up(size);
+  if (size > UINT64_MAX - page_mask) return 4;
+  uint64_t len = (size + page_mask) & ~page_mask;
   if (!len) return 4;
   if (e.backing > 0) {
     if (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset) return 4;
@@ -2612,6 +2742,89 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
       return kr;
     }
     snapshot = kr != 0;
+  }
+  if (auto* provider = cider::api::current_guest_memory_provider()) {
+    namespace api = cider::api;
+    const auto provider_kr = [](api::VmStatus st) {
+      switch (st) {
+        case api::VmStatus::ok: return 0;
+        case api::VmStatus::permission_denied: return 2;
+        case api::VmStatus::out_of_memory:
+        case api::VmStatus::address_conflict:
+        case api::VmStatus::overlap: return 3;
+        case api::VmStatus::invalid_argument:
+        case api::VmStatus::misaligned:
+        case api::VmStatus::overflow: return 4;
+        case api::VmStatus::unmapped:
+        case api::VmStatus::not_reserved: return 1;
+        default: return 5;
+      }
+    };
+    const bool fixed = (flags & 1u) == 0;
+    const bool overwrite = (flags & 0x4000u) != 0;
+    api::VmError verr{};
+    uint64_t hint = *addr_io;
+    if (use_private || snapshot) {
+      if (need_grow || use_private) {
+        close(fd);
+        fd = fd_for(file_id, /*rdonly=*/true);
+        if (fd < 0) return 4;
+      }
+      if (fixed && overwrite &&
+          provider->accessible(hint, len, api::MemoryProtection::read, verr) ==
+              api::VmStatus::ok) {
+        if (provider->deallocate({hint, hint + len}, verr) != api::VmStatus::ok) {
+          close(fd);
+          return 3;
+        }
+      }
+      api::GuestAllocation allocation{};
+      const auto st = provider->map_file(
+          hint, len, static_cast<api::MemoryProtection>(prot), fd, backing_size,
+          file_off, fixed, allocation, verr);
+      close(fd);
+      if (st != api::VmStatus::ok) return provider_kr(st);
+      *addr_io = allocation.range.start;
+      bump_maps_gen(*addr_io, *addr_io + len);
+      ILOG(kVm, "map memory entry %llu to translated guest %#llx+%#llx (%s)",
+           (unsigned long long)index, (unsigned long long)*addr_io,
+           (unsigned long long)len, snapshot ? "snapshot" : "private");
+      return 0;
+    }
+    if (file_off != 0 || len != backing_size || (prot & PROT_EXEC)) {
+      close(fd);
+      return 3;
+    }
+    std::unique_ptr<api::HostOwnedSharedBuffer> buffer;
+    if (api::HostOwnedSharedBuffer::create_from_file(fd, backing_size, buffer, verr) !=
+        api::VmStatus::ok) {
+      close(fd);
+      return 3;
+    }
+    close(fd);
+    if (fixed && overwrite &&
+        provider->accessible(hint, len, api::MemoryProtection::read, verr) ==
+            api::VmStatus::ok) {
+      if (provider->deallocate({hint, hint + len}, verr) != api::VmStatus::ok) return 3;
+    }
+    auto* shared = api::guest_host_shared_mapping_provider(provider);
+    if (!shared) return 3;
+    api::GuestAllocation allocation{};
+    const auto st = shared->map_host_shared(
+        *buffer, hint, static_cast<api::MemoryProtection>(prot), fixed, allocation, verr);
+    if (st != api::VmStatus::ok) return provider_kr(st);
+    *addr_io = allocation.range.start;
+    {
+      LocalGuard lg;
+      remove_overlap_locked(*addr_io, *addr_io + len);
+      (void)insert_slot_locked({*addr_io, *addr_io + len, file_id, file_off, prot,
+                                false, true, false});
+    }
+    bump_maps_gen(*addr_io, *addr_io + len);
+    ILOG(kVm, "map shared memory entry %llu to translated guest %#llx+%#llx",
+         (unsigned long long)index, (unsigned long long)*addr_io,
+         (unsigned long long)len);
+    return 0;
   }
   // Don't reserve over a fixed mapping before pread and mprotect succeed.
   if (snapshot) {
@@ -2955,12 +3168,13 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     backing_size = g->entries[file_id].file_size.load(std::memory_order_relaxed);
     imm = g->entries[file_id].immutable;
   }
-  if (size > UINT64_MAX - (vm::kPage - 1)) {
+  const uint64_t page_mask = entry_page_mask();
+  if (!size) size = e.size > offset ? e.size - offset : 0;
+  if (size > UINT64_MAX - page_mask) {
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
   }
-  if (!size) size = e.size > offset ? e.size - offset : 0;
-  uint64_t len = vm::round_up(size);
+  uint64_t len = (size + page_mask) & ~page_mask;
   if (!len || (e.backing > 0 ? (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset)
                              : (offset > UINT64_MAX - len))) {
     port_gone(static_cast<uint64_t>(file_id));
@@ -3002,7 +3216,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     file_off = 0;
     imm = true;
   }
-  uint64_t align = vm::kPage;
+  uint64_t align = page_mask + 1;
   if (mask && (mask & (mask + 1)) == 0 && mask + 1 > align) align = mask + 1;
   uint64_t addr = 0;
   int slot = -1;
@@ -3035,6 +3249,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     rm.offset = file_off;
     rm.immutable = imm;
     rm.state.store(1, std::memory_order_release);
+    g->remote_generation[target_task].fetch_add(1, std::memory_order_release);
   }
   if (slot < 0) {
     port_gone(static_cast<uint64_t>(file_id));
@@ -3090,6 +3305,36 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
   *cur = dst_prot;
   *max = 7;
   return 0;
+}
+
+// Native execution realizes these slots on SIGSEGV. A translated CPU instead
+// needs the mapping in its guest ledger before resuming, not at the same VA
+// in the host process. Use the local fixed-no-replace path for both engines.
+void sync_remote_maps(uint32_t& seen) {
+  if (!g) return;
+  const int task = ipc::current_task();
+  if (task < 0 || task >= ipc::kMaxTasks) return;
+  const uint32_t generation = g->remote_generation[task].load(std::memory_order_acquire);
+  if (generation == seen || !cider::api::current_guest_memory_provider()) return;
+  seen = generation;
+  for (RemoteMap& rm : g->remote) {
+    if (rm.state.load(std::memory_order_acquire) != 1 ||
+        rm.target_task.load(std::memory_order_relaxed) != task) continue;
+    uint32_t pending = 1;
+    if (!rm.state.compare_exchange_strong(pending, 2, std::memory_order_acq_rel)) continue;
+    if (rm.target_task.load(std::memory_order_relaxed) != task) {
+      rm.state.store(1, std::memory_order_release);
+      continue;
+    }
+    const int file_id = rm.entry_id;
+    uint64_t addr = rm.addr.load(std::memory_order_relaxed);
+    const uint64_t len = rm.end.load(std::memory_order_relaxed) - addr;
+    const int kr = map_entry(file_id, &addr, len, 0, 0, rm.offset, rm.immutable,
+                             rm.prot | kExactProt);
+    rm.state.store(0, std::memory_order_release);
+    port_gone(file_id);
+    if (kr) ILOG(kVm, "translated remote map at %#llx failed: %d", (unsigned long long)addr, kr);
+  }
 }
 
 bool on_remote_fault(uint64_t fault_addr) {
