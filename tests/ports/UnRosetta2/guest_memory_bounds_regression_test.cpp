@@ -86,6 +86,52 @@ struct GuestFixture {
   }
 };
 
+void test_mapping_changes() {
+  GuestFixture first, next;
+  constexpr uint64_t base = GuestFixture::base;
+  const auto compare = [](const u2::Guest& g) {
+    // Use a linear reference, including adjacent records within one guest page.
+    for (unsigned offset = 0; offset <= 72; ++offset) {
+      const auto addr = base + offset;
+      for (uint32_t access : {1u, 2u, 3u, 4u, 8u}) {
+        for (unsigned length : {0u, 1u, 4u, 8u, 9u}) {
+          uint8_t* expected = nullptr;
+          uint64_t epoch = 0;
+          for (const auto& m : g.mappings) {
+            if (m.begin <= addr && addr < m.end && m.host &&
+                length <= m.end - addr && (m.protection & access) == access) {
+              expected = m.host + (addr - m.begin);
+              if (length) epoch = m.epoch;
+              break;
+            }
+          }
+          CHECK(g.translate(addr, length, access) == expected);
+          CHECK(g.wait_identity(addr, length, access) == epoch);
+        }
+      }
+    }
+  };
+  auto& g = first.guest;
+  compare(g);
+  CHECK(g.translate(base + 40, 4, u2::Execute) == first.d.data());
+  auto& records = g.mappings;
+  records.reserve(records.capacity() + 1);
+  records.erase(records.begin());
+  CHECK(g.translate(base + 40, 4, u2::Execute) == first.d.data());
+  CHECK(next.guest.translate(base + 40, 4, u2::Execute) == next.d.data());
+  CHECK(g.translate(base + 40, 0, 0) == first.d.data());
+  CHECK(!g.translate(base + 16, 0, 0));
+  CHECK(g.translate(base + 8, 8, u2::Write) == first.b.data());
+  records.front() = {base + 8, base + 16, u2::Read, u2::Read, first.a.data(), 42};
+  CHECK(g.wait_identity(base + 8, 8, u2::Read) == 42);
+  CHECK(!g.translate(base + 8, 8, u2::Write));
+  CHECK(g.translate(base + 8, 8, u2::Read) == first.a.data());
+  compare(g);
+  compare(next.guest);
+  records.clear();
+  compare(g);
+}
+
 void test_real_guest_translate_and_view() {
   GuestFixture f;
   const auto view = u2::guest_memory_view(f.guest);
@@ -768,6 +814,7 @@ void test_strings() {
 }  // namespace
 
 int main() {
+  test_mapping_changes();
   test_real_guest_translate_and_view();
   test_real_guest_copy_range();
   test_synthetic_span_validation();

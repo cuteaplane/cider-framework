@@ -107,6 +107,26 @@ Mapping clipped(const Mapping& m, uint64_t begin, uint64_t end) noexcept {
   return result;
 }
 
+// Readers may share a stopped Guest. Keep hints local to the host thread,
+// never cache a backing pointer or epoch, and validate even a matching page:
+// a split, exec or another Guest can put a different record at the same index.
+const Mapping* find_mapping(const std::vector<Mapping>& mappings, uint64_t address,
+                            uint32_t access) noexcept {
+  struct Hint { uint64_t page; size_t index; };
+  static thread_local Hint hints[2][16]{};
+  const uint64_t page = address / kGuestPage;
+  auto& hint = hints[(access & Execute) != 0][(page ^ (page >> 4) ^ (page >> 8)) & 15];
+  if (hint.page == page && hint.index < mappings.size()) {
+    const auto& m = mappings[hint.index];
+    if (m.begin <= address && address < m.end) return &m;
+  }
+  const auto it = std::lower_bound(mappings.begin(), mappings.end(), address,
+      [](const Mapping& m, uint64_t a) { return m.end <= a; });
+  if (it == mappings.end() || it->begin > address) return nullptr;
+  hint = {page, static_cast<size_t>(it - mappings.begin())};
+  return &*it;
+}
+
 enum class ObserverChange { ok, rejected, rollback_failed };
 
 // The old ledger and host backing remain live throughout these callbacks.
@@ -237,12 +257,10 @@ bool Guest::install(std::vector<Segment>& segments, std::string& error) {
 uint8_t* Guest::translate(uint64_t address, uint64_t length, uint32_t access) const {
   if (!memory_consistent()) return nullptr;
   if (length > std::numeric_limits<uint64_t>::max() - address) return nullptr;
-  auto it = std::lower_bound(mappings.begin(), mappings.end(), address,
-                             [](const Mapping& m, uint64_t a) { return m.end <= a; });
-  if (it == mappings.end() || it->begin > address || address >= it->end) return nullptr;
-  if ((it->protection & access) != access) return nullptr;
-  if (length > it->end - address) return nullptr;
-  return it->host + (address - it->begin);
+  const auto* m = find_mapping(mappings, address, access);
+  if (!m || !m->host || (m->protection & access) != access || length > m->end - address)
+    return nullptr;
+  return m->host + (address - m->begin);
 }
 
 uint64_t Guest::wait_identity(uint64_t address, uint64_t length,
@@ -250,12 +268,10 @@ uint64_t Guest::wait_identity(uint64_t address, uint64_t length,
   if (!memory_consistent()) return 0;
   if (!length || !access || (access & ~uint32_t{7}) || length > UINT64_MAX - address)
     return 0;
-  const auto it = std::lower_bound(mappings.begin(), mappings.end(), address,
-      [](const Mapping& m, uint64_t a) { return m.end <= a; });
-  if (it == mappings.end() || it->begin > address || address >= it->end ||
-      !it->host || length > it->end - address || (it->protection & access) != access)
+  const auto* m = find_mapping(mappings, address, access);
+  if (!m || !m->host || (m->protection & access) != access || length > m->end - address)
     return 0;
-  return it->epoch;
+  return m->epoch;
 }
 
 void Guest::split(uint64_t address) {
