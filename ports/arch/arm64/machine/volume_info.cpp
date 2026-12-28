@@ -107,7 +107,7 @@ int pack_resolved_root(const AttrList& attrs,uint64_t options,uint64_t capacity,
     b.u32(attrs.common); b.u32(attrs.vol&~kInfo); b.u32(0); b.u32(0); b.u32(0);
   }
   if(attrs.common&kCommonName) b.reference(snapshot.name.value_or("/"));
-  if(attrs.common&kCommonFsid) { b.u32(1); b.u32(0); }  // fsid_t, same as statfs
+  if(attrs.common&kCommonFsid) { b.u32(upstream::bsd_abi::kRootFsid); b.u32(0x1a); }  // fsid_t, same as statfs
   const auto v=attrs.vol;
   if(v&kFstype) b.u32(0x1a);  // APFS, consistent with getfsstat/statfs
   if(v&kGeometry) {
@@ -138,15 +138,22 @@ int pack_resolved_root(const AttrList& attrs,uint64_t options,uint64_t capacity,
   }
   if(v&kUuid) b.uuid(snapshot.uuid->bytes);
   if(v&kMountExtFlags) b.u32(0);
-  if(v&kFstypename) b.reference("apfs");
-  if(v&kFssubtype) b.u32(0);
-  if(v&kOwner) b.u32(0);
+  // XNU packs ATTRIBUTES before FSTYPENAME, OWNER and FSSUBTYPE.
+  // Both validattr and nativeattr are complete five-word attribute_set_t
+  // records. A volume mask alone would be read as the common mask.
   if(v&kAttributes) {
-    // vol_attributes_attr_t: validattr, nativeattr. Advertise exactly the
-    // metadata fields this encoder actually supports.
-    const uint32_t supported = kSupportedVolume & ~(kInfo|kCapabilities|kAttributes);
-    b.u32(supported); b.u32(supported);
+    namespace abi = upstream::bsd_abi;
+    for (unsigned i=0; i<2; ++i) {
+      b.u32(abi::kAttrCmnKnown);
+      b.u32(kSupportedVolume & ~kInfo);
+      b.u32(abi::kAttrDirKnown);
+      b.u32(abi::kAttrFileKnown);
+      b.u32(0);  // no legacy fork attributes
+    }
   }
+  if(v&kFstypename) b.reference("apfs");
+  if(v&kOwner) b.u32(0);
+  if(v&kFssubtype) b.u32(0);
   b.finish_references();
   if(!b.ok) return d::EOVERFLOW_;
   b.record.needed=b.cursor;

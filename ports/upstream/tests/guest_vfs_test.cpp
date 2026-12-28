@@ -62,6 +62,11 @@ void fd_io(b::Vfs& fs) {
   const int fd = opened.v0;
   std::string name;
   assert(!fs.getpath(fd, name) && name == "/sample");
+  struct stat identity{};
+  assert(!fs.fstat(fd, identity));
+  name.clear();
+  assert(!fs.inode_path(identity.st_dev, identity.st_ino, name) && name == "/sample");
+  assert(fs.inode_path(identity.st_dev + 1, identity.st_ino, name) == d::ENOENT_);
   std::array<char, 8> buf{};
   assert(fs.read(fd, buf.data(), 2, nullptr).v0 == 2 && std::memcmp(buf.data(), "ab", 2) == 0);
   const int64_t positional = 4;
@@ -94,6 +99,9 @@ void fd_io(b::Vfs& fs) {
 }
 void paths_and_directory(b::Vfs& fs) {
   struct stat st{};
+  assert(!fs.stat(d::AT_FDCWD_, "/", true, st));
+  std::string root;
+  assert(!fs.inode_path(st.st_dev, st.st_ino, root) && root == "/");
   assert(!fs.stat(d::AT_FDCWD_, "/link", false, st) && S_ISLNK(st.st_mode));
   assert(fs.stat(d::AT_FDCWD_, "/link", true, st) == d::ENOENT_);
   assert(fs.open(d::AT_FDCWD_, "/link", d::O_RDONLY_).err == d::ENOENT_);

@@ -51,6 +51,12 @@ struct AttrList {
 };
 static_assert(sizeof(AttrList) == 24);
 
+// The virtual APFS system mount and non-bulk vnode attributes.
+inline constexpr uint32_t kRootFsid = 0x1000001;
+inline constexpr uint32_t kAttrCmnKnown = 0x7fffffffu;
+inline constexpr uint32_t kAttrDirKnown = 0x3fu;
+inline constexpr uint32_t kAttrFileKnown = 0x37ffu;
+
 constexpr uint32_t kReturned = 0x80000000u;
 constexpr uint32_t kAttrError = 0x20000000u;
 constexpr uint32_t kAttrName = 1;

@@ -352,7 +352,7 @@ struct GuestMount {
 };
 constexpr GuestMount kGuestMounts[] = {
     {"/", "apfs", "/dev/disk0s1s1",
-     0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
+     0x1000 | 0x4000 | 0x8000 | 0x800000, bsd_abi::kRootFsid},
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
     {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2",
      0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002},
@@ -1357,22 +1357,29 @@ int Vfs::getpath(int fd, std::string& path) const {
 }
 int Vfs::inode_path(uint32_t dev, uint64_t ino, std::string& path) const {
   if (!ino) return d::ENOENT_;
+  // stat64 and ATTR_CMN_DEVID publish virtual mount IDs, never st_dev
+  // from the host overlay. Resolve each candidate before comparing its ID.
   auto matches = [&](int host_fd) {
-    if (host_fd < 0) return false;
     struct stat st{};
-    return ::fstat(host_fd, &st) == 0 && static_cast<uint64_t>(st.st_ino) == ino &&
-           static_cast<uint32_t>(st.st_dev) == dev;
+    return host_fd >= 0 && ::fstat(host_fd, &st) == 0 &&
+           static_cast<uint64_t>(st.st_ino) == ino;
   };
-  for (int fd = 0; fd < 512; ++fd) {
-    const auto* s = lookup(fd);
-    if (!s || !matches(s->fd.get())) continue;
-    if (getpath(fd, path) == 0) return 0;
-  }
-  if (root_ >= 0 && matches(root_)) {
+  if (dev == bsd_abi::kRootFsid && matches(root_)) {
     path = "/";
     return 0;
   }
-  if (cwd_.get() >= 0 && matches(cwd_.get())) return getcwd(path);
+  std::string candidate;
+  auto select = [&] {
+    if (static_cast<uint32_t>(identity_mount_of(candidate).fsid) != dev) return false;
+    path = candidate;
+    return true;
+  };
+  if (matches(cwd_.get()) && !getcwd(candidate) && select()) return 0;
+  for (int fd = 0; fd < 512; ++fd) {
+    const auto* s = lookup(fd);
+    if (s && s->kind == Kind::File && matches(s->fd.get()) &&
+        !getpath(fd, candidate) && select()) return 0;
+  }
   return d::ENOENT_;
 }
 int Vfs::full_path(int at, const std::string& name, std::string& path) const {
@@ -2010,9 +2017,9 @@ std::optional<uint32_t> child_count(int pinned) {
   }
 }
 
-constexpr uint32_t kAttrCmnKnown = 0x7fffffffu;   // bits 0..30; bit31 is RETURNED_ATTRS
-constexpr uint32_t kAttrDirKnown = 0x3fu;         // bits 0..5
-constexpr uint32_t kAttrFileKnown = 0x37ffu;      // bits 0..10, 12, 13
+using bsd_abi::kAttrCmnKnown;
+using bsd_abi::kAttrDirKnown;
+using bsd_abi::kAttrFileKnown;
 constexpr uint32_t kAttrCmnExtKnown = 0x2f4u;     // RELPATH, LINKID, NOFIRMLINKPATH, REALDEVID, REALFSID, EXT_FLAGS
 constexpr uint64_t kFsoptNoFollow = 0x1;
 constexpr uint64_t kFsoptReportFullsize = 0x4;

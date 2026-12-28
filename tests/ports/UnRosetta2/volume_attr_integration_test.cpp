@@ -131,9 +131,9 @@ std::vector<uint8_t> expected_geometry_uuid() {
 std::vector<uint8_t> expected_full_record() {
   // Returned attrs (20), common NAME ref (8), fstype (4), geometry (52),
   // mount/name/mounted-device/fstypename refs (32), flags/encodings/caps/
-  // uuid/extflags/owner and attributes (96), then variable strings (56).
-  std::vector<uint8_t> bytes(256, 0);
-  put32(bytes.data(), 256);
+  // uuid/extflags/owner and attributes (128), then variable strings (56).
+  std::vector<uint8_t> bytes(288, 0);
+  put32(bytes.data(), 288);
   put32(bytes.data() + 4, v::kReturned | v::kCommonName);
   put32(bytes.data() + 8, v::kSupportedVolume & ~v::kInfo);
   put32(bytes.data() + 32, 0x1a);
@@ -147,32 +147,34 @@ std::vector<uint8_t> expected_full_record() {
   put32(bytes.data() + 104, 0x5001);
   put32(bytes.data() + 172, 0);
   std::copy(kUuid.begin(), kUuid.end(), bytes.begin() + 156);
-  const uint32_t supported =
-      v::kSupportedVolume & ~(v::kInfo | v::kCapabilities | v::kAttributes);
-  put32(bytes.data() + 192, supported);
-  put32(bytes.data() + 196, supported);
-  // attrreference_t fields at 24, 88, 96, 108 and 176; targets 200, 216,
-  // 220, 236 and 248.
-  put32(bytes.data() + 24, 200 - 24);
+  for (size_t offset : {176, 196}) {
+    put32(bytes.data() + offset, 0x7fffffff);
+    put32(bytes.data() + offset + 4, v::kSupportedVolume & ~v::kInfo);
+    put32(bytes.data() + offset + 8, 0x3f);
+    put32(bytes.data() + offset + 12, 0x37ff);
+  }
+  // attrreference_t fields at 24, 88, 96, 108 and 216; targets 232, 248,
+  // 252, 268 and 280.
+  put32(bytes.data() + 24, 232 - 24);
   put32(bytes.data() + 28, static_cast<uint32_t>(kName.size() + 1));
-  put32(bytes.data() + 88, 216 - 88);
+  put32(bytes.data() + 88, 248 - 88);
   put32(bytes.data() + 92, 2);
-  put32(bytes.data() + 96, 220 - 96);
+  put32(bytes.data() + 96, 252 - 96);
   put32(bytes.data() + 100, static_cast<uint32_t>(kName.size() + 1));
-  put32(bytes.data() + 108, 236 - 108);
+  put32(bytes.data() + 108, 268 - 108);
   put32(bytes.data() + 112, 11);
-  put32(bytes.data() + 176, 248 - 176);
-  put32(bytes.data() + 180, 5);
-  std::memcpy(bytes.data() + 200, kName.data(), kName.size());
-  bytes[216] = '/';
-  std::memcpy(bytes.data() + 220, kName.data(), kName.size());
-  std::memcpy(bytes.data() + 236, "/dev/disk0", 10);
-  std::memcpy(bytes.data() + 248, "apfs", 4);
+  put32(bytes.data() + 216, 280 - 216);
+  put32(bytes.data() + 220, 5);
+  std::memcpy(bytes.data() + 232, kName.data(), kName.size());
+  bytes[248] = '/';
+  std::memcpy(bytes.data() + 252, kName.data(), kName.size());
+  std::memcpy(bytes.data() + 268, "/dev/disk0", 10);
+  std::memcpy(bytes.data() + 280, "apfs", 4);
   return bytes;
 }
 
 struct Buffer {
-  std::array<uint8_t, 256> bytes{};
+  std::array<uint8_t, 300> bytes{};
   Buffer() { bytes.fill(kSentinel); }
 };
 
@@ -520,7 +522,7 @@ void truncation_and_erange() {
   }
 
   const size_t full_caps[] = {4, 7, 15, 24, 31, 40, 84, 91, 99, 100, 115, 116,
-                              124, 125, 131, 135, 140, 151, 152, 153, 200};
+                              124, 125, 131, 135, 140, 151, 152, 153, 176, 195, 200, 215, 216, 231, 232, 287, 288};
   for (const size_t cap : full_caps) {
     for (const uint64_t options : {uint64_t{0}, kFsoptReportFullsize}) {
       Buffer buffer;

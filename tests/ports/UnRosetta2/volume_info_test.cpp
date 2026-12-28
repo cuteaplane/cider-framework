@@ -85,7 +85,7 @@ void geometry_references() {
   const auto request=attrs(v::kSupportedVolume,v::kReturned|v::kCommonName);
   v::Record record{};
   assert(v::pack_resolved_root(request,0,8192,Snapshot,record)==0);
-  assert(record.needed==240 && record.written==240 && u32(record,0)==240);
+  assert(record.needed==272 && record.written==272 && u32(record,0)==272);
   assert(u32(record,4)==(v::kReturned|v::kCommonName) && u32(record,8)==(v::kSupportedVolume&~v::kInfo));
   assert(u32(record,12)==0 && u32(record,16)==0 && u32(record,20)==0);
   assert(u32(record,32)==0x1a);
@@ -94,11 +94,17 @@ void geometry_references() {
   assert(u32(record,104)==0x5001 && u64(record,116)==0);
   for(size_t off=124;off<156;off+=4) assert(u32(record,off)==0);
   assert(std::equal(ID.bytes.begin(),ID.bytes.end(),record.bytes.begin()+156));
-  assert(u32(record,172)==0 && u32(record,184)==0 && u32(record,188)==0);
-  const uint32_t supported=v::kSupportedVolume&~(v::kInfo|v::kCapabilities|v::kAttributes);
-  assert(u32(record,192)==supported && u32(record,196)==supported);
-  verify_ref(record,24,200,"guest"); verify_ref(record,88,208,"/"); verify_ref(record,96,212,"guest");
-  verify_ref(record,108,220,"/dev/disk0"); verify_ref(record,176,232,"apfs");
+  assert(u32(record,172)==0 && u32(record,224)==0 && u32(record,228)==0);
+  for (size_t offset : {176,196}) {
+    assert(u32(record,offset)==0x7fffffff && u32(record,offset+4)==(v::kSupportedVolume&~v::kInfo));
+    assert(u32(record,offset+8)==0x3f && u32(record,offset+12)==0x37ff && u32(record,offset+16)==0);
+  }
+  verify_ref(record,24,232,"guest"); verify_ref(record,88,240,"/"); verify_ref(record,96,244,"guest");
+  verify_ref(record,108,252,"/dev/disk0"); verify_ref(record,216,264,"apfs");
+  v::Record masks{};
+  assert(v::pack_resolved_root(attrs(v::kInfo|v::kAttributes),0,44,Snapshot,masks)==0);
+  assert(masks.written==44 && u32(masks,0)==44);
+  assert(std::equal(record.bytes.begin()+176,record.bytes.begin()+216,masks.bytes.begin()+4));
   for(size_t cap=4;cap<=record.needed+2;++cap) {
     v::Record clipped{};
     assert(v::pack_resolved_root(request,v::kReportFullSize,cap,Snapshot,clipped)==0);
@@ -110,9 +116,9 @@ void geometry_references() {
   std::string label(v::kMaxName,'g');
   const v::RootVolumeSnapshot big{ID,Geometry,label};
   assert(v::pack_resolved_root(request,v::kPackInvalid,8192,big,max)==0);
-  assert(max.needed==200+1024+4+1024+12+8);
-  verify_ref(max,24,200,label); verify_ref(max,88,1224,"/"); verify_ref(max,96,1228,label);
-  verify_ref(max,108,2252,"/dev/disk0"); verify_ref(max,176,2264,"apfs");
+  assert(max.needed==232+1024+4+1024+12+8);
+  verify_ref(max,24,232,label); verify_ref(max,88,1256,"/"); verify_ref(max,96,1260,label);
+  verify_ref(max,108,2284,"/dev/disk0"); verify_ref(max,216,2296,"apfs");
   assert(v::pack_resolved_root(attrs(v::kInfo|v::kMountPoint,v::kCommonName),0,8192,{},max)==0);
   assert(max.needed==28);
   verify_ref(max,4,20,"/"); verify_ref(max,12,24,"/");
