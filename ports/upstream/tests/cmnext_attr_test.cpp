@@ -157,10 +157,10 @@ int main() {
         "V1 returns 36 bytes with returned.forkattr = NOFIRMLINKPATH");
   check(is_path(v1, 24, "/", 8), "V1 attrref@24 {off=8,len=2} -> \"/\"");
 
-  // V2 option cleared: fork field 0x20 is an invalid deprecated ATTR_FORK, ignored.
+  // V2: the CMNEXT bitmap is invalid without its option, even with RETURNED.
   Reply v2 = run(ctx, "/", f, 1056, 0);
-  check(v2.err == 0 && v2.total == 24 && v2.ret[4] == 0,
-        "V2 without FSOPT_ATTR_CMN_EXTENDED -> 24 bytes, no CMNEXT");
+  check(v2.err == idroid::darwin::EINVAL_ && v2.buf[0] == 0xAA,
+        "V2 rejects CMNEXT without FSOPT_ATTR_CMN_EXTENDED before copyout");
 
   // V3 fifth group cleared.
   AttrList no5 = base;
@@ -194,11 +194,11 @@ int main() {
   mixed.commonattr = kReturned | kName;
   mixed.forkattr = kCmnextNoFirmlinkPath | kCmnextRelPath;
   Reply v7 = run(ctx, "/sub", mixed, 1056, kAttrCmnExtended);
-  check(v7.err == 0 && v7.total == 64 &&
+  check(v7.err == 0 && v7.total == 68 &&
             v7.ret[0] == (kReturned | kName) && v7.ret[4] == (kCmnextNoFirmlinkPath | kCmnextRelPath),
-        "V7 mixed -> 64 bytes, returned common|cmnext bits");
+        "V7 mixed -> 68 bytes, returned common|cmnext bits");
   check(is_path(v7, 24, "sub"), "V7 common NAME first @24 -> \"sub\"");
-  check(is_path(v7, 32, "sub"), "V7 CMNEXT RELPATH next @32 -> \"sub\"");
+  check(is_path(v7, 32, "/sub", 20), "V7 CMNEXT RELPATH next @32 -> \"/sub\"");
   check(is_path(v7, 40, "/sub"), "V7 CMNEXT NOFIRMLINKPATH last @40 -> \"/sub\"");
 
   // V8 short buffer without REPORT_FULLSIZE -> truncated length (buffer size).

@@ -354,20 +354,23 @@ void test_kern_proc(idroid::trap::Ctx& ctx, int32_t self_pid) {
     check(r.err == 0 && ncap == 0, "kern.proc.pgrp(9999) selects nothing");
   }
 
-  // --- unknown selector: must fail, never dump the whole table ---
-  {
-    int mib_unknown[4] = {CTL_KERN, KERN_PROC, 99, 0};
+  // ikernel models untracked sessions and unknown selectors as empty
+  // selections. The size probe still includes KERN_PROCSLOP. Supply space
+  // for real records so an accidental unfiltered table cannot pass.
+  for (int selector : {3 /* KERN_PROC_SESSION */, 99}) {
+    int mib[4] = {CTL_KERN, KERN_PROC, selector, 0};
     uint64_t len = 777;
-    idroid::trap::Sys r = capacity(mib_unknown, 4, &len);
-    check(r.err == idroid::darwin::EINVAL_,
-          "kern.proc unknown selector returns Darwin EINVAL");
-
-    int mib_session[4] = {CTL_KERN, KERN_PROC, 3 /*KERN_PROC_SESSION*/, 0};
-    uint8_t buf[64] = {};
+    const auto probe = capacity(mib, 4, &len);
+    check(probe.err == 0 && len == 5 * kSize,
+          "kern.proc empty selection estimates only five spare records");
+    uint8_t buf[4 * kSize];
+    std::memset(buf, 0xa5, sizeof buf);
     uint64_t cap = sizeof buf;
-    r = read_into(mib_session, 4, buf, &cap);
-    check(r.err == idroid::darwin::EINVAL_,
-          "kern.proc session selector returns EINVAL (no full-table dump)");
+    const auto reply = read_into(mib, 4, buf, &cap);
+    bool untouched = true;
+    for (uint8_t byte : buf) untouched &= byte == 0xa5;
+    check(reply.err == 0 && cap == 0 && untouched,
+          "kern.proc empty selection never copies the process table");
   }
 }
 
