@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 
 namespace cider::upstream::threads {
 
@@ -40,9 +41,26 @@ struct KillStats {
 KillStats kill_stats() noexcept;
 void set_kill_timeout_ms(uint32_t ms) noexcept;
 // Process-wide switch used by the ARM64 runtime: while true, Cider's x86 host
-// workqueue worker spawning is suspended (workloop/kevent requests and worker
-// starts are refused, and request latches are released). Defaults to false.
+// workqueue worker spawning is suspended. Requests notify the cooperative
+// scheduler instead. Defaults to false.
 void set_host_workqueue_suspended(bool suspended) noexcept;
+
+// One idle consumer per process. Construct before collecting work so a
+// concurrent notification between the empty check and sleep is observable.
+class WorkqueueWait {
+ public:
+  WorkqueueWait() noexcept;
+  ~WorkqueueWait();
+  WorkqueueWait(const WorkqueueWait&) = delete;
+  WorkqueueWait& operator=(const WorkqueueWait&) = delete;
+  // CLOCK_MONOTONIC absolute deadline. Returns 0 on notification, otherwise
+  // ETIMEDOUT or a host error number. Always recheck the queues on wake.
+  int wait_until(const timespec& absolute) const noexcept;
+
+ private:
+  uint32_t snapshot_;
+  bool collecting_;
+};
 // White-box diagnostic for the timeout path: set the live-worker count without a
 // real thread so the bounded wait can be exercised deterministically. Returns the
 // previous value.

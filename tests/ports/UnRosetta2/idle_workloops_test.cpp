@@ -3,14 +3,91 @@
 #include "kevent.h"
 #include "proc.h"
 #include "shm.h"
+#include "threads.h"
 #include "upstream/threads/threads_adapter.h"
 
 #include <cassert>
+#include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
+using cider::upstream::threads::WorkqueueWait;
+
+timespec after_ms(long ms) {
+  timespec ts{};
+  assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  ts.tv_nsec += ms * 1000000;
+  ts.tv_sec += ts.tv_nsec / 1000000000;
+  ts.tv_nsec %= 1000000000;
+  return ts;
+}
+
+void notifications() {
+  using namespace idroid::threads;
+  const auto before = cider::upstream::threads::workq_stats();
+  // Publication between checking the queues and arming must win even
+  // with an expired timeout. Exercise each producer independently.
+  for (int kind : {0, 1, 2}) {
+    WorkqueueWait wake;
+    std::thread([kind] {
+      if (kind == 2) workloop_request(77, 0x400);
+      else kevent_request(kind == 1);
+    }).join();
+    assert(wake.wait_until({}) == 0);
+  }
+  {
+    WorkqueueWait wake;
+    workloop_request(77, 0x400);
+    kevent_request(false);
+    assert(wake.wait_until(after_ms(1)) == ETIMEDOUT);
+  }
+  {
+    WorkqueueWait wake;
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+      reset_after_fork();
+      kevent_request(true);
+      WorkqueueWait fresh;
+      std::thread([] { workloop_request(88, 0x400); }).join();
+      _exit(fresh.wait_until({}) == 0 ? 0 : 1);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(wake.wait_until({}) == ETIMEDOUT);
+  }
+  {
+    WorkqueueWait wake;
+    struct sigaction act{}, old{};
+    act.sa_handler = [](int) {};
+    sigemptyset(&act.sa_mask);
+    assert(sigaction(SIGUSR1, &act, &old) == 0);
+    std::thread producer([target = pthread_self()] {
+      usleep(2000);
+      assert(pthread_kill(target, SIGUSR1) == 0);
+      usleep(2000);
+      for (int i = 0; i < 64; ++i) kevent_request(i & 1);
+    });
+    const auto limit = after_ms(500);
+    errno = EDOM;
+    assert(wake.wait_until(limit) == 0 && errno == EDOM);
+    producer.join();
+    assert(sigaction(SIGUSR1, &old, nullptr) == 0);
+  }
+  // A burst leaves no sticky wake on the next collection.
+  WorkqueueWait next;
+  assert(next.wait_until({}) == ETIMEDOUT);
+  const auto after = cider::upstream::threads::workq_stats();
+  assert(after.workers_started == before.workers_started && !after.pending &&
+         !after.kevent_requested_normal && !after.kevent_requested_manager);
+}
+
 struct Event {
   uint64_t ident;
   int16_t filter;
@@ -47,6 +124,7 @@ int main() {
   idroid::ipc::init(100);
   idroid::proc::init_first(100);
   cider::upstream::threads::set_host_workqueue_suspended(true);
+  notifications();
   Batch batch{};
   assert(!idle_workloops_pending());
   for (uint64_t id = 1; id <= 256; ++id) assert(collect(id, batch) == 0);

@@ -4285,9 +4285,15 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
         state.scheduler.trace_parked(*guest, process.pid);
         next_park_trace = now + 3 * kCounterHz;
       }
-      if ((!deadline || *deadline > now) && !poll_idle_workloops(*guest, state)) {
+      if (!deadline || *deadline > now) {
+        upstream::threads::WorkqueueWait wake;
         const uint64_t poll_at = now + kCounterHz / 500;
-        if (!runtime_wait::idle_wait_until(deadline ? std::min(*deadline, poll_at) : poll_at))
+        const auto until = deadline ? std::min(*deadline, poll_at) : poll_at;
+        if (!poll_idle_workloops(*guest, state) &&
+            !runtime_wait::idle_wait_until(until, [&](const timespec& ts) {
+              const int err = wake.wait_until(ts);
+              return err == 0 || err == ETIMEDOUT;
+            }))
           return execution_error("guest scheduler clock wait failed", cpu.pc);
       }
       boundary = state.scheduler.resume_idle(*guest, state, state.actions, cpu, process.pid);

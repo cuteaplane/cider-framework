@@ -36,11 +36,10 @@ inline bool complete_wait(thread::CpuContext& cpu,
   return true;
 }
 
-// All virtual CPUs are parked on finite private compare waits; there is
-// no outside producer or host futex. Sleep until the nearest absolute
-// guest counter deadline on that same monotonic epoch, never longer than
-// the supported one-second wait. An unavailable clock fails explicitly.
-inline bool idle_wait_until(uint64_t deadline) noexcept {
+// Convert the bounded guest deadline once, on the same monotonic epoch.
+// A workqueue notification may end the sleep early, never a guest timeout.
+template <typename Wait>
+inline bool idle_wait_until(uint64_t deadline, Wait wait) noexcept {
   namespace pc = upstream::platform_clock;
   namespace lc = host::linux_clock;
   if (!deadline || deadline == UINT64_MAX) return false;
@@ -54,16 +53,16 @@ inline bool idle_wait_until(uint64_t deadline) noexcept {
   if (sec > static_cast<uint64_t>(std::numeric_limits<time_t>::max())) return false;
   const timespec absolute{static_cast<time_t>(sec),
       static_cast<long>(ns % api::kInternalFrequencyHz)};
-  for (;;) {
-    const int err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &absolute, nullptr);
-    if (!lc::read_ns(CLOCK_MONOTONIC, now_ns)) return false;
-    if (err == 0 || err == EINTR) {
-      if (now_ns >= ns) return true;
-      if (err == 0) return false;  // impossible early successful absolute wait
-      continue;
+  return wait(absolute);
+}
+
+inline bool idle_wait_until(uint64_t deadline) noexcept {
+  return idle_wait_until(deadline, [](const timespec& absolute) {
+    for (;;) {
+      const int err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &absolute, nullptr);
+      if (err != EINTR) return err == 0;
     }
-    return false;
-  }
+  });
 }
 
 }  // namespace cider::unrosetta2::runtime_wait

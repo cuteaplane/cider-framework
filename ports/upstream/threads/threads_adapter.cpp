@@ -354,6 +354,25 @@ std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 // Set by the ARM64 runtime: the guest runs its own thread service, so Cider's
 // x86 host workqueue workers must not be spawned.
 std::atomic<bool> g_host_workqueue_suspended{false};
+// Low bit arms the single sleeper. The remaining bits count publications
+// even when nobody is sleeping. The kevent lock still protects queue data.
+constexpr uint32_t kArmed = 1;
+std::atomic<uint32_t> g_workqueue_seq{0};
+static_assert(std::atomic<uint32_t>::is_always_lock_free &&
+              sizeof(g_workqueue_seq) == sizeof(uint32_t));
+thread_local bool t_collecting = false;
+
+void notify_workqueue() {
+  // Collection may itself re-request service. Never wake ourselves in a
+  // tight loop. A producer on another thread still advances the sequence.
+  if (t_collecting) return;
+  if (g_workqueue_seq.fetch_add(2, std::memory_order_release) & kArmed) {
+    const int saved = errno;
+    futex(&g_workqueue_seq, FUTEX_WAKE_PRIVATE, 1);
+    errno = saved;
+  }
+}
+
 std::atomic<uint64_t> g_workers_started{0};
 std::atomic<uint64_t> g_worker_start_failures{0};
 bool g_pending_exec = false;  // kill_others() ran; reset_after_fork() clears the old TSD
@@ -907,7 +926,7 @@ int worker_count() {
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
   // being served when a thread collects it).
-  if (g_host_workqueue_suspended.load(std::memory_order_acquire)) return;
+  if (g_host_workqueue_suspended.load(std::memory_order_acquire)) return notify_workqueue();
   uint32_t q = 4;
   uint32_t qos_bits = static_cast<uint32_t>((static_cast<uint32_t>(qos) >> 8) & 0x3fff);
   if (qos_bits) q = static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1;
@@ -923,6 +942,8 @@ void workloop_request(uint64_t id, int32_t qos) {
 
 void reset_after_fork() {
   t_worker = nullptr;
+  t_collecting = false;
+  g_workqueue_seq.store(0, std::memory_order_relaxed);
   // The child's one thread may be a background worker's copy: the process's own niceness.
   t_nice = INT_MIN;
   qos_nice_apply(0);
@@ -1025,7 +1046,7 @@ void kill_others() {
 }
 
 void kevent_request(bool manager) {
-  if (g_host_workqueue_suspended.load(std::memory_order_acquire)) return;
+  if (g_host_workqueue_suspended.load(std::memory_order_acquire)) return notify_workqueue();
   if (manager && g_manager_busy.load()) return;  // the busy manager collects on return
   bool expected = false;
   if (!g_kevent_requested[manager].compare_exchange_strong(expected, true)) return;
@@ -1340,6 +1361,36 @@ void set_kill_timeout_ms(uint32_t ms) noexcept {
 void set_host_workqueue_suspended(bool suspended) noexcept {
   using namespace idroid::threads;
   g_host_workqueue_suspended.store(suspended, std::memory_order_release);
+}
+
+WorkqueueWait::WorkqueueWait() noexcept
+    : snapshot_(idroid::threads::g_workqueue_seq.load(std::memory_order_acquire)),
+      collecting_(idroid::threads::t_collecting) {
+  idroid::threads::t_collecting = true;
+}
+
+WorkqueueWait::~WorkqueueWait() {
+  idroid::threads::t_collecting = collecting_;
+}
+
+int WorkqueueWait::wait_until(const timespec& absolute) const noexcept {
+  using namespace idroid::threads;
+  uint32_t expected = snapshot_;
+  const uint32_t armed = snapshot_ | kArmed;
+  if ((expected & kArmed) || !g_workqueue_seq.compare_exchange_strong(
+          expected, armed, std::memory_order_acq_rel)) return 0;
+
+  // FUTEX_WAIT_BITSET compares again in the kernel, closing the window
+  // between arming and sleeping. Signals do not restart a relative delay.
+  const int saved = errno;
+  int result;
+  do {
+    result = syscall(SYS_futex, &g_workqueue_seq, FUTEX_WAIT_BITSET_PRIVATE, armed,
+                     &absolute, nullptr, FUTEX_BITSET_MATCH_ANY) == 0 ? 0 : errno;
+  } while (result == EINTR);
+  g_workqueue_seq.fetch_and(~kArmed, std::memory_order_acquire);
+  errno = saved;
+  return result == EAGAIN ? 0 : result;
 }
 
 int debug_set_active_workers(int active) noexcept {
