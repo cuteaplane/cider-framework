@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Deliberately separate from cider_unrosetta2_core: P1 has no execution hook.
+# Standalone through P2. Only the differential probes link an ARM engine.
 add_library(cider_arm64_native_bridge STATIC
+  arm_loop_registry.cpp arm_loop_state.cpp bulk_loop.cpp bulk_dispatch.cpp
   native_bridge.cpp native_abi.cpp native_memory.cpp bulk_memory.cpp
   intel_image.cpp export_trie.cpp replacement_registry.cpp)
+target_include_directories(cider_arm64_native_bridge PRIVATE "${CIDER_REPO_ROOT}/kernel")
 target_link_libraries(cider_arm64_native_bridge
   PUBLIC cider_ports_api
   PRIVATE cider_x86_64_entry cider_arch_x86_64_cache cider_arm64_vm OpenSSL::Crypto)
@@ -15,7 +17,7 @@ if(NOT CIDER_BUILD_TESTS)
 endif()
 
 set(_src "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2")
-foreach(_part IN ITEMS image abi memory bulk_memory bridge)
+foreach(_part IN ITEMS image abi memory bulk_memory bridge arm_loop_registry arm_loop_state bulk_loop)
   set(_name unrosetta2_native_${_part})
   set(_file "${_src}/native_${_part}_test.cpp")
   if(_part MATCHES "^(image|abi)$")
@@ -31,12 +33,22 @@ endforeach()
 # argv[1] or setting CIDER_NATIVE_INTEL_DSC to the main cache file.
 add_test(NAME unrosetta2_native_image_real COMMAND unrosetta2_native_image --real)
 set_tests_properties(unrosetta2_native_image_real unrosetta2_native_bulk_memory
+  unrosetta2_native_arm_loop_registry
   unrosetta2_native_bridge PROPERTIES LABELS "native;firmware" SKIP_RETURN_CODE 77)
 
 if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
-  cider_add_arm_kernel_test(unrosetta2_native_bulk_bench cider_arm64_native_bridge
-    "${_src}/native_bulk_bench.cpp" ../exec/dynarmic.cpp)
-  target_link_libraries(unrosetta2_native_bulk_bench PRIVATE dynarmic merry::mcl OpenSSL::Crypto)
-  set_tests_properties(unrosetta2_native_bulk_bench PROPERTIES
-    LABELS "native;firmware;benchmark" SKIP_RETURN_CODE 77 TIMEOUT 30)
+  foreach(_probe IN ITEMS bulk_bench loop_bench bulk_differential_test)
+    set(_name unrosetta2_native_${_probe})
+    cider_add_arm_kernel_test(${_name} cider_arm64_native_bridge
+      "${_src}/native_${_probe}.cpp" ../exec/dynarmic.cpp)
+    target_link_libraries(${_name} PRIVATE dynarmic merry::mcl OpenSSL::Crypto)
+    set_tests_properties(${_name} PROPERTIES LABELS "native;firmware" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(_probe MATCHES "bench$")
+      set_property(TEST ${_name} APPEND PROPERTY LABELS benchmark)
+    endif()
+  endforeach()
+  add_test(NAME unrosetta2_native_differential_intel
+    COMMAND unrosetta2_native_bulk_differential_test --intel)
+  set_tests_properties(unrosetta2_native_differential_intel PROPERTIES
+    LABELS "native;firmware" SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()

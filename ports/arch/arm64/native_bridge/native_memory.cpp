@@ -22,7 +22,20 @@ Borrow borrow(const Guest& guest, uint64_t tagged, uint64_t size, Access access)
     return {};
   const auto offset = it->object_offset + (va - it->begin);
   if (size > UINT64_MAX - offset) return {};
-  return {it->host + (va - it->begin), it->object_id, offset, size};
+  return {it->host + (va - it->begin), it->object_id, offset, size,
+          bool(it->protection & Write)};
+}
+
+MoveWindow move_window(const Guest& guest, uint64_t start, uint64_t dst,
+                       uint64_t next_src, uint64_t count) {
+  constexpr uint64_t limit = arch::arm64::kGuestAddressLimit;
+  constexpr uint64_t mask = 0x00ffffffffffffffULL;
+  if (dst < start || dst - start > limit - 64) return {};
+  const uint64_t prefix = dst - start;
+  if (count > limit - prefix - 64 || (next_src & mask) < prefix + 32) return {};
+  const uint64_t length = prefix + count + 64;
+  return {borrow(guest, next_src - prefix - 32, length, Read),
+          borrow(guest, start, length, Write), prefix};
 }
 
 bool Borrow::overlaps(const Borrow& other) const {
