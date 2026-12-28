@@ -2774,18 +2774,21 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   return n;
 }
 
-bool idle_workloops_pending() {
+IdleWorkloops idle_workloops_pending() {
   KevHold h;
   // Regular files have no epoll wakeup. Sample once before treating empty
   // active lists as idle, even when no thread request has been posted.
   refresh_regular_reads();
-  bool pending = false;
+  IdleWorkloops pending;
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used || !q.wl_id) continue;
     prune_workloop_owner(q);
     // Collect also consumes outstanding requests after the event went away.
-    if (q.active_head || q.requested) pending = true;
+    if (q.active_head || q.requested) {
+      if (pending.count < IdleWorkloops::capacity) pending.ids[pending.count] = q.wl_id;
+      ++pending.count;
+    }
   }
   return pending;
 }

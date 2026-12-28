@@ -88,7 +88,21 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
 void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread);
 // Prune stale owners and sample regular files under the event lock. This
 // snapshot is a hint for the idle poller and never claims a servicer.
-bool idle_workloops_pending();
+struct IdleWorkloops {
+  static constexpr unsigned capacity = 16;
+  uint64_t ids[capacity]{};
+  unsigned count = 0;
+
+  explicit operator bool() const { return count != 0; }
+  bool may_have_work(uint64_t id) const {
+    // A busy snapshot falls back to collecting every known queue.
+    if (count > capacity) return true;
+    for (unsigned i = 0; i < count; ++i)
+      if (ids[i] == id) return true;
+    return false;
+  }
+};
+IdleWorkloops idle_workloops_pending();
 void debug_workloop_state(uint64_t id, uint32_t* owner, uint32_t* servicer,
                           int* servicing, int* requested, uint16_t* active_head);
 

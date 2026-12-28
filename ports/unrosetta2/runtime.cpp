@@ -1097,7 +1097,7 @@ bsd::Result exec_call(Guest& guest, const uint64_t* args);
 bsd::Result posix_spawn_call(Guest& guest, const uint64_t* args);
 bool scheduler_requested();
 bool poll_idle_workloops(Guest& guest, thread::State& state) {
-  const bool named_pending = idroid::kevent::idle_workloops_pending();
+  const auto named_pending = idroid::kevent::idle_workloops_pending();
   // Process-wide events are independent of named workloops. At idle no
   // runnable worker can be draining the manager queue.
   for (bool manager : {true, false}) {
@@ -1128,7 +1128,9 @@ bool poll_idle_workloops(Guest& guest, thread::State& state) {
   constexpr size_t kWqEventSize = 72;
   constexpr size_t kWqDataSize = 32 * 1024;
   for (const uint64_t id : g_workloop_ids) {
-    if (!id) continue;
+    // Preserve dispatch order. Activations after the snapshot wake the
+    // next idle pass through the existing workqueue notification.
+    if (!id || !named_pending.may_have_work(id)) continue;
     std::vector<uint8_t> wl_events(kWqEventListLen * kWqEventSize + 8);
     uint8_t* wl_list = wl_events.data() + 8;
     std::vector<uint8_t> wl_data(kWqDataSize);

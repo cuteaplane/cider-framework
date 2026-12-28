@@ -214,6 +214,9 @@ int main() {
   constexpr uint32_t trigger = 0x01000000;
   change(255, {42, -10, add_once, 0x400, 0, trigger, 0, 0, {}});
   assert(idle_workloops_pending() && idle_workloops_pending());
+  const auto sparse = idle_workloops_pending();
+  for (uint64_t id = 1; id <= 256; ++id)
+    assert(sparse.may_have_work(id) == (id == 255));
   assert(collect(1, batch) == 0 && idle_workloops_pending());
   assert(collect(255, batch) == 1 && batch.id == 255 && batch.events[0].ident == 42);
   assert(collect(255, batch, true) == 0 && !idle_workloops_pending());
@@ -222,8 +225,27 @@ int main() {
   // empty collection consumes it. Otherwise the next trigger can be lost.
   change(3, {43, -10, add_once, 0x400, 0, trigger, 0, 0, {}});
   change(3, {43, -10, 2, 0x400, 0, 0, 0, 0, {}});
-  assert(idle_workloops_pending());
+  assert(idle_workloops_pending().may_have_work(3));
   assert(collect(3, batch) == 0 && !idle_workloops_pending());
+
+  // Late activations appear on the next snapshot. Overflow must fall
+  // back to the full pass, including IDs outside the fixed buffer.
+  constexpr unsigned capacity = idroid::kevent::IdleWorkloops::capacity;
+  for (unsigned id = 1; id <= capacity; ++id)
+    change(id, {id, -10, add_once, 0x400, 0, trigger, 0, 0, {}});
+  const auto full = idle_workloops_pending();
+  assert(!full.may_have_work(256));
+  change(256, {256, -10, add_once, 0x400, 0, trigger, 0, 0, {}});
+  const auto overflow = idle_workloops_pending();
+  assert(overflow.may_have_work(256) && overflow.may_have_work(255));
+  for (unsigned id = 1; id <= capacity; ++id) {
+    assert(full.may_have_work(id) && overflow.may_have_work(id));
+    assert(collect(id, batch) == 1 && batch.events[0].ident == id);
+    assert(collect(id, batch, true) == 0);
+  }
+  assert(idle_workloops_pending().may_have_work(256));
+  assert(collect(256, batch) == 1 && collect(256, batch, true) == 0);
+  assert(!idle_workloops_pending());
 
   // An empty regular file has no epoll edge. A later write must be visible
   // even if no workloop has posted a new request.
@@ -233,6 +255,7 @@ int main() {
   change(2, {static_cast<uint64_t>(fd), -1, add_once, 0x400, 0, 0, 0, 0, {}});
   assert(!idle_workloops_pending());
   assert(pwrite(fd, "abc", 3, 0) == 3 && idle_workloops_pending());
+  assert(idle_workloops_pending().may_have_work(2));
   assert(collect(2, batch) == 1 && batch.id == 2 && batch.events[0].data == 3);
   assert(collect(2, batch, true) == 0 && !idle_workloops_pending());
   assert(close(fd) == 0);
