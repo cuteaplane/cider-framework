@@ -651,8 +651,11 @@ int main() {
   check(memory_field > 0 && memory_field == host_memory &&
             memory_field == info.memory_size,
         "CommPage memory size matches sysinfo total RAM");
-  check(cpufamily_field == info.cpufamily && cpufamily_field != 0,
-        "CommPage CPUFAMILY matches MachineInfo");
+  // Non-family-6 hosts publish CPUFAMILY_UNKNOWN (zero). Known Intel
+  // models and the fallback are also checked against constants below.
+  check(cpufamily_field == info.cpufamily &&
+            cpufamily_field == machine::derive_intel_cpufamily(info.family, info.model),
+        "CommPage CPUFAMILY matches MachineInfo and the host family mapping");
 
   // ---------------- 3b. NEWTIMEOFDAY wall-clock snapshot (0xD0-0xF0) ------
   const uint64_t ntod_tick =
