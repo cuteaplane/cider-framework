@@ -99,6 +99,22 @@ void exercise(uint64_t boundary) {
   };
   const uint32_t marker = 0x12345678;
   std::memcpy(right, &marker, sizeof marker);
+  // Exercise every 4 KiB JIT entry within this guest page, including
+  // nonzero byte offsets, before taking it out of the writable table.
+  for (size_t off = 0; off < page; off += 4096) {
+    thread::CpuContext cpu{};
+    cpu.pc = code + 8;  // str w1,[x0]
+    cpu.sp = guest.sp;
+    cpu.x[0] = boundary + off + 13;
+    cpu.x[1] = marker + off;
+    assert(engine->run(guest, cpu, 32).stop == api::ExecutionStop::Syscall);
+    uint32_t stored;
+    std::memcpy(&stored, right + off + 13, sizeof stored);
+    assert(stored == marker + off);
+    read_pair(boundary + off + 13, false, stored);
+  }
+  // Above-table addresses must never alias a populated lower page.
+  read_pair(boundary + arch::arm64::kGuestAddressLimit, true);
   assert(guest.protect(boundary, page, Read) == 0);
   read_pair(boundary, false, marker);
   read_pair(boundary | (uint64_t{0xab} << 56), false, marker);
@@ -117,4 +133,5 @@ void exercise(uint64_t boundary) {
 int main() {
   exercise(0x300004000);
   exercise(0x74815e8000);
+  exercise(arch::arm64::kGuestAddressLimit - page);
 }

@@ -31,7 +31,17 @@ using a64::Vector;
 using AtomicResult = a64::AtomicCompareExchangeResult;
 
 constexpr unsigned kFastPageShift = 12;  // Dynarmic x86sim page table granularity
+// The desktop also allocates writable data near 0x7480000000. Cover the
+// 39-bit guest range with a sparse 1 GiB reservation on Linux x64. Leave
+// higher and tagged addresses to the checked callbacks (no mirroring).
+#if defined(__linux__) && defined(__x86_64__)
+constexpr unsigned kFastAddressBits = 39;
+static_assert(arch::arm64::kGuestAddressLimit == (uint64_t{1} << kFastAddressBits));
+constexpr bool kUsePageBias = true;
+#else
 constexpr unsigned kFastAddressBits = 35;
+constexpr bool kUsePageBias = false;
+#endif
 constexpr size_t kFastEntries = size_t{1} << (kFastAddressBits - kFastPageShift);
 constexpr auto kSvc = HaltReason::UserDefined1;
 constexpr auto kInterpreted = HaltReason::UserDefined3;
@@ -402,10 +412,15 @@ class FastTable final : public MemoryObserver {
   void write_range(uint64_t begin, uint64_t end, uint32_t protection, uint8_t* host) {
     if (!table_ || begin >= end) return;
     const bool direct = (protection & (Read | Write)) == (Read | Write);
+    // In absolute-offset mode the JIT adds the entire guest address.
+    // Compute the bias in unsigned arithmetic. A zero bias simply sends
+    // identity mappings through the normal callback.
+    const uintptr_t bias = reinterpret_cast<uintptr_t>(host) - begin;
     for (uint64_t address = begin; address < end; address += size_t{1} << kFastPageShift) {
       const uint64_t index = address >> kFastPageShift;
       if (index >= kFastEntries) break;
-      table_[index] = direct ? static_cast<void*>(host + (address - begin)) : nullptr;
+      table_[index] = direct ? reinterpret_cast<void*>(kUsePageBias ? bias : bias + address)
+                             : nullptr;
     }
   }
 
@@ -467,6 +482,7 @@ class DynarmicEngine final : public Engine {
 #endif
     if (page_table_) {
       config.page_table = page_table_;
+      config.absolute_offset_page_table = kUsePageBias;
       config.page_table_address_space_bits = kFastAddressBits;
       config.silently_mirror_page_table = false;
       config.page_table_pointer_mask_bits = 0;
