@@ -23,6 +23,7 @@ UNIT = r"""
 #include "thread_service.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
+#include "signals.h"
 
 #include <algorithm>
 #include <array>
@@ -34,6 +35,14 @@ UNIT = r"""
 
 // This isolated fixture must never reach the process kqueue or VM allocator.
 namespace idroid::ipc {
+uint64_t voucher_key;
+uint32_t voucher_name;
+int thread_set_voucher_by_key(uint64_t key, uint32_t name) {
+  if (name == UINT32_MAX) return 17;
+  voucher_key = key;
+  voucher_name = name;
+  return 0;
+}
 struct TranslatedKeventReceive;
 const TranslatedKeventReceive* set_translated_kevent_receive(const TranslatedKeventReceive*) {
   std::abort();
@@ -309,12 +318,25 @@ void worker_reuse() {
   uint32_t port = 0;
   CHECK(!s.scheduler.create(f.guest, s, start, port));
   s.workqueue_threads.insert(port);
+  idroid::ThreadHost host{};
+  host.thread_port = port;
+  host.thread_port_key = (uint64_t{7} << 32) | port;
+  f.guest.thread = &host;
+  CHECK(f.call(B_bsdthread_ctl,{0x100,0,17,2}).err == d::ENOENT_);
+  CHECK(!idroid::ipc::voucher_key);
   uint64_t self = 0;
   CHECK(!s.scheduler.idle_worker(self));
   for (unsigned i = 0; i < 256; ++i) {
     CHECK(f.boundary(true).switched && s.thread_port == port);
     CHECK(f.cpu.x[1] == port && f.cpu.tsd == kPthread);
+    CHECK(!f.call(B_bsdthread_ctl,{0x100,0,17,2}).err);
+    CHECK(idroid::ipc::voucher_key == host.thread_port_key && idroid::ipc::voucher_name == 17);
+    CHECK(f.call(B_bsdthread_ctl,{0x100,0x4ff,UINT32_MAX,3}).err == d::ENOENT_);
+    CHECK(s.qos_priority == 0x4ff && idroid::ipc::voucher_name == 17);
+    CHECK(f.call(B_bsdthread_ctl,{0x100,0,18,3}).err == d::EINVAL_);
+    CHECK(idroid::ipc::voucher_name == 18);
     CHECK(!f.call(B_workq_kernreturn,{4}).err);
+    CHECK(idroid::ipc::voucher_key == host.thread_port_key && !idroid::ipc::voucher_name);
     CHECK(s.park_after_syscall && s.returning_worker);
     s.park_after_syscall = s.returning_worker = false;
     CHECK(s.scheduler.park_indefinite(f.guest,s,s.actions,f.cpu,s.pid,true).switched);

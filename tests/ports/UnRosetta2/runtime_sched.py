@@ -27,7 +27,7 @@ def call(a: guest.Arm64, number: int) -> None:
     a.svc()
 
 
-def build() -> bytes:
+def build(*, worker_fork: bool = False) -> bytes:
     a = guest.Arm64()
     # Allocate one private anonymous region for child stack, pthread storage,
     # and the bsdthread registration block.
@@ -73,6 +73,15 @@ def build() -> bytes:
     a.cmp_reg(0, 21)
     a.b_cond(guest.COND_NE, "fail")
 
+    if worker_fork:
+        # The worker issued fork before this first rotation back to main.
+        # Reap the child before the parent can tear down the guest task.
+        a.mov_const(0, -1)
+        for reg in (1, 2, 3):
+            a.movz(reg, 0)
+        call(a, 7)
+        a.b_cond(guest.COND_CS, "fail")
+
     # Main runs after the child has exited (the scheduler rotates on boundary).
     a.movz(0, 1)
     a.adr(1, "main_msg")
@@ -82,10 +91,25 @@ def build() -> bytes:
     call(a, 1)
 
     a.label("child_start")
+    if worker_fork:
+        call(a, 2)
+        a.b_cond(guest.COND_CS, "fail")
+        a.movz(9, 1)
+        a.cmp_reg(1, 9)
+        a.b_cond(guest.COND_NE, "worker_exit")
+        # The child's main port can have the same name as the parent's.
+        # Clearing a voucher validates the thread key in the child's IPC space.
+        a.movz(0, 0x100)
+        a.movz(1, 0)
+        a.movz(2, 0)
+        a.movz(3, 2)
+        call(a, 478)
+        a.b_cond(guest.COND_CS, "fail")
     a.movz(0, 1)
     a.adr(1, "child_msg")
     a.movz(2, 1)
     call(a, 4)
+    a.label("worker_exit")
     a.movz(0, 0)
     call(a, 1)
     a.b("child_start")
@@ -108,19 +132,21 @@ def main(argv: list[str] | None = None) -> int:
         root = Path(tmp) / "root"
         root.mkdir(mode=0o700)
         image = root / "sched.macho"
-        image.write_bytes(build())
-        env = dict(os.environ)
-        env["UNROSETTA2_ENABLE_SCHEDULER"] = "1"
-        proc = subprocess.run(
-            [str(args.runner.resolve()), "--session-dir", tmp, "--", "/sched.macho"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=20,
-            check=False, stdin=subprocess.DEVNULL,
-        )
-        if proc.returncode != 7 or proc.stdout != b"CM" or proc.stderr:
-            print(f"FAIL runtime_sched: rc={proc.returncode} out={proc.stdout!r} "
-                  f"err={proc.stderr[-400:]!r}")
-            return 1
-        print("PASS runtime_sched: child/main context switch and exit status")
+        for worker_fork in (False, True):
+            image.write_bytes(build(worker_fork=worker_fork))
+            env = dict(os.environ)
+            env["UNROSETTA2_ENABLE_SCHEDULER"] = "1"
+            proc = subprocess.run(
+                [str(args.runner.resolve()), "--session-dir", tmp, "--", "/sched.macho"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=20,
+                check=False, stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode != 7 or proc.stdout != b"CM" or proc.stderr:
+                print(f"FAIL runtime_sched fork={worker_fork}: rc={proc.returncode} out={proc.stdout!r} "
+                      f"err={proc.stderr[-400:]!r}")
+                return 1
+            print("PASS runtime_sched: worker fork and child voucher" if worker_fork else
+                  "PASS runtime_sched: child/main context switch and exit status")
         return 0
 
 

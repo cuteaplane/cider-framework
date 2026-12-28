@@ -6,8 +6,10 @@
 #include "upstream/threads/ulock_completion_abi.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
+#include "ipc.h"
 #include "kevent.h"
 #include "qos_nice.h"
+#include "signals.h"
 #include "kevent_guest_scope.h"
 
 #include <algorithm>
@@ -355,7 +357,16 @@ Result terminate_thread(State& s, const uint64_t* a) {
   return err ? fail(err) : Result{};
 }
 
-Result thread_ctl(State& s, const uint64_t* a) {
+// Use the selected virtual thread's generation-tagged key. The host CPU
+// services multiple pthreads and a port name alone can be recycled.
+bool set_voucher(const Guest& guest, const State& s, uint32_t name) {
+  const auto* host = guest.thread;
+  if (!host || !s.thread_port || host->thread_port != s.thread_port) return false;
+  const auto key = __atomic_load_n(&host->thread_port_key, __ATOMIC_ACQUIRE);
+  return key && idroid::ipc::thread_set_voucher_by_key(key, name) == 0;
+}
+
+Result thread_ctl(const Guest& guest, State& s, const uint64_t* a) {
   constexpr uint64_t kWqKeventUnbindFlag = 0x10;
   switch (a[0]) {
     case q::kCtlQosMaxParallelism:
@@ -368,11 +379,8 @@ Result thread_ctl(State& s, const uint64_t* a) {
                     q::kSetSelfFixedPriorityFlag | q::kSetSelfTimeshareFlag |
                     q::kSetSelfQosOverrideFlag | kWqKeventUnbindFlag))
         return fail(d::EINVAL_);
-      // XNU only consults arg2 (voucher) when VOUCHER_FLAG is set; the other
-      // commands ignore it. We have no voucher service, and no cooperative
-      // override policy is modeled in this single-vCPU runtime.
-      if (flags & (q::kSetSelfVoucherFlag | q::kSetSelfQosOverrideFlag))
-        return fail(d::ENOTSUP_);
+      if (flags & q::kSetSelfQosOverrideFlag) return fail(d::ENOTSUP_);
+      if ((flags & q::kSetSelfVoucherFlag) && !guest.thread) return fail(d::ENOTSUP_);
       int unbind_err = 0;
       if (flags & kWqKeventUnbindFlag) {
         // Mirror XNU bsdthread_set_self(): only a workqueue thread may
@@ -387,15 +395,19 @@ Result thread_ctl(State& s, const uint64_t* a) {
         }
       }
       auto act = q::decode_bsdthread_set_self(a[1], flags);
-      if (act.err) return fail(unbind_err ? unbind_err : act.err);
+      // As in ikernel's SET_SELF, the two operations commit independently.
+      const bool voucher_error = (flags & q::kSetSelfVoucherFlag) &&
+          !set_voucher(guest, s, static_cast<uint32_t>(a[2]));
       if (act.update_qos) {
         // QoS affects only the metadata of the sole virtual thread, not host scheduling.
         const uint32_t qos = (static_cast<uint32_t>(a[1]) >> 8) & 0x3f;
-        if (!qos || (qos & (qos - 1)))
-          return fail(unbind_err ? unbind_err : d::EINVAL_);
-        s.qos_priority = static_cast<uint32_t>(a[1]);
+        if (!qos || (qos & (qos - 1))) act.err = d::EINVAL_;
+        else s.qos_priority = static_cast<uint32_t>(a[1]);
       }
       if (unbind_err) return fail(unbind_err);
+      if (act.err && voucher_error) return fail(d::EBADMSG_);
+      if (act.err) return fail(act.err);
+      if (voucher_error) return fail(d::ENOENT_);
       return {};
     }
     default: return fail(d::ENOTSUP_);
@@ -1103,7 +1115,7 @@ Result dispatch(Guest& guest, State& s, uint64_t number, const uint64_t* a) {
   }
   switch (number) {
     case B_bsdthread_register: return register_thread(guest, s, a);
-    case B_bsdthread_ctl: return thread_ctl(s, a);
+    case B_bsdthread_ctl: return thread_ctl(guest, s, a);
     case B_bsdthread_create: return create_thread(guest, s, a);
     case B_bsdthread_terminate: return terminate_thread(s, a);
     case B_sigreturn: {
@@ -1159,6 +1171,8 @@ Result dispatch(Guest& guest, State& s, uint64_t number, const uint64_t* a) {
       const uint32_t op = static_cast<uint32_t>(a[0]);
       auto park_worker = [&]() -> Result {
         if (!s.workqueue_threads.count(s.thread_port)) return fail(d::EINVAL_);
+        // A reused worker must not inherit the previous request's voucher.
+        if (!set_voucher(guest, s, 0)) return fail(d::ENOENT_);
         s.bound_workqueue_threads.erase(s.thread_port);
         s.park_after_syscall = true;
         s.returning_worker = true;

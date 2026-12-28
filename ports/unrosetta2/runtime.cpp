@@ -4134,11 +4134,18 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
         (!sched || process.exit_via_runtime || process.pending_exec.pending()))
       return execution_error("invalid deferred guest trap state", cpu.pc);
     if (process.exit_via_runtime) return process.exit_status;
+    // A worker can fork into a fresh IPC space where the child's thread
+    // has the parent's main port number but a different generation key.
+    // Refresh the surviving host before discarding the worker directory.
     if (main_host && process.main_thread_port &&
-        main_host->thread_port != process.main_thread_port) {
+        (services.forked_child || main_host->thread_port != process.main_thread_port)) {
       main_host->thread_port = process.main_thread_port;
       main_host->thread_port_key =
           idroid::ipc::kobject_key(main_host->thread_port, idroid::mig::Kobj::kThread);
+      if (services.forked_child) {
+        main_host->host_tid = static_cast<int32_t>(::gettid());
+        main_host->reply_port = 0;
+      }
     }
 
     // Discard the parent's directory before exec can retire its ports in

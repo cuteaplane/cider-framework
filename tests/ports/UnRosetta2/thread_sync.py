@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -105,6 +106,8 @@ def registration() -> bytes:
     result(a, "ctl", 1)
     call(a, 478, 0x100, 0x8FF, 0, 1)
     result(a, "ctl")
+    call(a, 478, 0x100, 0, 0, 2)
+    result(a, "unsupported", ENOTSUP, True)
     call(a, 360)
     result(a, "unsupported", ENOTSUP, True)
     call(a, 361)
@@ -115,6 +118,34 @@ def registration() -> bytes:
     result(a, "workq", ENOTSUP, True)
     return finish(a, ("bad_address", "register", "register_twice", "ctl",
                       "unsupported", "workq"))
+
+
+def vouchers() -> bytes:
+    a = setup()
+    # BANK_CREATE for this task. The trap writes a 32-bit send right.
+    store(a, 19, 0, (610 << 32) | 3)
+    call(a, -70, 0x203, (19, 0), 16, (19, 32))
+    equals(a, 0, 0, "create")
+    a.ldr64(2, 19, 32)
+    a.movz(10, 0)
+    a.cmp_reg(2, 10)
+    a.b_cond(guest.COND_EQ, "create")
+    a.movz(0, 0x100)
+    a.movz(1, 0x8FF)
+    a.movz(3, 3)  # SET_SELF QoS and voucher
+    a.movz(16, 478)
+    a.svc()
+    result(a, "adopt")
+    for name in (0x203, 0xffffffff):  # wrong kobject and MACH_PORT_DEAD
+        call(a, 478, 0x100, 0, name, 2)
+        result(a, "invalid", ENOENT, True)
+    call(a, 478, 0x100, 0, 0xffffffff, 3)
+    result(a, "both", 94, True)  # EBADMSG when both operations fail
+    call(a, 478, 0x100, 0x8FF, 0xffffffff, 1)
+    result(a, "ignored")
+    call(a, 478, 0x100, 0, 0, 2)
+    result(a, "clear")
+    return finish(a, ("create", "adopt", "invalid", "both", "ignored", "clear"))
 
 
 def synchronization() -> bytes:
@@ -240,12 +271,13 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="cider-thread-sync-") as tmp:
         root = Path(tmp) / "root"
         root.mkdir(mode=0o700)
-        for build in (registration, synchronization, signals):
+        for build in (registration, vouchers, synchronization, signals):
             path = root / (build.__name__ + ".macho")
             path.write_bytes(build())
             try:
                 proc = subprocess.run(
                     [str(args.runner.resolve()), "--session-dir", tmp, "--", "/" + path.name], stdin=subprocess.DEVNULL,
+                    env={**os.environ, "UNROSETTA2_ENABLE_SCHEDULER": "1" if build is vouchers else "0"},
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=args.timeout,
                     check=False,
                 )
