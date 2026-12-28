@@ -2,6 +2,9 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
 
 namespace cider::upstream::bsd::codesign {
 
@@ -15,9 +18,16 @@ struct AttachedSignature {
   // True only when the signed entitlements plist explicitly contains the
   // boolean com.apple.security.cs.disable-library-validation entitlement.
   bool disable_library_validation = false;
+  // Retain only the top-level names needed for key-presence queries.
+  bool entitlement_keys_valid = false;
+  std::vector<std::string> entitlement_keys;
   char identifier[256]{};
   char team_id[64]{};
 };
+
+enum class ConstraintResult : uint32_t { Match = 0, NoMatch = 1, Invalid = 5 };
+ConstraintResult match_constraint(const AttachedSignature& signature,
+                                  std::span<const uint8_t> requirement);
 
 // Reads the LC_CODE_SIGNATURE command of the thin Mach-O image starting at
 // slice_offset and validates that embedded signature. Returns 0 on success,

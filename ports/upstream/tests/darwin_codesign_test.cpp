@@ -164,6 +164,36 @@ void write_file(const std::string& path, const std::vector<uint8_t>& data) {
   assert(::write(fd.get(), data.data(), data.size()) == static_cast<ssize_t>(data.size()));
 }
 
+std::vector<uint8_t> query(std::string key, std::string extra = {}) {
+  const auto source = "<dict><key>ccat</key><integer>0</integer>"
+      "<key>comp</key><integer>1</integer><key>reqs</key><dict>"
+      "<key>entitlements</key><dict><key>$query</key><array><array>"
+      "<integer>1</integer><string>" + key + "</string></array></array></dict>" +
+      extra + "</dict><key>vers</key><integer>1</integer></dict>";
+  AdhocPlistVal* root = nullptr;
+  assert(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(source.data()), source.size(), &root));
+  uint8_t *xml = nullptr, *der = nullptr;
+  size_t xml_size = 0, der_size = 0;
+  assert(adhoc_plist_emit(root, &xml, &xml_size, &der, &der_size));
+  std::vector<uint8_t> result(der, der + der_size);
+  adhoc_plist_free(root);
+  free(xml);
+  free(der);
+  return result;
+}
+
+void check_constraints(b::Vfs& fs) {
+  using R = c::ConstraintResult;
+  auto valid = query(kEntitlement);
+  assert(fs.match_main_constraint(valid) == R::Match);
+  assert(fs.match_main_constraint(query("test.missing")) == R::NoMatch);
+  assert(fs.match_main_constraint(query(kEntitlement, "<key>other</key><true/>")) == R::Invalid);
+  for (size_t i = 0; i < valid.size(); ++i)
+    assert(fs.match_main_constraint(std::span(valid).first(i)) == R::Invalid);
+  valid.push_back(0);
+  assert(fs.match_main_constraint(valid) == R::Invalid);
+}
+
 void check_lv(b::Vfs& fs, const char* target, int expected) {
   auto fd = fs.open(d::AT_FDCWD_, target, d::O_RDONLY_);
   assert(!fd.err);
@@ -197,11 +227,13 @@ int main() {
   b::Vfs fs;
   assert(fs.init(root.get(), error));
   fs.set_main_executable("/entitled");
+  check_constraints(fs);
   check_lv(fs, "/different-team", 0);
   check_lv(fs, "/unsigned", d::EPERM_);
   fs.set_main_executable("/binary");
   check_lv(fs, "/different-team", 0);
   fs.set_main_executable("/malformed");
+  assert(fs.match_main_constraint(query(kEntitlement)) == c::ConstraintResult::Invalid);
   check_lv(fs, "/different-team", d::EPERM_);
   fs.set_main_executable("/no-entitlement");
   check_lv(fs, "/different-team", d::EPERM_);

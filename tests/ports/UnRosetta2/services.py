@@ -566,6 +566,53 @@ def build_sandbox() -> bytes:
     return guest.build_padded_arm64(a.assemble())
 
 
+def build_amfi_constraint() -> bytes:
+    a = guest.Arm64()
+    a.emit(0xD12403FF)  # sub sp, sp, #0x900
+    for offset in range(0, 64, 8):
+        store64(a, 31, 31, offset)
+    a.add_imm(19, 31, 64)
+    a.adr(20, "invalid")
+    store64(a, 20, 31, 32)
+    store64(a, 19, 31, 48)
+
+    def query(size: int, capacity: int, errno: int) -> None:
+        for off, value in ((40, size), (56, capacity)):
+            a.mov_const(9, 0xAAAAAAAA00000000 | value)  # nonzero ABI padding
+            store64(a, 9, 31, off)
+        a.adr(0, "amfi")
+        a.movz(1, 102)
+        a.add_imm(2, 31, 0)
+        call(a, BSD_MAC_SYSCALL)
+        a.b_cond(COND_CC if errno else COND_CS, "fail")
+        a.cmp_imm(0, errno)
+        a.b_cond(COND_NE, "fail")
+
+    a.movz(9, 42)
+    store64(a, 9, 19)
+    query(1, 0x403, 22)
+    query(0, 0x404, 22)
+    query(16385, 0x404, 22)
+    store64(a, 31, 31, 32)
+    query(1, 0x404, 14)
+    a.ldr64(9, 19, 0)
+    a.cmp_imm(9, 42)
+    a.b_cond(COND_NE, "fail")
+    store64(a, 20, 31, 32)
+    query(1, 0x404, 0)
+    a.ldr64(9, 19, 0)
+    a.cmp_imm(9, 5)  # invalid token and requirement must never match
+    a.b_cond(COND_NE, "fail")
+    guest.emit_exit(a, 0)
+    a.label("fail")
+    fail_exit(a, 35)
+    a.label("amfi")
+    a.raw(b"AMFI\0")
+    a.label("invalid")
+    a.raw(b"\xff")
+    return guest.build_padded_arm64(a.assemble())
+
+
 def build_csops() -> bytes:
     a = guest.Arm64()
     a.emit(0xD10043FF)  # sub sp, sp, #16
@@ -595,6 +642,7 @@ CASES = (
     ("sysctl_pagesize", build_sysctl, "sysctlbyname hw.pagesize returns 16384"),
     ("audit_sessions", build_audit_sessions, "audit ports, membership and session flags agree"),
     ("sandbox", build_sandbox, "Sandbox audit targets, container registration, extensions and queries"),
+    ("amfi_constraint", build_amfi_constraint, "AMFI result, length and fault handling"),
     ("csops_status", build_csops, "csops status flags are readable"),
     ("host_uuid", build_host_uuid, "stable platform UUID and checked guest copyout"),
     ("deny_attach", build_deny_attach, "ikernel permits deny-attach but rejects tracing"),

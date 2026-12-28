@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -424,29 +426,7 @@ namespace {
 constexpr char kDisableLibraryValidationEntitlement[] =
     "com.apple.security.cs.disable-library-validation";
 
-bool parse_xml_entitlements(const uint8_t* data, size_t length, bool& enabled) {
-  enabled = false;
-  if (!data || length == 0 || length > 4 * 1024 * 1024) return false;
-  AdhocPlistVal* dict = nullptr;
-  if (!adhoc_plist_parse_xml(data, length, &dict) || !dict) return false;
-  const AdhocPlistVal* value =
-      adhoc_plist_dict_find(dict, kDisableLibraryValidationEntitlement);
-  if (value && value->kind == ADHOC_PLIST_BOOL) enabled = value->u.b;
-  adhoc_plist_free(dict);
-  return true;
-}
-
-bool parse_der_entitlements(const uint8_t* data, size_t length, bool& enabled) {
-  enabled = false;
-  if (!data || length == 0 || length > 4 * 1024 * 1024) return false;
-  AdhocPlistVal* dict = nullptr;
-  if (!adhoc_plist_parse_der(data, length, &dict) || !dict) return false;
-  const AdhocPlistVal* value =
-      adhoc_plist_dict_find(dict, kDisableLibraryValidationEntitlement);
-  if (value && value->kind == ADHOC_PLIST_BOOL) enabled = value->u.b;
-  adhoc_plist_free(dict);
-  return true;
-}
+using Plist = std::unique_ptr<AdhocPlistVal, decltype(&adhoc_plist_free)>;
 
 struct BinaryPlistValue {
   enum class Kind : uint8_t { Other, Bool, String, Dictionary } kind = Kind::Other;
@@ -679,17 +659,22 @@ bool parse_binary_entitlements(const uint8_t* data, size_t length, bool& enabled
 }
 
 bool parse_entitlement_blob(const uint8_t* bytes, uint32_t length, uint32_t magic,
-                            bool& enabled) {
-  if (!bytes || length < 8 || be32(bytes) != magic || be32(bytes + 4) != length)
+                            bool& enabled, Plist& dict) {
+  if (!bytes || length <= 8 || be32(bytes) != magic || be32(bytes + 4) != length)
     return false;
   const uint8_t* payload = bytes + 8;
-  const size_t payload_length = length - 8;
-  if (magic == kCsMagicEmbeddedEntitlements) {
-    if (payload_length >= 8 && std::memcmp(payload, "bplist00", 8) == 0)
-      return parse_binary_entitlements(payload, payload_length, enabled);
-    return parse_xml_entitlements(payload, payload_length, enabled);
-  }
-  return parse_der_entitlements(payload, payload_length, enabled);
+  const size_t size = length - 8;
+  if (size > 4 * 1024 * 1024) return false;
+  const bool xml = magic == kCsMagicEmbeddedEntitlements;
+  if (xml && size >= 8 && std::memcmp(payload, "bplist00", 8) == 0)
+    return parse_binary_entitlements(payload, size, enabled);
+  AdhocPlistVal* parsed = nullptr;
+  const auto parse = xml ? adhoc_plist_parse_xml : adhoc_plist_parse_der;
+  if (!parse(payload, size, &parsed) || !parsed) return false;
+  dict.reset(parsed);
+  const auto* value = adhoc_plist_dict_find(parsed, kDisableLibraryValidationEntitlement);
+  enabled = value && value->kind == ADHOC_PLIST_BOOL && value->u.b;
+  return true;
 }
 
 }  // namespace
@@ -777,16 +762,19 @@ int verify_superblob(const uint8_t* blob, size_t blob_size, uint64_t slice_offse
     if (slot.type == kCsSlotEntitlements) xml_entitlements = &slot;
     if (slot.type == kCsSlotDerEntitlements) der_entitlements = &slot;
   }
+  Plist xml(nullptr, adhoc_plist_free), der(nullptr, adhoc_plist_free);
   bool xml_enabled = false;
   bool der_enabled = false;
   const bool xml_valid =
       !xml_entitlements ||
-      parse_entitlement_blob(xml_entitlements->bytes, xml_entitlements->length,
-                             kCsMagicEmbeddedEntitlements, xml_enabled);
+      (best.special_slots >= kCsSlotEntitlements &&
+       parse_entitlement_blob(xml_entitlements->bytes, xml_entitlements->length,
+                             kCsMagicEmbeddedEntitlements, xml_enabled, xml));
   const bool der_valid =
       !der_entitlements ||
-      parse_entitlement_blob(der_entitlements->bytes, der_entitlements->length,
-                             kCsMagicEmbeddedDerEntitlements, der_enabled);
+      (best.special_slots >= kCsSlotDerEntitlements &&
+       parse_entitlement_blob(der_entitlements->bytes, der_entitlements->length,
+                             kCsMagicEmbeddedDerEntitlements, der_enabled, der));
   out.disable_library_validation =
       xml_valid && der_valid &&
       ((xml_entitlements && der_entitlements && xml_enabled && der_enabled) ||
@@ -838,6 +826,17 @@ int verify_superblob(const uint8_t* blob, size_t blob_size, uint64_t slice_offse
     }
   }
 
+  // Evaluate presence against the signed image, never the path after exec.
+  // An unverified slot or an unsupported encoding supplies no positive facts.
+  if (xml_valid && der_valid && (!xml_entitlements || xml) &&
+      (!xml || !der || adhoc_plist_equal(xml.get(), der.get()))) {
+    out.entitlement_keys_valid = true;
+    if (const auto* dict = der ? der.get() : xml.get()) {
+      for (size_t i = 0; i < dict->u.dict.count; ++i)
+        out.entitlement_keys.emplace_back(dict->u.dict.entries[i].key);
+    }
+  }
+
   compute_hash(best.hash_type, best.bytes, best.length, digest);
   std::memcpy(out.cdhash, digest, sizeof out.cdhash);
   out.hash_type = best.hash_type;
@@ -857,7 +856,57 @@ int verify_superblob(const uint8_t* blob, size_t blob_size, uint64_t slice_offse
   return 0;
 }
 
+// DER property-list envelope used by AMFI call 102. Accept only the version
+// and single top-level entitlement query we can evaluate. Checking each pair
+// and consuming the full sequence prevents dropping an additional condition.
+using Bytes = std::span<const uint8_t>;
+bool take(Bytes& bytes, uint8_t tag, Bytes& value) {
+  size_t pos = 0, start = 0, length = 0;
+  uint8_t actual = 0;
+  if (!adhoc_der_read_tlv(bytes.data(), bytes.size(), &pos, &actual, &start, &length) ||
+      actual != tag) return false;
+  value = bytes.subspan(start, length);
+  bytes = bytes.subspan(pos);
+  return true;
+}
+
+bool pair_value(Bytes& dict, std::string_view name, uint8_t tag, Bytes& value) {
+  Bytes pair, key;
+  return take(dict, 0x30, pair) && take(pair, 0x0c, key) &&
+         std::ranges::equal(name, key) && take(pair, tag, value) && pair.empty();
+}
+
+bool integer_pair(Bytes& dict, std::string_view name, uint8_t number) {
+  Bytes value;
+  return pair_value(dict, name, 2, value) && value.size() == 1 && value[0] == number;
+}
+
+bool entitlement_query(Bytes input, Bytes& key) {
+  Bytes body, version, dict, reqs, entitlement, query, step, op;
+  return take(input, 0x70, body) && input.empty() &&
+         take(body, 2, version) && version.size() == 1 && version[0] == 1 &&
+         take(body, 0xb0, dict) && body.empty() &&
+         integer_pair(dict, "ccat", 0) && integer_pair(dict, "comp", 1) &&
+         pair_value(dict, "reqs", 0xb0, reqs) &&
+         integer_pair(dict, "vers", 1) && dict.empty() &&
+         pair_value(reqs, "entitlements", 0xb0, entitlement) && reqs.empty() &&
+         pair_value(entitlement, "$query", 0x30, query) && entitlement.empty() &&
+         take(query, 0x30, step) && query.empty() &&
+         take(step, 2, op) && op.size() == 1 && op[0] == 1 &&
+         take(step, 0x0c, key) && step.empty() && !key.empty() &&
+         std::ranges::all_of(key, [](uint8_t c) { return c >= 0x21 && c <= 0x7e; });
+}
+
 }  // namespace
+
+ConstraintResult match_constraint(const AttachedSignature& signature, Bytes requirement) {
+  Bytes key;
+  if (!signature.entitlement_keys_valid || !entitlement_query(requirement, key))
+    return ConstraintResult::Invalid;
+  for (const auto& name : signature.entitlement_keys)
+    if (std::ranges::equal(name, key)) return ConstraintResult::Match;
+  return ConstraintResult::NoMatch;
+}
 
 int verify_attached_signature(int fd, uint64_t slice_offset, uint64_t blob_offset,
                               uint64_t blob_size, AttachedSignature& out) {

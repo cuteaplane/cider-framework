@@ -135,6 +135,10 @@ class Vfs {
   // Record the signed identity of this guest process's main executable for
   // kernel-style library-validation checks (F_CHECK_LV).
   void set_main_executable(const std::string& path);
+  codesign::ConstraintResult match_main_constraint(std::span<const uint8_t> requirement) const {
+    return main_signature_valid_ ? codesign::match_constraint(main_signature_, requirement)
+                                 : codesign::ConstraintResult::Invalid;
+  }
   const std::string& main_executable() const { return main_executable_; }
   // Boot-time host input, not a descriptor in the guest fd table. Only the
   // verified CodeDirectory identity is inherited across guest fork/exec.

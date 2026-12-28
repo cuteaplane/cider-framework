@@ -1844,6 +1844,40 @@ bsd::Result info_call(Guest& guest, uint64_t number, const uint64_t* a) {
     if (policy != "AMFI") return {.err = d::EPERM_};
     const uint32_t call = static_cast<uint32_t>(a[1]);
     const uint64_t arg = a[2];
+    if (call == 102) {
+      // libmis passes an audit token by value and two pointer/uint32 pairs.
+      // Padding above each length is unspecified. A completed mismatch is
+      // distinct from a failed syscall, which leaves libmis's result untouched.
+      struct Args {
+        uint32_t token[8];
+        uint64_t requirement;
+        uint32_t size, pad;
+        uint64_t result;
+        uint32_t capacity, reserved;
+      } input{};
+      static_assert(offsetof(Args, result) == 0x30 && offsetof(Args, capacity) == 0x38);
+      struct Result { uint32_t code; char message[1024]; } out{};
+      static_assert(sizeof out == 0x404);
+      if (!copy_guest_in(guest, arg, &input, offsetof(Args, reserved))) return {.err = d::EFAULT_};
+      if (input.capacity != sizeof out || !input.size || input.size > 16384)
+        return {.err = d::EINVAL_};
+      if (!guest_range_ok(guest, input.result, sizeof out, Write)) return {.err = d::EFAULT_};
+      std::vector<uint8_t> bytes(input.size);
+      if (!copy_guest_in(guest, input.requirement, bytes.data(), bytes.size()))
+        return {.err = d::EFAULT_};
+      using upstream::bsd::codesign::ConstraintResult;
+      auto match = ConstraintResult::Invalid;
+      // ikernel emits idversion 1. Do not borrow the caller's signature for
+      // a stale token or a different process.
+      if (input.token[5] == guest.pid && input.token[7] == 1 &&
+          g_services && g_services->bsd_service) {
+        if (auto* fs = g_services->bsd_service->vfs_for_exec())
+          match = fs->match_main_constraint(bytes);
+      }
+      out.code = static_cast<uint32_t>(match);
+      if (!copy_guest_out(guest, input.result, &out, sizeof out)) return {.err = d::EFAULT_};
+      return {};
+    }
     if (call == 90) {
       if (!arg) return {.err = d::EFAULT_};
       struct { uint64_t in, out_ptr; } in{};
