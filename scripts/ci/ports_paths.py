@@ -25,6 +25,9 @@ import sys
 SHARED_PREFIXES = (
     "kernel/",
     "ports/api/",
+    "ports/arch/arm64/contract/",
+    "ports/arch/arm64/vm/",
+    "guest/installer/",
     "ports/host/linux/vm/",
     "ports/upstream/memory/",
     "scripts/ci/",
@@ -34,11 +37,15 @@ SHARED_EXACT = (
     "ports/CMakeLists.txt",
     "ports/host/linux/platform_clock.h",
     "ports/upstream/CMakeLists.txt",
+    "ports/upstream.lock",
 )
 
 # ORD ordinary guest/regression sources and tests.
 ORD_PREFIXES = (
     "ports/arch/arm64/",
+    "ports/arch/x86_64/",
+    "ports/dsmos/",
+    "ports/host/linux/audio/",
     "ports/host/linux/image/",
     "ports/host/linux/sud/",
     "ports/runner/",
@@ -54,7 +61,7 @@ ORD_PREFIXES = (
     "ports/upstream/signal/",
     "ports/upstream/tests/",
     "ports/upstream/threads/",
-    "tests/ports/UnRosetta2/",
+    "tests/ports/",
 )
 ORD_EXACT = (
     "ports/upstream/devices/CMakeLists.txt",

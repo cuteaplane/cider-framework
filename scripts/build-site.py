@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Makes idroid.run from site/: what .github/workflows/site.yml publishes.
+"""Builds a local copy of the upstream iDroid site from site/.
 
 A page in site/ is an index.html (site/index.html is /, site/devices/index.html is /devices/)
 that holds both of its languages: an element whose class is "en" or "zh" is in that language

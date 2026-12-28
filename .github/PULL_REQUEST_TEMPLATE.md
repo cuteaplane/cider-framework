@@ -1,6 +1,5 @@
 <!--
-Thank you for the pull request. An automated review reads this description, and
-the maintainer decides from it, so what is written here saves a round.
+Thank you for contributing to Cider Framework.
 Every pull request is read: @-mention the maintainer only for a disagreement,
 a decision or coordination, not to ask for a review or a merge.
 Delete the sections and comments that do not apply.
@@ -14,7 +13,7 @@ Delete the sections and comments that do not apply.
 
 <!--
 What you ran and what you observed. For a change in what users see or operate:
-the device (model, SoC/GPU, Android version) or Linux desktop/Wayland setup,
+the Linux host (kernel, CPU/GPU, compositor), guest architecture and build,
 what you did, what happened. For the graphical launcher, include
 `python3 -B -m unittest -v ui/test_launcher.py` and relevant desktop checks.
 Say plainly what you could not test (a device, desktop, or a guest you do not have).

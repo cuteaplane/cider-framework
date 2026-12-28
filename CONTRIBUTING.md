@@ -38,9 +38,7 @@ GPU patches belong in `gpu/patches/<source>/`. Use unnumbered `<slug>.patch` fil
 
 Run the tests relevant to your changes before opening a PR. Add regression tests when practical for bug fixes. If you lack the necessary hardware, simply state that you haven't tested it on hardware.
 
-CI checks DCO sign-offs, SPDX identifiers, and GPU patches, and selects tests based on the changed paths. When adding a new test path, update the `plan` job in `.github/workflows/test.yml` and its tests in `scripts/test_ci_plan.py`.
-
-For changes to Android settings or existing translations, see [docs/settings-and-translations.md](docs/settings-and-translations.md).
+CI checks DCO sign-offs, SPDX identifiers and GPU patches. Linux host, launcher and fwprep checks are selected in `.github/workflows/test.yml`; synthetic ARM64e and display checks use `.github/workflows/ports.yml` and `scripts/ci/ports_paths.py`. Update the corresponding path filters and `scripts/test_ci_plan.py` when adding coverage. CI does not download Apple firmware or boot a real desktop.
 
 Do not commit `build/`, `work/`, personal configuration, local system materials, or session data.
 
@@ -123,9 +121,7 @@ GPU 相关补丁放在 `gpu/patches/<source>/`，采用不带编号的 `<slug>.p
 
 提交 PR 前，请运行与修改相关的测试。修复 Bug 时，条件允许的话应补充回归测试。如果缺少必要的硬件，请直接注明未实测。
 
-CI 会检查 DCO 签署、SPDX 标识及 GPU 补丁，并根据修改的路径选择测试。新增测试路径时，请同时更新 `.github/workflows/test.yml` 中的 `plan` 任务及 `scripts/test_ci_plan.py` 中的相应测试。
-
-修改 Android 设置或现有翻译时，请参考 [docs/settings-and-translations.md](docs/settings-and-translations.md)。
+CI 会检查 DCO 签署、SPDX 标识及 GPU 补丁。Linux 宿主、启动器和 fwprep 检查由 `.github/workflows/test.yml` 选择；ARM64e 和显示合成测试由 `.github/workflows/ports.yml` 及 `scripts/ci/ports_paths.py` 选择。新增测试时，请同步更新相应路径规则及 `scripts/test_ci_plan.py`。CI 不下载 Apple 固件，也不启动真实桌面。
 
 不要提交 `build/`、`work/`、个人配置、本地系统材料或会话数据。
 

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Checks gpu/patches as the series of commits it is (scripts/test-gpu-patches.sh), where the
-# patches, the pinned commits or the scripts that apply them change. The APK workflow builds
-# what the whole series leaves; this one says of each patch that it applies, reads as
+# patches, the pinned commits or the scripts that apply them change. Each patch applies, reads as
 # scripts/gpu-sources.sh save writes it, and compiles by itself.
 #
 # The two series run in parallel. On pull requests, commits before the first patch that

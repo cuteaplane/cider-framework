@@ -18,12 +18,8 @@ scripts/test-abi.sh xnu [test...]      # on a Mac: do the kept records still hol
 scripts/test-abi.sh [test...]          # under ikernel (device, emulator or IDROID_TARGET=local)
 ```
 
-CI runs the last two (`.github/workflows/test.yml`): the comparison with `ikernel` on every
-pull request, beside the guest tests, and `xnu` on the Mac that builds the guest programs.
-That build is kept, and the Mac is not taken again until a test, a kept record or a script
-that builds or compares them changes: the kept records are checked against a real XNU each
-time one of those does. A macOS that answers differently from the one they were written on
-shows up there, at the next such change, not as a failure of `ikernel`.
+These comparisons require a Mac or a prepared guest. Run them locally; Cider's
+Linux CI runs synthetic guests and does not download Apple firmware.
 
 ## Writing a test
 

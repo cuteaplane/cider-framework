@@ -41,47 +41,54 @@ class TestPlan(unittest.TestCase):
             output = repo / 'workflow-output'
             subprocess.run(['bash', '-e', '-c', self.plan], cwd=repo, check=True,
                            capture_output=True, text=True, timeout=10,
-                           env=dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_OUTPUT=str(output)))
+                           env=dict(os.environ, GITHUB_EVENT_NAME='pull_request', RUNNER_TEMP=directory,
+                                    GITHUB_OUTPUT=str(output)))
             return dict(row.split('=', 1) for row in output.read_text(encoding='utf-8').splitlines())
 
-    def test_changed_sources_select_host_python_alongside_other_checks(self):
-        for path, expected in (
-            ('app/src/dev/idroid/panel/Gpu.java', ('android',)),
-            ('app/src/dev/idroid/panel/NetworkLink.java', ('android',)),
-            ('app/src/dev/idroid/panel/PanelView.java', ('android',)),
-            ('fw/isa_census.py', ()),
-            ('guest/dns/idroid-dns.c', ()),
-            ('gpu/host/gpu-host.cpp', ('host',)),
-            ('gpu/host/control_wait.hpp', ('host',)),
-            ('kernel/gpu.cpp', ('guest', 'bench', 'host')),
-            ('tests/host/queuewaiterstest.cpp', ('host',)),
-            ('tests/host/surfacewritestest.cpp', ('host',)),
-        ):
+    def test_host_and_firmware_changes_are_independent(self):
+        for path in ('kernel/gpu.cpp', 'gpu/host/control_wait.hpp', 'scripts/cider-battery.py',
+                     'tests/host/test_gpu_unconfirmed_swap.py', 'ports/api/guest_memory.h',
+                     'gpu/sources.lock', 'gpu/patches/reims-vgpu/series', 'scripts/gpu-sources.sh'):
             with self.subTest(path=path):
                 actual = self.gates(path)
                 self.assertEqual(actual['host_py'], 'true')
-                for gate in expected:
-                    self.assertEqual(actual[gate], 'true')
+                self.assertEqual(actual['fwprep'], 'false')
+        actual = self.gates('tools/fwprep/with-apfs.sh')
+        self.assertEqual(actual, dict(fwprep='true', shell='true', host_py='false', ui='false'))
 
-    def test_a_docker_script_selects_the_bash_32_check(self):
-        actual = self.gates("docker/entrypoint.sh")
-        self.assertEqual(actual["bash32"], "true")
-        self.assertEqual(actual["host_py"], "false")
+    def test_linux_scripts_do_not_require_a_guest(self):
+        self.assertEqual(self.gates('images/linux/build-initrd.sh'),
+                         dict(fwprep='false', shell='true', host_py='false', ui='false'))
+
+    def test_ports_suites(self):
+        from scripts.ci.ports_paths import classify
+        for path, expected in (
+            ('tests/ports/A1/entry.cpp', (True, False)),
+            ('ports/arch/x86_64/image/image.cpp', (True, False)),
+            ('ports/arch/arm64/vm/guest_memory.cpp', (True, True)),
+            ('ports/upstream.lock', (True, True)),
+            ('guest/installer/adhoc_sign.h', (True, True)),
+            ('ports/upstream/devices/display/mobile_display.cpp', (False, True)),
+            ('ports/unrosetta2/README.md', (False, False)),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(classify(path)[:2], expected)
 
     def test_launcher_changes_select_launcher_tests(self):
         for path in ('ui/launcher.py', 'ui/shell.qml', 'ui/DesktopDisplay.qml', 'scripts/cider-ui.sh'):
             with self.subTest(path=path):
                 actual = self.gates(path)
                 self.assertEqual(actual['ui'], 'true')
-        self.assertEqual(self.gates('scripts/cider-ui.sh')['bash32'], 'true')
+        self.assertEqual(self.gates('scripts/cider-ui.sh')['shell'], 'true')
         self.assertEqual(self.gates('ui/shell.qml')['host_py'], 'false')
 
     def test_desktop_scripts_select_host_python_tests(self):
-        for path in ('scripts/run-macos-desktop.sh', 'scripts/restore-dev-env.sh'):
+        for path in ('scripts/run-macos-desktop.sh', 'scripts/run-macos27-arm64e-desktop.sh',
+                     'scripts/restore-dev-env.sh'):
             with self.subTest(path=path):
                 actual = self.gates(path)
                 self.assertEqual(actual['host_py'], 'true')
-                self.assertEqual(actual['bash32'], 'true')
+                self.assertEqual(actual['shell'], 'true')
                 self.assertEqual(actual['ui'], 'false')
 
     def test_unrelated_docs_do_not_select_host_python(self):

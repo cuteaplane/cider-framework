@@ -25,7 +25,8 @@ on:
   pull_request:
     paths:
       - 'ports/**'
-      - 'tests/ports/UnRosetta2/**'
+      - 'tests/ports/**'
+      - 'guest/installer/**'
       - 'kernel/**'
       - 'scripts/ci/**'
       - '.github/workflows/ports.yml'
@@ -33,7 +34,8 @@ on:
     branches: [main, 'ci/**']
     paths:
       - 'ports/**'
-      - 'tests/ports/UnRosetta2/**'
+      - 'tests/ports/**'
+      - 'guest/installer/**'
       - 'kernel/**'
       - 'scripts/ci/**'
       - '.github/workflows/ports.yml'
@@ -76,7 +78,7 @@ jobs:
           case "$EVENT" in
             pull_request)
               if ! git rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
-                python3 scripts/ci/ports_paths.py --none --github-output "$GITHUB_OUTPUT"
+                python3 scripts/ci/ports_paths.py --all --github-output "$GITHUB_OUTPUT"
                 exit 0
               fi
               git diff --no-renames --name-only HEAD^1 HEAD \
@@ -97,19 +99,22 @@ jobs:
   ord:
     needs: plan
     if: needs.plan.outputs.ord == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
+    env:
+      CC: clang-21
+      CXX: clang++-21
     steps:
       - uses: actions/checkout@v7
       - name: Dependencies (ORD)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q cmake ninja-build clang pkg-config libxkbcommon-dev libssl-dev libboost-dev
+          sudo apt-get install -y -q cmake ninja-build clang-21 pkg-config libxkbcommon-dev libssl-dev libboost-dev
       - name: Configure ORD ports build
         run: |
           cmake -S ports -B build/ports-ord -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER=clang++-21 \
             -DCIDER_BUILD_TESTS=ON \
             -DCIDER_BUILD_UNROSETTA2=ON \
             -DCIDER_UNROSETTA2_BACKEND=dynarmic \
@@ -120,38 +125,33 @@ jobs:
         run: |
           ctest --test-dir build/ports-ord -N -L ord > ord-tests.txt
           cat ord-tests.txt
-          grep -q 'Total Tests:' ord-tests.txt
-          ! grep -q 'Total Tests: 0' ord-tests.txt
+          grep -q 'unrosetta2_dynamic_guest' ord-tests.txt
+          grep -q 'unrosetta2_runtime_sched' ord-tests.txt
       - name: Build ORD targets
         run: cmake --build build/ports-ord --parallel 4
       - name: ORD ordinary regression tests
-        run: ctest --test-dir build/ports-ord -L ord --output-on-failure
-      - name: ORD CLI architecture entry regression
-        run: |
-          ctest --test-dir build/ports-ord -N -R '^cider_guest_arch_entry$' > entry-tests.txt
-          cat entry-tests.txt
-          if grep -q 'cider_guest_arch_entry' entry-tests.txt; then
-            ctest --test-dir build/ports-ord -R '^cider_guest_arch_entry$' --output-on-failure
-          else
-            echo "cider_guest_arch_entry is not registered; skipping"
-          fi
+        run: ctest --test-dir build/ports-ord -L ord --no-tests=error --output-on-failure
+      - name: CLI architecture entry regression
+        run: ctest --test-dir build/ports-ord -R '^cider_guest_arch_entry$' --no-tests=error --output-on-failure
+      - name: Shared services and native ports
+        run: ctest --test-dir build/ports-ord -LE ord -E '^cider_guest_arch_entry$' --no-tests=error --output-on-failure
 
   disp:
     needs: plan
     if: needs.plan.outputs.disp == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Dependencies (DISP)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q cmake ninja-build clang pkg-config libxkbcommon-dev
+          sudo apt-get install -y -q cmake ninja-build clang-21 pkg-config libxkbcommon-dev libssl-dev
       - name: Configure headless panel tests (Wayland client OFF)
         run: |
           cmake -S ports/host/linux/panel -B build/ports-disp-panel -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER=clang++-21 \
             -DCIDER_PANEL_BUILD_WAYLAND=OFF
       - name: Build headless panel tests
         run: cmake --build build/ports-disp-panel --parallel 4
@@ -166,7 +166,7 @@ jobs:
         run: |
           cmake -S ports/upstream/devices/display -B build/ports-disp-display -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER=clang++-21 \
             -DCIDER_PANEL_BUILD_WAYLAND=OFF \
             -DCIDER_BUILD_UNROSETTA2=OFF \
             -DCIDER_BUILD_TESTS=OFF \
