@@ -414,3 +414,8 @@ if(CIDER_BUILD_TESTS)
     set_tests_properties(unrosetta2_surface_lifecycle PROPERTIES LABELS "ord;disp")
   endif()
 endif()
+
+option(CIDER_UNROSETTA2_NATIVE_BRIDGE "Build isolated Intel leaf calls and probes" OFF)
+if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
+  add_subdirectory(../arch/arm64/native_bridge native_bridge)
+endif()
