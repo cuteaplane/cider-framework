@@ -33,14 +33,21 @@
 +    const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && (!conf.enable_cycle_counting || link_cycles) &&
                                     !conf.very_verbose_debugging_output;
      for (auto iter = block.begin(); iter != block.end(); ++iter) {
-@@ -449,5 +462,5 @@
+@@ -449,5 +462,12 @@
      reg_alloc.AssertNoMoreUses();
 
 -    if (conf.enable_cycle_counting) {
 +    if (conf.enable_cycle_counting && !link_cycles) {
          EmitAddCycles(block.CycleCount());
++        // BR/BLR and RET already stored the destination PC. Their cache
++        // hit paths bypass the normal budget check. Use the flags from
++        // EmitAddCycles before the indirect lookup clobbers them.
++        if (boost::get<IR::Term::FastDispatchHint>(&block.TerminalRef()) ||
++            boost::get<IR::Term::PopRSBHint>(&block.TerminalRef())) {
++            code.jle(code.GetForceReturnFromRunCodeAddress());
++        }
          host_flags_hold_nzcv = false;  // its sub changed the host flags
-@@ -3576,5 +3589,9 @@
+@@ -3576,5 +3596,9 @@
 
      if (conf.enable_cycle_counting) {
 -        code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
@@ -51,7 +58,7 @@
 +        }
 
          patch_information.Add(terminal.next, PatchInformation::JG, code.getCurr());
-@@ -3605,5 +3622,10 @@
+@@ -3605,5 +3629,10 @@
      code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
      code.mov(qword[r15 + JSO(pc)], rax);
 -    code.ForceReturnFromRunCode();
@@ -63,7 +70,7 @@
 +    }
  }
 
-@@ -3785,16 +3807,10 @@
+@@ -3785,16 +3814,10 @@
  }
 
 -void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {

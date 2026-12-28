@@ -131,9 +131,60 @@ void compare_and_branch() {
     }
   }
 }
+// BR, BLR and RET publish their destination before the dispatcher probes
+// its cache. Even a hit must return to the scheduler at the slice boundary.
+void indirect_budget() {
+  constexpr uint64_t target = code + 8;
+  constexpr uint32_t blr = 0xd63f0040;
+  for (uint32_t op : {0xd61f0040u, blr, 0xd65f0040u}) {  // br/blr/ret x2
+    const std::array<uint32_t, 8> ops{
+        op, svc, 0xd28000e1, svc,  // target: mov x1,#7; svc
+        0x91000421, op,            // loop: add x1,x1,#1; branch x2
+        0xd51b4403, svc};          // msr fpcr,x3; svc
+    Guest guest;
+    std::string error;
+    std::vector<Segment> segments{
+        {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute}};
+    assert(guest.install(segments, error));
+    guest.pc = code;
+    auto engine = create_engine(guest);
+    assert(engine);
+    for (size_t budget : {1, 3, 1, 3}) {
+      thread::CpuContext cpu{};
+      cpu.pc = code;
+      cpu.x[2] = target;
+      cpu.x[30] = 123;
+      cpu.nzcv = 0x60000000;
+      const auto run = engine->run(guest, cpu, budget);
+      const bool stop = budget == 1;
+      assert(run.stop == (stop ? api::ExecutionStop::Budget : api::ExecutionStop::Syscall));
+      assert(run.pc == cpu.pc && cpu.pc == target + (stop ? 0 : 8));
+      assert(cpu.x[1] == (stop ? 0 : 7) && cpu.x[2] == target);
+      assert(cpu.x[30] == (op == blr ? code + 4 : 123) && cpu.nzcv == 0x60000000);
+    }
+    thread::CpuContext cpu{};
+    constexpr auto loop = code + 16;
+    cpu.pc = cpu.x[2] = loop;
+    for (size_t iterations : {1, 4096, 17}) {
+      const auto before = cpu.x[1];
+      const auto run = engine->run(guest, cpu, 2 * iterations);
+      assert(run.stop == api::ExecutionStop::Budget && run.pc == loop && cpu.pc == loop);
+      assert(cpu.x[1] == before + iterations && cpu.x[2] == loop);
+      assert(cpu.x[30] == (op == blr ? loop + 8 : 0));
+    }
+    // FPCR writes also dispatch indirectly, using the updated mode.
+    cpu.pc = code + 24;
+    cpu.x[3] = 1u << 22;
+    const auto change = engine->run(guest, cpu, 1);
+    assert(change.stop == api::ExecutionStop::Budget && change.pc == code + 28);
+    assert(cpu.pc == change.pc && cpu.fpcr == cpu.x[3]);
+    assert(engine->run(guest, cpu, 1).stop == api::ExecutionStop::Syscall);
+  }
+}
 }  // namespace
 
 int main() {
+  indirect_budget();
   relink_after_write();
   bit_loop();
   compare_and_branch();
