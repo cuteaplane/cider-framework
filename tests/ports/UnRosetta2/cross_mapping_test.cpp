@@ -16,6 +16,49 @@ constexpr uint64_t page = arch::arm64::kPageSize;
 constexpr uint32_t rw = Read | Write;
 constexpr uint32_t svc = 0xd4001001;
 
+// Every value before the potential abort is overwritten later in the same
+// block. Forwarding reads must not move the earlier writes past the fault.
+// Even an unused read into XZR must still take the fault.
+void fault_registers(bool store) {
+  const std::array<uint32_t, 12> ops{
+      0x52824681, 0x9100cc22,  // mov w1,#0x1234; add x2,x1,#0x33
+      0xd10083ff, 0x4f02e743,  // sub sp,sp,#32; movi v3.16b,#0x5a
+      0xeb01003f,              // cmp x1,x1
+      store ? 0x3d800003u : 0xf940001fu,  // str q3,[x0] or ldr xzr,[x0]
+      0xd2800121, 0xd2800102,  // mov x1,#9; mov x2,#8
+      0x910083ff, 0x4f00e563,  // add sp,sp,#32; movi v3.16b,#11
+      0xeb02003f, svc};        // cmp x1,x2; svc
+  constexpr uint64_t data = code + page;
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  guest.sp = data + page - 16;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (bool fault : {false, true, false}) {
+    assert(guest.protect(data, page, fault ? (store ? Read : 0) : rw) == 0);
+    thread::CpuContext cpu{};
+    cpu.pc = code;
+    cpu.sp = guest.sp;
+    cpu.x[0] = data;
+    cpu.x[1] = UINT64_MAX;
+    const auto run = engine->run(guest, cpu, 32);
+    assert(run.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+    assert(cpu.pc == code + (fault ? 5 * sizeof(uint32_t) : sizeof(ops)));
+    assert(run.pc == cpu.pc);
+    assert(cpu.sp == guest.sp - (fault ? 32 : 0));
+    assert(cpu.x[1] == (fault ? 0x1234 : 9));
+    assert(cpu.x[2] == (fault ? 0x1267 : 8));
+    const uint64_t lane = fault ? 0x5a5a5a5a5a5a5a5aULL : 0x0b0b0b0b0b0b0b0bULL;
+    assert(cpu.q[3][0] == lane && cpu.q[3][1] == lane);
+    assert(cpu.nzcv == (fault ? 0x60000000 : 0x20000000));
+  }
+}
+
 void exercise(uint64_t boundary) {
   // LDR/STR W1, X1 and Q1, then LDRH/STRH W1 at [X0], each followed by SVC.
   constexpr std::array<uint32_t, 19> ops{
@@ -153,6 +196,8 @@ void exercise(uint64_t boundary) {
 }  // namespace
 
 int main() {
+  fault_registers(false);
+  fault_registers(true);
   exercise(0x300004000);
   exercise(0x74815e8000);
   exercise(arch::arm64::kGuestAddressLimit - page);
