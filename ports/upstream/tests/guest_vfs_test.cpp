@@ -160,6 +160,32 @@ void private_tmp(b::Vfs& fs, Fixture& f) {
   assert(fs.rename(d::AT_FDCWD_, "/tmp/sample", d::AT_FDCWD_, "/sample").err == d::EROFS_);
   f.source_unchanged();
 }
+void profile_lookup(b::Vfs& fs, const Fixture& fixture) {
+  const std::string dir = "/System/Library/Sandbox/Profiles/";
+  const auto host = fixture.top + "/root" + dir;
+  std::filesystem::create_directories(host);
+  const auto add = [&](const char* leaf, char value) {
+    b::OwnedFd file(::open((host + leaf).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+    assert(file.get() >= 0 && ::write(file.get(), &value, 1) == 1);
+  };
+  const auto check = [&](const char* leaf, char value) {
+    auto r = fs.open(d::AT_FDCWD_, dir + leaf, d::O_RDONLY_ | d::O_NOFOLLOW_ANY_);
+    assert(!r.err);
+    char data = 0;
+    assert(fs.read(r.v0, &data, 1, nullptr).v0 == 1 && data == value);
+    assert(!fs.close(r.v0).err);
+  };
+  add("example.sb", 'a');
+  check("Example.sb", 'a');
+  add("Example.sb", 'b');
+  check("Example.sb", 'b');
+  assert(fs.open(d::AT_FDCWD_, dir + "EXAMPLE.sb", 0).err == d::ENOENT_);
+  assert(fs.open(d::AT_FDCWD_, dir + "missing.sb", 0).err == d::ENOENT_);
+  assert(::symlink("example.sb", (host + "alias.sb").c_str()) == 0);
+  assert(fs.open(d::AT_FDCWD_, dir + "Alias.sb", 0).err);
+  assert(fs.open(d::AT_FDCWD_, "/Sample", 0).err == d::ENOENT_);
+}
+
 int main() {
   Fixture fixture;
   b::Vfs fs;
@@ -168,5 +194,6 @@ int main() {
   fd_io(fs);
   paths_and_directory(fs);
   private_tmp(fs, fixture);
+  profile_lookup(fs, fixture);
   std::puts("PASS guest-scoped VFS: paths, readonly root, offsets, FD lifecycle, attr ABI, isolated writable tmp");
 }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cerrno>
+#include <memory>
 #include <string_view>
 #include <optional>
 #include <cstdio>
@@ -1417,6 +1418,46 @@ const char* Vfs::device(Kind k) {
     default: return nullptr;
   }
 }
+// Named Seatbelt profiles can have different capitalization in the firmware
+// and the requesting service. On a case-sensitive extraction, resolve only a
+// unique ASCII match in the original profile directory. Never invent a policy.
+static int pin_profile(int root, std::string_view path, int flags, OwnedFd& out) {
+  constexpr std::string_view dir = "/System/Library/Sandbox/Profiles/";
+  if (!path.starts_with(dir)) return d::ENOENT_;
+  const auto leaf = path.substr(dir.size());
+  if (!leaf.ends_with(".sb") || leaf.find('/') != leaf.npos) return d::ENOENT_;
+  OwnedFd parent;
+  if (scoped_open(parent, root, dir.data(), O_RDONLY | O_DIRECTORY, d::O_NOFOLLOW_ANY_))
+    return d::ENOENT_;
+  const auto close_dir = [](DIR* dir) { ::closedir(dir); };
+  std::unique_ptr<DIR, decltype(close_dir)> entries(::fdopendir(parent.get()));
+  if (!entries) return d::ENOENT_;
+  const int fd = parent.release();  // owned by entries until closedir
+  const auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+  std::string match;
+  for (;;) {
+    errno = 0;
+    const dirent* entry = ::readdir(entries.get());
+    if (!entry) {
+      if (errno || match.empty()) return d::ENOENT_;
+      break;
+    }
+    const std::string_view name(entry->d_name);
+    if (!std::equal(name.begin(), name.end(), leaf.begin(), leaf.end(),
+                    [&](char a, char b) { return fold(a) == fold(b); })) continue;
+    if (name == leaf || !match.empty()) return d::ENOENT_;
+    match = name;
+  }
+  OwnedFd file;
+  if (int e = scoped_open(file, fd, match.c_str(), O_PATH | O_NOFOLLOW | flags,
+                          kResolveBeneath | d::O_NOFOLLOW_ANY_)) return e;
+  struct stat st{};
+  if (::fstat(file.get(), &st)) return host_error();
+  if (!S_ISREG(st.st_mode)) return d::ENOENT_;
+  out.reset(file.release());
+  return 0;
+}
+
 int Vfs::pin(const std::string& path, int flags, bool no_symlinks, OwnedFd& out,
              bool unique) const {
   if (const char* rel = tmp_suffix(path)) {
@@ -1433,8 +1474,9 @@ int Vfs::pin(const std::string& path, int flags, bool no_symlinks, OwnedFd& out,
   } else if (const char* dev = device(kind(path))) {
     out.reset(::open(dev, flags | O_CLOEXEC | O_PATH | O_NOFOLLOW));
   } else {
-    return scoped_open(out, root_, path.c_str(), O_PATH | flags,
-                       no_symlinks ? d::O_NOFOLLOW_ANY_ : 0);
+    const int error = scoped_open(out, root_, path.c_str(), O_PATH | flags,
+                                  no_symlinks ? d::O_NOFOLLOW_ANY_ : 0);
+    return error == d::ENOENT_ ? pin_profile(root_, path, flags, out) : error;
   }
   return out.get() < 0 ? host_error() : 0;  // no less-restrictive fallback
 }
