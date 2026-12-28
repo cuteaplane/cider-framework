@@ -140,6 +140,15 @@ build/arm64-jit/unrosetta2/unrosetta2 build/arm64-jit/hello.macho
 ctest --test-dir build/arm64-jit -R '^unrosetta2_' --output-on-failure
 ```
 
+**空闲调度与跨进程回复**。所有 ARM64 虚拟线程停放后，工作队列请求和延迟接收的 Mach 消息都能唤醒所属任务。调度器在客体最近期限与 2 ms 兜底时间中取较早者。收到通知后，原接收者仍需核对端口代际和接收权，已完成的发送阶段不会重放。
+
+启用 `CIDER_BUILD_TESTS` 后，可用以下测试检查空队列、端口集合、跨进程唤醒、接收权移交和名称复用。两项测试均无需 macOS 固件。
+
+```bash
+cmake --build build/arm64-jit --target unrosetta2_idle_workloops unrosetta2_mach_msg2_vector
+ctest --test-dir build/arm64-jit -R '^unrosetta2_(idle_workloops|mach_msg2_vector)$' --output-on-failure
+```
+
 **[Unicorn 2](https://github.com/unicorn-engine/unicorn)**（启用 UnRosetta2 时的默认后端）：也可直接安装带 ARM64 支持的 Unicorn 2 开发包，省略 pip 和 `CMAKE_PREFIX_PATH`。Unicorn 2.1.4 不提供可验证的 ARMv8.3 指针认证语义；它不能作为真正指针认证能力的验收后端。它作为指令级对照后端，主性能路径使用 Dynarmic。需要真正指针认证能力的调用方可指定
 `--require-pointer-authentication`；当前两后端均会在客体执行前明确拒绝（退出码 2）。
 
