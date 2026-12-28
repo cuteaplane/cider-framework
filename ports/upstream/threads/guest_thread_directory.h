@@ -59,6 +59,9 @@ class GuestThreadDirectory {
     // Ready continuation, not a completed guest syscall. The execution
     // adapter consumes this once, then completes the saved trap itself.
     std::optional<WaitCompletion> completion;
+    // A wait can complete while suspended. Preserve the continuation and
+    // completion; only scheduling is inhibited until the last resume.
+    uint32_t suspend_count = 0;
   };
 
   GuestThreadDirectory() = default;
@@ -82,7 +85,8 @@ class GuestThreadDirectory {
   uint64_t next_tid() const { return next_tid_; }
   bool runnable(uint32_t port) const {
     const auto it = entries_.find(port);
-    return it != entries_.end() && it->second.state == ThreadState::runnable;
+    return it != entries_.end() && it->second.state == ThreadState::runnable &&
+           !it->second.suspend_count;
   }
   bool can_create() const {
     return next_tid_ && next_tid_ != UINT64_MAX && size() < MaxThreads;
@@ -182,7 +186,8 @@ class GuestThreadDirectory {
     auto it = entries_.upper_bound(previous);
     for (size_t i = 0; i < entries_.size(); ++i) {
       if (it == entries_.end()) it = entries_.begin();
-      if (it->second.state == ThreadState::runnable) return current_ = it->first;
+      if (it->second.state == ThreadState::runnable && !it->second.suspend_count)
+        return current_ = it->first;
       ++it;
     }
     current_ = 0;

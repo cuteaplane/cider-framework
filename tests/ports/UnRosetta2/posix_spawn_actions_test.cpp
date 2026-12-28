@@ -68,7 +68,7 @@ struct Memory {
     for (size_t offset : {68u,72u,76u,112u,116u,120u,124u})
       put(Attr + offset, UINT32_MAX, 4);
     // Padding is not a meaningful setting. It may be nonzero.
-    put(Attr+106, 0x8371, 2);
+    put(Attr+107, 0x83, 1);
   }
 
   static Memory valid() {
@@ -148,9 +148,34 @@ bool descriptors() {
     m.put(Files + 4, 2, 4);
     CHECK(parse(m.reader(), Desc, plan) == d::EINVAL_);
     m.put(Files + 4, 1, 4);
-    m.put(Files + 8, 0, 4);
-    CHECK(parse(m.reader(), Desc, plan) == d::ENOTSUP_);
+    m.put(Files + 8, 0, 4);  // PSPA_SPECIAL with no valid selector
+    CHECK(parse(m.reader(), Desc, plan) == d::EINVAL_);
     CHECK(plan.watch_ports == std::vector<uint32_t>{0x6403});
+    m.put(Files + 28, 4, 4);  // TASK_BOOTSTRAP_PORT
+    CHECK(parse(m.reader(), Desc, plan) == 0);
+    CHECK(plan.watch_ports.empty() && plan.special_ports.size() == 1);
+    CHECK(plan.special_ports[0].which == 4 && plan.special_ports[0].name == 0x6403);
+    m.pair(2, 56, Files);  // only one action for two records
+    CHECK(parse(m.reader(), Desc, plan) == d::EINVAL_);
+    CHECK(plan.special_ports.size() == 1 && plan.special_ports[0].name == 0x6403);
+  }
+  {
+    Memory m;
+    Plan plan;
+    m.pair(2, 8 + 3 * 24, Files);
+    m.put(Files, 4, 4);
+    m.put(Files + 4, 3, 4);
+    for (size_t i = 0; i < 4; ++i) {
+      m.put(Files + 8 + i * 24, 4, 4);  // PSPA_REGISTERED_PORTS
+      m.put(Files + 16 + i * 24, 0x6403 + i, 4);
+    }
+    CHECK(parse(m.reader(), Desc, plan) == 0);
+    const std::vector<uint32_t> ports{0x6403, 0x6404, 0x6405};
+    CHECK(plan.registered_ports == ports);
+    m.pair(2, 8 + 4 * 24, Files);
+    m.put(Files + 4, 4, 4);
+    CHECK(parse(m.reader(), Desc, plan) == d::EINVAL_);
+    CHECK(plan.registered_ports == ports);
   }
   {
     Memory m;
@@ -191,6 +216,19 @@ bool descriptors() {
     CHECK(parse(m.reader(), Desc, plan) == d::EFAULT_);
     CHECK((*plan.attrs.coalitions)[1][0] == 123);
   }
+  for (size_t size : {248u, 256u}) {
+    Memory m;
+    Plan plan;
+    m.pair(0, size, Attr);
+    m.pair(8, 128, Files);
+    m.put(Attr + size - 8, Files, 8);  // psa_conclave_id
+    m.path(Files, "com.apple.backboardd.conclave");
+    CHECK(parse(m.reader(), Desc, plan) == 0);
+    CHECK(plan.conclave == "com.apple.backboardd.conclave");
+    m.put(Attr + size - 8, Files + 8, 8);
+    CHECK(parse(m.reader(), Desc, plan) == d::EINVAL_);
+    CHECK(plan.conclave == "com.apple.backboardd.conclave");
+  }
   auto m=Memory::valid();
   Plan p=sentinel();
   const auto before=m.bytes;
@@ -213,6 +251,61 @@ bool descriptors() {
   CHECK(parse(empty.reader(),Desc,p)==0 && p.actions.empty() && p.attrs.empty());
   empty.default_attr();
   CHECK(parse(empty.reader(),Desc,p)==0 && p.attrs.empty());
+  return true;
+}
+
+bool launchd_setexec() {
+  // macOS 27 xpcproxy: smd/securityd, logd and idroid-dns differ in
+  // throttle timeout and QoS clamp. Relocate the two extension mirrors.
+  constexpr uint64_t ports = Base + 0x1000, mac = Base + 0x2000;
+  Memory m;
+  m.default_attr();
+  m.pair(0, 256, Attr);
+  m.put(Attr, 0x4040, 2);
+  m.put(Attr + 40, 0xfe, 8);
+  m.put(Attr + 64, 0x8000, 2);
+  m.put(Attr + 68, 30, 4);
+  m.put(Attr + 107, 0, 1);
+  m.put(Attr + 168, 1, 1);
+  m.put(Attr + 200, ports, 8);
+  m.put(Attr + 208, mac, 8);
+  m.pair(1, Header + 3 * Record, Files);
+  m.file_count(4, 3);
+  for (int fd = 0; fd < 3; ++fd) {
+    m.put(m.action(fd) + 4, fd, 4);
+    m.put(m.action(fd) + 8, fd ? 0x20002 : 0x20000, 4);
+    m.path(m.action(fd) + 14, "/dev/null");
+  }
+  m.pair(2, 32, ports);
+  m.put(ports, 2, 4);
+  m.put(ports + 4, 1, 4);
+  m.put(ports + 16, 0x6403, 4);
+  m.put(ports + 28, 4, 4);  // PSPA_SPECIAL, TASK_BOOTSTRAP_PORT
+  m.pair(3, 152, mac);
+  m.put(mac, 2, 4);
+  m.put(mac + 4, 1, 4);
+  std::copy_n("Sandbox", 8, m.bytes.begin() + (mac - Base + 8));
+
+  struct Policy { uint32_t timeout; uint64_t clamp; };
+  for (const Policy policy : {Policy{10, 0}, Policy{1, 0}, Policy{10, 1}}) {
+    m.put(Attr + 80, policy.clamp, 8);
+    m.put(Attr + 184, policy.timeout, 4);
+    Plan plan;
+    CHECK(parse(m.reader(), Desc, plan) == 0);
+    CHECK(plan.attrs.setexec && plan.attrs.cloexec_default);
+    CHECK(!plan.attrs.coalitions && plan.attrs.jetsam_flags == 0x8000 &&
+          plan.attrs.jetsam_priority == 30);
+    CHECK(plan.special_ports.size() == 1 && plan.special_ports[0].which == 4 &&
+          plan.special_ports[0].name == 0x6403 && plan.sandbox_requested);
+    CHECK(plan.actions.size() == 3);
+    for (int fd = 0; fd < 3; ++fd) {
+      const auto& action = plan.actions[fd];
+      CHECK(action.kind == FileActionKind::Open && action.fd == fd &&
+            action.flags == (fd ? 0x20002u : 0x20000u) && action.path == "/dev/null");
+    }
+  }
+  m.put(Attr + 208, mac + 8, 8);
+  CHECK(rejects(m, d::EINVAL_));
   return true;
 }
 
@@ -261,7 +354,13 @@ bool action_validation() {
   m=Memory::valid(); m.put(m.action(2)+8,512,4); CHECK(rejects(m,d::EBADF_));
   m=Memory::valid(); m.put(m.action(3)+4,512,4); CHECK(rejects(m,d::EBADF_));
   m=Memory::valid(); m.put(m.action(1)+8,3,4); CHECK(rejects(m,d::EINVAL_));
-  m=Memory::valid(); m.put(m.action(1)+8,d::O_SHLOCK_,4); CHECK(rejects(m,d::ENOTSUP_));
+  m=Memory::valid(); m.put(m.action(1)+8,d::O_ASYNC_,4); CHECK(rejects(m,d::ENOTSUP_));
+  for (uint32_t lock : {d::O_SHLOCK_, d::O_EXLOCK_}) {
+    m=Memory::valid(); m.put(m.action(1)+8,d::O_WRONLY_|d::O_CREAT_|lock,4);
+    Plan locked;
+    CHECK(parse(m.reader(),Desc,locked)==0);
+    CHECK(locked.actions[1].flags==(d::O_WRONLY_|d::O_CREAT_|lock));
+  }
   m=Memory::valid(); m.put(m.action(1)+12,04640,2); CHECK(rejects(m,d::ENOTSUP_));
   m=Memory::valid(); m.fill(m.action(1)+14,1024,'x'); CHECK(rejects(m,d::ENAMETOOLONG_));
   m=Memory::valid(); m.fill(m.action(0)+8,1024,'x'); CHECK(rejects(m,d::ENAMETOOLONG_));
@@ -279,20 +378,25 @@ bool attr_validation() {
   m=Memory::valid(); m.pair(0,15,Attr); CHECK(rejects(m,d::EINVAL_));
   m=Memory::valid(); m.pair(0,256,Attr);
   { Plan p; CHECK(parse(m.reader(),Desc,p)==0); }
-  for (uint16_t flags : {0x1,0x40,0x80,0x400,0x8000}) {
+  for (uint16_t flags : {0x1,0x80,0x400,0x8000}) {
     m=Memory::valid(); m.put(Attr,flags,2);
     CHECK(rejects(m,d::ENOTSUP_));
   }
+  m=Memory::valid(); m.put(Attr,0x40,2);
+  { Plan p; CHECK(parse(m.reader(),Desc,p)==0 && p.attrs.setexec && !p.attrs.empty()); }
   m=Memory::valid(); m.put(Attr,0x4000,2);
   { Plan p; CHECK(parse(m.reader(),Desc,p)==0 && p.attrs.cloexec_default); }
   m=Memory::valid(); m.put(Attr+12,UINT32_MAX,4); CHECK(rejects(m,d::EINVAL_));
+  // Short port, MAC policy, persona and conclave blocks have known shapes.
+  constexpr int short_errors[] = {d::EINVAL_, d::EINVAL_, d::ENOTSUP_, d::ERANGE_,
+                                  d::ENOTSUP_, d::ENOTSUP_, d::EINVAL_};
   for (size_t i=2;i<9;++i) {
     m=Memory::valid(); m.pair(i,8,Files);
-    CHECK(rejects(m,d::ENOTSUP_));
+    CHECK(rejects(m,short_errors[i-2]));
   }
-  // Non-default fields are rejected even if the prefix flags are supported.
-  for (size_t offset : {16u,32u,40u,64u,80u,96u,104u,108u,128u,
-                        132u,160u,170u,180u,188u,240u}) {
+  // Unsupported fields are rejected even if the prefix flags are supported.
+  for (size_t offset : {16u,32u,40u,64u,96u,104u,108u,128u,
+                        132u,170u,180u,188u,240u}) {
     m=Memory::valid(); m.put(Attr+offset,1,1); CHECK(rejects(m,d::ENOTSUP_));
   }
   m=Memory::valid(); m.put(Attr+36,0x800,4); CHECK(rejects(m,d::ENOTSUP_));
@@ -378,7 +482,7 @@ bool application() {
 }  // namespace
 
 int main() {
-  if (!descriptors() || !memory_faults() || !action_validation() ||
-      !attr_validation() || !application()) return 1;
-  std::puts("posix_spawn_actions: 5 groups PASS (wire snapshots, faults, action/attribute validation, ordered isolated apply)");
+  if (!descriptors() || !launchd_setexec() || !memory_faults() ||
+      !action_validation() || !attr_validation() || !application()) return 1;
+  std::puts("posix_spawn_actions: 6 groups PASS (wire snapshots, launchd setexec, faults, action/attribute validation, ordered isolated apply)");
 }

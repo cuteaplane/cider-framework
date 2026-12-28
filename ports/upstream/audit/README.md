@@ -8,17 +8,16 @@ Owned by K8 (independent acceptance & audit). Does not modify K0–K7 code.
   1. **Source provenance** (`sources.*`): parses `compile_commands.json` from a
      configured build dir, confirms every source compiled into
      `cider_upstream_kernel_objs` resolves to `<repo>/kernel/*.cpp` (never a
-     copy under `ports/`), covers all 34 plan sources exactly once, and that no
+     copy under `ports/`), covers all 45 manifest sources exactly once, and that no
      copies of those `.cpp` files exist under `ports/`.
   2. **Upstream blob identity** (`blob.*`): verifies the manifest-locked
      upstream `kernel` tree hash (currently
-     `ba9e9bd14809a7b96f014042801d470571f4f0f9` at upstream commit
-     `80d3073e06673199a72c81adf46e987ec5813162`) and per-file git blob SHA-1
+     `7284baf79023148f15a4909f5f27581f08220845` at upstream commit
+     `1d3faa5824a24e01d8e4f6dd60ac62a5e602fa2a`) and per-file git blob SHA-1
      against the read-only upstream checkout, or against the same upstream
      commit in the repo git object store when the read-only checkout is the
-     older baseline; asserts ≥ 24 byte-identical `.cpp` and that all 23
-     "direct" files match (`bsd_fs.cpp` is a documented correctness patch:
-     `ATTR_CMNEXT_NOFIRMLINKPATH`; direct 24→23, unchanged 26→25).
+     older baseline; asserts ≥ 29 byte-identical `.cpp` files and that all 29
+     "direct" files match.
   3. **Objects / merged object / ELF symbols** (`objects.*`, `symbols.*`,
      `elf.*`, `link.*`): requires strong (`T`) definitions of
      `idroid::trap::bsd`, `idroid::trap::mach`, `idroid::ipc::mach_msg`,

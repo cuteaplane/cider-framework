@@ -68,12 +68,16 @@
 #include "iosurface.h"
 #include "loader.h"
 #include "log.h"
+#include "kcdata.h"
 #include "memobj.h"
 #include "path.h"
 #include "proc.h"
 #include "sandbox.h"
 #include "sensors.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
+#include "fsevents.h"
+#include "cellular.h"
 #include "tcp_endpoints.h"
 #include "session/path_safety.h"
 #include "shm.h"
@@ -944,7 +948,6 @@ int boot_main(const cider::runner::CliOptions& options) {
 
   // 4. CPU topology, shared arena, shared locks/caches and soft devices.
   // 在首次 fork 前初始化全局唯一的 kern.bootsessionuuid，避免 timed 等守护进程读到空 UUID 崩溃。
-  idroid::trap::init_boot_session_uuid();
   idroid::device_id::init();
   idroid::cpu_topo::init();
   idroid::shm::init();
@@ -962,8 +965,10 @@ int boot_main(const cider::runner::CliOptions& options) {
   }
   idroid::trap::init_status_lock();
   idroid::trap::init_ino_cache();
+  idroid::trap::init_boot_session();
   idroid::iokit::init_panel_power();
   idroid::battery::init();
+  idroid::cellular::init();
   idroid::sensors::init();
   idroid::wifi::init();
   // Serve the battery link before iokit::init() (upstream kernel/main.cpp order)
@@ -991,9 +996,13 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::ipc::init(first_pid);
   idroid::proc::init_first(first_pid);
   idroid::sysv_sem::init();
+  idroid::sysv_shm::init();
   idroid::fileport::init();
+  idroid::fsevents::init();
   if (idroid::darwin::g_macos_ssv) idroid::tcp_endpoints::init();
   idroid::memobj::init();
+  idroid::kcdata::init();
+  if (first_pid == 1) idroid::memobj::start_collector();
   idroid::iosurface::init();
   idroid::iokit::init_input();
 

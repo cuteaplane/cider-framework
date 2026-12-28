@@ -455,26 +455,6 @@ void test_pointer_scroll_touch() {
   check(q.enqueue_pointer(0x200, 0, 1, 0.25, 0.5, true, 200),
         "absolute pointer event enqueues");
   auto p = entry_at(guest, addr, 0);
-#if defined(__x86_64__)
-  check(p.size() == 28 + 32 + 32, "x86_64 pointer entry is 28+32+32 with one child");
-  if (p.size() == 28 + 32 + 32) {
-    check(le32(p.data() + 16) == kHidOptAbsolute && le32(p.data() + 24) == 2,
-          "pointer header options and event_count includes child");
-    check(le32(p.data() + 28) == 32 && le32(p.data() + 32) == 17 &&
-              le32(p.data() + 36) == kHidOptAbsolute,
-          "pointer fixed data size/type/options");
-    check(static_cast<int32_t>(le32(p.data() + 44)) == 16384 &&
-              static_cast<int32_t>(le32(p.data() + 48)) == 32768,
-          "pointer fixed-point coordinates");
-    check(le32(p.data() + 56) == 1, "pointer button mask");
-    check(le32(p.data() + 60) == 32 && le32(p.data() + 64) == 2 &&
-              le32(p.data() + 68) == kHidOptAbsolute && le32(p.data() + 72) == 1,
-          "pointer button child size/type/options/depth");
-    check(le32(p.data() + 76) == 1 && le32(p.data() + 80) == 0x10000 &&
-              p.data()[84] == 1 && p.data()[85] == 1 && le32(p.data() + 88) == 1,
-          "pointer child mask/pressure/number/clicks/state");
-  }
-#else
   check(p.size() == 28 + 48 + 60, "arm64 pointer entry is 28+48+60 with one child");
   if (p.size() == 28 + 48 + 60) {
     check(le32(p.data() + 16) == kHidOptAbsolute && le32(p.data() + 24) == 2,
@@ -489,24 +469,21 @@ void test_pointer_scroll_touch() {
     check(le32(p.data() + 68) == 1, "pointer button mask");
     const uint8_t* c = p.data() + 76;
     check(le64(c) == 200 && le64(c + 8) == 0x200, "pointer child repeats header timestamp/sender");
-    check(le32(c + 28) == 32 && le32(c + 32) == 2 && le32(c + 72) == 1,
-          "pointer child size/type/mask");
+    check(le32(c + 28) == 32 && le32(c + 32) == 2 && le32(c + 36) == kHidOptAbsolute &&
+              c[40] == 1 && le32(c + 44) == 1 && le32(c + 48) == 0x10000 &&
+              c[52] == 1 && c[53] == 1 && le32(c + 56) == 1,
+          "pointer child size/type/options/depth/mask/pressure/number/clicks/state");
   }
-#endif
   uint32_t tail = 0;
   check(guest_u32(guest, addr + 8, &tail), "read tail after pointer");
   check(q.enqueue_pointer(0x200, 1, 1, 0.1, 0.0, true, 201), "unchanged-button pointer enqueues");
   auto p2 = entry_at(guest, addr, tail);
-#if defined(__x86_64__)
-  check(p2.size() == 28 + 32, "x86_64 pointer without button change has no child");
-  if (p2.size() == 28 + 32) {
-    check(le32(p2.data() + 24) == 1, "pointer without child has event_count 1");
-    check(static_cast<int32_t>(le32(p2.data() + 44)) == 6554, "second pointer x updated");
-  }
-#else
   check(p2.size() == 28 + 48, "arm64 pointer without button change has no child");
-  check(le32(p2.data() + 24) == 1, "pointer without child has event_count 1");
-#endif
+  if (p2.size() == 28 + 48) {
+    double x = 0;
+    std::memcpy(&x, p2.data() + 44, sizeof x);
+    check(le32(p2.data() + 24) == 1 && x == 0.1, "pointer update has one event and a new x");
+  }
 
   uint32_t stail = 0;
   guest_u32(guest, addr + 8, &stail);

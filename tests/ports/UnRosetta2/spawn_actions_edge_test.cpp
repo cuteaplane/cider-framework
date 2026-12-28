@@ -31,7 +31,7 @@ constexpr size_t DescSize = 144, AttrSize = 248, AttrSize27 = 256;
 constexpr size_t Header = 8, Record = 1040, PathMax = 1024;
 constexpr size_t MaxActions = 256;
 constexpr uint16_t SetPgroup = 0x2, SetSigDefault = 0x4, SetSigMask = 0x8;
-constexpr uint16_t CloexecDefault = 0x4000;
+constexpr uint16_t SetExec = 0x40, CloexecDefault = 0x4000;
 constexpr int FdLimit = 512;
 
 int g_checks = 0;
@@ -108,8 +108,8 @@ struct Memory {
     for (size_t offset : {size_t(68), size_t(72), size_t(76), size_t(112),
                           size_t(116), size_t(120), size_t(124)})
       put32(attr + offset, 0xffffffffu);
-    // Alignment hole between psa_tecs and psa_platform may be nonzero.
-    put16(attr + 106, 0x8371);
+    // Alignment byte common to both layouts before psa_platform.
+    put(attr + 107, 0x83, 1);
   }
 
   static Memory valid() {
@@ -449,10 +449,19 @@ bool cloexec_default() {
       CHECK(p.attrs.sigmask && *p.attrs.sigmask == (1u << 2));
     }
   }
-  for (uint16_t flags : {uint16_t(0x1), uint16_t(0x10), uint16_t(0x20), uint16_t(0x40),
+  for (uint16_t flags : {SetExec, uint16_t(SetExec | CloexecDefault)}) {
+    auto m = Memory::valid();
+    m.put16(Attr, flags);
+    Plan p;
+    if (PARSES(m, p)) {
+      CHECK(p.attrs.setexec && !p.attrs.empty());
+      CHECK(p.attrs.cloexec_default == bool(flags & CloexecDefault));
+    }
+  }
+  for (uint16_t flags : {uint16_t(0x1), uint16_t(0x10), uint16_t(0x20),
                          uint16_t(0x80), uint16_t(0x100), uint16_t(0x200), uint16_t(0x400),
                          uint16_t(0x800), uint16_t(0x1000), uint16_t(0x2000),
-                         uint16_t(0x8000), uint16_t(0x4001), uint16_t(0x4040),
+                         uint16_t(0x8000), uint16_t(0x4001), uint16_t(0x4041),
                          uint16_t(0xc000), uint16_t(0xffff)}) {
     auto m = Memory::valid();
     m.put16(Attr, flags);
@@ -621,6 +630,121 @@ bool field_ranges() {
     m.put32(Attr + 148, value);
     REJECTS(m, d::ENOTSUP_);
   }
+  for (uint64_t clamp : {0ull, 1ull, 2ull, 3ull}) {
+    auto m = Memory::valid();
+    m.put64(Attr + 80, clamp);
+    m.put32(Attr + 148, 1);
+    m.put64(Attr + 160, 1000000);  // crash deadline
+    m.put32(Attr + 172, 1);  // recent crash count
+    m.put32(Attr + 176, 10);  // throttle timeout
+    Plan p;
+    if (PARSES(m, p)) CHECK(p.attrs.pgroup == 77 && p.actions.size() == 5);
+  }
+  for (size_t size : {AttrSize, AttrSize27}) {
+    Memory m;
+    m.default_attr(Attr, size);
+    const size_t crash_count = size == AttrSize ? 172 : 180;
+    m.put32(Attr + crash_count, 2);
+    m.put32(Attr + crash_count + 4, 10);
+    m.put64(Attr + 40, 0xfe);
+    Plan p;
+    if (PARSES(m, p)) CHECK(p.attrs.empty());
+    m.put64(Attr + 48, 1);
+    REJECTS(m, d::ENOTSUP_);
+    m.put64(Attr + 48, 0);
+    for (uint64_t percent : {1ull, 0xffull, 0x1000000feull}) {
+      m.put64(Attr + 40, percent);
+      REJECTS(m, d::ENOTSUP_);
+    }
+    m.put64(Attr + 40, 0);
+    for (uint16_t jetsam : {0x8000, 0x8001}) {
+      m.put16(Attr + 64, jetsam);
+      for (int32_t priority : {-2, -1, 0, 30, 210}) {
+        m.put32(Attr + 68, static_cast<uint32_t>(priority));
+        if (!PARSES(m, p)) continue;
+        CHECK(!p.attrs.empty() && !p.attrs.coalitions);
+        CHECK(apply(p, {}) == d::ENOTSUP_);
+        Attributes applied;
+        ApplyHooks hooks;
+        hooks.attributes = [&](const Attributes& attrs) { applied = attrs; return 0; };
+        CHECK(apply(p, hooks) == 0);
+        CHECK(applied.jetsam_flags == jetsam && applied.jetsam_priority == priority);
+      }
+      for (int32_t priority : {-3, 211, INT32_MAX}) {
+        m.put32(Attr + 68, static_cast<uint32_t>(priority));
+        REJECTS(m, d::EINVAL_);
+      }
+    }
+    m.put32(Attr + 68, 30);
+    for (uint16_t jetsam : {0x1, 0x8002, 0x8004, 0x8008, 0xffff}) {
+      m.put16(Attr + 64, jetsam);
+      REJECTS(m, d::ENOTSUP_);
+    }
+    m.put16(Attr + 64, 0x8000);
+    for (size_t offset : {72u, 76u}) {
+      m.put32(Attr + offset, 64);
+      REJECTS(m, d::ENOTSUP_);
+      m.put32(Attr + offset, UINT32_MAX);
+    }
+  }
+  for (uint64_t clamp : {4ull, 0x100000000ull, ~0ull}) {
+    auto m = Memory::valid();
+    m.put64(Attr + 80, clamp);
+    REJECTS(m, d::ENOTSUP_);
+  }
+  // launchd -> xpcproxy for UI processes: PRIO_DARWIN_ROLE_UI is a
+  // scheduling hint adjacent to, but independent of, the thread limit.
+  {
+    constexpr uint64_t ports = Attr + 0x200, coalition = Attr + 0x300;
+    Memory m;
+    m.default_attr(Attr, AttrSize27);
+    m.put16(Attr, CloexecDefault | SetSigDefault | SetSigMask);
+    m.put32(Attr + 4, UINT32_MAX);
+    m.put32(Attr + 36, 0x100);
+    m.put16(Attr + 64, 0x8001);
+    m.put32(Attr + 68, 210);
+    m.put32(Attr + 88, 2);
+    m.put(Attr + 168, 1, 1);
+    m.put64(Attr + 200, ports);
+    m.put64(Attr + 216, coalition);
+    m.pair(1, Header + 3 * Record, Files);
+    m.file_count(4, 3);
+    for (int fd = 0; fd < 3; ++fd)
+      write_action(m, fd, make_action(FileActionKind::Open, fd, -1, fd, 0, "/dev/console"));
+    m.pair(4, 48, coalition);
+    m.put64(coalition, 100);
+    m.put64(coalition + 24, 101);
+    m.put32(ports, 4);
+    for (uint32_t count : {1u, 3u}) {
+      m.pair(2, 8 + 24 * count, ports);
+      m.put32(ports + 4, count);
+      for (uint32_t i = 0; i < count; ++i) {
+        m.put32(ports + 8 + i * 24, 3);  // PSPA_IMP_WATCHPORTS
+        m.put32(ports + 16 + i * 24, 0x6403 + i);
+      }
+      Plan p;
+      if (PARSES(m, p)) {
+        CHECK(p.attrs.sigdefault == UINT32_MAX && p.attrs.sigmask == 0);
+        CHECK(p.attrs.cloexec_default && !p.attrs.setexec && p.actions.size() == 3);
+        CHECK(p.attrs.coalitions && (*p.attrs.coalitions)[1][0] == 101);
+        CHECK(p.attrs.jetsam_flags == 0x8001 && p.attrs.jetsam_priority == 210);
+        CHECK(p.watch_ports.size() == count && p.watch_ports.back() == 0x6402 + count);
+      }
+    }
+    m.put32(Attr + 92, 1);
+    REJECTS(m, d::ENOTSUP_);
+  }
+  for (uint32_t role : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
+    auto m = Memory::valid();
+    m.put32(Attr + 88, role);
+    Plan p;
+    PARSES(m, p);
+  }
+  for (uint32_t role : {8u, 0x100u, 0x80000000u, UINT32_MAX}) {
+    auto m = Memory::valid();
+    m.put32(Attr + 88, role);
+    REJECTS(m, d::ENOTSUP_);
+  }
   for (uint64_t value : {0ull, 1ull}) {
     auto m = Memory::valid();
     m.put64(Attr + 56, value);
@@ -719,12 +843,16 @@ bool field_ranges() {
 
 bool alignment_padding() {
   const int failed_before = g_failures;
-  // Real padding bytes in the LP64 _posix_spawnattr layout:
-  // flags_padding (+2..3), short_padding (+66..67), +106..107,
-  // +156..159, and the hole +169 before uint16 psa_sec_flags.
-  for (size_t offset : {size_t(2), size_t(3), size_t(66), size_t(67), size_t(106),
-                        size_t(107), size_t(156), size_t(157), size_t(158),
-                        size_t(159), size_t(169)}) {
+  // +106 is padding only on the 248-byte ABI. On macOS 27 it controls CSM.
+  {
+    auto m = Memory::valid();
+    m.put16(Attr + 106, 0x8371);
+    Plan p;
+    PARSES(m, p);
+  }
+  // macOS 27: alignment before task security (+172) and crash count (+180).
+  for (size_t offset : {2u, 3u, 66u, 67u, 107u, 156u, 157u, 158u, 159u,
+                        169u, 170u, 171u, 177u, 178u, 179u}) {
     auto m = Memory::valid();
     m.pair(0, AttrSize27, Attr);
     m.put(Attr + offset, 0xec, 1);
@@ -744,8 +872,7 @@ bool alignment_padding() {
   {
     auto m = Memory::valid();
     m.pair(0, AttrSize27, Attr);
-    for (size_t offset : {size_t(2), size_t(3), size_t(106), size_t(107),
-                          size_t(169)}) {
+    for (size_t offset : {2u, 3u, 107u, 169u, 170u, 171u, 177u, 178u, 179u}) {
       m.put(Attr + offset, 0xec, 1);
     }
     for (size_t offset : {size_t(66), size_t(67), size_t(156), size_t(157),
@@ -814,9 +941,9 @@ bool alignment_padding() {
   }
   // Meaningful unsupported fields and reserved regions must still be zero.
   // Offsets 66..67 and 156..159 are padding, so they are intentionally absent.
-  const std::array<std::pair<size_t, size_t>, 14> zero_regions{{
-      {16, 16}, {32, 4}, {40, 16}, {64, 2}, {80, 8}, {88, 8}, {96, 8},
-      {104, 2}, {108, 4}, {128, 20}, {152, 4}, {160, 8}, {170, 22},
+  const std::array<std::pair<size_t, size_t>, 13> zero_regions{{
+      {16, 16}, {32, 4}, {40, 16}, {64, 2}, {92, 4}, {96, 8},
+      {104, 2}, {108, 4}, {128, 20}, {152, 4}, {170, 2}, {180, 12},
       {192, 56},
   }};
   for (const auto& [start, length] : zero_regions) {
@@ -826,7 +953,15 @@ bool alignment_padding() {
       REJECTS(m, d::ENOTSUP_);
     }
   }
-  for (size_t offset = AttrSize; offset < AttrSize27; ++offset) {
+  // CSM, task security, sanitizers, resource limits and all seven unmatched
+  // extension mirrors must still be rejected in the larger layout.
+  for (size_t offset : {106u, 172u, 173u, 174u, 175u, 176u}) {
+    auto m = Memory::valid();
+    m.pair(0, AttrSize27, Attr);
+    m.put(Attr + offset, 1, 1);
+    REJECTS(m, d::ENOTSUP_);
+  }
+  for (size_t offset = 188; offset < AttrSize27; ++offset) {
     auto m = Memory::valid();
     m.pair(0, AttrSize27, Attr);
     m.put(Attr + offset, 1, 1);
@@ -953,10 +1088,19 @@ bool descriptor_lengths_and_faults() {
     m.pair(index, 0, 1);
     REJECTS(m, d::EINVAL_);
   }
+  // Known malformed extension sizes are distinct from unsupported ones.
+  constexpr int short_errors[] = {d::EINVAL_, d::EINVAL_, d::ENOTSUP_, d::ERANGE_,
+                                  d::ENOTSUP_, d::ENOTSUP_, d::EINVAL_};
   for (size_t index = 2; index < 9; ++index) {
     auto m = Memory::valid();
     m.pair(index, 8, Files);
-    REJECTS(m, d::ENOTSUP_);
+    REJECTS(m, short_errors[index - 2]);
+  }
+  {
+    Memory m;
+    m.pair(5, 88, Files);
+    m.deny(Files + 87);
+    REJECTS(m, d::EFAULT_);
   }
   for (size_t index = 2; index < 9; ++index) {
     auto m = Memory::valid();
@@ -1106,7 +1250,7 @@ bool malformed_actions() {
   }
   {
     auto m = Memory::valid();
-    m.put(m.action(1) + 8, static_cast<uint32_t>(d::O_SHLOCK_), 4);
+    m.put(m.action(1) + 8, static_cast<uint32_t>(d::O_ASYNC_), 4);
     REJECTS(m, d::ENOTSUP_);
   }
   {
@@ -1114,7 +1258,7 @@ bool malformed_actions() {
     m.put(m.action(1) + 8, 0x80000000u, 4);
     REJECTS(m, d::ENOTSUP_);
   }
-  for (uint32_t flags : {0u, static_cast<uint32_t>(d::O_WRONLY_),
+  for (uint32_t flags : {0u, 0x1000u, 0x102100u, static_cast<uint32_t>(d::O_WRONLY_),
                          static_cast<uint32_t>(d::O_RDWR_)}) {
     auto m = Memory::valid();
     m.put(m.action(1) + 8, flags, 4);
@@ -1636,8 +1780,12 @@ bool fd_and_overflow() {
     expect_int(__LINE__, validate_apply(p, hooks), d::EINVAL_, "validate accmode 3");
     action.flags = 0xffffffffu;
     expect_int(__LINE__, validate_apply(p, hooks), d::EINVAL_, "validate all flags");
-    action.flags = static_cast<uint32_t>(d::O_SHLOCK_);
-    expect_int(__LINE__, validate_apply(p, hooks), d::ENOTSUP_, "validate exlock");
+    action.flags = static_cast<uint32_t>(d::O_ASYNC_);
+    expect_int(__LINE__, validate_apply(p, hooks), d::ENOTSUP_, "validate async");
+    for (uint32_t lock : {d::O_SHLOCK_, d::O_EXLOCK_}) {
+      action.flags = d::O_WRONLY_ | d::O_CREAT_ | lock;
+      expect_int(__LINE__, validate_apply(p, hooks), 0, "validate locked open");
+    }
     action.flags = 0x80000000u;
     expect_int(__LINE__, validate_apply(p, hooks), d::ENOTSUP_, "validate high flag");
     action.flags = static_cast<uint32_t>(d::O_WRONLY_ | d::O_CREAT_);

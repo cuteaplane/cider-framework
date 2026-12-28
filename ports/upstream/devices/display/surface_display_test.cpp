@@ -84,13 +84,14 @@ void check(bool ok, const char* what) {
 // bits.  Used for IOSurface attachments and the synthetic IOKit registry.
 // ---------------------------------------------------------------------------
 struct Os {
-  enum T { kDict, kArray, kNumber, kBool, kSymbol, kString } t = kNumber;
+  enum T { kDict, kArray, kNumber, kBool, kSymbol, kString, kRef } t = kNumber;
   uint64_t num = 0;
   std::string s;          // symbol/string bytes
   std::string key;        // dict member's key (unused when emitted as a value)
   std::vector<Os> items;  // dict values (each carrying its key) or array items
 
   static Os Num(uint64_t v) { Os o; o.t = kNumber; o.num = v; return o; }
+  static Os Ref(uint32_t index) { Os o; o.t = kRef; o.num = index; return o; }
   static Os Bool(bool v) { Os o; o.t = kBool; o.num = v ? 1 : 0; return o; }
   static Os Sym(const char* v) { Os o; o.t = kSymbol; o.s = v; return o; }
   static Os Str(const char* v) { Os o; o.t = kString; o.s = v; return o; }
@@ -121,6 +122,9 @@ void emit(std::vector<uint8_t>& out, const Os& v, bool last) {
     case Os::kArray:
       emit_word(out, 0x02000000u | end | static_cast<uint32_t>(v.items.size()));
       for (size_t i = 0; i < v.items.size(); ++i) emit(out, v.items[i], i + 1 == v.items.size());
+      break;
+    case Os::kRef:
+      emit_word(out, 0x0c000000u | end | static_cast<uint32_t>(v.num));
       break;
     case Os::kNumber:
       emit_word(out, 0x04000000u | end | 64u);
@@ -720,13 +724,20 @@ std::vector<uint8_t> build_hid_registry() {
       Os::Field("planes", Os::Num(1)),
       Os::Field("props", Os::Dict({Os::Field("IOClass", Os::Str("IOSurfaceRoot"))})),
   });
+  Os livefs = Os::Dict({
+      Os::Field("name", Os::Sym("com_apple_filesystems_lifs")),
+      Os::Field("class", Os::Sym("com_apple_filesystems_lifs")),
+      Os::Field("chain", Os::Arr({Os::Sym("com_apple_filesystems_lifs"), Os::Sym("IOService")})),
+      Os::Field("id", Os::Num(0x900)),
+      Os::Field("planes", Os::Num(1)),
+  });
   Os root = Os::Dict({
       Os::Field("name", Os::Sym("Root")),
       Os::Field("class", Os::Sym("IORegistryEntry")),
       Os::Field("chain", Os::Arr({Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
       Os::Field("id", Os::Num(0)),
       Os::Field("planes", Os::Num(3)),
-      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler, agdc, surface})),
+      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler, agdc, surface, livefs})),
   });
   return serialize(root);
 }
@@ -886,14 +897,14 @@ struct MigResp {
 
 MigResp mig_call(idroid::trap::Ctx& ctx, idroid::mig::Kobj kind, uint64_t kdata, uint32_t id,
                  const std::vector<uint8_t>& payload,
-                 const std::vector<uint32_t>& send_ports = {}) {
+                 const std::vector<uint32_t>& send_ports = {}, uint8_t disposition = 0) {
   std::vector<uint8_t> body;
   if (!send_ports.empty()) {
     uint32_t count = static_cast<uint32_t>(send_ports.size());
     body.insert(body.end(), reinterpret_cast<uint8_t*>(&count),
                 reinterpret_cast<uint8_t*>(&count) + 4);
     for (uint32_t name : send_ports) {
-      uint32_t pad = 0, bits = 0;
+      uint32_t pad = 0, bits = uint32_t{disposition} << 16;
       body.insert(body.end(), reinterpret_cast<uint8_t*>(&name),
                   reinterpret_cast<uint8_t*>(&name) + 4);
       body.insert(body.end(), reinterpret_cast<uint8_t*>(&pad), reinterpret_cast<uint8_t*>(&pad) + 4);
@@ -1020,6 +1031,86 @@ class DeviceBufferGuest final : public cider::api::GuestMemoryProvider {
     return {};
   }
 };
+
+void test_translated_livefs(idroid::trap::Ctx& ctx) {
+  using idroid::mig::Kobj;
+  const int node = find_node_by_class("com_apple_filesystems_lifs");
+  check(node >= 0, "registry has a LiveFS service");
+  if (node < 0) return;
+  auto open_client = [&](uint32_t type, uint64_t& conn) {
+    MigWire open;
+    open.u32(type);
+    const auto port = mig_first_port(mig_call(ctx, Kobj::kIoObject, node, 2862, open.d));
+    check(port && idroid::ipc::kobject_of(port, &conn) == Kobj::kIoConnect, "open LiveFS connection");
+    return port;
+  };
+  std::vector<uint8_t> domain(40);
+  const auto select = method_req(1, {}, domain, 0, 0);
+  domain[0] = 'a';
+  const auto named = method_req(1, {}, domain, 0, 0);
+  domain[0] = 0;
+  uint64_t native = 0;
+  const auto native_port = open_client(0, native);
+  check(mig_ret(mig_call(ctx, Kobj::kIoConnect, native, 2865, named)) == 0,
+        "native LiveFS continues to accept named domains");
+  idroid::ipc::port_deallocate(native_port);
+
+  DeviceBufferGuest memory;
+  cider::api::ScopedGuestMemoryProvider scope(memory);
+  uint64_t other = 0;
+  const auto other_port = open_client(1, other);
+  check(mig_ret(mig_call(ctx, Kobj::kIoConnect, other, 2865, select)) == dd::kIOReturnUnsupported,
+        "only LiveFS client type 0 can select the system domain");
+  idroid::ipc::port_deallocate(other_port);
+  uint64_t conn = 0;
+  const auto port = open_client(0, conn);
+  const uint32_t wake = idroid::ipc::port_allocate(1);
+  auto notify = [&](uint32_t name, uint32_t type = 0, uint64_t ref = 0, uint8_t disposition = 20) {
+    MigWire args;
+    args.u32(type);
+    args.u64(ref);
+    return mig_call(ctx, Kobj::kIoConnect, conn, 2867, args.d, {name}, disposition);
+  };
+  auto method = [&](const std::vector<uint8_t>& args) {
+    return mig_call(ctx, Kobj::kIoConnect, conn, 2865, args);
+  };
+  check(mig_ret(method(method_req(9, {}, domain, 0, 0))) == dd::kIOReturnUnsupported &&
+            mig_ret(mig_call(ctx, Kobj::kIoConnect, conn, 2866, select)) == dd::kIOReturnUnsupported,
+        "LiveFS does not inherit APFS selectors or accept async methods");
+  auto bad = select;
+  bad.pop_back();
+  check(mig_ret(method(named)) == dd::kIOReturnBadArgument &&
+            mig_ret(method(bad)) == dd::kIOReturnBadArgument,
+        "translated LiveFS rejects a named domain or truncated method tail");
+  const auto host = reinterpret_cast<uint64_t>(domain.data());
+  check(mig_ret(method(method_req(1, {}, {}, 0, 0, 0, 0, host, 40))) == dd::kIOReturnBadArgument &&
+            mig_ret(method(method_req(1, {}, domain, 0, 0, host, 40))) == dd::kIOReturnBadArgument &&
+            mig_ret(method(method_req(1, {0}, domain, 0, 0))) == dd::kIOReturnBadArgument &&
+            mig_ret(method(method_req(1, {}, domain, 1, 0))) == dd::kIOReturnBadArgument &&
+            mig_ret(method(method_req(1, {}, domain, 0, 1))) == dd::kIOReturnBadArgument,
+        "LiveFS selection has no address, scalar or output arguments");
+  domain.pop_back();  // still padded to 40 bytes
+  check(mig_ret(method(method_req(1, {}, domain, 0, 0))) == dd::kIOReturnBadArgument &&
+            mig_ret(notify(wake)) == dd::kIOReturnBadArgument,
+        "malformed domain does not enable notification registration");
+  const auto selected = method(select);
+  check(!selected.complex && mig_ret(selected) == 0 && mig_payload(selected) == std::vector<uint8_t>(16),
+        "LiveFS default domain returns empty struct, scalar and OOL counts");
+  check(mig_ret(notify(port)) == dd::kIOReturnBadArgument &&
+            mig_ret(notify(wake, 1)) == dd::kIOReturnBadArgument &&
+            mig_ret(notify(wake, 0, 1)) == dd::kIOReturnBadArgument &&
+            mig_ret(notify(wake, 0, 0, 16)) == dd::kIOReturnBadArgument,
+        "LiveFS requires a guest receive right, MAKE_SEND, type and reference zero");
+  const auto registered = notify(wake);
+  check(!registered.complex && registered.raw.size() == 36 && mig_ret(registered) == 0,
+        "LiveFS notification registration returns only kern_return_t");
+  check(mig_ret(mig_call(ctx, Kobj::kIoConnect, conn, 2816, {})) == 0 &&
+            mig_ret(notify(wake)) != 0 && mig_ret(method(select)) != 0,
+        "closing LiveFS invalidates the selected domain and notification endpoint");
+  check(idroid::ipc::port_destroy(idroid::ipc::current_task(), wake) == 0,
+        "LiveFS does not consume the daemon's receive right");
+  idroid::ipc::port_deallocate(port);
+}
 
 // Call the verified display adapter directly after opening genuine synthetic
 // registry connections. This tests the production embedded buffer path
@@ -1297,6 +1388,33 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
     uint64_t conn = 0;
     check(port && idroid::ipc::kobject_of(port, &conn) == idroid::mig::Kobj::kIoConnect,
           "translated IOSurfaceRoot opens a connection");
+    {
+      const uint32_t wake = idroid::ipc::port_allocate(1 /* RECEIVE */);
+      check(wake != 0, "allocate IOSurface notification port");
+      for (uint32_t id : {2818u, 2867u}) {
+        MigWire notify;
+        notify.u32(0);  // type
+        if (id == 2818) notify.u32(1);
+        else notify.u64(1);
+        const auto r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, id, notify.d, {wake});
+        check(!r.complex && r.raw.size() == 36 && mig_ret(r) == 0,
+              "IOSurface set_notification_port and _64 return only a success code");
+      }
+      MigWire async;
+      async.u32(2);  // reference[*:8] precedes the normal method arguments
+      async.u64(1);
+      async.u64(2);
+      const auto args = method_req(0, {1}, {}, 0, 0);
+      async.d.insert(async.d.end(), args.begin(), args.end());
+      const auto r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2866, async.d, {wake});
+      check(!r.complex && mig_ret(r) == 0 && mig_payload(r) == std::vector<uint8_t>(16),
+            "IOSurface async success includes empty inband, scalar and OOL counts");
+      async.d.resize(async.d.size() - 8);
+      const auto bad = mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2866, async.d, {wake});
+      check(!bad.complex && bad.raw.size() == 36 && mig_ret(bad) == dd::kIOReturnBadArgument,
+            "truncated async request returns an error without method outputs");
+      idroid::ipc::port_deallocate(wake);
+    }
     const auto props = serialize(Os::Dict({
         Os::Field("IOSurfaceWidth", Os::Num(16)), Os::Field("IOSurfaceHeight", Os::Num(8)),
         Os::Field("IOSurfacePixelFormat", Os::Num(0x42475241)),
@@ -1308,12 +1426,22 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
       uint32_t id = 0;
       uint64_t pixels = 0;
       std::memcpy(&id, reply.inband.data() + 0x18, sizeof id);
-      std::memcpy(&pixels, reply.inband.data() + 8, sizeof pixels);
+      std::memcpy(&pixels, reply.inband.data(), sizeof pixels);
       mach::State state;
       auto call = [&](uint32_t name, uint32_t index, uint64_t seed) {
         uint64_t args[8] = {name, index, id, 0, seed};
         return static_cast<int32_t>(mach::dispatch(guest, state, 100, args));
       };
+      const auto limits = parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2865,
+                                                method_req(13, {}, {}, 0, 0, pixels, 4096)));
+      uint16_t version = 0;
+      cider::api::VmError copy_error{};
+      check(limits.ret == 0 && limits.inband.empty() && limits.ool_written == 40 &&
+                memory.copy_in(&version, pixels + 0x22, sizeof version, copy_error) == VmStatus::ok &&
+                version == 1, "translated surface OOL reply writes the guest buffer and actual size");
+      check(parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2865,
+                                  method_req(13, {}, {}, 0, 0, UINT64_MAX, 4096))).ret ==
+                dd::kIOReturnBadArgument, "translated surface refuses invalid OOL output");
       check(call(0, 2, 0) == dd::kIOReturnBadArgument, "trap refuses invalid connection port");
       check(call(port, 2, pixels) == 0, "trap locks through guest connection name");
       check(call(port, 3, pixels) == 0, "trap unlock writes new seed");
@@ -1325,7 +1453,64 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
       check(call(port, 4, 0) == 0 && call(port, 5, 0) == 0 &&
                 call(port, 2, 0) == dd::kIOReturnNotFound, "client end does not retain surface");
     }
+    // WindowServer shares one OSNumber for both dimensions. References do not
+    // consume an index, and the final reference (not its target) ends the dict.
+    auto create_square = [&](uint32_t height_index) {
+      const auto attributes = serialize(Os::Dict({
+          Os::Field("IOSurfaceBytesPerElement", Os::Num(4)),
+          Os::Field("IOSurfaceWidth", Os::Num(512)),
+          Os::Field("IOSurfaceHeight", Os::Ref(height_index)),
+          Os::Field("IOSurfaceElementWidth", Os::Num(1)),
+          Os::Field("IOSurfaceElementHeight", Os::Ref(7))}));
+      return parse_method(mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2865,
+                                   method_req(0, {0}, attributes, 0x400, 0)));
+    };
+    check(create_square(0).ret == dd::kIOReturnBadArgument &&
+              create_square(6).ret == dd::kIOReturnBadArgument,
+          "reject cyclic and forward IOSurface property references");
+    const auto square = create_square(4);
+    uint64_t dimensions[2]{};
+    if (square.inband.size() >= 0x64)
+      std::memcpy(dimensions, square.inband.data() + 0x28, sizeof dimensions);
+    check(square.ret == 0 && dimensions[0] == 512 && dimensions[1] == 512 &&
+              square.inband[0x63] == 1, "IOSurface layout resolves earlier serialized objects");
+    if (square.inband.size() >= 0x1c) {
+      uint32_t id = 0;
+      std::memcpy(&id, square.inband.data() + 0x18, sizeof id);
+      const auto r = mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2865,
+                              method_req(35, {id}, {}, 0, 1));
+      const auto result = parse_method(r);
+      uint64_t surface = 0;
+      check(!r.complex && r.raw.size() == 60 && result.ret == 0 && result.inband.empty() &&
+                result.scalars.size() == 1 && result.ool_written == 0 &&
+                idroid::ipc::kobject_of(result.scalars[0], &surface) == idroid::mig::Kobj::kIoSurface &&
+                surface == id, "IOSurfaceCreateMachPort returns the caller's port name as scalar 0");
+      if (!result.scalars.empty()) idroid::ipc::port_deallocate(result.scalars[0]);
+    }
     idroid::ipc::port_deallocate(port);
+  }
+#endif
+#ifdef CIDER_TRANSLATED_DISPLAY
+  {
+    DeviceBufferGuest memory;
+    cider::api::ScopedGuestMemoryProvider scope(memory);
+    const int node = find_node_by_class("IOHIDEventDriver");
+    MigWire request;
+    request.u32(0x65737563);  // esuc
+    const uint32_t port = mig_first_port(mig_call(ctx, idroid::mig::Kobj::kIoObject,
+                                                  node, 2862, request.d));
+    uint64_t conn = 0;
+    const bool opened = port && idroid::ipc::kobject_of(port, &conn) == idroid::mig::Kobj::kIoConnect;
+    check(opened, "translated HID driver opens an event service connection");
+    if (opened) {
+      for (uint32_t selector : {0u, 1u}) {
+        const auto reply = mig_call(ctx, idroid::mig::Kobj::kIoConnect, conn, 2865,
+                                    method_req(selector, {0}, {}, 0, 0));
+        check(mig_ret(reply) == 0 && mig_payload(reply) == std::vector<uint8_t>(16),
+              "HID plug-in open and close receive empty inband, scalar and OOL counts");
+      }
+      idroid::ipc::port_deallocate(port);
+    }
   }
 #endif
   // --- IOHIDSystem (IOHIDParamUserClient) keeps its native method ABI --------
@@ -1720,6 +1905,7 @@ int main() {
 
   test_surface_lifecycle();
   test_connection_probe_loop();
+  test_translated_livefs(ctx);
   test_frames(panel_path);
   // Opening a HID service calls hostlink::start() and installs the input sink.
   test_hid(panel_path);

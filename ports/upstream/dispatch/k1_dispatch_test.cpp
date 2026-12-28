@@ -21,6 +21,7 @@
 #include "gen/trap_names.inc"
 #include "log.h"
 #include "upstream/dispatch/proc_compat.h"
+#include "pthread_cancel.h"
 #include "signals.h"
 #include "trap.h"
 #include "upstream/dispatch/dispatch_bridge.h"
@@ -444,6 +445,21 @@ void test_eintr_restart_bookkeeping() {
   CHECK(th.restart_pstate == 0x246ull);
   CHECK(regs.rax == static_cast<uint64_t>(idroid::darwin::EINTR_));
   CHECK((regs.rflags & kRflagsCarry) != 0);
+
+  // Cancellation takes priority over a read and cannot be restarted by SA_RESTART.
+  reset_state();
+  th.can_restart = 0;
+  th.cancel_flags = idroid::pthread_cancel::kInitialFlags | idroid::pthread_cancel::kCancel;
+  regs = make_regs(0x02000000u | static_cast<uint32_t>(idroid::gen::B_read));
+  const auto canceled =
+      cider::upstream::dispatch::dispatch_registers(regs, &th, nullptr, make_hooks());
+  CHECK(canceled.applied && !canceled.restart_armed && !th.can_restart);
+  CHECK(regs.rax == idroid::darwin::EINTR_ && (regs.rflags & kRflagsCarry));
+  CHECK(g_bsd.count == 0);
+  g_bsd.ret = idroid::trap::Sys::ok(9);
+  regs = make_regs(0x02000000u | static_cast<uint32_t>(idroid::gen::B_read_nocancel));
+  cider::upstream::dispatch::dispatch_registers(regs, &th, nullptr, make_hooks());
+  CHECK(g_bsd.count == 1 && regs.rax == 9 && !(regs.rflags & kRflagsCarry));
 
   // Non-whitelisted syscall returning EINTR does not arm restart.
   reset_state();

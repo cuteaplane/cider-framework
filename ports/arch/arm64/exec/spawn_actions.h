@@ -37,7 +37,7 @@ struct Attributes {
   int32_t jetsam_priority = -1;
   bool empty() const noexcept {
     return !pgroup && !sigdefault && !sigmask && !cloexec_default && !setexec &&
-           !coalitions;
+           !coalitions && !jetsam_flags;
   }
 };
 

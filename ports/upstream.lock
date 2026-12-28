@@ -8,8 +8,8 @@ repository = /home/cuteaplane/.gemini/antigravity/scratch/weishu-idroid-ikernel/
 remote = upstream
 baseline_ref = main
 fetched_from = https://github.com/tiann/iDroid.git
-previous_baseline_sha = 80d3073e06673199a72c81adf46e987ec5813162
-baseline_sha = 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+previous_baseline_sha = 97674881f95402bac734bebc1b65a537338a8af9
+baseline_sha = 1d3faa5824a24e01d8e4f6dd60ac62a5e602fa2a
 
 [contract]
 protocol_version = 1

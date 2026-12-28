@@ -3,6 +3,7 @@
 // non-identity memory provider. All ports, buffers and root contents belong
 // to this process's isolated test. No external target or actual guest image.
 #include "synthetic_guest_memory.h"
+#include "upstream/devices/display/translated_gpu_wait.h"
 
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -10,6 +11,7 @@
 #include "iokit.h"
 #include "iosurface.h"
 #include "ipc.h"
+#include "kcdata.h"
 #include "log.h"
 #include "memobj.h"
 #include "mig.h"
@@ -67,6 +69,7 @@ struct Root {
     idroid::proc::init_first(100);
     idroid::fileport::init();
     idroid::memobj::init();
+    idroid::kcdata::init();
     idroid::iosurface::init();
     idroid::iokit::init_input();
   }
@@ -166,6 +169,25 @@ struct Harness {
   }
 };
 
+void crash_snapshot(Harness& h) {
+  namespace kc = idroid::kcdata;
+  const std::array<uint8_t,5> bytes{0x47,0x4e,0x41,0x46,0};
+  const auto slot=kc::create(bytes.data(),bytes.size());
+  assert(slot);
+  uint64_t address=0,size=0;
+  const auto pages=h.memory.owned_pages();
+  h.memory.fail_next_copyout=true;
+  assert(kc::map_into_self(slot,&address,&size)!=0 && !address && !size);
+  assert(h.memory.owned_pages()==pages);
+  assert(kc::map_into_self(slot,&address,&size)==0 && size==bytes.size());
+  kc::port_gone(slot);
+  std::array<uint8_t,5> copy{};
+  h.read(address,copy.data(),copy.size());
+  assert(copy==bytes);
+  h.free_ool(address);
+  assert(kc::map_into_self(slot,&address,&size)!=0 && h.memory.owned_pages()==pages);
+}
+
 void inline_message(Harness& h,uint32_t dest) {
   const std::array<uint8_t,8> data{1,2,3,4,5,6,7,8};
   const auto m=message(dest,100,{},data);
@@ -183,6 +205,32 @@ void inline_message(Harness& h,uint32_t dest) {
   // This synchronous translated boundary must not wait on a host futex.
   assert(h.recv_msg(dest,ReceiveMsg)==i::MACH_RCV_INTERRUPTED);
 }
+void deferred_reply(Harness& h) {
+  const auto port = channel();
+  const auto key = i::ready_hook_key(port);
+  const std::array<uint32_t, 3> body{0, 1, 0xe00002be};
+  assert(key && i::kernel_reply_once(key, 2965, body.data(), sizeof body));
+  assert(h.recv_msg(port) == i::MACH_MSG_SUCCESS);
+  const auto reply = h.reply(2965);
+  assert(reply.size == 36 && ((reply.bits >> 8) & 0x1f) == 18);
+  assert(h.get<uint32_t>(Recv + 32) == body.back());
+  constexpr uint64_t wakes = 0x123456789abcdef0ull;
+  cider::devices::display::GpuCompletionWait::reply(key, 2965, 0, wakes);
+  assert(h.recv_msg(port) == i::MACH_MSG_SUCCESS);
+  const auto success = h.reply(2965);
+  assert(success.size == 60 && success.local == port && !(success.bits & Complex));
+  assert(h.get<uint32_t>(Recv + 28) == 1 && h.get<uint32_t>(Recv + 32) == 0);
+  assert(h.get<uint32_t>(Recv + 36) == 0 && h.get<uint32_t>(Recv + 40) == 1);
+  assert(h.get<uint64_t>(Recv + 44) == wakes && h.get<uint64_t>(Recv + 52) == 0);
+  destroy(port);
+  // A completion racing client teardown must not reach the next port even
+  // if IPC recycles its original table slot.
+  const auto replacement = channel();
+  assert(!i::kernel_reply_once(key, 2965, body.data(), sizeof body));
+  assert(h.recv_msg(replacement) == i::MACH_RCV_TIMED_OUT);
+  destroy(replacement);
+}
+
 void ool_message(Harness& h,uint32_t dest) {
   const std::array<uint8_t,8> data{21,22,23,24,25,26,27,28};
   h.write(Payload,data.data(),data.size());
@@ -199,9 +247,17 @@ void ool_message(Harness& h,uint32_t dest) {
     h.read(Payload,got.data(),got.size()); assert(got==data);
   }
   const auto before=refs(dest);
-  // A well-formed sender-deallocate request is explicitly unsupported at
-  // this stage; it must not release sender storage or enqueue a message.
-  assert(h.send_msg(message(dest,113,{ool(Payload,data.size(),1,true)}))==i::MACH_SEND_INVALID_TYPE);
+  // An unaligned virtual copy spans two sender pages. Snapshot the bytes
+  // before releasing both, even if the receiver later reuses that address.
+  assert(h.send_msg(message(dest,113,{ool(Payload,data.size(),1,true)}))==i::MACH_MSG_SUCCESS);
+  assert(queued(dest) && h.memory.owned_pages()==pages-2);
+  assert(h.memory.allocate_anonymous(Base+4*Page,2*Page,RW,true,h.payload,h.error)==S::ok);
+  assert(h.recv_msg(dest)==i::MACH_MSG_SUCCESS && h.reply(113).id==113);
+  const auto moved=h.get<uint64_t>(Recv+28);
+  std::array<uint8_t,8> snapshot{};
+  h.read(moved,snapshot.data(),snapshot.size());
+  assert(snapshot==data);
+  h.free_ool(moved);
   assert(!queued(dest) && refs(dest)==before && h.memory.owned_pages()==pages);
   // Ordinary payload permission failure after a valid first guest span.
   assert(h.memory.protect({Base+5*Page,Base+6*Page},P::none,h.error)==S::ok);
@@ -303,7 +359,9 @@ int main() {
   uint32_t dest=channel();
   {
     a::ScopedGuestMemoryProvider scope(h.memory);
+    crash_snapshot(h);
     inline_message(h,dest);
+    deferred_reply(h);
     ool_message(h,dest);
     ool_ports_and_rollback(h,dest);
     guarded_transfer(h,dest);

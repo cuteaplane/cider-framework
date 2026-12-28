@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host-created shared backing only; no system, device, or GPU files.
 #include "api/host_shared_buffer.h"
+#include "api/host_shared_window.h"
 #include "arch/arm64/contract/guest_memory_provider.h"
 #include "darwin.h"
 
@@ -96,6 +97,16 @@ int exercise() {
   CHECK(!std::memcmp(owner->host_bytes().data() + P - 4, from_guest.data(), 8));
   CHECK(memory.protect(alias.range, MP::read | MP::execute, error) == S::permission_denied);
 
+  // Remapping part of a device/shared view must alias the same file offset.
+  uint64_t mirror = base + 6 * P;
+  int cur = 0, max = 0;
+  CHECK(memory.remap(&mirror, P, 0, 0, alias.range.start + P, false, &cur, &max, false) == 0);
+  CHECK(memory.copy_out(mirror + 32, from_guest.data(), 8, error) == S::ok);
+  CHECK(!std::memcmp(owner->host_bytes().data() + P + 32, from_guest.data(), 8));
+  CHECK(memory.protect({mirror, mirror + P}, MP::execute, error) == S::permission_denied);
+  CHECK(memory.deallocate({mirror, mirror + P}, error) == S::ok);
+  CHECK(memory.copy_in(out.data(), alias.range.start + P + 32, 8, error) == S::ok && out == from_guest);
+
   // Another guest VA alias of the same host-created bytes can be readonly;
   // no later write/execute elevation beyond its requested maximum.
   CHECK(shared.map_host_shared(*owner, base + 3 * P, MP::read, true, readonly, error) == S::ok);
@@ -127,6 +138,7 @@ int exercise() {
 
   // None-access mapping still has a real receipt and cannot gain execute.
   CHECK(shared.map_host_shared(*owner, 0, MP::none, false, later, error) == S::ok);
+  CHECK(memory.mapping_lifetime(later.range.start, 4, MP::none) == later.lifetime);
   CHECK(!memory.mapping_lifetime(later.range.start, 4, MP::read));
   CHECK(memory.protect(later.range, MP::read, error) == S::permission_denied);
   CHECK(memory.release(later, error) == S::ok);
@@ -159,6 +171,86 @@ int exercise() {
   CHECK(memory.copy_in(&byte, alias.range.start + Buffer::kMaxBytes, 1, error) == S::ok && byte == 'B');
   CHECK(memory.copy_in(&byte, alias.range.start + length - 1, 1, error) == S::ok && !byte);
   CHECK(memory.release(alias, error) == S::ok);
+
+  // Device range: create_device_range maps a nonzero file offset and the real
+  // ARM Guest accepts its shared alias up to the larger device bound.
+  char device_name[] = "/tmp/cider-provider-device-XXXXXX";
+  const int device_fd = mkstemp(device_name);
+  CHECK(device_fd >= 0);
+  const int device_ro = open(device_name, O_RDONLY | O_CLOEXEC);
+  CHECK(device_ro >= 0 && unlink(device_name) == 0);
+  const uint64_t device_offset = P, device_len = 2 * P;
+  CHECK(ftruncate(device_fd, static_cast<off_t>(4 * P)) == 0);
+  const std::array<uint8_t, 8> device_marker{31, 32, 33, 34, 35, 36, 37, 38};
+  CHECK(pwrite(device_fd, device_marker.data(), device_marker.size(),
+               static_cast<off_t>(device_offset)) == 8);
+  CHECK(Buffer::create_device_range(device_ro, device_offset, device_len, owner, error) ==
+        S::permission_denied);
+  std::unique_ptr<Buffer> device_owner;
+  CHECK(Buffer::create_device_range(device_fd, device_offset, device_len, device_owner, error) ==
+            S::ok &&
+        device_owner && device_owner->device_range());
+  CHECK(shared.map_host_shared(*device_owner, 0, MP::read | MP::write, false, alias, error) ==
+        S::ok);
+  std::array<uint8_t, 8> device_out{};
+  CHECK(memory.copy_in(device_out.data(), alias.range.start, 8, error) == S::ok &&
+        device_out == device_marker);
+  CHECK(memory.copy_out(alias.range.start + P - 4, from_host.data(), 8, error) == S::ok);
+  CHECK(pread(device_fd, device_out.data(), 8,
+              static_cast<off_t>(device_offset + P - 4)) == 8 &&
+        device_out == from_host);
+  CHECK(memory.release(alias, error) == S::ok);
+  device_owner.reset();
+  // The device capability also covers ranges past the ordinary 64 MiB read-only cap.
+  CHECK(ftruncate(device_fd, static_cast<off_t>(Buffer::kMaxDeviceBytes)) == 0);
+  std::unique_ptr<Buffer> large_owner;
+  CHECK(Buffer::create_device_range(device_fd, 0, Buffer::kMaxDeviceBytes, large_owner, error) ==
+            S::ok &&
+        large_owner && large_owner->size() == Buffer::kMaxDeviceBytes);
+  Guest large_guest;
+  contract::ArmGuestMemoryProvider large_memory(large_guest);
+  api::GuestAllocation large_alias{};
+  CHECK(large_memory.map_host_shared(*large_owner, 0, MP::read | MP::write, false, large_alias,
+                                     error) == S::ok);
+  CHECK(large_alias.range.size() == Buffer::kMaxDeviceBytes);
+  CHECK(large_memory.release(large_alias, error) == S::ok);
+  large_owner.reset();
+
+  // Translated window helper: reserve, map a region block at its offset,
+  // release to placeholder, reject stale revisits, and close cleanly.
+  Guest window_guest;
+  contract::ArmGuestMemoryProvider window_memory(window_guest);
+  api::HostSharedDeviceWindow window;
+  CHECK(window.reserve(window_memory, 4 * P, error) == S::ok);
+  CHECK(window.active() && window.base() != 0 && window.size() == 4 * P);
+  const uint64_t guest_window_base = window.base();
+  bool already = false;
+  CHECK(window.map_block(window_memory, device_fd, P, 2 * P, already, error) == S::ok &&
+        !already && window.live(window_memory));
+  CHECK(window.map_block(window_memory, device_fd, P, 2 * P, already, error) == S::ok &&
+        already);
+  std::array<uint8_t, 8> window_out{};
+  CHECK(window_memory.copy_in(window_out.data(), guest_window_base + P, 8, error) == S::ok &&
+        window_out == device_marker);
+  CHECK(window_memory.copy_out(guest_window_base + P, from_host.data(), 8, error) == S::ok);
+  CHECK(window.unmap_block(window_memory, P, error) == S::ok);
+  CHECK(window_memory.accessible(guest_window_base + P, 1, MP::read, error) ==
+        S::permission_denied);
+  // A stale block receipt must never release a replacement guest mapping.
+  CHECK(window.map_block(window_memory, device_fd, P, 2 * P, already, error) == S::ok && !already);
+  api::GuestAllocation replacement{};
+  CHECK(window_memory.deallocate({guest_window_base + P, guest_window_base + 3 * P}, error) == S::ok);
+  CHECK(window_memory.allocate_anonymous(guest_window_base + P, 2 * P, MP::read | MP::write,
+                                         true, replacement, error) == S::ok);
+  CHECK(window.unmap_block(window_memory, P, error) == S::not_reserved);
+  CHECK(window_memory.mapping_lifetime(guest_window_base + P, 2 * P, MP::read | MP::write) ==
+        replacement.lifetime);
+  CHECK(window_memory.release(replacement, error) == S::ok);
+  window.close(&window_memory);
+  CHECK(!window.active() && window_guest.mappings.empty());
+  close(device_ro);
+  close(device_fd);
+
   std::cout << "PASS real host-owned shared backing: bidirectional aliases, bounded permissions, observer rollback, lifetime/release, owner teardown\n";
   return 0;
 }

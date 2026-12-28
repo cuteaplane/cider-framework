@@ -13,6 +13,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from darwin_info_build import darwin_info_inputs
+
 ROOT = Path(__file__).resolve().parents[3]
 UNIT = r"""
 #include "arch/arm64/contract/adapter.h"
@@ -29,7 +31,6 @@ UNIT = r"""
 #include "arch/x86_64/machine/commpage.h"
 #include "commpage.h"
 #include "darwin.h"
-#include "log.h"
 
 #include <algorithm>
 #include <array>
@@ -42,17 +43,6 @@ UNIT = r"""
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
-
-namespace idroid {
-uint32_t g_log_mask = 0;
-void logf(const char*,...) {}
-[[noreturn]] void fatal(const char*,...) { std::abort(); }
-namespace darwin {
-// The contract tests only exercise anonymous Guest mappings; this stub
-// satisfies vm.cpp's unused file-map host errno conversion.
-int err(int e) { return e == ENOMEM ? ENOMEM_ : EIO_; }
-}
-}
 
 using namespace cider;
 using namespace cider::unrosetta2;
@@ -245,7 +235,8 @@ void mapping_lifetime_test() {
   CHECK(first&&g.wait_identity(base+P,4,Read)==first);
   c::MemoryBridge bridge(g);
   CHECK(bridge.mapping_lifetime(base,4,api::MemoryProtection::read).epoch==first);
-  CHECK(!g.wait_identity(base,0,Read)&&!g.wait_identity(base,4,0));
+  CHECK(!g.wait_identity(base,0,Read)&&!g.wait_identity(base,4,8));
+  CHECK(g.wait_identity(base,4,0)==first);
   CHECK(!g.wait_identity(UINT64_MAX-2,4,Read)&&!g.wait_identity(base-4,4,Read));
   // Splitting the backing preserves identity; checked access respects the
   // current descriptor and never interprets an epoch as an address.
@@ -254,8 +245,11 @@ void mapping_lifetime_test() {
   CHECK(g.wait_identity(base+2*P,4,Read|Write)==first);
   CHECK(!g.wait_identity(base+P-2,4,Read));
   CHECK(g.protect(base+P,P,0)==0&&!g.wait_identity(base+P,4,Read));
+  // No access requested: even a PROT_NONE reservation has an identity.
+  CHECK(bridge.mapping_lifetime(base+P,4,api::MemoryProtection::none).epoch==first);
   CHECK(g.protect(base+P,P,Read)==0&&g.wait_identity(base+P,4,Read)==first);
   CHECK(g.deallocate(base+P,P)==0&&!g.wait_identity(base+P,4,Read));
+  CHECK(!g.wait_identity(base+P,4,0));
   CHECK(g.wait_identity(base,4,Read)==first&&g.wait_identity(base+2*P,4,Read)==first);
   CHECK(g.map_anonymous(base+P,P,Read|Write,true,&where)==0);
   auto replacement=g.wait_identity(base+P,4,Read);
@@ -927,7 +921,6 @@ def main() -> int:
         ports / "arch/arm64/contract/guest_memory_provider.cpp",
         ports / "host/linux/vm/host_shared_buffer.cpp",
         ports / "arch/arm64/vm/guest_memory.cpp",
-        ports / "arch/arm64/machine/darwin_info.cpp",
         ports / "arch/arm64/machine/commpage.cpp",
         ports / "arch/x86_64/machine/commpage.cpp",
         ports / "upstream/machine/machine_commpage.cpp",
@@ -940,7 +933,7 @@ def main() -> int:
             subprocess.run(
                 [args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Wpedantic",
                  "-Werror", "-pthread", "-I", str(ports), "-I", str(ROOT / "kernel"),
-                 str(unit), *map(str, sources), "-o", str(binary)],
+                 unit, *sources, *darwin_info_inputs([args.cxx], tmp), "-o", binary],
                 check=True, timeout=120,
             )
             for profile in ("native", "arm"):

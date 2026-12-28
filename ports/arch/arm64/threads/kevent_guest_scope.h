@@ -5,8 +5,16 @@
 
 #include "arch/arm64/contract/guest_memory_provider.h"
 #include "ipc.h"
+#include "kevent.h"
+#include "thread_scheduler.h"
 
 namespace cider::unrosetta2::thread {
+
+inline idroid::kevent::WorkloopSync workloop_sync(Scheduler& scheduler) {
+  return {&scheduler, [](void* context, uint64_t id, uint64_t ident, bool drop) {
+    static_cast<Scheduler*>(context)->wake_workloop(id, ident, drop);
+  }};
+}
 
 // Binds the translated guest provider while a host-marshalled kevent buffer is
 // being received into. Inline message bytes use the caller's buffer, but

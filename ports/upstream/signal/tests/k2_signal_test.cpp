@@ -9,6 +9,7 @@
 #endif
 
 #include "signals.h"
+#include "pthread_cancel.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -413,6 +414,16 @@ int main() {
 
   idroid::install_signal_handlers();
 
+  // The ulock value must be zero-extended and a fault must not publish a prefix.
+  const uint8_t bytes[] = {0, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10};
+  uint64_t loaded = 0;
+  CHECK(idroid_guest_load_acq(bytes + 1, &loaded, 8) == 0 && loaded == 0x1032547698badcfeULL);
+  CHECK(idroid_guest_load_acq(bytes + 1, &loaded, 4) == 0 && loaded == 0x98badcfeu);
+  CHECK(idroid_guest_load_acq(bytes + 1, &loaded, 2) == 0 && loaded == 0xdcfeu);
+  CHECK(idroid_guest_load_acq(bytes + 1, &loaded, 1) == 0 && loaded == 0xfeu);
+  CHECK(idroid_guest_load_acq(nullptr, &loaded, 4) == -1 && loaded == 0xfeu);
+  CHECK(idroid_guest_load_acq(bytes, &loaded, 3) == -1 && loaded == 0xfeu);
+
   // --- store32 normal and controlled faults -------------------------------
   uint32_t word = 0;
   CHECK(idroid_guest_store32(&word, 0x11223344u) == 0);
@@ -487,6 +498,18 @@ int main() {
 
   // --- thread state/info queries ------------------------------------------
   th->thread_port = 0x1234u;
+  {
+    namespace cancel = idroid::pthread_cancel;
+    cancel::CancelPointGuard guard(&th->cancel_flags);
+    CHECK(cancel::raw_or_cancel(SYS_getpid) == getpid());
+    CHECK(idroid::thread_markcancel_port(th->thread_port));
+    CHECK(cancel::raw_or_cancel(SYS_getpid) == -1 && errno == EINTR);
+    CHECK(idroid::guest_cancelable_poll(th, nullptr, 0, 50) == -1 && errno == EINTR);
+    CHECK(cancel::canceled(&th->cancel_flags, cancel::kActionCheck));
+    CHECK(!cancel::canceled(&th->cancel_flags, cancel::kActionCheck));
+  }
+  idroid::guest_signals_on_fork(th);
+  CHECK(th->cancel_flags == idroid::pthread_cancel::kInitialFlags);
   th->tsd = 0x70000000ull;
   idroid::set_dispatchqueue_offset(0x40ull);
 

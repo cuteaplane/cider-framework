@@ -2,11 +2,14 @@
 
 #include "mobile_display.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 
 namespace cider::devices::display::mobile {
@@ -134,15 +137,15 @@ bool cursor_layout_ok(const MobilePicture& p) {
 
 bool valid_picture_layout(const MobilePicture& p) {
   if (!p.pixels || !p.width || !p.height || p.width > 8192 || p.height > 8192 ||
-      p.plane_count != 0 || p.offset != 0 || p.element_width != 1 || p.element_height != 1)
+      p.plane_count != (p.pixel_format == 0x62336138u /* b3a8 */ ? 2u : 0u) ||
+      p.offset != 0 || p.element_width != 1 || p.element_height != 1)
     return false;
   const bool rgba16f = p.pixel_format == 0x52476841u && p.bytes_per_element == 8;
   if (!rgba16f && p.bytes_per_element != 4) return false;
   const uint64_t bpp = rgba16f ? 8ull : 4ull;
   const uint64_t row_bytes = static_cast<uint64_t>(p.width) * bpp;
-  if (p.bytes_per_row < row_bytes) return false;
-  const uint64_t tail_rows = static_cast<uint64_t>(p.height - 1) * p.bytes_per_row;
-  return tail_rows <= p.pixel_bytes && row_bytes <= p.pixel_bytes - tail_rows;
+  return p.bytes_per_row >= row_bytes && p.pixel_bytes >= row_bytes &&
+         p.height - 1 <= (p.pixel_bytes - row_bytes) / p.bytes_per_row;
 }
 
 bool observed_unverified_selector(uint32_t selector) {
@@ -170,8 +173,6 @@ void MobileDisplay::queue_reset() {
   queue_mask_ = 0;
   queue_on_ = false;
   queue_told_ = 0;
-  asked_next_ = 0;
-  for (auto& a : asked_) a = {};
 }
 
 void MobileDisplay::reset(MobileSurfaceSource* source, MobileSink* sink) {
@@ -179,6 +180,7 @@ void MobileDisplay::reset(MobileSurfaceSource* source, MobileSink* sink) {
   drop_front(source);
   queue_reset();
   next_swap_id_ = 0;
+  completed_.clear();
 }
 
 bool MobileDisplay::handle(const MobileCall& call, cider::api::GuestMemoryProvider* provider,
@@ -424,6 +426,30 @@ void MobileDisplay::queue_put(const MobileSwap& swap, uint64_t requested, uint64
   }
 }
 
+bool MobileDisplay::completed(uint32_t id) const {
+  const auto it = std::lower_bound(completed_.begin(), completed_.end(), id,
+                                   [](const CompletedRun& run, uint32_t n) { return run.last < n; });
+  return it != completed_.end() && it->first <= id;
+}
+
+void MobileDisplay::complete(uint32_t id) {
+  // SwapEnd can arrive out of order. Only coalesce adjacent successes;
+  // neither a rejected frame nor an outstanding SwapBegin fills a gap.
+  auto it = std::lower_bound(completed_.begin(), completed_.end(), id - 1,
+                             [](const CompletedRun& run, uint32_t n) { return run.last < n; });
+  if (it == completed_.end() || it->first - 1 > id) {
+    completed_.insert(it, {id, id});
+  } else if (it->last < id) {
+    it->last = id;
+    if (it + 1 != completed_.end() && (it + 1)->first - 1 == id) {
+      it->last = (it + 1)->last;
+      completed_.erase(it + 1);
+    }
+  } else if (it->first > id) {
+    it->first = id;
+  }
+}
+
 bool MobileDisplay::method(const MobileCall& call, MobileSink* sink,
                            MobileSurfaceSource* source, MobileReply& out) {
   out.handled = true;
@@ -608,9 +634,31 @@ bool MobileDisplay::method(const MobileCall& call, MobileSink* sink,
         return true;
       }
       uint32_t id = ++next_swap_id_;
-      if (!id) id = ++next_swap_id_;
+      if (!id) {
+        completed_.clear();
+        id = ++next_swap_id_;
+      }
       finish(kIOReturnSuccess);
       out.scalars[0] = id;
+      return true;
+    }
+    case kSelSwapWait: {  // swap id, wait flags, timeout (zero for SwapWait)
+      if (scalars.size() != 3 || scalars[0] > UINT32_MAX || scalars[1] > UINT32_MAX ||
+          !inband.empty() || scalar_out || eff) {
+        finish(kIOReturnBadArgument);
+        return true;
+      }
+      // SwapEnd hands the frame to the sink synchronously under the display
+      // lock. Never block the guest executor waiting for a future SwapEnd.
+      const auto id = static_cast<uint32_t>(scalars[0]);
+      const bool done = completed(id);
+      if (std::getenv("UNROSETTA2_TRACE_DISPLAY")) {
+        static unsigned samples = 0;
+        if (samples++ < 10 || (done && id < next_swap_id_ && next_swap_id_ - id >= 64))
+          std::fprintf(stderr, "mobile wait: id=%u flags=%#x timeout=%llu done=%d\n", id,
+                       static_cast<uint32_t>(scalars[1]), static_cast<unsigned long long>(scalars[2]), done);
+      }
+      finish(done ? kIOReturnSuccess : scalars[2] ? kIOReturnTimeout : kIOReturnNotReady);
       return true;
     }
     case kSelSwapEnd: {  // 5
@@ -681,9 +729,26 @@ bool MobileDisplay::method(const MobileCall& call, MobileSink* sink,
           if (sport) swap.signals.push_back({sport, sval});
         }
       }
-      // Remember what the swap asked for, as the frame-info report does.
-      asked_[asked_next_++ % 64] = {swap.id, swap.requested};
       const bool ok = swap_end(swap, sink, source, out);
+      if (ok && swap.id) complete(swap.id);
+      static const bool trace = std::getenv("UNROSETTA2_TRACE_DISPLAY") != nullptr;
+      if (trace) {
+        std::fprintf(stderr, "mobile swap: size=%#zx id=%u mask=%#x layers=%u/%u/%u/%u events=%zu/%zu ok=%d\n",
+                     inband.size(), swap.id, swap.active_mask, ids[1], ids[2], ids[3], ids[4],
+                     swap.waits.size(), swap.signals.size(), ok);
+        static unsigned samples = 0;
+        if (samples++ < 4) {
+          std::string words;
+          for (size_t off = 0; off + 4 <= inband.size() && off < 0x340; off += 4) {
+            uint32_t v;
+            if (!read_at(inband, off, &v) || !v) continue;
+            char word[32];
+            std::snprintf(word, sizeof word, " %zx:%x", off, v);
+            words += word;
+          }
+          std::fprintf(stderr, "mobile swap state:%s\n", words.c_str());
+        }
+      }
       if (!ok) {
         finish(out.ret != kIOReturnSuccess ? out.ret : kIOReturnUnsupported);
         return true;
@@ -706,10 +771,7 @@ bool MobileDisplay::method(const MobileCall& call, MobileSink* sink,
         uint32_t old_head = 0;
         std::memcpy(&old_head, queue_->host_bytes().data() + 4, 4);
         const bool was_empty = old_tail == old_head;
-        uint64_t requested = 0;
-        for (const auto& a : asked_)
-          if (a.swap == swap.id) requested = a.requested;
-        queue_put(swap, requested, now);
+        queue_put(swap, swap.requested, now);
         // queue_put only writes data; the sink wakes the guest port when the
         // queue moved from empty to non-empty.
         if (was_empty) sink->notify_port(queue_notify_port_);

@@ -7,7 +7,10 @@
 #include "ipc.h"
 #include "path.h"
 #include "proc.h"
+#include "sem.h"
 #include "shm.h"
+#include "signals.h"
+#include "trap.h"
 #include "wall_clock.h"
 
 #include <algorithm>
@@ -21,11 +24,13 @@
 #include <limits.h>
 #include <new>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -53,7 +58,8 @@ constexpr uint64_t kXattrSizeMax = 65536;
 // entries and a fixed mwl_info_hdr v7 header at the start of the info blob.
 constexpr uint32_t kMwlMaxRegions = 5;
 constexpr uint32_t kMwlInfoHeaderSize = 40;
-constexpr size_t kPersonaInfoSize = 348;
+constexpr size_t kPersonaInfoV1Size = 344;
+constexpr size_t kPersonaInfoSize = 348;  // V2 appends persona_uid
 
 struct PersonaTable {
   idroid::shm::Lock lock;
@@ -119,23 +125,44 @@ Result read_guest_bytes(const api::GuestMemoryView& g, uint64_t address,
     return {.err = d::EFAULT_};
   return {};
 }
+// XNU kpersona_populate / kpersona_copyout: the caller supplies the version,
+// not a capacity. Never expose the unused group fields from an ALLOC record.
+Result persona_copyout(const api::GuestMemoryView& g, uint64_t addr, const uint8_t* record) {
+  uint32_t version;
+  if (Result r = read_guest_bytes(g, addr, &version, sizeof version); r.err) return r;
+  if (version != 1 && version != 2) return {.err = d::EINVAL_};
+  uint8_t out[kPersonaInfoSize]{};
+  std::memcpy(out, &version, sizeof version);
+  std::memcpy(out + 4, record + 4, 8);  // persona_id, persona_type
+  const char* name = reinterpret_cast<const char*>(record + 88);
+  std::memcpy(out + 88, name, strnlen(name, 255));
+  if (version == 2) std::memcpy(out + kPersonaInfoV1Size, record + kPersonaInfoV1Size, 4);
+  return copy_out(g, addr, out, version == 1 ? kPersonaInfoV1Size : kPersonaInfoSize);
+}
 Result persona_call(const api::GuestMemoryView& g, const uint64_t* a) {
   const uint32_t op = static_cast<uint32_t>(a[0]);
-  PersonaTable* table = persona_table();
-  if (!table) return {.err = d::ENOMEM_};
-  int32_t about = idroid::proc::self_pid();
-  if (op == 6 && a[3]) {
+  const int32_t self = idroid::proc::self_pid();
+  int32_t about = self;
+  if (op == 6) {
+    // PIDINFO takes a pid_t pointer, not an optional self selector. XNU
+    // checks permission before looking up the pid and ignores the flags.
     if (Result r = read_guest_bytes(g, a[3], &about, sizeof about); r.err) return r;
-  } else if (op == 10 && a[3]) {
-    if (Result r = read_guest_bytes(g, a[3] + 20, &about, sizeof about); r.err) return r;
+    if (about != self && idroid::proc::cred().euid != 0) return {.err = d::EPERM_};
+  } else if (op == 10) {
+    uint32_t token[8];
+    if (Result r = read_guest_bytes(g, a[3], token, sizeof token); r.err) return r;
+    about = static_cast<int32_t>(token[5]);
   }
   const uint32_t current = idroid::proc::persona_of_pid(about);
   if (std::getenv("UNROSETTA2_TRACE_PERSONA"))
     std::fprintf(stderr,
-                 "unrosetta2-persona self=%d op=%u about=%d info=0x%llx idp=0x%llx current=%u\n",
-                 idroid::proc::self_pid(), op, about,
-                 static_cast<unsigned long long>(a[2]),
-                 static_cast<unsigned long long>(a[3]), current);
+                 "unrosetta2-persona self=%d op=%u about=%d info=0x%llx idp=0x%llx current=%u flags=%#x\n",
+                 self, op, about, static_cast<unsigned long long>(a[2]),
+                 static_cast<unsigned long long>(a[3]), current, static_cast<uint32_t>(a[1]));
+  if ((op == 4 || op == 6 || op == 10) && current == idroid::proc::kNoPersona)
+    return {.err = d::ESRCH_};
+  PersonaTable* table = persona_table();
+  if (!table) return {.err = d::ENOMEM_};
   idroid::shm::Hold hold(table->lock);
   auto id_of = [&](int i) {
     uint32_t v = 0;
@@ -176,33 +203,16 @@ Result persona_call(const api::GuestMemoryView& g, const uint64_t* a) {
       }
       return {.err = d::ESRCH_};
     }
-    case 4: case 6: case 10: {  // GET, PIDINFO, PIDINFO by audit token
-      for (int i = 0; i < table->n; ++i) {
-        if (id_of(i) != current) continue;
-        if (op == 4 && a[3]) {
-          if (Result r = copy_out(g, a[3], &current, sizeof current); r.err) return r;
-        }
-        if (op != 4 && a[2]) {
-          if (Result r = copy_out(g, a[2], table->info[i], kPersonaInfoSize); r.err)
-            return r;
-        }
-        return {};
-      }
-      return {.err = d::ESRCH_};
-    }
-    case 5: {  // INFO (id*, 0: the caller's) -> info
-      uint32_t id = 0;
-      if (a[3]) {
+    case 4: case 5: case 6: case 10: {  // GET, INFO, PIDINFO, PIDINFO by audit token
+      uint32_t id = current;
+      if (op == 5) {
         if (Result r = read_guest_bytes(g, a[3], &id, sizeof id); r.err) return r;
+        if (!id) id = current;
       }
-      if (!id) id = current;
       for (int i = 0; i < table->n; ++i) {
         if (id_of(i) != id) continue;
-        if (a[2]) {
-          if (Result r = copy_out(g, a[2], table->info[i], kPersonaInfoSize); r.err)
-            return r;
-        }
-        return {};
+        if (op == 4) return copy_out(g, a[3], &id, sizeof id);
+        return persona_copyout(g, a[2], table->info[i]);
       }
       return {.err = d::ESRCH_};
     }
@@ -244,41 +254,48 @@ int copy_in_string(const api::GuestMemoryView& g, uint64_t addr, std::string& pa
   return d::EFAULT_;
 }
 
-Result copy_stat(const api::GuestMemoryView& g, uint64_t dst, const struct stat& st, bool legacy) {
+uint32_t guest_euid() {
+  // Standalone VFS clients don't have the boot kernel's process table.
+  return idroid::proc::guest_pid_of_signal_safe(::getpid()) > 0 ? idroid::proc::cred().euid : 0;
+}
+
+Result copy_stat(const api::GuestMemoryView& g, uint64_t dst, const struct stat& st,
+                 uint32_t flags, bool legacy) {
   d::stat64_ s{};
   d::stat_from_linux(st, &s);
+  s.flags = flags;
   if (!legacy) return copy_out(g, dst, &s, sizeof(s));
   const auto old = cider::upstream::bsd_abi::stat_inode32(s);
   return copy_out(g, dst, &old, sizeof(old));
 }
 
- Result io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a, bool writing, bool positional) {
-   int fd = static_cast<int>(a[0]);
-   if (int e = fs.check_io(fd, writing)) return {.err = e};
-   if (a[2] == 0) return {};
-   if (a[2] > INT64_MAX) return {.err = d::EINVAL_};
-   CopyRange range;
-   if (!range.prepare(g, a[1], a[2], writing ? Read : Write)) return {.err = d::EFAULT_};
-   std::vector<uint8_t> buf(std::min<uint64_t>(kIoChunk, a[2]));
-   if (writing) {
-     range.copy_in(buf.data(), buf.size());
-     int64_t off = positional ? static_cast<int64_t>(a[3]) : 0;
-     return fs.write(fd, buf.data(), buf.size(), positional ? &off : nullptr);
-   }
-   int64_t off = positional ? static_cast<int64_t>(a[3]) : 0;
-   auto r = fs.read(fd, buf.data(), buf.size(), positional ? &off : nullptr);
-   if (!r.err) range.copy_out(buf.data(), r.v0);
-   return r;
- }
+Result io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a, bool writing,
+          bool positional, const uint64_t* guard_id = nullptr) {
+  const int fd = static_cast<int>(a[0]);
+  if (int e = fs.check_io(fd, writing, guard_id)) return {.err = e};
+  if (a[2] == 0) return {};
+  if (a[2] > INT64_MAX) return {.err = d::EINVAL_};
+  CopyRange range;
+  if (!range.prepare(g, a[1], a[2], writing ? Read : Write)) return {.err = d::EFAULT_};
+  std::vector<uint8_t> buf(std::min<uint64_t>(kIoChunk, a[2]));
+  const int64_t off = positional ? static_cast<int64_t>(a[3]) : 0;
+  if (writing) {
+    range.copy_in(buf.data(), buf.size());
+    return fs.write(fd, buf.data(), buf.size(), positional ? &off : nullptr, guard_id);
+  }
+  auto r = fs.read(fd, buf.data(), buf.size(), positional ? &off : nullptr);
+  if (!r.err) range.copy_out(buf.data(), r.v0);
+  return r;
+}
 Result vectored_io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a,
-                   bool writing) {
+                   bool writing, const uint64_t* guard_id = nullptr) {
   struct DarwinIoVec {
     uint64_t base;
     uint64_t len;
   };
   static_assert(sizeof(DarwinIoVec) == 16);
   const int fd = static_cast<int>(a[0]);
-  if (int e = fs.check_io(fd, writing)) return {.err = e};
+  if (int e = fs.check_io(fd, writing, guard_id)) return {.err = e};
   const int64_t count = static_cast<int32_t>(a[2]);
   if (count < 0 || count > 1024) return {.err = d::EINVAL_};
   if (count == 0) return {};
@@ -335,7 +352,7 @@ Result vectored_io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a,
       voff += n;
     }
     if (!filled) break;
-    auto r = fs.write(fd, flat.data(), filled, nullptr);
+    auto r = fs.write(fd, flat.data(), filled, nullptr, guard_id);
     if (r.err) {
       if (written) return {.v0 = written};
       return r;
@@ -386,12 +403,15 @@ void store_u32(uint8_t* dst, size_t offset, uint32_t value) {
 void store_u64(uint8_t* dst, size_t offset, uint64_t value) {
   std::memcpy(dst + offset, &value, sizeof(value));
 }
-// Minimal proc_info for the single-process guest profile. Layouts follow
-// XNU's bsd/sys/proc_info.h and proc_info_private.h as used by launchd's
-// PIDINFO, SETCONTROL, and SET_DYLD_IMAGES probes. No host process data or
-// guest pointer is ever exposed.
-Result proc_info(const api::GuestMemoryView& g, int pid, uint32_t parent, int64_t start_sec,
-                 int32_t start_usec, const uint64_t* a) {
+// Minimal proc_info for the isolated guest profile. Layouts follow XNU's
+// bsd/sys/proc_info.h and proc_info_private.h as used by launchd's PIDINFO,
+// SETCONTROL, and SET_DYLD_IMAGES probes and by secinitd's cross-PID code
+// identity checks. No host process data or guest pointer is ever exposed:
+// cross-PID answers come only from the host-owned GuestBsdContext lookup,
+// and an isolated profile without one still reports ESRCH for every other PID.
+Result proc_info(const api::GuestMemoryView& g, const GuestBsdContext& context, int pid,
+                 int64_t start_sec, int32_t start_usec, std::string_view executable,
+                 const uint64_t* a) {
   const int32_t call = static_cast<int32_t>(a[0]);
   const int32_t req_pid = static_cast<int32_t>(a[1]);
   const uint64_t buf = a[4];
@@ -403,17 +423,64 @@ Result proc_info(const api::GuestMemoryView& g, int pid, uint32_t parent, int64_
     if (copied.err) return copied;
     return {.v0 = static_cast<uint64_t>(len)};
   };
-  const int target = req_pid > 0 ? req_pid : pid;
+  if (call != 2) {  // PROC_INFO_CALL_PIDINFO
+    switch (call) {
+      case 5:   // SETCONTROL
+      case 8:   // DIRTYCONTROL
+        return {};
+      case 14:  // UDATA_INFO
+        return {};
+      case 15:  // SET_DYLD_IMAGES: XNU records only the calling process's range
+        if (req_pid != pid) return {.err = d::EINVAL_};
+        return {};
+      default:
+        return {.err = d::ENOTSUP_};
+    }
+  }
+
+  const bool self_target = req_pid == 0 || req_pid == pid;
+  if (!self_target && req_pid < 0) return {.err = d::ESRCH_};
+  GuestProcessInfo remote{};
+  if (!self_target &&
+      (!context.lookup_process ||
+       !context.lookup_process(context.process_context, req_pid, remote)))
+    return {.err = d::ESRCH_};
+
+  const int target = self_target ? pid : req_pid;
+  const int32_t target_ppid =
+      self_target ? static_cast<int32_t>(context.parent_pid) : remote.ppid;
+  const std::string_view target_executable =
+      self_target ? executable
+                  : std::string_view(remote.executable,
+                                     strnlen(remote.executable, sizeof remote.executable));
+  auto can_inspect_target = [&]() -> bool {
+    if (self_target) return true;
+    GuestProcessInfo caller{};
+    if (!context.lookup_process ||
+        !context.lookup_process(context.process_context, pid, caller))
+      return false;
+    return caller.euid == 0 || caller.euid == remote.euid;
+  };
   auto fill_bsdinfo = [&](uint8_t* b) {
     std::memset(b, 0, 136);
     store_u32(b, 0, 0x10);  // pbi_flags: PROC_FLAG_LP64
     store_u32(b, 4, 2);     // pbi_status: SRUN
     store_u32(b, 12, static_cast<uint32_t>(target));
-    store_u32(b, 16, target == pid ? parent : 0);  // pbi_ppid
-    // pbi_uid through pbi_svgid stay zero, matching the guest's root identity.
+    store_u32(b, 16, static_cast<uint32_t>(target_ppid));  // pbi_ppid
+    if (!self_target) {
+      store_u32(b, 20, remote.euid);   // pbi_uid
+      store_u32(b, 24, remote.egid);   // pbi_gid
+      store_u32(b, 28, remote.ruid);   // pbi_ruid
+      store_u32(b, 32, remote.rgid);   // pbi_rgid
+      store_u32(b, 36, remote.svuid);  // pbi_svuid
+      store_u32(b, 40, remote.svgid);  // pbi_svgid
+    }
+    // Self PIDINFO keeps the single-process profile's zeroed credential view.
     store_u32(b, 100, static_cast<uint32_t>(target));  // pbi_pgid
-    store_u64(b, 120, static_cast<uint64_t>(start_sec > 0 ? start_sec : 0));
-    store_u64(b, 128, static_cast<uint64_t>(start_usec >= 0 ? start_usec : 0));
+    const int64_t tv_sec = self_target ? start_sec : remote.start_sec;
+    const int32_t tv_usec = self_target ? start_usec : remote.start_usec;
+    store_u64(b, 120, static_cast<uint64_t>(tv_sec > 0 ? tv_sec : 0));
+    store_u64(b, 128, static_cast<uint64_t>(tv_usec >= 0 ? tv_usec : 0));
   };
   auto fill_taskinfo = [](uint8_t* b) {
     std::memset(b, 0, 96);
@@ -425,195 +492,197 @@ Result proc_info(const api::GuestMemoryView& g, int pid, uint32_t parent, int64_
   auto fill_uniq = [&](uint8_t* b) {
     std::memset(b, 0, 56);
     store_u64(b, 16, static_cast<uint64_t>(static_cast<uint32_t>(target)));  // p_uniqueid
+    store_u64(b, 24, static_cast<uint64_t>(target_ppid > 0 ? target_ppid : 0));  // p_puniqueid
     store_u32(b, 32, 1);  // p_idversion
   };
 
-  if (call == 2) {  // PROC_INFO_CALL_PIDINFO
-    if (req_pid != 0 && req_pid != pid) return {.err = d::ESRCH_};
-    switch (static_cast<int32_t>(a[2])) {
-      case 2: {  // PROC_PIDTASKALLINFO: proc_bsdinfo + proc_taskinfo
-        std::array<uint8_t, 136 + 96> b{};
-        fill_bsdinfo(b.data());
-        fill_taskinfo(b.data() + 136);
-        return copy_result(b.data(), b.size());
-      }
-      case 3: {  // PROC_PIDTBSDINFO
-        std::array<uint8_t, 136> b{};
-        fill_bsdinfo(b.data());
-        return copy_result(b.data(), b.size());
-      }
-      case 4: {  // PROC_PIDTASKINFO
-        std::array<uint8_t, 96> b{};
-        fill_taskinfo(b.data());
-        return copy_result(b.data(), b.size());
-      }
-      case 11: {  // PROC_PIDPATHINFO: WSM returns the executable path
-        static constexpr char kPath[] = "/sbin/launchd";
-        return copy_result(kPath, sizeof kPath);
-      }
-      case 13: {  // PROC_PIDT_SHORTBSDINFO
-        std::array<uint8_t, 64> b{};
-        store_u32(b.data(), 0, static_cast<uint32_t>(target));   // pbsi_pid
-        store_u32(b.data(), 4, target == pid ? parent : 0);  // pbsi_ppid
-        store_u32(b.data(), 8, static_cast<uint32_t>(target));   // pbsi_pgid
-        store_u32(b.data(), 12, 2);                           // pbsi_status: SRUN
-        // pbsi_comm is empty: GuestBsdContext supplies no executable name.
-        store_u32(b.data(), 32, 0x10);                        // pbsi_flags: LP64
-        return copy_result(b.data(), b.size());
-      }
-      case 17: {  // PROC_PIDUNIQIDENTIFIERINFO
-        std::array<uint8_t, 56> b{};
-        fill_uniq(b.data());
-        return copy_result(b.data(), b.size());
-      }
-      case 18: {  // PROC_PIDT_BSDINFOWITHUNIQID
-        std::array<uint8_t, 192> b{};
-        fill_bsdinfo(b.data());
-        fill_uniq(b.data() + 136);
-        return copy_result(b.data(), b.size());
-      }
-      case 20: {  // PROC_PIDCOALITIONINFO: same synthetic ids as the native kernel
-        const std::array<uint64_t, 5> ids{1, 2, 0, 0, 0};
-        return copy_result(ids.data(), sizeof(ids));
-      }
-      case 24: {  // PROC_PIDEXITREASONINFO: guest has no recorded exit reason
-        std::array<uint8_t, 32> b{};
-        return copy_result(b.data(), b.size());
-      }
-      case 25: {  // PROC_PIDEXITREASONBASICINFO: no recorded exit reason
-        std::array<uint8_t, 24> b{};
-        return copy_result(b.data(), b.size());
-      }
-      case 30: {  // PROC_PIDPLATFORMINFO: PLATFORM_MACOS
-        const uint32_t platform = 1;
-        return copy_result(&platform, sizeof(platform));
-      }
-      default:
-        return {.err = d::ENOTSUP_};
+  switch (static_cast<int32_t>(a[2])) {
+    case 2: {  // PROC_PIDTASKALLINFO: proc_bsdinfo + proc_taskinfo
+      if (!can_inspect_target()) return {.err = d::EPERM_};
+      std::array<uint8_t, 136 + 96> b{};
+      fill_bsdinfo(b.data());
+      fill_taskinfo(b.data() + 136);
+      return copy_result(b.data(), b.size());
     }
-  }
-  switch (call) {
-    case 5:   // SETCONTROL
-    case 8:   // DIRTYCONTROL
-      return {};
-    case 14:  // UDATA_INFO
-      return {};
-    case 15:  // SET_DYLD_IMAGES: XNU records only the calling process's range
-      if (req_pid != pid) return {.err = d::EINVAL_};
-      return {};
+    case 3: {  // PROC_PIDTBSDINFO
+      std::array<uint8_t, 136> b{};
+      fill_bsdinfo(b.data());
+      return copy_result(b.data(), b.size());
+    }
+    case 4: {  // PROC_PIDTASKINFO
+      if (!can_inspect_target()) return {.err = d::EPERM_};
+      std::array<uint8_t, 96> b{};
+      fill_taskinfo(b.data());
+      return copy_result(b.data(), b.size());
+    }
+    case 11: {  // PROC_PIDPATHINFO: libproc computes strlen; raw retval is zero.
+      constexpr size_t kMax = 4 * kPathMax;
+      if (cap > kMax) return {.err = d::EOVERFLOW_};
+      if (cap < kPathMax) return {.err = d::ENOMEM_};
+      if (target_executable.empty()) return {.err = d::ESRCH_};
+      if (target_executable.size() >= cap) return {.err = d::ENOSPC_};
+      char path[kMax];
+      std::memcpy(path, target_executable.data(), target_executable.size());
+      std::memset(path + target_executable.size(), 0, cap - target_executable.size());
+      return copy_out(g, buf, path, cap);
+    }
+    case 13: {  // PROC_PIDT_SHORTBSDINFO
+      std::array<uint8_t, 64> b{};
+      store_u32(b.data(), 0, static_cast<uint32_t>(target));  // pbsi_pid
+      store_u32(b.data(), 4, static_cast<uint32_t>(target_ppid));  // pbsi_ppid
+      store_u32(b.data(), 8, static_cast<uint32_t>(target));  // pbsi_pgid
+      store_u32(b.data(), 12, 2);                              // pbsi_status: SRUN
+      // pbsi_comm is empty: GuestBsdContext supplies no executable name.
+      store_u32(b.data(), 32, 0x10);                           // pbsi_flags: LP64
+      return copy_result(b.data(), b.size());
+    }
+    case 17: {  // PROC_PIDUNIQIDENTIFIERINFO
+      std::array<uint8_t, 56> b{};
+      fill_uniq(b.data());
+      return copy_result(b.data(), b.size());
+    }
+    case 18: {  // PROC_PIDT_BSDINFOWITHUNIQID
+      std::array<uint8_t, 192> b{};
+      fill_bsdinfo(b.data());
+      fill_uniq(b.data() + 136);
+      return copy_result(b.data(), b.size());
+    }
+    case 20: {  // PROC_PIDCOALITIONINFO: guest coalition ids
+      uint64_t resource = 1, jetsam = 2;
+      if (!self_target) {
+        resource = remote.coalition_resource ? remote.coalition_resource : 1;
+        jetsam = remote.coalition_jetsam ? remote.coalition_jetsam : 2;
+      }
+      const std::array<uint64_t, 5> ids{resource, jetsam, 0, 0, 0};
+      return copy_result(ids.data(), sizeof(ids));
+    }
+    case 24: {  // PROC_PIDEXITREASONINFO: guest has no recorded exit reason
+      std::array<uint8_t, 32> b{};
+      return copy_result(b.data(), b.size());
+    }
+    case 25: {  // PROC_PIDEXITREASONBASICINFO: no recorded exit reason
+      std::array<uint8_t, 24> b{};
+      return copy_result(b.data(), b.size());
+    }
+    case 30: {  // PROC_PIDPLATFORMINFO: PLATFORM_MACOS
+      const uint32_t platform = 1;
+      return copy_result(&platform, sizeof(platform));
+    }
     default:
       return {.err = d::ENOTSUP_};
   }
 }
-std::string guest_shm_host_path(std::string_view name) {
-  const char* dir = idroid::path::shm_dir();
-  if (!dir || !*dir) return {};
-  std::string path = dir;
-  path += "/shm-";
-  if (path.size() + name.size() >= NAME_MAX) return {};
-  for (char c : name) path.push_back(c == '/' ? '_' : c);
-  return path;
-}
+// The standalone CLI has no boot directory. Keep its named objects private
+// to this service, with the same unlink/last-close lifetime as boot files.
+using PrivateObjects = std::unordered_map<std::string, OwnedFd>;
 
-Result guest_shm_open(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a,
-                      std::vector<std::pair<std::string, int>>& objects) {
-  std::string name;
-  if (int e = copy_in_string(g, a[0], name)) return {.err = e};
-  if (name.empty()) return {.err = d::EINVAL_};
-  const uint32_t flags = static_cast<uint32_t>(a[1]);
-  const uint32_t mode = flags & d::O_ACCMODE_;
-  if (mode == 3) return {.err = d::EINVAL_};
-
-  // Use a named file in the shared boot shm directory so independently
-  // forked guest processes resolve the same POSIX shared-memory object.
-  const std::string shared = guest_shm_host_path(name);
-  if (!shared.empty()) {
-    const char* dir = idroid::path::shm_dir();
-    if (::mkdir(dir, 0777) != 0 && errno != EEXIST) return {.err = d::err(errno)};
-    int host_flags = (mode == d::O_RDONLY_   ? O_RDONLY
-                      : mode == d::O_WRONLY_ ? O_WRONLY
-                                             : O_RDWR) | O_CLOEXEC;
-    if (flags & d::O_CREAT_) host_flags |= O_CREAT;
-    if (flags & d::O_EXCL_) host_flags |= O_EXCL;
-    if (flags & d::O_TRUNC_) host_flags |= O_TRUNC;
-    if (flags & d::O_NONBLOCK_) host_flags |= O_NONBLOCK;
-    if (flags & d::O_APPEND_) host_flags |= O_APPEND;
-    const mode_t create_mode = static_cast<mode_t>(a[2] & 0777u);
-    const int fd = ::open(shared.c_str(), host_flags, create_mode ? create_mode : 0600);
-    if (fd < 0) return {.err = d::err(errno)};
-    const Result installed = fs.install_file(fd, flags | d::O_CLOEXEC_);
-    if (installed.err) ::close(fd);
-    return installed;
-  }
-
-  auto it = std::find_if(objects.begin(), objects.end(),
-                         [&](const auto& entry) { return entry.first == name; });
-  int master = -1;
-  bool created = false;
-  if (it != objects.end()) {
-    if ((flags & (d::O_CREAT_ | d::O_EXCL_)) == (d::O_CREAT_ | d::O_EXCL_))
-      return {.err = d::EEXIST_};
-    master = it->second;
-    if ((flags & d::O_TRUNC_) && ::ftruncate(master, 0) != 0)
-      return {.err = d::err(errno)};
-  } else {
+Result private_object_open(Vfs& fs, PrivateObjects& objects, std::string& name,
+                           uint32_t flags, mode_t mode, const uint32_t* sem_value) {
+  auto it = objects.find(name);
+  const bool creating = it == objects.end();
+  OwnedFd created;
+  if (creating) {
     if (!(flags & d::O_CREAT_)) return {.err = d::ENOENT_};
-    // A private memfd holds the object; no host /dev/shm or guest path entry.
-    master = static_cast<int>(
-        ::syscall(SYS_memfd_create, "cider-guest-shm", 1 /*MFD_CLOEXEC*/));
-    if (master < 0) return {.err = d::err(errno)};
-    (void)::fchmod(master, 0600);
-    created = true;
-  }
-  const int linux_mode = mode == d::O_RDONLY_   ? O_RDONLY
-                         : mode == d::O_WRONLY_ ? O_WRONLY
-                                                : O_RDWR;
-  int host_flags = linux_mode | O_CLOEXEC;
-  if (flags & d::O_NONBLOCK_) host_flags |= O_NONBLOCK;
-  if (flags & d::O_APPEND_) host_flags |= O_APPEND;
-  const std::string path = "/proc/self/fd/" + std::to_string(master);
-  const int fd = ::open(path.c_str(), host_flags);
-  if (fd < 0) {
-    const int e = d::err(errno);
-    if (created) ::close(master);
-    return {.err = e};
-  }
-  if (created) {
-    try {
-      objects.emplace_back(name, master);
-    } catch (...) {
-      ::close(fd);
-      ::close(master);
-      throw;
+    created.reset(static_cast<int>(::syscall(SYS_memfd_create, "cider-guest-ipc", MFD_CLOEXEC)));
+    if (created.get() < 0 || ::fchmod(created.get(), 0600)) return {.err = d::err(errno)};
+    if (sem_value) {
+      const ssize_t n = ::pwrite(created.get(), sem_value, sizeof(*sem_value), 0);
+      if (n != sizeof(*sem_value)) return {.err = n < 0 ? d::err(errno) : d::EIO_};
     }
+  } else if ((flags & (d::O_CREAT_ | d::O_EXCL_)) == (d::O_CREAT_ | d::O_EXCL_)) {
+    return {.err = d::EEXIST_};
   }
-  const Result installed = fs.install_file(fd, flags | d::O_CLOEXEC_);
-  if (installed.err) {
-    ::close(fd);
-    if (created) {
-      ::close(master);
-      objects.pop_back();
-    }
-    return installed;
+  const int master = creating ? created.get() : it->second.get();
+  OwnedFd fd;
+  if (sem_value) {
+    fd.reset(::fcntl(master, F_DUPFD_CLOEXEC, 3));
+  } else {
+    const int host_flags = d::open_flags_to_linux(flags & (d::O_ACCMODE_ | d::O_NONBLOCK_ |
+                                                            d::O_APPEND_ | d::O_TRUNC_));
+    const std::string path = "/proc/self/fd/" + std::to_string(master);
+    fd.reset(::open(path.c_str(), host_flags | O_CLOEXEC));
   }
+  if (fd.get() < 0) return {.err = d::err(errno)};
+  if (creating) {
+    if (::fchmod(master, mode)) return {.err = d::err(errno)};
+    it = objects.try_emplace(std::move(name)).first;
+    it->second.reset(created.release());
+  }
+  const Result installed = sem_value ? fs.install_semaphore(fd.get())
+                                     : fs.install_file(fd.get(), flags | d::O_CLOEXEC_);
+  if (!installed.err) fd.release();
+  else if (creating) objects.erase(it);
   return installed;
 }
-Result guest_shm_unlink(const api::GuestMemoryView& g, const uint64_t* a,
-                        std::vector<std::pair<std::string, int>>& objects) {
+
+Result named_object(Vfs& fs, const api::GuestMemoryView& g, uint64_t n, const uint64_t* a,
+                    PrivateObjects& objects) {
   std::string name;
   if (int e = copy_in_string(g, a[0], name)) return {.err = e};
   if (name.empty()) return {.err = d::EINVAL_};
-  const std::string shared = guest_shm_host_path(name);
-  if (!shared.empty()) {
-    if (::unlink(shared.c_str()) != 0) return {.err = d::err(errno)};
-    return {};
+  const bool sem = n == B_sem_open || n == B_sem_unlink;
+  const bool remove = n == B_shm_unlink || n == B_sem_unlink;
+  // XNU's PSEMNAMLEN includes the terminator. Boot filenames also need
+  // room for the kernel object prefix, independently of the parent path.
+  if ((sem && name.size() >= 31) || name.size() > NAME_MAX - 4) return {.err = d::ENAMETOOLONG_};
+  const char* dir = idroid::path::shm_dir();
+  if (remove && !*dir) return {.err = objects.erase(name) ? 0 : d::ENOENT_};
+  const uint32_t flags = remove ? 0 : static_cast<uint32_t>(a[1]);
+  const mode_t mode = flags & d::O_CREAT_ ? fs.shm_create_mode(a[2]) : 0;
+  if (sem) {
+    if (remove) return {.err = idroid::trap::named_sem_unlink(name.c_str()).err};
+    // a[2] is the creation mode, not the count. The kernel's boot helper
+    // owns its internal file permissions: even a 0400 semaphore needs an
+    // O_RDWR backing for atomic waits/posts. No mode/value without O_CREAT.
+    const uint32_t value = (flags & d::O_CREAT_) ? static_cast<uint32_t>(a[3]) : 0;
+    if (value > 32767 /* Darwin SEM_VALUE_MAX */) return {.err = d::EINVAL_};
+    if (!*dir) return private_object_open(fs, objects, name, flags, mode, &value);
+    const auto opened = idroid::trap::named_sem_open(name.c_str(), flags, value);
+    if (opened.err) return {.err = opened.err};
+    OwnedFd fd(static_cast<int>(opened.v0));
+    const Result installed = fs.install_semaphore(fd.get());
+    if (!installed.err) fd.release();
+    return installed;
   }
-  auto it = std::find_if(objects.begin(), objects.end(),
-                         [&](const auto& entry) { return entry.first == name; });
-  if (it == objects.end()) return {.err = d::ENOENT_};
-  ::close(it->second);
-  objects.erase(it);
-  return {};
+  if ((flags & d::O_ACCMODE_) == d::O_ACCMODE_) return {.err = d::EINVAL_};
+  if (!*dir) return private_object_open(fs, objects, name, flags, mode, nullptr);
+
+  std::replace(name.begin(), name.end(), '/', '_');
+  const std::string path = std::string(dir) + "/shm-" + name;
+  if (remove) return {.err = ::unlink(path.c_str()) ? d::err(errno) : 0};
+  if (::mkdir(dir, 0700) != 0 && errno != EEXIST) return {.err = d::err(errno)};
+  const int host_flags = d::open_flags_to_linux(flags & (d::O_ACCMODE_ | d::O_CREAT_ | d::O_EXCL_ |
+                                                         d::O_TRUNC_ | d::O_NONBLOCK_ | d::O_APPEND_));
+  OwnedFd fd(::open(path.c_str(), host_flags | O_NOFOLLOW | O_CLOEXEC, mode));
+  if (fd.get() < 0) return {.err = d::err(errno)};
+  const Result installed = fs.install_file(fd.get(), flags | d::O_CLOEXEC_);
+  if (!installed.err) fd.release();
+  return installed;
+}
+
+Result semaphore_op(Vfs& fs, uint64_t n, int fd) {
+  const int host = fs.semaphore_fd(fd);
+  if (host < 0) return {.err = d::EBADF_};
+  if (n == B_sem_close) return fs.close(fd);
+  using Counter = std::atomic<uint32_t>;
+  static_assert(sizeof(Counter) == 4 && Counter::is_always_lock_free);
+  void* mapping = ::mmap(nullptr, sizeof(Counter), PROT_READ | PROT_WRITE, MAP_SHARED, host, 0);
+  if (mapping == MAP_FAILED) return {.err = d::err(errno)};
+  auto* word = static_cast<Counter*>(mapping);
+  int err = 0;
+  if (n == B_sem_post) {
+    idroid::sem::post(word);
+  } else {
+    // A shared futex also handles a racing post between trywait and sleep.
+    // Return EINTR rather than re-entering the wait after a signal.
+    while ((err = idroid::sem::trywait(word)) == d::EAGAIN_ && n != B_sem_trywait) {
+      bool interrupted = idroid::thread_ending();
+      if (!interrupted) idroid::shm::wait(word, 0, -1, &interrupted);
+      if (interrupted) { err = d::EINTR_; break; }
+    }
+  }
+  ::munmap(mapping, sizeof(Counter));
+  return {.err = err};
 }
 }  // namespace
 
@@ -763,11 +832,7 @@ struct GuestService::Impl {
   int pid = 0;
   int64_t start_sec = 0;
   int32_t start_usec = 0;
-  std::vector<std::pair<std::string, int>> shm;
-  ~Impl() {
-    for (const auto& entry : shm)
-      if (entry.second >= 0) ::close(entry.second);
-  }
+  PrivateObjects shm, semaphores;
 
   Result call(const GuestBsdContext& context, uint64_t n, const uint64_t* a) {
     const auto& g = context.memory;
@@ -779,19 +844,58 @@ struct GuestService::Impl {
        case B_write: case B_write_nocancel: return io(fs, g, a, true, false);
        case B_writev: case B_writev_nocancel: return vectored_io(fs, g, a, true);
        case B_pwrite: case B_pwrite_nocancel: return io(fs, g, a, true, true);
-      // WSM compatibility: guard IDs are not enforced yet; the filesystem open
-      // itself is real and still rejects invalid paths/permissions.
-      case B_guarded_open_np: {
+      case B_guarded_open_np: case B_guarded_open_dprotected_np: {
+        Vfs::Guard guard{0, static_cast<uint32_t>(a[2])};
+        if (!(a[3] & d::O_CLOEXEC_) || !Vfs::Guard::valid_attrs(guard.attrs))
+          return {.err = d::EINVAL_};
+        if (auto r = read_guest_bytes(g, a[1], &guard.id, sizeof guard.id); r.err) return r;
+        if (!guard.id) return {.err = d::EINVAL_};
         if (int e = copy_in_string(g, a[0], path)) return {.err = e};
-        return fs.open(d::AT_FDCWD_, path, a[3], a[4]);
+        return fs.open_guarded(path, a[3], a[n == B_guarded_open_np ? 4 : 6], guard);
       }
-      case B_open: case B_open_nocancel: case B_openat: case B_openat_nocancel: {
-        bool at = n == B_openat || n == B_openat_nocancel;
-        if (int e = copy_in_string(g, a[at], path)) return {.err = e};
+      case B_guarded_close_np:
+      case B_guarded_write_np: case B_guarded_pwrite_np: case B_guarded_writev_np: {
+        uint64_t id;
+        if (auto r = read_guest_bytes(g, a[1], &id, sizeof id); r.err) return r;
+        if (n == B_guarded_close_np) return fs.close(a[0], &id);
+        const bool positional = n == B_guarded_pwrite_np;
+        const uint64_t args[] = {a[0], a[2], a[3], positional ? a[4] : 0};
+        if (n == B_guarded_writev_np) return vectored_io(fs, g, args, true, &id);
+        return io(fs, g, args, true, positional, &id);
+      }
+      case B_change_fdguard_np: {
+        uint64_t old_id, new_id;
+        int32_t flags = 0;
+        if (a[1]) {
+          if (auto r = read_guest_bytes(g, a[1], &old_id, sizeof old_id); r.err) return r;
+        }
+        if (a[3]) {
+          if (auto r = read_guest_bytes(g, a[3], &new_id, sizeof new_id); r.err) return r;
+        }
+        if (a[5]) {
+          // XNU exchanges fd flags before checking the old guard. Copy all
+          // inputs first: an aliased or unwritable result must not change it.
+          if (auto r = read_guest_bytes(g, a[5], &flags, sizeof flags); r.err) return r;
+          auto previous = fs.control(a[0], 1 /* F_GETFD */, 0);
+          if (previous.err) return previous;
+          const int32_t out = static_cast<int32_t>(previous.v0);
+          if (auto r = copy_out(g, a[5], &out, sizeof out); r.err) return r;
+        }
+        return fs.change_guard(a[0], a[1] ? &old_id : nullptr, a[2],
+                               a[3] ? &new_id : nullptr, a[4], flags);
+      }
+      case B_open: case B_open_nocancel: case B_openat: case B_openat_nocancel:
+      case B_open_dprotected_np: case B_openat_dprotected_np: {
+        const bool at = n == B_openat || n == B_openat_nocancel || n == B_openat_dprotected_np;
+        const bool protected_open = n == B_open_dprotected_np || n == B_openat_dprotected_np;
+        // ([dirfd,] path, flags, [class, dpflags,] mode). The guest has no
+        // data protection classes; the ordinary open policy still applies.
+        const uint64_t* args = a + at;
+        if (int e = copy_in_string(g, args[0], path)) return {.err = e};
         return fs.open(at ? static_cast<int>(a[0]) : d::AT_FDCWD_, path,
-                       a[at + 1], a[at + 2]);
+                       static_cast<uint32_t>(args[1]), static_cast<uint32_t>(args[protected_open ? 4 : 2]));
       }
-      case B_close: case B_close_nocancel: case B_guarded_close_np: return fs.close(a[0]);
+      case B_close: case B_close_nocancel: return fs.close(a[0]);
       case B_sync: ::sync(); return {};
       case B_coalition: {
         // WSM-style guest coalition creation for PID 1; no host policy is
@@ -894,6 +998,23 @@ struct GuestService::Impl {
             }
             return {.err = lv_err};
           }
+          return {};
+        }
+        if (op == 44) {  // F_RDADVISE: copy and validate struct radvisory.
+          // XNU validates the descriptor before touching the user pointer;
+          // this also preserves EBADF for pipes and sockets.
+          if (Result checked = fs.control(fd, op, 0); checked.err) return checked;
+          struct DarwinRadvisory {
+            int64_t ra_offset;
+            int32_t ra_count;
+            int32_t reserved;
+          } advice{};
+          static_assert(sizeof(DarwinRadvisory) == 16);
+          if (Result copied = read_guest_bytes(g, a[2], &advice, sizeof advice);
+              copied.err)
+            return copied;
+          if (advice.ra_offset < 0 || advice.ra_count < 0)
+            return {.err = d::EINVAL_};
           return {};
         }
         return fs.control(fd, op, a[2]);
@@ -1036,14 +1157,14 @@ struct GuestService::Impl {
           return {.err = d::EINVAL_};
         return {.err = d::ENOTSUP_};
       }
-      case B_shm_open: return guest_shm_open(fs, g, a, shm);
-      case B_shm_unlink: return guest_shm_unlink(g, a, shm);
+      case B_shm_open: case B_shm_unlink: return named_object(fs, g, n, a, shm);
+      case B_sem_open: case B_sem_unlink: return named_object(fs, g, n, a, semaphores);
+      case B_sem_close: case B_sem_wait: case B_sem_wait_nocancel:
+      case B_sem_trywait: case B_sem_post: return semaphore_op(fs, n, static_cast<int>(a[0]));
       case B_persona: return persona_call(g, a);
       case B_fileport_makeport: {
-        const int guest_fd = static_cast<int>(a[0]);
-        const int host_fd = fs.host_fd_of_guest(guest_fd);
-        if (host_fd < 0) return {.err = d::EBADF_};
-        if (fs.is_kqueue(guest_fd)) return {.err = d::EINVAL_};
+        int host_fd;
+        if (int e = fs.fileport_fd(static_cast<int>(a[0]), host_fd)) return {.err = e};
         const uint64_t key = idroid::fileport::keep(host_fd);
         if (!key) return {.err = d::err(errno)};
         const uint32_t name =
@@ -1075,7 +1196,8 @@ struct GuestService::Impl {
         int host_flags = ::fcntl(host_fd, F_GETFL);
         uint32_t guest_flags = d::O_RDWR_;
         if (host_flags >= 0) {
-          if ((host_flags & O_ACCMODE) == O_RDONLY) guest_flags = d::O_RDONLY_;
+          if ((host_flags & O_PATH) && S_ISDIR(st.st_mode)) guest_flags = d::O_SEARCH_;
+          else if ((host_flags & O_ACCMODE) == O_RDONLY) guest_flags = d::O_RDONLY_;
           else if ((host_flags & O_ACCMODE) == O_WRONLY) guest_flags = d::O_WRONLY_;
           if (host_flags & O_NONBLOCK) guest_flags |= d::O_NONBLOCK_;
           if (host_flags & O_APPEND) guest_flags |= d::O_APPEND_;
@@ -1093,32 +1215,30 @@ struct GuestService::Impl {
       case B_fchdir: return {.err = fs.fchdir(a[0])};
       case B_fstat: case B_fstat64: {
         struct stat st{};
-        if (int e = fs.fstat(a[0], st)) return {.err = e};
-        return copy_stat(g, a[1], st, n == B_fstat);
+        uint32_t flags;
+        if (int e = fs.fstat(a[0], st, &flags)) return {.err = e};
+        return copy_stat(g, a[1], st, flags, n == B_fstat);
       }
       case B_stat: case B_lstat: case B_stat64: case B_lstat64:
       case B_fstatat: case B_fstatat64: {
         bool at = n == B_fstatat || n == B_fstatat64;
-        const uint32_t flags = at ? static_cast<uint32_t>(a[3]) : 0;
-        if (at && (flags & ~d::AT_STAT_FLAGS_)) return {.err = d::EINVAL_};
+        const uint32_t flags = at ? static_cast<uint32_t>(a[3]) :
+            (n == B_lstat || n == B_lstat64 ? d::AT_SYMLINK_NOFOLLOW_ : 0);
+        if (flags & ~d::AT_STAT_FLAGS_) return {.err = d::EINVAL_};
         if (int e = copy_in_string(g, a[at], path)) return {.err = e};
         struct stat st{};
-        int e;
-        if (at) {
-          e = fs.statat(static_cast<int>(a[0]), path, flags, st);
-        } else {
-          bool follow = n != B_lstat && n != B_lstat64;
-          e = fs.stat(d::AT_FDCWD_, path, follow, st);
-        }
-        if (e) return {.err = e};
-        return copy_stat(g, a[at + 1], st, n == B_stat || n == B_lstat || n == B_fstatat);
+        uint32_t file_flags;
+        if (int e = fs.statat(at ? static_cast<int>(a[0]) : d::AT_FDCWD_, path, flags,
+                              st, &file_flags)) return {.err = e};
+        return copy_stat(g, a[at + 1], st, file_flags, n == B_stat || n == B_lstat || n == B_fstatat);
       }
       case B_access: case B_faccessat: {
-        bool at = n == B_faccessat;
-        if (at && (a[3] & ~uint64_t(d::AT_EACCESS_))) return {.err = d::EINVAL_};
+        const bool at = n == B_faccessat;
+        const uint32_t flags = at ? static_cast<uint32_t>(a[3]) : 0;
+        if (flags & ~Vfs::kAccessFlags) return {.err = d::EINVAL_};
         if (int e = copy_in_string(g, a[at], path)) return {.err = e};
         return {.err = fs.access(at ? static_cast<int>(a[0]) : d::AT_FDCWD_, path,
-                                 a[at + 1], at && (a[3] & d::AT_EACCESS_))};
+                                 a[at + 1], flags)};
       }
       case B_readlink: case B_readlinkat: {
         bool at = n == B_readlinkat;
@@ -1461,7 +1581,22 @@ struct GuestService::Impl {
         return {.v0 = count};
       }
       case B_setlogin: return {};
-      case B_proc_info: return proc_info(g, pid, context.parent_pid, start_sec, start_usec, a);
+      case B_proc_info:
+        return proc_info(g, context, pid, start_sec, start_usec, fs.main_executable(), a);
+      case B_proc_info_extended_id: {
+        // Match the idversion and unique id reported by PIDUNIQIDENTIFIERINFO.
+        const uint32_t flags = static_cast<uint32_t>(a[3]);
+        if ((flags & 3) == 3) return {.err = d::EINVAL_};
+        if (static_cast<int32_t>(a[0]) == 2) {
+          const int32_t requested = static_cast<int32_t>(a[1]);
+          const int32_t target = requested ? requested : pid;
+          if (((flags & 1) && a[4] != 1) ||
+              ((flags & 2) && a[4] != static_cast<uint64_t>(target)))
+            return {.err = d::ESRCH_};
+        }
+        const uint64_t args[] = {a[0], a[1], a[2], a[5], a[6], a[7]};
+        return proc_info(g, context, pid, start_sec, start_usec, fs.main_executable(), args);
+      }
       case B_thread_selfid: {
         if (!context.thread_id) return {.err = d::ENOSYS_};
         uint64_t tid = 0;
@@ -1487,10 +1622,15 @@ struct GuestService::Impl {
       }
       case B_unlink: case B_rmdir: case B_unlinkat: {
         bool at = n == B_unlinkat;
-        if (at && (a[2] & ~uint64_t(d::AT_REMOVEDIR_))) return {.err = d::EINVAL_};
+        const uint32_t flags = at ? static_cast<uint32_t>(a[2]) : 0;
+        if (flags & ~(d::AT_REMOVEDIR_ | d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_))
+          return {.err = d::EINVAL_};
         if (int e = copy_in_string(g, a[at], path)) return {.err = e};
+        // unlink always addresses the final component itself. NOFOLLOW_ANY
+        // additionally prohibits traversing a symlink to reach its parent.
         return fs.unlink(at ? static_cast<int>(a[0]) : d::AT_FDCWD_, path,
-                         n == B_rmdir || (at && a[2] == d::AT_REMOVEDIR_));
+                         n == B_rmdir || (flags & d::AT_REMOVEDIR_),
+                         flags & d::AT_SYMLINK_NOFOLLOW_ANY_);
       }
       case B_rename: case B_renameat: {
         bool at = n == B_renameat;
@@ -1685,17 +1825,10 @@ struct GuestService::Impl {
         if (static_cast<uint32_t>(a[1]) == 0x80044a26U) return {.err = d::ENOTTY_};
         return {.err = d::ENOTSUP_};
       }
-      case B_chflags: case B_fchflags: {
-        if (n == B_chflags) {
-          if (int e = copy_in_string(g, a[0], path)) return {.err = e};
-          struct stat st{};
-          if (int e = fs.stat(d::AT_FDCWD_, path, true, st)) return {.err = e};
-        } else {
-          struct stat st{};
-          if (int e = fs.fstat(static_cast<int>(a[0]), st)) return {.err = e};
-        }
-        return {};
-      }
+      case B_chflags:
+        if (int e = copy_in_string(g, a[0], path)) return {.err = e};
+        return fs.chflags(d::AT_FDCWD_, path, a[1], guest_euid());
+      case B_fchflags: return fs.fchflags(static_cast<int>(a[0]), a[1], guest_euid());
       case B_mknod: case B_mkfifo:
         return {.err = d::EROFS_};
       case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
@@ -1722,19 +1855,12 @@ struct GuestService::Impl {
         std::memcpy(&fork, al.data() + 20, 4);
         if (bitmapcount != 5 || reserved || vol || dir || file || fork)
           return {.err = d::ENOTSUP_};
-        // Rootless repair sets ATTR_CMN_FLAGS only; the virtual overlay has no
-        // host equivalent for Darwin UF_*/SF_* flags, so validate the target
-        // and accept the rootless bookkeeping without changing host flags.
-        if (common == 0x40000u && ab_size == 4) {
-          if (by_fd) {
-            struct stat st{};
-            if (int e = fs.fstat(static_cast<int>(a[0]), st)) return {.err = e};
-          } else {
-            struct stat st{};
-            if (int e = fs.stat(d::AT_FDCWD_, path, true, st)) return {.err = e};
-          }
-          (void)ab_addr;
-          return {};
+        if (common == 0x40000u && ab_size == 4) { // ATTR_CMN_FLAGS
+          uint32_t flags;
+          if (auto r = read_guest_bytes(g, ab_addr, &flags, sizeof flags); r.err) return r;
+          if (by_fd) return fs.fchflags(static_cast<int>(a[0]), flags, guest_euid());
+          return fs.chflags(at ? static_cast<int>(a[0]) : d::AT_FDCWD_, path, flags,
+                            guest_euid(), a[at ? 5 : 4]);
         }
         return {.err = d::ENOTSUP_};
       }

@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "api/platform_clock.h"
 #include "commpage.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -182,19 +183,18 @@ uint64_t now_ns_host() {
          static_cast<uint64_t>(ts.tv_nsec);
 }
 
-// The mach time of a host input, never before the queue's previous one, same
-// as kernel/iokit.cpp's mach_time_of.
+// The translated ARM guest reads 24 MHz Mach ticks, not ikernel's internal
+// nanoseconds. Keep recent panel sample times in that same domain.
 uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
   uint64_t at = idroid::commpage::absolute_time();
   if (host_ns) {
     const uint64_t host_now = now_ns_host();
-    constexpr uint64_t rate = idroid::commpage::kFrequency;
     if (host_ns <= host_now && host_now - host_ns < 250000000ull)
-      at -= (host_now - host_ns) * rate / 1000000000ull;
+      at -= host_now - host_ns;
   }
-  if (at < floor) at = floor;
-  floor = at;
-  return at;
+  const uint64_t ticks = ns_to_ticks(at, kArm64Clock);
+  if (ticks > floor) floor = ticks;
+  return floor;
 }
 
 ch::TouchGeometry touch_geometry() {
@@ -390,7 +390,10 @@ bool handle_method(int node, const Request& rq, ReplySpec& out) {
   // IOHIDEventServiceUserClient: 0 open(options), 1 close.  The native HID
   // path accepts both without a payload; the real queue is the 2863 mapping.
   if (args.selector <= 1) {
+    // Even an empty io_connect_method reply needs both counts and the OOL
+    // length. A bare kern_return_t makes the HID plug-in close before mapping.
     out.ret = 0;
+    out.method_output(nullptr, 0, nullptr, 0, 0);
     return true;
   }
   // copyEvent (2) / set element (3) / others: the built-in keyboard, pointer,

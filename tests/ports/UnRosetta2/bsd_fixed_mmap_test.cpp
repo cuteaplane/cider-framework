@@ -150,7 +150,86 @@ void run() {
   // An ordinary nonfixed anonymous mapping continues to choose a free range.
   const auto other = mmap(guest, middle, P, r::Read|r::Write, d::MAP_ANON_|d::MAP_PRIVATE_);
   assert(!other.err && other.v0 != middle && guest.wait_identity(other.v0, P, r::Read));
+
+  // libsystem uses tagged anonymous memory for e.g. color profile data.
+  constexpr uint32_t anon = d::MAP_PRIVATE_ | d::MAP_ANON_ | 0x40000u;
+  for (uint32_t tag : {0u, 0x33000000u, 0x68000000u, 0xff000000u, 0x2u, 0x81000006u}) {
+    const auto tagged = mmap(guest, 0, P, r::Read | r::Write, anon, tag);
+    assert(!tagged.err && tagged.v0);
+    auto* data = guest.translate(tagged.v0, P, r::Read | r::Write);
+    assert(data && data[0] == 0 && data[P-1] == 0);
+    data[0] = 1;
+  }
+  errno_is(mmap(guest, 0, P, r::Read, anon, 0x68000003u), d::ENODEV_);
+  errno_is(mmap(guest, 0, P, r::Read, anon, 0x10000u), d::EINVAL_);  // no ARM superpages
+  errno_is(mmap(guest, 0, P, r::Read, d::MAP_ANON_ | 0x40000u), d::EINVAL_);
 }
+
+void shared_anonymous() {
+  Observer observer;
+  r::Guest guest;
+  guest.observer = &observer;
+  constexpr uint32_t rw = r::Read | r::Write;
+  constexpr uint32_t shared = d::MAP_ANON_ | d::MAP_SHARED_ | 0x40000u;
+  constexpr uint32_t accelerate = 0x4b000002u;  // VM_MAKE_TAG(VM_MEMORY_ACCELERATE) | PURGABLE
+  constexpr uint64_t len = 0x20000;
+  observer.fail_maps = 1;
+  errno_is(mmap(guest, 0, len, rw, shared, accelerate), d::ENOMEM_);
+  assert(guest.memory_consistent() && guest.mappings.empty() && observer.pages.empty());
+  const auto source = mmap(guest, 0, len, rw, shared, accelerate);
+  assert(!source.err && source.v0);
+  auto* bytes = guest.translate(source.v0, len, rw);
+  assert(bytes && !bytes[0] && !bytes[len - 1]);
+  bytes[0] = 1;
+  bytes[len - 1] = 2;
+  const uint64_t middle = source.v0 + P;
+  auto remap_page = [&](bool copy) {
+    uint64_t dest = 0;
+    int cur = 0, max = 0;
+    assert(!guest.remap(&dest, P, 0, 1 /*ANYWHERE*/, middle, copy, &cur, &max));
+    assert(dest && cur == rw);
+    return dest;
+  };
+  // A no-copy remap must alias the requested page, not the start of the
+  // object. A copying remap takes a private snapshot instead.
+  bytes[P] = 3;
+  const uint64_t mirror = remap_page(false);
+  auto* alias = guest.translate(mirror, P, rw);
+  auto* snapshot = guest.translate(remap_page(true), P, rw);
+  assert(alias && snapshot && alias[0] == 3 && snapshot[0] == 3);
+  alias[0] = 4;
+  assert(bytes[P] == 4 && bytes[0] == 1 && snapshot[0] == 3);
+  errno_is(protect(guest, middle, P, r::Read), 0);
+  assert(!guest.translate(middle, 1, r::Write));
+  alias[0] = 5;
+  assert(*guest.translate(middle, 1, r::Read) == 5);
+
+  // Failed publication preserves both views. Successful MAP_FIXED with
+  // fd=-1 detaches just this page without invalidating the old alias.
+  const auto before = observer.pages;
+  observer.fail_maps = 1;
+  errno_is(mmap(guest, middle, P, rw, shared | d::MAP_FIXED_), d::ENOMEM_);
+  assert(guest.memory_consistent() && observer.pages == before);
+  assert(*guest.translate(middle, 1, r::Read) == 5 && alias[0] == 5);
+  const auto replacement = mmap(guest, middle, P, rw, shared | d::MAP_FIXED_);
+  assert(!replacement.err && replacement.v0 == middle);
+  auto* fresh = guest.translate(middle, P, rw);
+  assert(fresh && !fresh[0]);
+  const uint64_t new_mirror = remap_page(false);
+  fresh[0] = 6;
+  assert(*guest.translate(new_mirror, 1, r::Read) == 6);
+  assert(alias[0] == 5 && *guest.translate(source.v0 + len - 1, 1, r::Read) == 2);
+  // Private anonymous replacements retain the VM's snapshot fallback.
+  const auto priv = mmap(guest, middle, P, rw, Fixed);
+  assert(!priv.err && priv.v0 == middle);
+  const uint64_t private_copy = remap_page(false);
+  *guest.translate(middle, 1, rw) = 7;
+  assert(!*guest.translate(private_copy, 1, r::Read));
+  assert(*guest.translate(new_mirror, 1, r::Read) == 6);
+  assert(!guest.deallocate(source.v0, len));
+  assert(*guest.translate(mirror, 1, rw) == 5 && snapshot[0] == 3);
+}
+
 void fail_stop() {
   Observer observer;
   r::Guest guest;
@@ -239,7 +318,8 @@ void protection_contract() {
 }
 int main() {
   run();
+  shared_anonymous();
   fail_stop();
   protection_contract();
-  std::puts("PASS BSD anonymous fixed mmap: errno, observer rollback, old bytes/epochs, local replacement, failed restoration fail-stop; mprotect lowVA/coverage/max/errno/rollback");
+  std::puts("PASS BSD anonymous mmap: tags, shared aliases, private copies, fixed replacement, observer rollback, fail-stop; mprotect lowVA/coverage/max/errno/rollback");
 }

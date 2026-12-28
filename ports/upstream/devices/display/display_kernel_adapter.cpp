@@ -21,12 +21,16 @@
 #include "hid/hid_event_service.h"
 #include "mobile_display.h"
 #include "translated_surface.h"
+#include <deque>
+#include <span>
+#include <string_view>
 #include <unistd.h>
 #include "identity.h"
 #endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -43,6 +47,7 @@
 #include "intel_display.h"
 #include "iokit.h"
 #include "ipc.h"
+#include "iosurface.h"
 #include "gpu.h"
 #include "mig.h"
 #include "scanout_detector.h"
@@ -69,6 +74,7 @@ bool g_scanout_set = false;
 #ifdef CIDER_TRANSLATED_DISPLAY
 dd::DeviceSharedFramebuffer g_tfb;
 dd::mobile::MobileDisplay g_mobile;
+const bool g_trace_mobile = std::getenv("UNROSETTA2_TRACE_DISPLAY") != nullptr;
 bool g_fb_translated = false;
 std::unique_ptr<dd::mobile::TranslatedSurfaceStore> g_surface_store;
 #endif
@@ -96,8 +102,22 @@ void ensure_hostlink_scanout() {
 }
 
 #ifdef CIDER_TRANSLATED_DISPLAY
+// True only when the GPU host offers its surface RAM and the current translated
+// guest can map real HostOwnedSharedBuffer aliases for it. Without both, the
+// standalone translated store stays the surface owner.
+bool translated_surface_backed() {
+  if (!dm::translated()) return false;
+  auto* provider = cider::api::current_guest_memory_provider();
+  if (!provider || !cider::api::guest_host_shared_mapping_provider(provider)) return false;
+  int fd = -1;
+  uint64_t size = 0;
+  return idroid::gpu::surface_ram(&fd, &size);
+}
+
 dd::mobile::MobilePicture g_mobile_picture;
 bool g_mobile_active = false;
+uint32_t g_mobile_surface = 0;
+bool g_mobile_on_host = false;
 
 // Actual hostlink-backed presenter for translated IOMobileFramebufferShim
 // swaps. The held MobilePicture is the source's host-owned pixel view; never a
@@ -112,10 +132,14 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
 
   bool power(bool on) override {
     if (!on) {
-      std::unique_lock<std::shared_mutex> lk(g_scanout_mu);
-      g_mobile_picture = {};
-      g_mobile_active = false;
-      signals_.clear();
+      {
+        std::unique_lock<std::shared_mutex> lk(g_scanout_mu);
+        g_mobile_picture = {};
+        g_mobile_active = false;
+        g_mobile_surface = 0;
+        signals_.clear();
+      }
+      hide_host();
     }
     if (!on)
       idroid::hostlink::cursor_pos(0, 0, 0, 0, panel_width(), panel_height(), false);
@@ -128,8 +152,10 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
       std::unique_lock<std::shared_mutex> lk(g_scanout_mu);
       g_mobile_picture = {};
       g_mobile_active = false;
+      g_mobile_surface = 0;
       signals_.clear();
     }
+    hide_host();
     idroid::hostlink::cursor_pos(0, 0, 0, 0, panel_width(), panel_height(), false);
     idroid::hostlink::changed();
     return true;
@@ -155,17 +181,38 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
 
   bool present(const dd::mobile::MobileSwap& swap, uint32_t surface,
                const dd::mobile::MobilePicture& picture) override {
-    (void)swap;
-    (void)surface;
     if (!picture.pixels || !picture.width || !picture.height || !picture.bytes_per_row)
       return false;
+    // Real Metal surfaces have a host texture and can be shown from it directly;
+    // CPU-only surfaces keep the hostlink pixel path. Never report presented
+    // unless one of the two actually accepted the picture.
+    bool on_host = false;
+    if (idroid::gpu::has_host() && translated_surface_backed()) {
+      const uint64_t period_ns = idroid::hostlink::g_refresh_hz > 0
+                                     ? 1000000000ull / idroid::hostlink::g_refresh_hz
+                                     : 0;
+      bool copied = false;
+      on_host = idroid::gpu::present_surface(surface, &copied, 0, period_ns, swap.id, 0);
+    }
+    if (g_trace_mobile)
+      std::fprintf(stderr, "mobile present: swap=%u surface=%u %ux%u format=%#x host=%d\n",
+                   swap.id, surface, picture.width, picture.height, picture.pixel_format, on_host);
+    // Hostlink understands packed BGRX and RGBA16F only. A planar XR10
+    // texture must reach the GPU intact, never as packed 8-bit pixels.
+    if (picture.plane_count && !on_host) return false;
     {
       std::unique_lock<std::shared_mutex> lk(g_scanout_mu);
-      g_mobile_picture = picture;
-      g_mobile_active = true;
+      g_mobile_active = !picture.plane_count;
+      g_mobile_picture = g_mobile_active ? picture : dd::mobile::MobilePicture{};
+      g_mobile_surface = g_mobile_active ? surface : 0;
     }
-    ensure_hostlink_scanout();
-    idroid::hostlink::changed();
+    if (on_host) {
+      g_mobile_on_host = true;
+    } else {
+      ensure_hostlink_scanout();
+      hide_host();
+      idroid::hostlink::changed();
+    }
     for (const auto& signal : signals_)
       idroid::gpu::event_signal(signal.name, signal.value);
     signals_.clear();
@@ -179,7 +226,9 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
       idroid::hostlink::cursor_pos(0, 0, 0, 0, panel_width(), panel_height(), false);
       return true;
     }
-    if (dst.width <= 0 || dst.height <= 0) return false;
+    if (dst.width <= 0 || dst.height <= 0 || picture->plane_count) return false;
+    // Keep the CPU view current when the GPU host drew this surface in place.
+    if (translated_surface_backed()) idroid::iosurface::cpu_reads(surface);
     const uint64_t row_bytes = static_cast<uint64_t>(picture->width) * 4;
     if (!picture->pixels || !picture->width || !picture->height || picture->width > 1024 ||
         picture->height > 1024 || picture->pixel_format == 0x52476841u ||
@@ -220,12 +269,19 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
 
   // Caller holds g_scanout_mu exclusively and g_mu (service/shutdown).
   void clear_locked() {
+    hide_host();
     g_mobile_picture = {};
     g_mobile_active = false;
+    g_mobile_surface = 0;
     signals_.clear();
   }
 
  private:
+  void hide_host() {
+    if (!g_mobile_on_host) return;
+    if (idroid::gpu::has_host()) (void)idroid::gpu::present_surface(0);
+    g_mobile_on_host = false;
+  }
   static uint32_t panel_width() {
     const auto& panel = idroid::identity::get();
     return idroid::iokit::g_panel_width ? idroid::iokit::g_panel_width : panel.panel_width;
@@ -744,20 +800,15 @@ bool serve_method_locked(bool is_fb, const Request& rq, ReplySpec& out) {
       out.ret = dd::kIOReturnBadArgument;
       return true;
     }
-    out.inband(nullptr, 0);
-    out.u32(outsc);
-    if (outsc) out.append(reply.scalars.data(), static_cast<size_t>(outsc) * 8);
-    out.u64(reply.bytes.size());
+    out.method_output(nullptr, 0, reply.scalars.data(), outsc, reply.bytes.size());
     return true;
   }
   if (reply.bytes.size() > eff) {
     out.ret = dd::kIOReturnNoSpace;
     return true;
   }
-  out.inband(reply.bytes.data(), static_cast<uint32_t>(reply.bytes.size()));
-  out.u32(outsc);
-  if (outsc) out.append(reply.scalars.data(), static_cast<size_t>(outsc) * 8);
-  out.u64(0);
+  out.method_output(reply.bytes.data(), static_cast<uint32_t>(reply.bytes.size()),
+                    reply.scalars.data(), outsc, 0);
   return true;
 }
 
@@ -801,6 +852,7 @@ bool serve_2863_locked(uint64_t node, const Request& rq, ReplySpec& out) {
 #ifdef CIDER_TRANSLATED_DISPLAY
 // Defined after the mobile block below; both helpers sit behind g_mu.
 dd::mobile::TranslatedSurfaceStore* ensure_surface_store_locked();
+dd::mobile::MobileSurfaceSource* display_surface_source();
 
 void sync_mobile_config_locked() {
   const auto& panel = idroid::identity::get();
@@ -830,12 +882,18 @@ bool serve_mobile_locked(const Request& rq, ReplySpec& out) {
   auto* mapper = provider ? cider::api::guest_host_shared_mapping_provider(provider) : nullptr;
   dd::mobile::MobileReply reply;
   // Hostlink is the real presenter (scanout/cursor/matrix/power/events). The
-  // translated IOSurface store is the MobileSurfaceSource for SwapEnd: it
-  // resolves the surface ids the state names into pinned host-owned pictures.
-  // Without it (no provider) the module fails explicitly rather than
-  // fabricating.
-  dd::mobile::TranslatedSurfaceStore* source = ensure_surface_store_locked();
+  // display surface source resolves the surface ids the state names into
+  // pinned host-owned pictures: GPU-backed kernel table surfaces when active,
+  // otherwise the standalone translated store.
+  (void)ensure_surface_store_locked();
+  dd::mobile::MobileSurfaceSource* source = display_surface_source();
   if (!g_mobile.handle(call, provider, mapper, &g_mobile_sink, source, reply)) return false;
+  if (g_trace_mobile && call.data && call.data_size >= 4) {
+    uint32_t selector;
+    std::memcpy(&selector, call.data, sizeof selector);
+    std::fprintf(stderr, "mobile call: id=%u selector=%u bytes=%zu ret=%#x\n",
+                 call.id, selector, call.data_size, static_cast<unsigned>(reply.ret));
+  }
   out.ret = reply.ret;
   if (reply.ret != 0) return true;
   if (rq.id == 2818 || rq.id == 2867) return true;
@@ -844,42 +902,162 @@ bool serve_mobile_locked(const Request& rq, ReplySpec& out) {
     out.u64(reply.map_size);
     return true;
   }
-  out.inband(reply.inband.empty() ? nullptr : reply.inband.data(),
-             static_cast<uint32_t>(reply.inband.size()));
-  const uint32_t count = static_cast<uint32_t>(reply.scalars.size());
-  out.u32(count);
-  if (count) out.append(reply.scalars.data(), static_cast<size_t>(count) * 8);
-  out.u64(reply.use_ool ? reply.ool_written : 0);
+  out.method_output(reply.inband.data(), static_cast<uint32_t>(reply.inband.size()),
+                    reply.scalars.data(), static_cast<uint32_t>(reply.scalars.size()),
+                    reply.use_ool ? reply.ool_written : 0);
   return true;
 }
 
 // ---------------------------------------------------------------------------
 // Translated IOSurfaceRootUserClient (iOS 27 WindowServer ABI).
 //
-// kernel/iosurface.cpp refuses every method and trap while a translated Guest
-// provider is active (`current_guest_access()`), because its surfaces are
-// files mapped at host addresses the guest could never receive.  This module
-// answers the same user-client ABI through dd::mobile::TranslatedSurfaceStore,
-// whose backings are host-owned sealed buffers shared into the current Guest
-// through the provider's GuestHostSharedMappingProvider capability.  Only a
-// verified IOSurfaceRoot connection reaches here; every other connection and
-// request falls through to iokit::serve exactly once, unchanged.
+// With a GPU host offering surface RAM and a translated Guest provider able
+// to map a HostOwnedSharedBuffer device range, kernel/iosurface.cpp owns the
+// surface in its global table and answers the full method/trap ABI with real
+// guest aliases.  Without that backing capability the standalone
+// TranslatedSurfaceStore answers the verified iOS 27 subset through host-owned
+// sealed buffers.  Only a verified IOSurfaceRoot connection reaches here;
+// every other connection and request falls through to iokit::serve once.
 // ---------------------------------------------------------------------------
 dd::mobile::TranslatedSurfaceStore* ensure_surface_store_locked() {
   if (!g_surface_store) g_surface_store = std::make_unique<dd::mobile::TranslatedSurfaceStore>();
   return g_surface_store.get();
 }
 
+// Resolves the surface ids a MobileSwap names into host-owned pictures. When
+// the GPU-backed kernel path is active, holds real kernel surfaces (device-
+// backed guest aliases, distinct host view for scanout); otherwise falls back
+// to the standalone translated store for no-GPU behavior.
+class DisplaySurfaceSource final : public dd::mobile::MobileSurfaceSource {
+ public:
+  bool hold(uint32_t id, dd::mobile::MobilePicture& out) override {
+    bool kernel = false;
+    if (translated_surface_backed() && hold_kernel(id, out)) {
+      kernel = true;
+    } else if (g_surface_store && g_surface_store->hold(id, out)) {
+      kernel = false;
+    } else {
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& h : held_) {
+      if (h.id == id && h.kernel == kernel) {
+        ++h.count;
+        return true;
+      }
+    }
+    held_.push_back({id, kernel, 1});
+    return true;
+  }
+
+  void release(uint32_t id) override {
+    bool kernel = false;
+    bool found = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (size_t i = 0; i < held_.size(); ++i) {
+        if (held_[i].id != id) continue;
+        found = true;
+        kernel = held_[i].kernel;
+        if (--held_[i].count == 0) held_.erase(held_.begin() + static_cast<long>(i));
+        break;
+      }
+    }
+    if (!found) {
+      if (g_surface_store) g_surface_store->release(id);
+      return;
+    }
+    if (kernel)
+      idroid::iosurface::unhold(id);
+    else if (g_surface_store)
+      g_surface_store->release(id);
+  }
+
+  void reset() {
+    std::vector<Held> held;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      held.swap(held_);
+    }
+    for (const auto& h : held) {
+      for (uint32_t i = 0; i < h.count; ++i) {
+        if (h.kernel)
+          idroid::iosurface::unhold(h.id);
+        else if (g_surface_store)
+          g_surface_store->release(h.id);
+      }
+    }
+  }
+
+ private:
+  static bool hold_kernel(uint32_t id, dd::mobile::MobilePicture& out) {
+    idroid::iosurface::Props lay{};
+    void* base = nullptr;
+    if (!idroid::iosurface::hold(id, &lay, &base)) return false;
+    if (g_trace_mobile)
+      std::fprintf(stderr, "mobile hold: surface=%u %lux%lu stride=%lu format=%#x bpe=%lu planes=%u\n",
+                   id, static_cast<unsigned long>(lay.width), static_cast<unsigned long>(lay.height),
+                   static_cast<unsigned long>(lay.bytes_per_row), static_cast<unsigned>(lay.pixel_format),
+                   static_cast<unsigned long>(lay.bytes_per_element), static_cast<unsigned>(lay.plane_count));
+    // The kernel's layout() has validated both plane extents. The view
+    // describes the colour plane; present_surface names the entire IOSurface.
+    const auto& color = lay.planes[0];
+    const auto& alpha = lay.planes[1];
+    if (!base || !lay.width || !lay.height || lay.width > UINT32_MAX ||
+        lay.height > UINT32_MAX || lay.offset > lay.alloc_size ||
+        (lay.plane_count && (lay.plane_count != 2 || color.width != lay.width ||
+         color.height != lay.height || color.bytes_per_element != 4 ||
+         color.element_width != 1 || color.element_height != 1 ||
+         color.offset > lay.alloc_size || alpha.width != lay.width ||
+         alpha.height != lay.height || alpha.bytes_per_element != 1 ||
+         alpha.element_width != 1 || alpha.element_height != 1))) {
+      idroid::iosurface::unhold(id);
+      return false;
+    }
+    dd::mobile::MobilePicture pic{};
+    const auto offset = lay.plane_count ? color.offset : lay.offset;
+    pic.pixels = static_cast<const uint8_t*>(base) + offset;
+    pic.width = static_cast<uint32_t>(lay.width);
+    pic.height = static_cast<uint32_t>(lay.height);
+    pic.bytes_per_row = lay.plane_count ? color.bytes_per_row : lay.bytes_per_row;
+    pic.pixel_format = lay.pixel_format;
+    pic.bytes_per_element = lay.plane_count ? color.bytes_per_element : lay.bytes_per_element;
+    pic.plane_count = lay.plane_count;
+    pic.element_width = lay.element_width;
+    pic.element_height = lay.element_height;
+    pic.pixel_bytes = lay.alloc_size - offset;
+    pic.rgba16f = lay.pixel_format == 0x52476841u && lay.bytes_per_element == 8;
+    if (!dd::mobile::valid_picture_layout(pic)) {
+      idroid::iosurface::unhold(id);
+      return false;
+    }
+    out = pic;
+    return true;
+  }
+
+  struct Held {
+    uint32_t id;
+    bool kernel;
+    uint32_t count;
+  };
+  std::mutex mu_;
+  std::vector<Held> held_;
+};
+
+DisplaySurfaceSource g_display_source;
+
+dd::mobile::MobileSurfaceSource* display_surface_source() { return &g_display_source; }
+
 // ---------------------------------------------------------------------------
 // OSSerializeBinary property reader shared by the translated surface create.
 // ---------------------------------------------------------------------------
 
 // One 2865/2866 io_connect_method argument reader, byte-identical to
-// kernel/iokit.cpp's layout (Reader above knows the same wire; surface
-// methods never carry OOL I/O, but the reader still validates every field).
+// kernel/iokit.cpp's layout. Large property replies use the caller's OOL
+// buffer, not a Mach descriptor or an address in the host process.
 bool read_surface_method(const Request& rq, uint32_t* selector,
                          std::vector<uint64_t>* scalars, std::vector<uint8_t>* inband,
-                         int32_t* inband_out, int32_t* scalar_out) {
+                         int32_t* inband_out, int32_t* scalar_out, uint64_t* output_address) {
   Reader rd(rq);
   if (rq.id == 2866) {  // async: wake_port, reference[*:8]
     const uint32_t nref = rd.u32();
@@ -894,12 +1072,21 @@ bool read_surface_method(const Request& rq, uint32_t* selector,
   *scalar_out = static_cast<int32_t>(rd.u32());
   const uint64_t ool_addr = rd.u64();
   const uint64_t ool_out = rd.u64();
-  (void)ool_in;
-  // Method arguments never ride an OOL input here, and no surface selector
-  // produces OOL output: refuse anything else instead of guessing lengths.
-  if (rd.bad || ool_in_size || ool_addr || ool_out) return false;
-  if (*inband_out < 0 || static_cast<uint32_t>(*inband_out) > (64u << 20)) return false;
-  if (*scalar_out < 0 || *scalar_out > 16) return false;
+  constexpr uint64_t limit = 64u << 20;
+  if (rd.bad || *inband_out < 0 || static_cast<uint32_t>(*inband_out) > limit ||
+      *scalar_out < 0 || *scalar_out > 16 || ool_out > limit || ool_in_size > limit) return false;
+  if (ool_out) {
+    if (!ool_addr || *inband_out ||
+        !dm::accessible(ool_addr, ool_out, cider::api::MemoryProtection::write)) return false;
+    *output_address = ool_addr;
+    *inband_out = static_cast<int32_t>(ool_out);
+  }
+  if (ool_in_size) {
+    if (!ool_in || !inband->empty() ||
+        !dm::accessible(ool_in, ool_in_size, cider::api::MemoryProtection::read)) return false;
+    inband->resize(ool_in_size);
+    if (!dm::copy_in(inband->data(), ool_in, inband->size())) return false;
+  }
   return true;
 }
 
@@ -915,115 +1102,106 @@ bool read_surface_method(const Request& rq, uint32_t* selector,
 // dictionary this reader cannot fully parse fails the create, exactly like
 // the native path returns BadArgument for one.
 struct SurfaceValue {
-  // The recursive std::vector<SurfaceValue>/pair members upstream's Value
-  // uses are legal only while the class is incomplete for the member, which
-  // GCC's libstdc++ rejects for the pair instantiation here. A heap-owned
-  // recursive payload keeps this reader's tree the same shape without the
-  // incomplete-type instantiation; the property sets are tiny.
-  enum T : uint8_t { kNone, kDict, kArray, kNumber, kString, kBool, kOther } t = kNone;
+  enum { kPending, kDict, kArray, kNumber, kString, kOther } t = kPending;
   uint64_t num = 0;
-  uint32_t bits = 64;
-  bool b = false;
-  std::string s;
-  bool ends_ = false;  // the word's 0x80000000 end-collection bit
-  std::unique_ptr<std::vector<std::pair<std::string, SurfaceValue>>> dict;
-  std::unique_ptr<std::vector<SurfaceValue>> arr;
+  std::string_view text;
+  std::vector<const SurfaceValue*> children;  // alternating keys and values for a dictionary
 
-  bool is_dict() const { return t == kDict && dict; }
-  bool is_array() const { return t == kArray && arr; }
-  // kernel/iokit.cpp num_of: a missing or non-number key reads as zero.
-  uint64_t number_of(const char* key) const {
-    const SurfaceValue* v = get(key);
+  uint64_t number_of(std::string_view key) const {
+    const auto* v = get(key);
     return v && v->t == kNumber ? v->num : 0;
   }
-  const SurfaceValue* get(const char* key) const {
-    if (!dict) return nullptr;
-    for (const auto& kv : *dict)
-      if (kv.first == key) return &kv.second;
+  const SurfaceValue* get(std::string_view key) const {
+    if (t == kDict)
+      for (size_t i = 0; i < children.size(); i += 2)
+        if (children[i]->text == key) return children[i + 1];
     return nullptr;
   }
 };
 
-bool surface_parse_value(const uint8_t* d, size_t n, size_t* pos, SurfaceValue* v,
-                         unsigned depth = 0) {
-  if (!d || depth >= 64 || *pos + 4 > n) return false;
-  uint32_t key = 0;
-  std::memcpy(&key, d + *pos, 4);
-  *pos += 4;
-  const uint32_t type = key & 0x7F000000u, len = key & 0x00FFFFFFu;
-  const size_t padded = (static_cast<size_t>(len) + 3u) & ~static_cast<size_t>(3u);
-  switch (type) {
-    case 0x01000000: case 0x02000000: case 0x03000000: {
-      const bool dict = type == 0x01000000;
-      v->t = dict ? SurfaceValue::kDict : SurfaceValue::kArray;
-      bool e = len == 0;
-      while (!e) {
-        SurfaceValue val;
-        if (dict) {
-          SurfaceValue k;
-          if (!surface_parse_value(d, n, pos, &k, depth + 1)) return false;
-          if (!surface_parse_value(d, n, pos, &val, depth + 1)) return false;
-          // Keys are symbols (0x08) whose length includes the NUL, or strings;
-          // exactly how iokit's BinParser recovers them.  The pair ends the
-          // dictionary when the *value* carries the end-collection bit.
-          std::string ks = k.t == SurfaceValue::kString ? k.s : std::string();
-          if (!ks.empty() && ks.back() == 0) ks.pop_back();
-          e = val.ends_;
-          if (!v->dict) v->dict = std::make_unique<std::vector<std::pair<std::string, SurfaceValue>>>();
-          v->dict->emplace_back(std::move(ks), std::move(val));
-        } else {
-          if (!surface_parse_value(d, n, pos, &val, depth + 1)) return false;
-          e = val.ends_;
-          if (!v->arr) v->arr = std::make_unique<std::vector<SurfaceValue>>();
-          v->arr->push_back(std::move(val));
-        }
-      }
-      break;
-    }
-    case 0x04000000: {  // number: len is the bit-width tag, 8 bytes follow
-      if (*pos + 8 > n) return false;
-      v->t = SurfaceValue::kNumber;
-      v->bits = len;
-      std::memcpy(&v->num, d + *pos, 8);
-      *pos += 8;
-      break;
-    }
-    case 0x08000000: {  // symbol: length includes the NUL
-      if (*pos + padded > n) return false;
-      v->t = SurfaceValue::kString;
-      v->s.assign(reinterpret_cast<const char*>(d + *pos), len ? len - 1 : 0);
-      *pos += padded;
-      break;
-    }
-    case 0x09000000: case 0x0A000000: {  // string / data
-      if (*pos + padded > n) return false;
-      v->t = SurfaceValue::kString;
-      v->s.assign(reinterpret_cast<const char*>(d + *pos), len);
-      *pos += padded;
-      break;
-    }
-    case 0x0B000000:
-      v->t = SurfaceValue::kBool;
-      v->b = len != 0;
-      break;
-    default:
-      return false;
+// OSSerializeBinary numbers objects in preorder, including keys and containers,
+// but not references. WindowServer encodes a square's height as a reference to
+// its width. Keep stable nodes so even a referenced collection is never copied.
+class SurfaceParser {
+ public:
+  explicit SurfaceParser(std::span<const uint8_t> input) : bytes_(input) {}
+
+  const SurfaceValue* parse() {
+    if (bytes_.size() < 4 || (bytes_[0] != 0xd3 && bytes_[0] != 0xd4)) return nullptr;
+    bytes_ = bytes_.subspan(4);
+    bool end = false;
+    const auto* root = value(0, end);
+    return bytes_.empty() ? root : nullptr;
   }
-  v->ends_ = (key & 0x80000000u) != 0;
-  return true;
-}
+
+ private:
+  const SurfaceValue* value(unsigned depth, bool& end) {
+    if (depth >= 64 || bytes_.size() < 4) return nullptr;
+    uint32_t tag;
+    std::memcpy(&tag, bytes_.data(), 4);
+    bytes_ = bytes_.subspan(4);
+    end = (tag & 0x80000000u) != 0;
+    const uint32_t type = tag & 0x7f000000u, len = tag & 0xffffffu;
+    if (type == 0x0c000000) {
+      // The end bit belongs to this occurrence, not to the referenced value.
+      if (len >= objects_.size() || objects_[len].t == SurfaceValue::kPending) return nullptr;
+      return &objects_[len];
+    }
+    auto& v = objects_.emplace_back();
+    switch (type) {
+      case 0x01000000: case 0x02000000: case 0x03000000: {
+        const bool dict = type == 0x01000000;
+        bool last = len == 0;
+        while (!last) {
+          if (dict) {
+            const auto* key = value(depth + 1, last);
+            if (!key || last || key->t != SurfaceValue::kString) return nullptr;
+            v.children.push_back(key);
+          }
+          const auto* child = value(depth + 1, last);
+          if (!child) return nullptr;
+          v.children.push_back(child);
+        }
+        v.t = dict ? SurfaceValue::kDict : SurfaceValue::kArray;
+        break;
+      }
+      case 0x04000000:
+        if (bytes_.size() < 8) return nullptr;
+        v.t = SurfaceValue::kNumber;
+        std::memcpy(&v.num, bytes_.data(), 8);
+        bytes_ = bytes_.subspan(8);
+        break;
+      case 0x08000000: case 0x09000000: case 0x0a000000: {
+        const size_t padded = (len + 3u) & ~3u;
+        if (padded > bytes_.size()) return nullptr;
+        if (type == 0x0a000000) {
+          v.t = SurfaceValue::kOther;
+        } else {
+          v.t = SurfaceValue::kString;
+          v.text = {reinterpret_cast<const char*>(bytes_.data()), len};
+          if (v.text.ends_with('\0')) v.text.remove_suffix(1);
+        }
+        bytes_ = bytes_.subspan(padded);
+        break;
+      }
+      case 0x0b000000:
+        v.t = SurfaceValue::kOther;
+        break;
+      default: return nullptr;
+    }
+    return &v;
+  }
+
+  std::span<const uint8_t> bytes_;
+  std::deque<SurfaceValue> objects_;
+};
 
 bool surface_props_from_inband(const std::vector<uint8_t>& inband,
                                dd::mobile::TranslatedSurfaceProps* p) {
-  if (inband.size() < 5) return false;
-  if (inband[0] != 0xd3 && inband[0] != 0xd4) return false;
-  const auto* d = inband.data();
-  const size_t n = inband.size();
-  size_t pos = 4;
-  SurfaceValue root;
-  if (!surface_parse_value(d, n, &pos, &root)) return false;
-  if (pos != n) return false;  // trailing bytes: not a dictionary this parser accepts
-  if (root.t != SurfaceValue::kDict) return false;
+  SurfaceParser parser(inband);
+  const auto* result = parser.parse();
+  if (!result || result->t != SurfaceValue::kDict) return false;
+  const auto& root = *result;
   *p = {};
   p->width = root.number_of("IOSurfaceWidth");
   p->height = root.number_of("IOSurfaceHeight");
@@ -1036,8 +1214,9 @@ bool surface_props_from_inband(const std::vector<uint8_t>& inband,
   p->element_width = static_cast<uint8_t>(root.number_of("IOSurfaceElementWidth"));
   p->element_height = static_cast<uint8_t>(root.number_of("IOSurfaceElementHeight"));
   if (const SurfaceValue* planes = root.get("IOSurfacePlaneInfo");
-      planes && planes->t == SurfaceValue::kArray && planes->arr) {
-    for (const SurfaceValue& pl : *planes->arr) {
+      planes && planes->t == SurfaceValue::kArray && !planes->children.empty()) {
+    for (const auto* plane : planes->children) {
+      const auto& pl = *plane;
       if (p->plane_count >= 4 || pl.t != SurfaceValue::kDict) break;
       auto& o = p->planes[p->plane_count++];
       o.width = pl.number_of("IOSurfacePlaneWidth");
@@ -1076,25 +1255,83 @@ bool surface_props_from_inband(const std::vector<uint8_t>& inband,
 }
 
 // ---- 2865/2866 selector handlers -------------------------------------------
+idroid::iosurface::Props kernel_props_of(const dd::mobile::TranslatedSurfaceProps& src) {
+  idroid::iosurface::Props p{};
+  p.width = src.width;
+  p.height = src.height;
+  p.bytes_per_row = src.bytes_per_row;
+  p.alloc_size = src.alloc_size;
+  p.pixel_format = src.pixel_format;
+  p.plane_count = src.plane_count;
+  p.cache_mode = src.cache_mode;
+  p.bytes_per_element = src.bytes_per_element;
+  p.element_width = src.element_width;
+  p.element_height = src.element_height;
+  p.offset = src.offset;
+  for (uint32_t i = 0; i < 4; ++i) {
+    const auto& s = src.planes[i];
+    auto& d = p.planes[i];
+    d.width = s.width;
+    d.height = s.height;
+    d.offset = s.offset;
+    d.bytes_per_row = s.bytes_per_row;
+    d.size = s.size;
+    d.bytes_per_element = s.bytes_per_element;
+    d.element_width = s.element_width;
+    d.element_height = s.element_height;
+    d.base = s.base;
+    d.has_base = s.has_base;
+    d.has_offset = s.has_offset;
+    d.ext_left = s.ext_left;
+    d.ext_right = s.ext_right;
+    d.ext_top = s.ext_top;
+    d.ext_bottom = s.ext_bottom;
+  }
+  return p;
+}
+
+// GPU-backed translated IOSurfaceRoot: the kernel's global table, surface RAM
+// and GPU lifetime protocol own the surface; this adapter only validates the
+// request shape and carries its reply (including the port selector).
+int32_t serve_backed_surface_selector(uint32_t selector,
+                                      const std::vector<uint64_t>& scalars,
+                                      const std::vector<uint8_t>& inband, int32_t scalar_out,
+                                      std::vector<uint8_t>* struct_out,
+                                      std::vector<uint64_t>* out_scalars) {
+  namespace dmob = cider::devices::display::mobile;
+  idroid::iosurface::Props props{};
+  const idroid::iosurface::Props* pp = nullptr;
+  if (selector == 0) {
+    dd::mobile::TranslatedSurfaceProps parsed;
+    if (!surface_props_from_inband(inband, &parsed)) return dmob::kIOReturnBadArgument;
+    props = kernel_props_of(parsed);
+    pp = &props;
+  }
+  out_scalars->resize(static_cast<size_t>(scalar_out));
+  const std::string ser(inband.begin(), inband.end());
+  return idroid::iosurface::method(selector, scalars, ser, pp, *out_scalars, *struct_out);
+}
+
 int32_t serve_surface_selector(dd::mobile::TranslatedSurfaceStore& store, uint32_t selector,
                                const std::vector<uint64_t>& scalars,
-                               const std::vector<uint8_t>& inband,
-                               std::vector<uint8_t>* struct_out, uint64_t* out_port) {
+                               const std::vector<uint8_t>& inband, int32_t scalar_out,
+                               std::vector<uint8_t>* struct_out,
+                               std::vector<uint64_t>* out_scalars) {
   namespace dmob = cider::devices::display::mobile;
   using dmob::kIOReturnBadArgument;
   using dmob::kIOReturnSuccess;
   using dmob::kIOReturnUnsupported;
   using dd::kIOReturnNotFound;
-  *out_port = 0;
+  if (translated_surface_backed()) {
+    return serve_backed_surface_selector(selector, scalars, inband, scalar_out, struct_out,
+                                         out_scalars);
+  }
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       dd::mobile::TranslatedSurfaceProps props;
       if (!surface_props_from_inband(inband, &props)) return kIOReturnBadArgument;
       uint32_t id = 0;
-      const int32_t r = store.create(props, &id, struct_out);
-      if (r == kIOReturnSuccess && !scalars.empty())
-        *out_port = 0;  // create's scalar_in carries the parent id; not echoed
-      return r;
+      return store.create(props, &id, struct_out);
     }
     case 4:  // lookup(id) -> lock result
       if (scalars.size() != 1 || scalars[0] > 0xffffffffull) return kIOReturnBadArgument;
@@ -1120,7 +1357,9 @@ int32_t serve_surface_selector(dd::mobile::TranslatedSurfaceStore& store, uint32
         (void)store.release_client(id);
         return dd::kIOReturnNoMemory;
       }
-      *out_port = port;
+      // kobject_port installed the right in the caller's space. Like the
+      // backed selector, return its name as scalar 0, not a MIG descriptor.
+      out_scalars->push_back(port);
       return kIOReturnSuccess;
     }
     // set_value(9) / get_value(10) / remove_value(11) and the bulk-attachment
@@ -1137,59 +1376,57 @@ bool serve_iosurface_locked(const Request& rq, ReplySpec& out) {
   namespace dmob = cider::devices::display::mobile;
   using dmob::kIOReturnBadArgument;
   using dmob::kIOReturnSuccess;
-  using dmob::kIOReturnUnsupported;
   // 2865/2866/2818/2867 only; 2862 opens delegated to iokit::serve by the
   // caller (the connection must exist before a method can name it).
   if (rq.id != 2865 && rq.id != 2866 && rq.id != 2818 && rq.id != 2867) return false;
-  auto* store = ensure_surface_store_locked();
   if (rq.id == 2818 || rq.id == 2867) {
-    // Notification registration (surface events for this client): the native
-    // path accepts and never fires; mirror that honestly.  One port max.
-    if (rq.nports > 1) {
-      out.ret = kIOReturnBadArgument;
-      return true;
-    }
-    out.ret = kIOReturnSuccess;
+    // io_connect_set_notification_port(_64) returns only a kern_return_t.
+    out.ret = rq.nports > 1 ? kIOReturnBadArgument : kIOReturnSuccess;
     return true;
   }
   thread_local std::vector<uint64_t> scalars;
   thread_local std::vector<uint8_t> inband;
   uint32_t selector = 0;
   int32_t inband_out = 0, scalar_out = 0;
-  if (!read_surface_method(rq, &selector, &scalars, &inband, &inband_out, &scalar_out)) {
+  uint64_t output_address = 0;
+  if (!read_surface_method(rq, &selector, &scalars, &inband, &inband_out, &scalar_out, &output_address)) {
     out.ret = kIOReturnBadArgument;
     return true;
   }
-  // Asynchronous property notifications are accepted and never fired (the
-  // upstream kernel logs and accepts them the same way).
+  // Like native IOSurfaceRoot, accept registrations without firing events.
+  // The synchronous reply to io_connect_async_method still needs both
+  // output counts and the OOL byte count, even when all three are zero.
   if (rq.id == 2866) {
     out.ret = kIOReturnSuccess;
+    out.method_output(nullptr, 0, nullptr, 0, 0);
     return true;
+  }
+  // macOS 27.3 sends 61 for the same transaction-list query as 58; mirror
+  // kernel/iokit.cpp's native mapping when the GPU-backed table is in use.
+  if (translated_surface_backed() && selector == 61 && idroid::identity::mac()) {
+    if (inband_out != 0) {
+      out.ret = kIOReturnBadArgument;
+      return true;
+    }
+    selector = 58;
   }
   std::vector<uint8_t> struct_out;
-  uint64_t port = 0;
-  const int32_t r = serve_surface_selector(*store, selector, scalars, inband, &struct_out, &port);
-  if (r != kIOReturnSuccess) {
-    out.ret = r;
-    return true;
-  }
-  // A selector 35 success carries the new port name as scalar 0.
-  const uint32_t count = port ? 1u : 0u;
+  std::vector<uint64_t> out_scalars;
+  out.ret = serve_surface_selector(*ensure_surface_store_locked(), selector, scalars, inband,
+                                   scalar_out, &struct_out, &out_scalars);
+  if (out.ret != kIOReturnSuccess) return true;
   const uint32_t produced = static_cast<uint32_t>(struct_out.size());
-  if (port) {
-    out.ports.push_back(static_cast<uint32_t>(port));
-    out.u32(count);
-    out.u64(port);
-    return true;
-  }
   if (produced > static_cast<uint64_t>(inband_out)) {
     out.ret = dd::kIOReturnNoSpace;
     return true;
   }
-  out.inband(struct_out.empty() ? nullptr : struct_out.data(),
-             static_cast<uint32_t>(struct_out.size()));
-  out.u32(count);
-  out.u64(0);
+  if (output_address && produced && !dm::copy_out(output_address, struct_out.data(), produced)) {
+    out.ret = kIOReturnBadArgument;
+    return true;
+  }
+  out.method_output(struct_out.data(), output_address ? 0 : produced,
+                    out_scalars.data(), static_cast<uint32_t>(out_scalars.size()),
+                    output_address ? produced : 0);
   return true;
 }
 
@@ -1228,6 +1465,10 @@ uint64_t cider_display_iosurface_trap(trap::Ctx& c, uint32_t connect, uint32_t i
   if (!conn_tag(connection, &node)) return static_cast<uint32_t>(kIOReturnBadArgument);
   if (!dm::translated() || !io_class(node, &cls) || cls != "IOSurfaceRoot")
     return static_cast<uint32_t>(kIOReturnUnsupported);
+  if (translated_surface_backed()) {
+    return static_cast<uint64_t>(
+        static_cast<uint32_t>(idroid::iosurface::trap(index, p)));
+  }
   auto* store = ensure_surface_store_locked();
   const uint32_t id = static_cast<uint32_t>(p[0]);
   int32_t r = kIOReturnUnsupported;
@@ -1405,6 +1646,7 @@ bool scanout_lock(idroid::hostlink::Picture* p) {
   std::shared_lock<std::shared_mutex> lk(g_scanout_mu);
 #ifdef CIDER_TRANSLATED_DISPLAY
   if (g_mobile_active) {
+    if (g_mobile_surface) idroid::iosurface::cpu_reads(g_mobile_surface);
     p->pixels = g_mobile_picture.pixels;
     p->width = g_mobile_picture.width;
     p->height = g_mobile_picture.height;
@@ -1470,7 +1712,8 @@ void cider_display_mig_shutdown() {
 #ifdef CIDER_TRANSLATED_DISPLAY
   dd::hid_event_service::shutdown();
   g_mobile_sink.clear_locked();
-  g_mobile.reset(nullptr, nullptr);
+  g_mobile.reset(display_surface_source(), nullptr);
+  g_display_source.reset();
   g_tfb.release_all_at_safe_point();
   // The translated surface store's host-owned backings die with it. Guest
   // mappings stay in the Guest ledger; dropping the store here can never

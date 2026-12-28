@@ -40,10 +40,11 @@ const TranslatedKeventReceive* set_translated_kevent_receive(const TranslatedKev
 }
 }
 namespace idroid::kevent {
+struct WorkloopSync;
 void workq_apply(uint64_t, int) { std::abort(); }
 void workloop_rebind_thread(uint64_t, uint32_t, uint32_t) { std::abort(); }
 int workloop_collect(uint64_t, uint64_t, int, uint64_t, uint64_t, uint64_t,
-                     uint64_t*, bool, uint32_t) { std::abort(); }
+                     uint64_t*, bool, uint32_t, WorkloopSync*) { std::abort(); }
 }
 namespace cider::unrosetta2 {
 uint64_t fake_counter = 0;
@@ -618,6 +619,32 @@ void workloop_wake_bound() {
   CHECK(f.park(over_wait).kind == t::BoundaryKind::Resume);
 }
 
+void suspend_resume() {
+  Fixture f;
+  f.enable(true);
+  f.register_pthread();
+  CHECK(f.call(B_bsdthread_create,{kFunc,42,kChildStack,kPthread,0x01000000}).v0==kPthread);
+  auto& scheduler=f.state.scheduler;
+  CHECK(scheduler.change_suspend_count(kChildPort+1,true)==4);
+  CHECK(scheduler.change_suspend_count(kChildPort,false)==5);
+  CHECK(f.boundary(true).switched && f.state.thread_port==kChildPort);
+  f.cpu.x[20]=0x1234;
+  CHECK(!scheduler.change_suspend_count(kChildPort,true));
+  CHECK(f.boundary().switched && f.state.thread_port==kMainPort);
+  CHECK(!scheduler.change_suspend_count(kChildPort,true));
+  CHECK(!scheduler.change_suspend_count(kChildPort,false));
+  CHECK(!f.boundary(true).switched && f.state.thread_port==kMainPort);
+  CHECK(!scheduler.change_suspend_count(kChildPort,false));
+  CHECK(f.boundary(true).switched && f.state.thread_port==kChildPort && f.cpu.x[20]==0x1234);
+  t::Result wait{.deferred=t::DeferredWait{{0x6c03,1,t::kSemaphoreDomain},0,{}}};
+  CHECK(f.park(wait).switched && f.state.thread_port==kMainPort);
+  CHECK(!scheduler.change_suspend_count(kChildPort,true));
+  CHECK(scheduler.wake_semaphore(0x6c03,false)==1);
+  CHECK(!f.boundary(true).switched);
+  CHECK(!scheduler.change_suspend_count(kChildPort,false));
+  CHECK(f.boundary(true).switched && f.state.thread_port==kChildPort && f.cpu.x[0]==0);
+}
+
 void semaphore_waits() {
   fake_counter = 100;
   Fixture f;
@@ -655,6 +682,7 @@ int main(int argc, char** argv) {
   }
   unfair_waits();
   semaphore_waits(); std::cout<<"PASS Mach semaphore wait, wake and timeout\n";
+  suspend_resume(); std::cout<<"PASS Mach thread self-suspend, nested holds and deferred wake\n";
   if (argc > 1) return 0;
   workloop_waits(); std::cout<<"PASS workloop sync handoff and key isolation\n";
   workloop_sticky_wakes(); std::cout<<"PASS workloop sync sticky wake before wait\n";

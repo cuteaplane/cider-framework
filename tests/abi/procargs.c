@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-late
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // KERN_PROCARGS2: sizing, layout, argument validation, read-only enforcement, and
 // cross-UID access control (a non-root caller may read its own process, not pid 1).

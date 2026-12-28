@@ -9,9 +9,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 #include <vector>
 
+#include "path.h"
+#include "trap.h"
 #include "vm.h"
 
 namespace {
@@ -151,7 +154,8 @@ bool is_free(uint64_t addr, uint64_t len) {
 }  // namespace idroid::vm
 
 namespace idroid::trap {
-int32_t volume_dev(const char* host_path) {
+int32_t volume_dev(const char* host_path, bool* at_root) {
+  if (at_root) *at_root = host_path && std::strcmp(host_path, path::root()) == 0;
   struct stat st;
   if (!host_path || stat(host_path, &st) != 0) return -1;
   return static_cast<int32_t>(100 + (static_cast<uint32_t>(st.st_dev) & 0xffu));

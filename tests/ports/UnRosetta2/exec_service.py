@@ -224,9 +224,11 @@ int main(int argc, char** argv) {
   CHECK(next->pc==req->main.entry && stackword(0)==1 && equal(stackword(1),"my argv0"));
   CHECK(same_legacy_stage(g,*req,{support,{},low,top,0},why));
   auto opened=v.open(-2,"tool",0); CHECK(!opened.err && opened.v0==3); CHECK(!v.close(3).err);
-  // Runtime alone chooses the commit point: preparation must not close either.
+  // Runtime alone chooses the commit point. A failed replacement must
+  // preserve both the open file and the guard on the original descriptor.
   auto tagged=v.open(-2,"tool",0x1000000), ordinary=v.open(-2,"tool",0);
-  CHECK(!tagged.err && !ordinary.err);
+  auto guarded=v.open_guarded("tool",0x1000000,0,{0x123456789ULL,3});
+  CHECK(!tagged.err && !ordinary.err && !guarded.err);
   struct stat state{};
   str(path,"tool"); CHECK(prep()==0);
   CHECK(!v.fstat(tagged.v0,state) && !v.fstat(ordinary.v0,state));
@@ -255,6 +257,7 @@ int main(int argc, char** argv) {
   CHECK(exec::stage(*active,*req,lay,tx,why)==8 && !tx.pending() && active_unchanged());
   req->dyld.entry=entry;
   CHECK(!v.fstat(tagged.v0,state) && !v.fstat(ordinary.v0,state));
+  CHECK(v.close(guarded.v0).err==idroid::darwin::EPERM_);
   CHECK(exec::stage(*active,*req,lay,tx,why)==0 && tx.pending() && tx.matches(*active));
   const Guest* staged=tx.candidate();
   CHECK(staged && staged!=active_addr && !staged->thread && !staged->observer);
@@ -262,6 +265,8 @@ int main(int argc, char** argv) {
   // expose the active image or replace its tag.
   CHECK(tx.candidate_tag() && tx.candidate_tag()->process_slice==Slice::arm64 &&
         tx.candidate_tag()->entry_slice==Slice::arm64e);
+  CHECK(tx.candidate_tag()->dyld_info.address==0x104004100ULL &&
+        tx.candidate_tag()->dyld_info.size==0x170 && !tag.dyld_info.address);
   CHECK(std::as_const(tx).candidate()==staged && std::as_const(tx).candidate_tag());
   tx.candidate()->cache_base=0x1801;
   CHECK(tx.candidate()->cache_base==0x1801 && active_unchanged());
@@ -274,10 +279,12 @@ int main(int argc, char** argv) {
   CHECK(tag.process_slice==Slice::x86_64 && tag.entry_slice==Slice::x86_64h);
   tx.cancel();
   CHECK(!tx.pending() && !tx.candidate() && !tx.candidate_tag() && active_unchanged());
+  CHECK(v.duplicate(guarded.v0,0,false).err==idroid::darwin::EPERM_);
   CHECK(exec::stage(*active,*req,lay,tx,why)==0 && active_unchanged());
   staged=tx.candidate();
   CHECK(tx.commit(active,tag,retired) && active.get()==staged && retired.get()==active_addr);
   CHECK(tag.process_slice==Slice::arm64 && tag.entry_slice==Slice::arm64e);
+  CHECK(tag.dyld_info.address==0x104004100ULL && tag.dyld_info.size==0x170);
   CHECK(!tx.pending() && !tx.candidate() && !tx.candidate_tag() && !tx.matches(*active));
   CHECK(retired->pc==1337 && *retired->translate(B,1,Read)==42);
   CHECK(active->pid==137 && active->budget==1234 && active->pc==req->dyld.entry);
@@ -286,6 +293,7 @@ int main(int argc, char** argv) {
   retired.reset();
   v.close_on_exec();
   CHECK(v.fstat(tagged.v0,state)==9 && !v.fstat(ordinary.v0,state));
+  CHECK(v.fstat(guarded.v0,state)==idroid::darwin::EBADF_);
   return 0;
 }
 '''
@@ -300,6 +308,16 @@ def main():
         (root / "bin").mkdir(parents=True)
         (root / "usr/lib").mkdir(parents=True)
         sample = dynamic.build_main_macho(b"ok", 1)
+        data = bytearray(dynamic._lc_segment("__DATA_DIRTY", 0x4000, 0x4000, 0, 0, 3, 3))
+        # Ignore an out-of-range section, then slide the valid one with dyld.
+        for addr in (0x7ff8, 0x4100):
+            data += struct.pack("<16s16sQQ32x", b"__all_image_info", b"__DATA_DIRTY", addr, 0x170)
+        struct.pack_into("<I", data, 4, len(data))
+        struct.pack_into("<I", data, 64, 2)
+        dyld = dynamic.build_macho_image(
+            dynamic.build_dyld_code(("/bin/tool",)),
+            [dynamic._lc_unixthread(dynamic.CODE_OFF), dynamic._lc_dylinker(dynamic.LC_ID_DYLINKER), data],
+            filetype=dynamic.MH_DYLINKER, base=0, subtype=dynamic.CPU_SUBTYPE_ARM64E)
         fixtures = {"bin/tool": sample, "bin/noexec": sample, "bin/setid": sample,
                     "bin/format": b"not an executable",
                     "bin/generic": dynamic.build_main_macho(
@@ -307,7 +325,7 @@ def main():
                     "bin/static": guest.build_hello(),
                     "bin/protected": dynamic.build_main_macho(
                         b"protected", 1, extra_commands=(struct.pack("<IIIIII", 0x2c, 24, 0, 0, 1, 0),)),
-                    "usr/lib/dyld": dynamic.build_dyld_macho(("/bin/tool",))}
+                    "usr/lib/dyld": dyld}
         for name, data in fixtures.items():
             dst = root / name
             dst.write_bytes(data)
@@ -328,7 +346,8 @@ def main():
                  str(REPO/"ports/arch/arm64/contract/adapter.cpp"),
                  str(REPO/"ports/arch/arm64/vm/guest_memory.cpp"),
                  str(REPO/"ports/upstream/bsd/guest_vfs.cpp"),
-                 str(REPO/"kernel/darwin.cpp"), "-o", str(tmp/"test")]
+                 str(REPO/"kernel/darwin.cpp"), str(REPO/"kernel/path.cpp"),
+                 "-o", str(tmp/"test")]
         subprocess.run(build, check=True)
         subprocess.run([str(tmp/"test"), str(root)], check=True)
     print("exec_service: synthetic prepare/stage/error/rollback checks passed (no backend executed)")

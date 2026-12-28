@@ -39,14 +39,11 @@
 #include "loader_internal.h"
 #include "log.h"
 #include "path.h"
+#include "trap.h"
 #include "vm.h"
 
 namespace k5_test {
 void set_ro_cache_dirty(bool dirty);
-}
-
-namespace idroid::trap {
-int32_t volume_dev(const char* host_path);
 }
 
 namespace {
@@ -466,6 +463,14 @@ std::vector<uint8_t> lc_build_version(uint32_t platform) {
   return c;
 }
 
+std::vector<uint8_t> lc_uuid(uint8_t seed) {
+  std::vector<uint8_t> c(24, 0);
+  put_u32(c, 0, 0x1b);
+  put_u32(c, 4, 24);
+  make_uuid(c.data() + 8, seed);
+  return c;
+}
+
 std::vector<uint8_t> lc_main(uint64_t entryoff) {
   std::vector<uint8_t> c(24, 0);
   put_u32(c, 0, 0x80000028u);
@@ -494,13 +499,14 @@ std::vector<uint8_t> build_executable(uint64_t base, uint32_t platform) {
   add(seg_cmd("__DATA", base + 0x2000, 0x2000, 0x2000, 0x1000, 3, 3));
   add(lc_string(0xe, "/usr/lib/dyld"));
   add(lc_build_version(platform));
+  add(lc_uuid(0x31));  // Metadata scanning must continue past LC_BUILD_VERSION.
   add(lc_main(0x400));
   std::vector<uint8_t> out(0x3000, 0);
   put_u32(out, 0, 0xFEEDFACFu);
   put_u32(out, 4, 0x01000007u);
   put_u32(out, 8, 3);
   put_u32(out, 12, 2);
-  put_u32(out, 16, 5);
+  put_u32(out, 16, 6);
   put_u32(out, 20, static_cast<uint32_t>(cmds_bytes.size()));
   put_u32(out, 24, 0x200085u);
   put_u32(out, 28, 0);
@@ -566,13 +572,14 @@ std::vector<uint8_t> build_dyld() {
   add(seg_cmd("__LINKEDIT", 0x4000, 0x1000, 0x3000, 0x1000, 1, 1));
   add(lc_string(0xf, "/usr/lib/dyld"));
   add(lc_unix_thread(0x500));
+  add(lc_uuid(0x42));
   add(lc_build_version(1));
   std::vector<uint8_t> out(0x4000, 0);
   put_u32(out, 0, 0xFEEDFACFu);
   put_u32(out, 4, 0x01000007u);
   put_u32(out, 8, 3);
   put_u32(out, 12, 7);
-  put_u32(out, 16, 6);
+  put_u32(out, 16, 7);
   put_u32(out, 20, static_cast<uint32_t>(cmds_bytes.size()));
   put_u32(out, 24, 0x85u);
   put_u32(out, 28, 0);
@@ -899,6 +906,9 @@ int main() {
   CHECK_EQ(img.mh, kExeBase);
   CHECK_EQ(img.entry, kExeBase + 0x400);
   CHECK_EQ(img.platform, 1u);
+  uint8_t exe_uuid[16];
+  make_uuid(exe_uuid, 0x31);
+  CHECK(std::memcmp(img.uuid, exe_uuid, sizeof exe_uuid) == 0);
   CHECK_EQ(idroid::loader::g_platform, 1u);
   CHECK_STR(idroid::loader::known_path(img.dev, img.ino), "/usr/bin/app");
   CHECK(reinterpret_cast<const uint8_t*>(kExeBase)[0x400] == 0xC3);
@@ -912,6 +922,7 @@ int main() {
   CHECK_EQ(idroid::loader::map_executable("/usr/bin/fatapp", &fat_img), 0);
   CHECK_EQ(fat_img.mh, kFatExeBase);
   CHECK_EQ(fat_img.entry, kFatExeBase + 0x400);
+  CHECK(std::memcmp(fat_img.uuid, exe_uuid, sizeof exe_uuid) == 0);
   CHECK_STR(idroid::loader::known_path(fat_img.dev, fat_img.ino), "/usr/bin/fatapp");
 
   // --- SG_PROTECTED_VERSION_1 executable: DSMOS decrypts pages after 0x3000 ---
@@ -948,6 +959,9 @@ int main() {
   CHECK_EQ(dyld.all_image_info_addr, kDyldBase + 0x2100);
   CHECK_EQ(dyld.all_image_info_size, 0x80u);
   CHECK_EQ(dyld.platform, 1u);
+  uint8_t dyld_uuid[16];
+  make_uuid(dyld_uuid, 0x42);
+  CHECK(std::memcmp(dyld.uuid, dyld_uuid, sizeof dyld_uuid) == 0);
   CHECK_STR(idroid::loader::known_path(dyld.dev, dyld.ino), "/usr/lib/dyld");
   CHECK(reinterpret_cast<const uint8_t*>(kDyldBase)[0x500] == 0xC3);
   CHECK_EQ(reinterpret_cast<const uint8_t*>(kDyldBase + 0x2100)[0], 0x40);
@@ -960,6 +974,7 @@ int main() {
   CHECK_EQ(dyld2.mh, dyld.mh);
   CHECK_EQ(dyld2.entry, dyld.entry);
   CHECK_EQ(dyld2.all_image_info_addr, dyld.all_image_info_addr);
+  CHECK(std::memcmp(dyld2.uuid, dyld_uuid, sizeof dyld_uuid) == 0);
 
   // --- Re-exec with pristine RO cache: keep RO ranges, reuse sealed baseline ---
   // Mutate a writable __DATA word first to prove parent edits never leak across exec.

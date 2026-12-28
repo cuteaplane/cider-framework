@@ -14,7 +14,11 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -24,6 +28,110 @@ namespace cider::upstream::bsd {
 namespace d = idroid::darwin;
 namespace {
 int host_error() { return d::err(errno); }
+constexpr uint32_t kOpenLocks = d::O_EXLOCK_ | d::O_SHLOCK_;
+constexpr uint32_t kResolveBeneath = 0x1000, kUnique = 0x2000;
+constexpr int kNotCapable = 107;  // Darwin ENOTCAPABLE (namei constraints)
+constexpr uint32_t kNoUnlink = 0x00100000;  // SF_NOUNLINK
+
+// Linux counts '.' and subdirectories' '..' in st_nlink. These aren't
+// additional names for the directory in XNU's vnode_hasmultipath sense.
+bool multiple_names(const struct stat& st) {
+  return !S_ISDIR(st.st_mode) && st.st_nlink > 1;
+}
+
+// Linux close() on even a failed tentative open drops the calling file
+// table's POSIX record locks on that inode. As in ikernel's locked_open,
+// take the flock in a private table and transfer only a successful open
+// description. No guest thread or process is created. The caller truncates
+// only after descriptor delivery and the view's inode checks have succeeded.
+int locked_open(OwnedFd& out, int dir, const char* name, open_how how, uint32_t flags) {
+  int pair[2];
+  if (::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair)) return host_error();
+  OwnedFd receiver(pair[0]), sender(pair[1]);
+  how.flags &= ~uint64_t(O_TRUNC);
+  int op = flags & d::O_EXLOCK_ ? LOCK_EX : LOCK_SH;
+  if (flags & d::O_NONBLOCK_) op |= LOCK_NB;
+  struct Request {
+    int dir, sender, op;
+    const char* name;
+    open_how how;
+    int error;
+  } request{dir, sender.get(), op, name, how, 0};
+  auto acquire = [](void* opaque) -> void* {
+    auto& r = *static_cast<Request*>(opaque);
+    if (::unshare(CLONE_FILES)) {
+      r.error = host_error();
+      return nullptr;
+    }
+    OwnedFd file(static_cast<int>(::syscall(SYS_openat2, r.dir, r.name, &r.how, sizeof r.how)));
+    if (file.get() < 0 || ::flock(file.get(), r.op)) {
+      r.error = host_error();
+      return nullptr;
+    }
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr msg{};
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    auto* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    const int fd = file.get();
+    std::memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    if (::sendmsg(r.sender, &msg, MSG_NOSIGNAL) < 0) r.error = host_error();
+    return nullptr;
+  };
+  pthread_t worker;
+  if (int e = ::pthread_create(&worker, nullptr, acquire, &request)) return d::err(e);
+  ::pthread_join(worker, nullptr);
+  if (request.error) return request.error;
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+  msghdr msg{};
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof control;
+  if (::recvmsg(receiver.get(), &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT) < 0) return host_error();
+  if (msg.msg_flags & MSG_CTRUNC) return d::EMFILE_;
+  int fd;
+  std::memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof fd);
+  out.reset(fd);
+  return 0;
+}
+
+int open_file(OwnedFd& file, int dir, const char* name, int host_flags,
+              uint32_t flags, mode_t mode = 0) {
+  if (flags & kOpenLocks) {
+    open_how how{};
+    how.flags = host_flags;
+    how.mode = mode;
+    return locked_open(file, dir, name, how, flags);
+  }
+  file.reset(::openat(dir, name, host_flags, mode));
+  return file.get() < 0 ? host_error() : 0;
+}
+// RESOLVE_BENEATH must apply to the actual open (including O_CREAT), not a
+// preflight check on the spelling of the path or on a different inode.
+int scoped_open(OwnedFd& file, int base, const char* name, int host_flags,
+                uint32_t flags, mode_t mode = 0) {
+  if (base < 0) return d::ENOENT_;
+  open_how how{};
+  how.flags = host_flags | O_CLOEXEC;
+  how.mode = mode;
+  how.resolve = RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV |
+      ((flags & kResolveBeneath) ? RESOLVE_BENEATH : RESOLVE_IN_ROOT);
+  if (flags & d::O_NOFOLLOW_ANY_) how.resolve |= RESOLVE_NO_SYMLINKS;
+  int error = 0;
+  if (flags & kOpenLocks) {
+    error = locked_open(file, base, name, how, flags);
+  } else {
+    file.reset(static_cast<int>(::syscall(SYS_openat2, base, name, &how, sizeof how)));
+    if (file.get() < 0) error = host_error();
+  }
+  return (flags & kResolveBeneath) && error == d::EXDEV_ ? kNotCapable : error;
+}
+int pinned_access(int fd, int mode, bool effective) {
+  return ::syscall(SYS_faccessat2, fd, "", mode,
+                   AT_EMPTY_PATH | (effective ? AT_EACCESS : 0)) < 0 ? host_error() : 0;
+}
 Result host_result(int64_t n) {
   return cider::upstream::bsd_abi::host_result_as<Result>(n);
 }
@@ -46,6 +154,8 @@ constexpr uint64_t kXattrNoFollowAny = 0x40;
 constexpr uint64_t kXattrResolveBeneath = 0x80;
 
 int xattr_host_name(const std::string& guest_name, std::string& host_name) {
+  // Private guest metadata must not be writable through Darwin setxattr.
+  if (guest_name.starts_with("idroid.")) return d::EPERM_;
   if (guest_name.size() + 5 >= 256) return d::ENAMETOOLONG_;
   host_name.clear();
   host_name.reserve(guest_name.size() + 5);
@@ -127,6 +237,7 @@ bool Vfs::init(int root, std::string& error) {
   }
   root_ = root;
   writable_root_ = false;
+  driver_hash_type_ = 0;
   for (int i = 0; i < 3; ++i) {
     int fd = ::fcntl(i, F_DUPFD_CLOEXEC, 3);
     if (fd < 0 && errno == EBADF) continue;  // host started with a closed stream
@@ -158,7 +269,7 @@ bool contains_path(std::string_view parent, std::string_view child) {
       (child.size() > parent.size() && child.starts_with(parent) &&
        child[parent.size()] == '/');
 }
-bool clean_tmp_suffix(std::string_view suffix) {
+bool no_parent_component(std::string_view suffix) {
   for (size_t first = 0; first <= suffix.size();) {
     size_t end = suffix.find('/', first);
     if (end == std::string_view::npos) end = suffix.size();
@@ -171,6 +282,61 @@ bool clean_tmp_suffix(std::string_view suffix) {
 bool safe_tmp_inode(const struct stat& st) {
   return st.st_uid == ::geteuid() &&
       (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
+}
+
+// O_SEARCH and name lookups use O_PATH. Follow only our own procfd, not a
+// second lookup of the guest pathname. The shared Darwin helpers encode the
+// same inode metadata for aliases, other guest processes and later opens.
+constexpr uint32_t kOwnerAttrs = 0x18000, kFlagsAttr = 0x40000;
+uint32_t guest_metadata(int fd, struct stat& st, uint32_t attrs = kOwnerAttrs | kFlagsAttr) {
+  if (!(attrs & (kOwnerAttrs | kFlagsAttr)) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
+    return 0;
+  const auto pinned = procfd(fd);
+  if (attrs & kOwnerAttrs) d::apply_guest_mode(st, pinned.c_str(), -1, true, true, false);
+  return attrs & kFlagsAttr ? d::get_guest_flags(pinned.c_str(), -1) : 0;
+}
+
+int change_flags(int fd, uint32_t flags, uint32_t uid, bool tmp) {
+  struct stat st{};
+  if (::fstat(fd, &st)) return host_error();
+  if (tmp && !safe_tmp_inode(st)) return d::EACCES_;
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return d::ENOTSUP_;
+  if (d::is_read_only_fd(fd)) return d::EROFS_;
+  const auto pinned = procfd(fd);
+  uint32_t old = 0;
+  if (int e = d::read_guest_flags(pinned.c_str(), -1, true, &old, nullptr)) return e;
+  // sys/stat.h: UF_COMPRESSED is protected (only CAS_BSDFLAGS can change
+  // it). Don't claim immutable or append-only semantics by storing a bit.
+  // Rootless uses UF_DATAVAULT as guest metadata alongside the storage
+  // class; authorization of accesses is separate, not a host inode flag.
+  constexpr uint32_t compressed = 0x20, data_vault = 0x80, known = 0x009f80ef;
+  constexpr uint32_t supported = 0x1 | data_vault | 0x8000 | 0x10000 | kNoUnlink;
+  flags = (flags & ~compressed) | (old & compressed);
+  const uint32_t changed = flags ^ old;
+  if (changed & ~known) return d::EINVAL_;
+  if (uid) {
+    d::apply_guest_mode(st, pinned.c_str(), -1, true, true, false);
+    if (uid != st.st_uid || (changed & (0xffff0000 | data_vault))) return d::EPERM_;
+  }
+  if (changed & ~supported) return d::ENOTSUP_;
+  if (!changed) return 0;
+  if (int e = d::set_guest_flags(pinned.c_str(), -1, flags)) return e;
+  // Some host filesystems silently lack user xattrs in the legacy helper.
+  uint32_t saved = 0;
+  if (int e = d::read_guest_flags(pinned.c_str(), -1, true, &saved, nullptr)) return e;
+  return saved == flags ? 0 : d::ENOTSUP_;
+}
+
+// Both unlink and rename operate on the final link itself. Never traverse
+// that link to read a target's flags (it might point outside the view).
+int removal_target(int parent, const std::string& leaf, bool tmp, struct stat& st) {
+  OwnedFd node(::openat(parent, leaf.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+  if (node.get() < 0 || ::fstat(node.get(), &st)) return host_error();
+  if (tmp && !safe_tmp_inode(st)) return d::EACCES_;
+  if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) return 0;
+  uint32_t flags = 0;
+  if (int e = d::read_guest_flags(nullptr, node.get(), true, &flags, nullptr, true)) return e;
+  return (flags & (kNoUnlink | 0x00060006u /* immutable or append-only */)) ? d::EPERM_ : 0;
 }
 
 // macOS presents one joined System/Data tree. Mount points and firmlinks keep
@@ -451,7 +617,7 @@ bool Vfs::tmp_still_isolated() const {
 int Vfs::tmp_parent(const std::string& path, OwnedFd& parent, std::string& name) const {
   const char* suffix = tmp_suffix(path);
   if (!suffix) return d::EROFS_;
-  if (!clean_tmp_suffix(suffix) || !tmp_still_isolated()) return d::EACCES_;
+  if (!no_parent_component(suffix) || !tmp_still_isolated()) return d::EACCES_;
   std::string rel = suffix;
   while (!rel.empty() && rel.back() == '/') rel.pop_back();
   const size_t slash = rel.rfind('/');
@@ -493,34 +659,25 @@ int Vfs::root_parent(const std::string& path, OwnedFd& parent, std::string& name
   return S_ISDIR(st.st_mode) ? 0 : d::ENOTDIR_;
 }
 
-Result Vfs::open_root_writable(const std::string& path, uint32_t flags,
+Result Vfs::open_root_writable(int base, const std::string& path, uint32_t flags,
                                uint32_t permissions, int slot) {
   if (!writable_root_) return {.err = d::EROFS_};
   const uint32_t mode = flags & d::O_ACCMODE_;
   if ((flags & d::O_TRUNC_) && mode == d::O_RDONLY_) return {.err = d::EINVAL_};
   if (path.ends_with('/') && !(flags & d::O_DIRECTORY_)) return {.err = d::ENOTDIR_};
-  int linux_flags = d::open_flags_to_linux(static_cast<int>(flags));
-  if (flags & d::O_CLOEXEC_) linux_flags |= O_CLOEXEC;
-  else linux_flags &= ~O_CLOEXEC;
-  open_how how{};
-  how.flags = static_cast<uint64_t>(linux_flags | O_CLOEXEC | O_NOCTTY);
-  how.mode = static_cast<uint64_t>((permissions & 0777) & ~umask_);
-  how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
-  if (flags & d::O_NOFOLLOW_ANY_) how.resolve |= RESOLVE_NO_SYMLINKS;
-  int fd = static_cast<int>(
-      ::syscall(SYS_openat2, root_, path.c_str(), &how, sizeof(how)));
-  if (fd < 0) return {.err = host_error()};
-  struct stat st{};
-  if (::fstat(fd, &st)) {
-    const int e = host_error();
-    ::close(fd);
+  // O_UNIQUE must fail without truncating an existing multiply linked file.
+  const bool defer_truncate = (flags & d::O_TRUNC_) && (flags & (kOpenLocks | kUnique));
+  const int host_flags = d::open_flags_to_linux(defer_truncate ? flags & ~d::O_TRUNC_ : flags) | O_NOCTTY;
+  const mode_t create_mode = flags & d::O_CREAT_ ? (permissions & 0777) & ~umask_ : 0;
+  OwnedFd file;
+  if (int e = scoped_open(file, base, path.c_str(), host_flags, flags, create_mode))
     return {.err = e};
-  }
-  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
-    ::close(fd);
-    return {.err = d::EACCES_};
-  }
-  claim_slot(slot, fd, Kind::File, flags, false, true, false);
+  struct stat st{};
+  if (::fstat(file.get(), &st)) return {.err = host_error()};
+  if ((flags & kUnique) && multiple_names(st)) return {.err = kNotCapable};
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return {.err = d::EACCES_};
+  if (defer_truncate && ::ftruncate(file.get(), 0)) return {.err = host_error()};
+  claim_slot(slot, file.release(), Kind::File, flags, false, true, false);
   return {.v0 = uint64_t(slot)};
 }
 
@@ -540,11 +697,11 @@ Result Vfs::open_tmp(const std::string& path, uint32_t flags, uint32_t permissio
   // Creation is exclusive, never following a symlink, even if a concurrent
   // host operation replaces a name between the lookup and the open.
   OwnedFd node;
-  const int e = pin(path, O_NOFOLLOW, true, node);
+  const int e = pin(path, O_NOFOLLOW, true, node, flags & kUnique);
   if (e == d::ENOENT_ && (flags & d::O_CREAT_)) {
-    file.reset(::openat(parent.get(), leaf.c_str(), host_flags | O_CREAT | O_EXCL | O_NOFOLLOW,
-                         (permissions & 0777) & ~umask_));
-    if (file.get() < 0) return {.err = host_error()};
+    if (int err = open_file(file, parent.get(), leaf.c_str(),
+                            host_flags | O_CREAT | O_EXCL | O_NOFOLLOW, flags,
+                            (permissions & 0777) & ~umask_)) return {.err = err};
   } else {
     if (e) return {.err = e};
     if ((flags & d::O_CREAT_) && (flags & d::O_EXCL_)) return {.err = d::EEXIST_};
@@ -552,8 +709,8 @@ Result Vfs::open_tmp(const std::string& path, uint32_t flags, uint32_t permissio
     if (::fstat(node.get(), &st)) return {.err = host_error()};
     if (S_ISDIR(st.st_mode)) return {.err = d::EISDIR_};
     if (!safe_tmp_inode(st)) return {.err = d::EACCES_};
-    file.reset(::open(procfd(node.get()).c_str(), host_flags));
-    if (file.get() < 0) return {.err = host_error()};
+    if (int err = open_file(file, AT_FDCWD, procfd(node.get()).c_str(), host_flags, flags))
+      return {.err = err};
   }
   struct stat st{};
   if (::fstat(file.get(), &st)) return {.err = host_error()};
@@ -574,50 +731,24 @@ Result Vfs::mkdir(int at, const std::string& name, uint32_t mode) {
   return host_result(::mkdirat(parent.get(), leaf.c_str(), (mode & 0777) & ~umask_));
 }
 
-Result Vfs::unlink(int at, const std::string& name, bool directory) {
+Result Vfs::unlink(int at, const std::string& name, bool directory, bool no_symlinks) {
   std::string path, leaf;
   OwnedFd parent;
   if (int e = full_path(at, name, path)) return {.err = e};
   if (!directory && path.ends_with('/')) return {.err = d::ENOTDIR_};
   const bool tmp = tmp_suffix(path) != nullptr;
   if (int e = (tmp ? tmp_parent(path, parent, leaf)
-                   : root_parent(path, parent, leaf)))
+                   : root_parent(path, parent, leaf, no_symlinks)))
     return {.err = e};
   struct stat st{};
-  if (::fstatat(parent.get(), leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW))
-    return {.err = host_error()};
-  if (tmp) {
-    if (!safe_tmp_inode(st)) return {.err = d::EACCES_};
-  }
+  if (int e = removal_target(parent.get(), leaf, tmp, st)) return {.err = e};
+  if (no_symlinks && path.ends_with('/') && S_ISLNK(st.st_mode)) return {.err = d::ELOOP_};
   if (S_ISDIR(st.st_mode) != directory) return {.err = directory ? d::ENOTDIR_ : d::EISDIR_};
   return host_result(::unlinkat(parent.get(), leaf.c_str(), directory ? AT_REMOVEDIR : 0));
 }
 
 Result Vfs::rename(int from_at, const std::string& from, int to_at, const std::string& to) {
-  std::string src, dst, src_leaf, dst_leaf;
-  OwnedFd src_parent, dst_parent;
-  if (int e = full_path(from_at, from, src)) return {.err = e};
-  if (int e = full_path(to_at, to, dst)) return {.err = e};
-  const bool src_tmp = tmp_suffix(src) != nullptr;
-  const bool dst_tmp = tmp_suffix(dst) != nullptr;
-  if (int e = (src_tmp ? tmp_parent(src, src_parent, src_leaf)
-                       : root_parent(src, src_parent, src_leaf)))
-    return {.err = e};
-  if (int e = (dst_tmp ? tmp_parent(dst, dst_parent, dst_leaf)
-                       : root_parent(dst, dst_parent, dst_leaf)))
-    return {.err = e};
-  struct stat st{};
-  if (::fstatat(src_parent.get(), src_leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW))
-    return {.err = host_error()};
-  if (src_tmp && !safe_tmp_inode(st)) return {.err = d::EACCES_};
-  bool dir = S_ISDIR(st.st_mode);
-  if ((src.ends_with('/') || dst.ends_with('/')) && !dir) return {.err = d::ENOTDIR_};
-  if (::fstatat(dst_parent.get(), dst_leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
-    if (errno != ENOENT) return {.err = host_error()};
-  } else if (dst_tmp && !safe_tmp_inode(st)) {
-    return {.err = d::EACCES_};
-  }
-  return host_result(::renameat(src_parent.get(), src_leaf.c_str(), dst_parent.get(), dst_leaf.c_str()));
+  return renameatx(from_at, from, to_at, to, 0);
 }
 
 Result Vfs::renameatx(int from_at, const std::string& from, int to_at,
@@ -643,19 +774,16 @@ Result Vfs::renameatx(int from_at, const std::string& from, int to_at,
                        : root_parent(dst, dst_parent, dst_leaf, nf)))
     return {.err = e};
   struct stat st{};
-  if (::fstatat(src_parent.get(), src_leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW))
-    return {.err = host_error()};
+  if (int e = removal_target(src_parent.get(), src_leaf, src_tmp, st)) return {.err = e};
   if (nf && S_ISLNK(st.st_mode)) return {.err = d::ELOOP_};
-  if (src_tmp && !safe_tmp_inode(st)) return {.err = d::EACCES_};
   const bool dir = S_ISDIR(st.st_mode);
   if ((src.ends_with('/') || dst.ends_with('/')) && !dir) return {.err = d::ENOTDIR_};
   bool dst_exists = true;
-  if (::fstatat(dst_parent.get(), dst_leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
-    if (errno != ENOENT) return {.err = host_error()};
+  if (int e = removal_target(dst_parent.get(), dst_leaf, dst_tmp, st)) {
+    if (e != d::ENOENT_) return {.err = e};
     dst_exists = false;
   } else {
     if (nf && S_ISLNK(st.st_mode)) return {.err = d::ELOOP_};
-    if (dst_tmp && !safe_tmp_inode(st)) return {.err = d::EACCES_};
     if (flags & kExcl) return {.err = d::EEXIST_};
   }
   if ((flags & kSwap) && !dst_exists) return {.err = d::ENOENT_};
@@ -703,6 +831,36 @@ Result Vfs::fchmod(int fd, uint32_t mode) {
   const auto* s = lookup(fd);
   if (!s) return {.err = d::EBADF_};
   return host_result(::fchmod(s->fd.get(), static_cast<mode_t>(mode & 07777)));
+}
+
+Result Vfs::chflags(int at, const std::string& name, uint32_t flags, uint32_t uid,
+                    uint64_t options) {
+  std::string path, host_view;
+  if (int e = full_path(at, name, path)) return {.err = e};
+  if (launchd_view(path, host_view) || device(kind(path))) return {.err = d::EROFS_};
+  const bool tmp = tmp_suffix(path) != nullptr;
+  OwnedFd node;
+  if (options & 0x1000 /* FSOPT_RESOLVE_BENEATH */) return {.err = d::ENOTSUP_};
+  if (options & 0x800 /* FSOPT_NOFOLLOW_ANY */) {
+    if (int e = pin_nofollow_any(path, node)) return {.err = e};
+  } else if (int e = pin(path, options & 1 ? O_NOFOLLOW : 0, false, node)) {
+    return {.err = e};
+  }
+  if (!tmp && !writable_root_) return {.err = d::EROFS_};
+  return {.err = change_flags(node.get(), flags, uid, tmp)};
+}
+
+Result Vfs::fchflags(int fd, uint32_t flags, uint32_t uid) {
+  const auto* s = lookup(fd);
+  if (!s) return {.err = d::EBADF_};
+  if (s->kind != Kind::File || !s->writable_view) return {.err = d::EROFS_};
+  // Fileport imports and shared-memory descriptors are not grants to write
+  // guest metadata on arbitrary host inodes.
+  std::string path, host_view;
+  if (relative_path(s->fd.get(), path) || launchd_view(path, host_view)) return {.err = d::EROFS_};
+  if (!s->tmp_backed && !writable_root_) return {.err = d::EROFS_};
+  if (s->tmp_backed && (!tmp_suffix(path) || !tmp_still_isolated())) return {.err = d::EACCES_};
+  return {.err = change_flags(s->fd.get(), flags, uid, s->tmp_backed)};
 }
 
 Result Vfs::chown(int at, const std::string& name, bool follow) {
@@ -1030,13 +1188,25 @@ int Vfs::guest_path_from_host(const std::string& host, std::string& guest) const
   return 0;
 }
 
-Result Vfs::install_kqueue(int host_fd) {
+Result Vfs::install_kqueue(int host_fd, Guard guard) {
   if (host_fd < 0) return {.err = d::EBADF_};
   const int slot = free_slot(0);
   if (slot < 0) return {.err = d::EMFILE_};
-  claim_slot(slot, host_fd, Kind::Kqueue, d::O_RDWR_ | d::O_CLOEXEC_, false, false,
-             false);
+  claim_slot(slot, host_fd, Kind::Kqueue, d::O_RDWR_ | d::O_CLOEXEC_ | d::O_CLOFORK_,
+             false, false, false);
+  slots_[slot].guard = guard;
   return {.v0 = static_cast<uint64_t>(slot)};
+}
+
+void Vfs::forget_reset_kqueues() {
+  // kevent::reset_after_{fork,exec} already closed every queue and alias.
+  // A new host resource may already own the same number.
+  for (int i = 0; i < 512; ++i) {
+    auto& s = slots_[i];
+    if (s.kind != Kind::Kqueue) continue;
+    s.fd.release();
+    s.clear();
+  }
 }
 
 Result Vfs::install_file(int host_fd, uint32_t flags) {
@@ -1045,6 +1215,23 @@ Result Vfs::install_file(int host_fd, uint32_t flags) {
   if (slot < 0) return {.err = d::EMFILE_};
   claim_slot(slot, host_fd, Kind::File, flags, false, true, false);
   return {.v0 = static_cast<uint64_t>(slot)};
+}
+
+Result Vfs::install_semaphore(int host_fd) {
+  if (host_fd < 0) return {.err = d::EBADF_};
+  struct stat st{};
+  if (::fstat(host_fd, &st)) return {.err = host_error()};
+  if (!S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(uint32_t)))
+    return {.err = d::EINVAL_};
+  const int slot = free_slot(0);
+  if (slot < 0) return {.err = d::EMFILE_};
+  claim_slot(slot, host_fd, Kind::Semaphore, d::O_CLOEXEC_, false, false, false);
+  return {.v0 = static_cast<uint64_t>(slot)};
+}
+
+int Vfs::semaphore_fd(int fd) const {
+  const auto* s = slots_.lookup(fd);
+  return s && s->kind == Kind::Semaphore ? s->fd.get() : -1;
 }
 
 Result Vfs::install_socket(int host_fd, uint32_t flags) {
@@ -1066,11 +1253,8 @@ Result Vfs::pipe(uint32_t flags) {
   if (flags & d::O_NONBLOCK_) host_flags |= O_NONBLOCK;
   int fds[2] = {-1, -1};
   if (::pipe2(fds, host_flags) != 0) return {.err = host_error()};
-  const uint32_t guest_flags = flags & (d::O_NONBLOCK_ | d::O_CLOEXEC_);
-  claim_slot(read_slot, fds[0], Kind::Pipe, d::O_RDONLY_ | guest_flags, false, false,
-             false);
-  claim_slot(write_slot, fds[1], Kind::Pipe, d::O_WRONLY_ | guest_flags, false, false,
-             false);
+  claim_slot(read_slot, fds[0], Kind::Pipe, d::O_RDONLY_ | flags, false, false, false);
+  claim_slot(write_slot, fds[1], Kind::Pipe, d::O_WRONLY_ | flags, false, false, false);
   return {.v0 = static_cast<uint64_t>(read_slot),
           .v1 = static_cast<uint64_t>(write_slot)};
 }
@@ -1125,7 +1309,10 @@ Result Vfs::umask(uint32_t mask) {
   return {.v0 = old};
 }
 
-const Vfs::Slot* Vfs::lookup(int fd) const { return slots_.lookup(fd); }
+const Vfs::Slot* Vfs::lookup(int fd) const {
+  const auto* s = slots_.lookup(fd);
+  return s && s->kind != Kind::Semaphore ? s : nullptr;
+}
 int Vfs::free_slot(int start) const { return slots_.free_from(start); }
 
 int Vfs::relative_path(int fd, std::string& path) const {
@@ -1147,7 +1334,9 @@ int Vfs::relative_path(int fd, std::string& path) const {
       return path.size() < 1024 ? 0 : d::ENAMETOOLONG_;
     }
   }
-  if (root == host) path = "/";
+  if (!launchd_view_root_.empty() && contains_path(launchd_view_root_, host))
+    path = host.substr(launchd_view_root_.size());
+  else if (root == host) path = "/";
   else if (root == "/") path = host;
   else if (host.size() > root.size() && host.starts_with(root) && host[root.size()] == '/')
     path = host.substr(root.size());
@@ -1221,9 +1410,10 @@ const char* Vfs::device(Kind k) {
     default: return nullptr;
   }
 }
-int Vfs::pin(const std::string& path, int flags, bool no_symlinks, OwnedFd& out) const {
+int Vfs::pin(const std::string& path, int flags, bool no_symlinks, OwnedFd& out,
+             bool unique) const {
   if (const char* rel = tmp_suffix(path)) {
-    if (!clean_tmp_suffix(rel) || !tmp_still_isolated()) return d::EACCES_;
+    if (!no_parent_component(rel) || !tmp_still_isolated()) return d::EACCES_;
     open_how how{};
     how.flags = O_PATH | O_CLOEXEC | flags;
     how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS;
@@ -1231,16 +1421,13 @@ int Vfs::pin(const std::string& path, int flags, bool no_symlinks, OwnedFd& out)
     if (out.get() < 0) return host_error();
     struct stat st{};
     if (::fstat(out.get(), &st)) return host_error();
+    if (unique && multiple_names(st)) return kNotCapable;
     if (!safe_tmp_inode(st)) return d::EACCES_;
   } else if (const char* dev = device(kind(path))) {
     out.reset(::open(dev, flags | O_CLOEXEC | O_PATH | O_NOFOLLOW));
   } else {
-    if (root_ == AT_FDCWD || root_ < 0) return d::ENOENT_;
-    struct open_how how{};
-    how.flags = O_PATH | O_CLOEXEC | flags;
-    how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
-    if (no_symlinks) how.resolve |= RESOLVE_NO_SYMLINKS;
-    out.reset(static_cast<int>(::syscall(SYS_openat2, root_, path.c_str(), &how, sizeof(how))));
+    return scoped_open(out, root_, path.c_str(), O_PATH | flags,
+                       no_symlinks ? d::O_NOFOLLOW_ANY_ : 0);
   }
   return out.get() < 0 ? host_error() : 0;  // no less-restrictive fallback
 }
@@ -1278,52 +1465,74 @@ int Vfs::xattr_pin(const std::string& path, uint64_t options, OwnedFd& out) cons
 }
 
 Result Vfs::open(int at, const std::string& name, uint32_t flags, uint32_t permissions) {
+  const bool beneath = flags & kResolveBeneath;
+  if (beneath && name.starts_with('/')) return {.err = kNotCapable};
   std::string path;
   if (int e = full_path(at, name, path)) return {.err = e};
   const auto k = kind(path);
-  auto mode = flags & d::O_ACCMODE_;
-  if (mode == 3) return {.err = d::EINVAL_};
+  const auto mode = flags & d::O_ACCMODE_;
+  const bool search = flags & d::O_SEARCH_;
+  if (mode == 3 || (search && (mode || (flags & (d::O_CREAT_ | d::O_TRUNC_ |
+                                                  d::O_SYMLINK_ | d::O_EVTONLY_ | kOpenLocks)))))
+    return {.err = d::EINVAL_};
   const bool in_tmp = tmp_suffix(path) != nullptr;
   if (!in_tmp && !writable_root_ &&
       ((flags & (d::O_CREAT_ | d::O_TRUNC_)) ||
        (mode && k != Kind::Null && k != Kind::Fsevents)))
     return {.err = d::EROFS_};
   constexpr uint32_t supported = d::O_ACCMODE_ | d::O_NOFOLLOW_ | d::O_DIRECTORY_ |
-      d::O_CLOEXEC_ | d::O_NONBLOCK_ | d::O_NOCTTY_ | d::O_NOFOLLOW_ANY_ |
+      d::O_CLOEXEC_ | d::O_CLOFORK_ | d::O_NONBLOCK_ | d::O_NOCTTY_ | d::O_NOFOLLOW_ANY_ |
       d::O_SYMLINK_ | d::O_APPEND_ | d::O_EXCL_ | d::O_CREAT_ | d::O_TRUNC_ |
-      d::O_EVTONLY_;
+      d::O_EVTONLY_ | d::O_SEARCH_ | kOpenLocks | kUnique | kResolveBeneath;
   if (flags & ~supported) return {.err = d::ENOTSUP_};
   // XNU O_EVTONLY is a read-only descriptor used only for fstat/kevent/close;
   // the real file permissions are still enforced by the host open below.
   flags &= ~d::O_EVTONLY_;
   int slot = free_slot(0);
   if (slot < 0) return {.err = d::EMFILE_};
-  {
-    std::string host_view;
-    const int view = launchd_view(path, host_view);
-    if (view < 0) return {.err = d::ENOENT_};
-    if (view > 0) {
-      int hflags = d::open_flags_to_linux(flags & (d::O_ACCMODE_ | d::O_NONBLOCK_)) |
-                   O_CLOEXEC | O_NOCTTY;
-      if (flags & d::O_DIRECTORY_) hflags |= O_DIRECTORY;
-      OwnedFd host(::open(host_view.c_str(), hflags));
-      if (host.get() < 0) return {.err = host_error()};
-      claim_slot(slot, host.release(), Kind::File, flags, false, false, false);
-      return {.v0 = uint64_t(slot)};
-    }
-  }
-  if (in_tmp && (mode || (flags & (d::O_CREAT_ | d::O_TRUNC_))))
-    return open_tmp(path, flags, permissions, slot);
-  if (!in_tmp && writable_root_ && k == Kind::File &&
-      (mode != d::O_RDONLY_ || (flags & (d::O_CREAT_ | d::O_TRUNC_))))
-    return open_root_writable(path, flags, permissions, slot);
-  int path_flags = flags & d::O_DIRECTORY_ ? O_DIRECTORY : 0;
+  std::string host_view;
+  const int view = launchd_view(path, host_view);
+  if (view < 0) return {.err = d::ENOENT_};
+  // Private tmp and profile views forbid symlink traversal and '..'. For
+  // ordinary vnodes let openat2 resolve even in-tree '..' against the dirfd.
+  if (beneath && (in_tmp || view || k != Kind::File) && !no_parent_component(name))
+    return {.err = kNotCapable};
+  const int base = !beneath ? root_ : at != d::AT_FDCWD_ ? lookup(at)->fd.get()
+                                  : cwd_.get() >= 0 ? cwd_.get() : root_;
+  const bool writing = mode || (flags & (d::O_CREAT_ | d::O_TRUNC_));
+  if (view && writing) return {.err = d::EROFS_};
+  if (in_tmp && writing) return open_tmp(path, flags, permissions, slot);
+  if (!in_tmp && writable_root_ && k == Kind::File && writing)
+    return open_root_writable(base, beneath ? name : path, flags, permissions, slot);
+  int path_flags = !search && (flags & d::O_DIRECTORY_) ? O_DIRECTORY : 0;
   if (flags & (d::O_NOFOLLOW_ | d::O_SYMLINK_)) path_flags |= O_NOFOLLOW;
   OwnedFd node;
-  if (int e = pin(path, path_flags, flags & d::O_NOFOLLOW_ANY_, node)) return {.err = e};
+  if (view > 0) {
+    if (!no_parent_component(path)) return {.err = d::EACCES_};
+    open_how how{};
+    how.flags = O_PATH | O_CLOEXEC | path_flags;
+    how.resolve = RESOLVE_NO_SYMLINKS;
+    node.reset(static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, host_view.c_str(), &how, sizeof how)));
+    if (node.get() < 0) return {.err = host_error()};
+  } else if (beneath && !in_tmp && k == Kind::File) {
+    if (int e = scoped_open(node, base, name.c_str(), O_PATH | path_flags,
+                            flags & (kResolveBeneath | d::O_NOFOLLOW_ANY_))) return {.err = e};
+  } else if (int e = pin(path, path_flags, flags & d::O_NOFOLLOW_ANY_, node, flags & kUnique)) {
+    return {.err = e};
+  }
   struct stat st{};
   if (::fstat(node.get(), &st)) return {.err = host_error()};
+  if ((flags & kUnique) && multiple_names(st)) return {.err = kNotCapable};
   if (S_ISLNK(st.st_mode) && !(flags & d::O_SYMLINK_)) return {.err = d::ELOOP_};
+  const bool writable = !view && k == Kind::File && (in_tmp || writable_root_);
+  if (search) {
+    // O_PATH pins the directory without requiring read permission. It does
+    // not check search permission on the last component, so do that here.
+    if (!S_ISDIR(st.st_mode)) return {.err = d::ENOTDIR_};
+    if (int e = pinned_access(node.get(), X_OK, true)) return {.err = e};
+    claim_slot(slot, node.release(), k, flags, false, writable, in_tmp);
+    return {.v0 = uint64_t(slot)};
+  }
   if (k == Kind::File && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
     return {.err = d::EACCES_};
   if (k != Kind::File && !S_ISCHR(st.st_mode)) return {.err = d::EACCES_};
@@ -1332,28 +1541,89 @@ Result Vfs::open(int at, const std::string& name, uint32_t flags, uint32_t permi
     // No caller-controlled string enters this host procfs lookup.
     const int host_flags = d::open_flags_to_linux(flags & (d::O_ACCMODE_ | d::O_NONBLOCK_)) |
         O_CLOEXEC | O_NOCTTY;
-    int fd = ::open(procfd(node.get()).c_str(), host_flags);
-    if (fd < 0) return {.err = host_error()};
-    node.reset(fd);
+    if (int e = open_file(node, AT_FDCWD, procfd(node.get()).c_str(), host_flags, flags))
+      return {.err = e};
+  } else if (flags & kOpenLocks) {
+    return {.err = d::ENOTSUP_};  // O_PATH symlinks cannot carry flock.
   }
-  claim_slot(slot, node.release(), k, flags, false, in_tmp || writable_root_, in_tmp);
+  claim_slot(slot, node.release(), k, flags, false, writable, in_tmp);
   return {.v0 = uint64_t(slot)};
 }
-Result Vfs::close(int fd) {
-  return {.err = slots_.close(fd) ? 0 : d::EBADF_};
+Result Vfs::open_guarded(const std::string& name, uint32_t flags, uint32_t permissions,
+                         Guard guard) {
+  auto result = open(d::AT_FDCWD_, name, flags | d::O_CLOFORK_, permissions);
+  if (!result.err) slots_[result.v0].guard = guard;
+  return result;
+}
+
+Result Vfs::change_guard(int fd, const uint64_t* old_id, uint32_t old_attrs,
+                         const uint64_t* new_id, uint32_t new_attrs, int fdflags) {
+  if (!lookup(fd)) return {.err = d::EBADF_};
+  auto& s = slots_[fd];
+  const bool guarded = s.guard.attrs != 0;
+  if (guarded) {
+    if (!old_id || !old_attrs) return {.err = d::EINVAL_};
+    if (!*old_id) return {.err = d::EPERM_};
+  } else if (old_id || old_attrs) {
+    return {.err = d::EINVAL_};
+  }
+  if (new_id) {
+    if (!*new_id || !Guard::valid_attrs(new_attrs)) return {.err = d::EINVAL_};
+  } else if (!guarded || new_attrs) {
+    return {.err = d::EINVAL_};
+  }
+  if (guarded && (*old_id != s.guard.id || old_attrs != s.guard.attrs))
+    return {.err = d::EPERM_};
+
+  if (!new_id) {
+    s.guard = {};
+    s.setfd(fdflags);
+  } else {
+    // Replacing GUARD_CLOSE releases its forced CLOFORK unless the
+    // caller requests that bit back. An independent CLOFORK survives.
+    if (guarded && (s.guard.attrs & Guard::Close)) s.clofork = false;
+    if ((new_attrs & Guard::Close) || (guarded && (fdflags & 2))) s.clofork = true;
+    s.cloexec = true;
+    s.guard = {*new_id, new_attrs};
+  }
+  return {};
+}
+
+int Vfs::fileport_fd(int fd, int& host_fd) const {
+  const auto* s = lookup(fd);
+  if (!s) return d::EBADF_;
+  if (int e = s->guard.check(Guard::Fileport)) return e;
+  if (s->kind == Kind::Kqueue) return d::EINVAL_;
+  host_fd = s->fd.get();
+  return 0;
+}
+
+Result Vfs::close(int fd, const uint64_t* guard_id) {
+  auto* s = slots_.lookup(fd);
+  if (!s) return {.err = d::EBADF_};
+  if (int e = s->guard.check(Guard::Close, guard_id)) return {.err = e};
+  if (closing_) {
+    if (int e = closing_(s->fd.get())) return {.err = e};
+  }
+  s->clear();
+  return {};
 }
 void Vfs::close_on_exec() { slots_.close_on_exec(); }
 Result Vfs::duplicate(int fd, int target, bool exact) {
+  const auto* s = lookup(fd);
+  if (!s) return {.err = d::EBADF_};
   int selected;
   if (int e = slots_.duplicate_target(fd, target, exact, selected)) return {.err = e};
   if (fd == selected) return {.v0 = uint64_t(selected)};
-  const auto* s = lookup(fd);
   // Linux dup shares the open-file offset, but not per-fd flags. Acquire a
   // duplicate before committing the guest slot; failure preserves the target.
-  int n = ::fcntl(s->fd.get(), F_DUPFD_CLOEXEC, 3);
-  if (n < 0) return {.err = host_error()};
+  OwnedFd copy(::fcntl(s->fd.get(), F_DUPFD_CLOEXEC, 3));
+  if (copy.get() < 0) return {.err = host_error()};
   auto& dest = slots_[selected];
-  dest.fd.reset(n); dest.kind = s->kind; dest.duplicated_from(*s);
+  if (dest.occupied() && closing_) {
+    if (int e = closing_(dest.fd.get())) return {.err = e};
+  }
+  dest.fd.reset(copy.release()); dest.kind = s->kind; dest.duplicated_from(*s);
   dest.writable_view = s->writable_view;
   dest.tmp_backed = s->tmp_backed;
   dest.socket = s->socket;
@@ -1361,6 +1631,7 @@ Result Vfs::duplicate(int fd, int target, bool exact) {
   dest.watcher_writer = s->watcher_writer;
   dest.socket_addr = s->socket_addr;
   dest.socket_bound_host = s->socket_bound_host;
+  if (duplicated_) duplicated_(s->fd.get(), dest.fd.get());
   return {.v0 = uint64_t(selected)};
 }
 Result Vfs::control(int fd, int op, uint64_t arg) {
@@ -1368,9 +1639,34 @@ Result Vfs::control(int fd, int op, uint64_t arg) {
   auto& s = slots_[fd];
   switch (op) {
     case 0: return duplicate(fd, static_cast<int>(arg), false);
+    case 67: {  // F_DUPFD_CLOEXEC: lowest free guest descriptor at/above arg.
+      Result duplicated = duplicate(fd, static_cast<int>(arg), false);
+      if (!duplicated.err) slots_[duplicated.v0].cloexec = true;
+      return duplicated;
+    }
     case 1: return {.v0 = s.getfd()};
-    case 2: s.setfd(static_cast<int>(arg)); return {};
+    case 2:  // F_SETFD cannot revoke a guard's inheritance restrictions.
+      if (s.guard.attrs) return {.err = (arg & 1) ? 0 : d::EPERM_};
+      s.setfd(static_cast<int>(arg));
+      return {};
     case 3: return {.v0 = s.flags};
+    case 44:   // F_RDADVISE: validated and consumed by GuestService.
+    case 45:   // F_RDAHEAD
+    case 48:   // F_NOCACHE
+    case 55:   // F_GLOBAL_NOCACHE
+      // XNU applies these advisory controls to vnode descriptors only. The
+      // host view intentionally remains unchanged; the hint is still accepted
+      // so callers do not depend on an implementation-specific cache policy.
+      if (s.kind != Kind::File || s.socket) return {.err = d::EBADF_};
+      return {};
+    case 63: return {.v0 = 4};  // F_GETPROTECTIONCLASS: class D (NSFileProtectionNone)
+    case 64:  // F_SETPROTECTIONCLASS
+    case 95:  // F_SETCONFINED
+    case 96:  // F_GETCONFINED: no confinement
+      return {};
+    case 51:  // F_FULLFSYNC
+    case 85:  // F_BARRIERFSYNC
+      return fsync(fd);
     case 4: {
       constexpr uint32_t allowed = d::O_NONBLOCK_ | d::O_APPEND_;
       const uint32_t updated =
@@ -1409,11 +1705,15 @@ int Vfs::attach_file_signature(int fd, uint64_t slice_offset, uint64_t blob_offs
 void Vfs::set_main_executable(const std::string& path) {
   main_signature_ = {};
   main_signature_valid_ = false;
-  if (path.empty()) return;
+  main_executable_.clear();
   std::string full;
   if (full_path(d::AT_FDCWD_, path, full) != 0) return;
+  main_executable_ = std::move(full);
   OwnedFd node;
-  if (pin(full, 0, false, node) != 0) return;
+  if (pin(main_executable_, 0, false, node) != 0) return;
+  // Like F_GETPATH, report the resolved guest vnode, not the host path or argv[0].
+  std::string resolved;
+  if (relative_path(node.get(), resolved) == 0) main_executable_ = std::move(resolved);
   OwnedFd file(::open(procfd(node.get()).c_str(), O_RDONLY | O_CLOEXEC));
   if (file.get() < 0) return;
   codesign::AttachedSignature signature;
@@ -1421,6 +1721,13 @@ void Vfs::set_main_executable(const std::string& path) {
     main_signature_ = signature;
     main_signature_valid_ = true;
   }
+}
+bool Vfs::register_gpu_driver(int host_fd) {
+  codesign::AttachedSignature signature;
+  if (codesign::probe_macho_signature(host_fd, signature) != 0) return false;
+  std::memcpy(driver_cdhash_, signature.cdhash, sizeof driver_cdhash_);
+  driver_hash_type_ = signature.hash_type;
+  return true;
 }
 int Vfs::check_library_validation(int fd, int64_t slice_offset,
                                   std::string& message) const {
@@ -1432,14 +1739,19 @@ int Vfs::check_library_validation(int fd, int64_t slice_offset,
   // Platform-signed macOS processes also enforce it; ad-hoc/unsigned
   // processes (no LV flags) do not.
   bool caller_requires_lv = true;
+  bool caller_disables_lv = false;
   if (main_signature_valid_) {
     constexpr uint32_t kCsRequireLv = 0x2000;
     constexpr uint32_t kCsForcedLv = 0x10;
     caller_requires_lv =
         (main_signature_.flags & (kCsRequireLv | kCsForcedLv)) != 0 ||
         (main_signature_.platform != 0 && main_signature_.has_cms);
+    caller_disables_lv = main_signature_.disable_library_validation;
   }
-  if (!caller_requires_lv) return 0;
+  // An explicitly signed disable-library-validation entitlement does not make
+  // unsigned libraries valid; it only bypasses the Team ID comparison below.
+  // Keep signature verification in force for this caller.
+  if (!caller_requires_lv && !caller_disables_lv) return 0;
   codesign::AttachedSignature target;
   const int verified = codesign::verify_macho_signature(
       s->fd.get(), static_cast<uint64_t>(slice_offset), target);
@@ -1451,9 +1763,15 @@ int Vfs::check_library_validation(int fd, int64_t slice_offset,
     message = "invalid code signature";
     return d::EPERM_;
   }
+  if (caller_disables_lv) return 0;
   // Apple platform-signed images are permitted in any process, matching
   // AMFI's platform-library rule.
   if (target.platform != 0 && target.has_cms) return 0;
+  // A Cider-provided driver is not an Apple platform binary. Its signed
+  // pages must validate above and match the exact slice approved at boot.
+  if (driver_hash_type_ && target.hash_type == driver_hash_type_ &&
+      std::memcmp(driver_cdhash_, target.cdhash, sizeof driver_cdhash_) == 0)
+    return 0;
   // Hardened-runtime processes may load libraries signed by the same Team ID.
   if (main_signature_valid_ && main_signature_.team_id[0] != '\0' &&
       std::strcmp(main_signature_.team_id, target.team_id) == 0)
@@ -1466,7 +1784,7 @@ int Vfs::chdir(int at, const std::string& name) {
   if (int e = full_path(at, name, path)) return e;
   OwnedFd dir;
   if (int e = pin(path, O_DIRECTORY, false, dir)) return e;
-  if (::syscall(SYS_faccessat2, dir.get(), "", X_OK, AT_EMPTY_PATH | AT_EACCESS)) return host_error();
+  if (int e = pinned_access(dir.get(), X_OK, true)) return e;
   cwd_.reset(dir.release());
   return 0;
 }
@@ -1476,51 +1794,26 @@ int Vfs::fchdir(int fd) {
   struct stat st{};
   if (::fstat(s->fd.get(), &st)) return host_error();
   if (s->kind != Kind::File || !S_ISDIR(st.st_mode)) return d::ENOTDIR_;
-  if (::syscall(SYS_faccessat2, s->fd.get(), "", X_OK, AT_EMPTY_PATH | AT_EACCESS)) return host_error();
+  if (int e = pinned_access(s->fd.get(), X_OK, true)) return e;
   int copy = ::fcntl(s->fd.get(), F_DUPFD_CLOEXEC, 3);
   if (copy < 0) return host_error();
   cwd_.reset(copy); return 0;
 }
 int Vfs::stat(int at, const std::string& name, bool follow, struct stat& out) const {
-  std::string path;
-  if (int e = full_path(at, name, path)) return e;
-  {
-    std::string host_view;
-    const int view = launchd_view(path, host_view);
-    if (view < 0) return d::ENOENT_;
-    if (view > 0) {
-      if (::stat(host_view.c_str(), &out) < 0) return host_error();
-      out.st_dev = static_cast<dev_t>(identity_mount_of(path).fsid);
-      return 0;
-    }
-  }
-  OwnedFd pinned;
-  if (int e = pin(path, follow ? 0 : O_NOFOLLOW, false, pinned)) return e;
-  if (::fstat(pinned.get(), &out) < 0) return host_error();
-  out.st_dev = static_cast<dev_t>(identity_mount_of(path).fsid);
-  return 0;
+  return statat(at, name, follow ? 0 : d::AT_SYMLINK_NOFOLLOW_, out);
 }
 int Vfs::statat(int at, const std::string& name, uint32_t flags,
-                struct stat& out) const {
+                struct stat& out, uint32_t* file_flags) const {
   if (flags & ~d::AT_STAT_FLAGS_) return d::EINVAL_;
   // AT_FDONLY records the descriptor itself; AT_FDCWD is not a descriptor.
   if (flags & 0x400u /*AT_FDONLY*/) {
     if (at == d::AT_FDCWD_) return d::EBADF_;
-    return fstat(at, out);
+    return fstat(at, out, file_flags);
   }
-  const bool nofollow_any = (flags & 0x800u) != 0;
+  const bool nofollow_any = (flags & d::AT_SYMLINK_NOFOLLOW_ANY_) != 0;
   const bool nofollow = nofollow_any || (flags & d::AT_SYMLINK_NOFOLLOW_) != 0;
-  if (flags & 0x2000u /*AT_RESOLVE_BENEATH*/) {
-    if (name.empty() || name.front() == '/') return d::EXDEV_;
-    for (size_t pos = 0; pos < name.size();) {
-      const size_t next = name.find('/', pos);
-      const size_t end = next == std::string::npos ? name.size() : next;
-      if (end - pos == 2 && name[pos] == '.' && name[pos + 1] == '.')
-        return d::EXDEV_;
-      if (next == std::string::npos) break;
-      pos = next + 1;
-    }
-  }
+  if ((flags & 0x2000u /*AT_RESOLVE_BENEATH*/) &&
+      (name.empty() || name.front() == '/' || !no_parent_component(name))) return d::EXDEV_;
   std::string path;
   if (int e = full_path(at, name, path)) return e;
   {
@@ -1528,7 +1821,8 @@ int Vfs::statat(int at, const std::string& name, uint32_t flags,
     const int view = launchd_view(path, host_view);
     if (view < 0) return d::ENOENT_;
     if (view > 0) {
-      if (nofollow_any) {
+      if (file_flags) *file_flags = 0;
+      if (nofollow) {
         if (::lstat(host_view.c_str(), &out) < 0) return host_error();
       } else if (::stat(host_view.c_str(), &out) < 0) {
         return host_error();
@@ -1544,37 +1838,65 @@ int Vfs::statat(int at, const std::string& name, uint32_t flags,
     return e;
   }
   if (::fstat(pinned.get(), &out) < 0) return host_error();
+  if (file_flags) *file_flags = guest_metadata(pinned.get(), out);
   out.st_dev = static_cast<dev_t>(identity_mount_of(path).fsid);
   return 0;
 }
-int Vfs::fstat(int fd, struct stat& out) const {
+int Vfs::fstat(int fd, struct stat& out, uint32_t* file_flags) const {
   auto* s = lookup(fd);
   if (!s) return d::EBADF_;
   if (::fstat(s->fd.get(), &out) < 0) return host_error();
+  if (file_flags) *file_flags = s->kind == Kind::File ? guest_metadata(s->fd.get(), out) : 0;
   std::string guest_path;
   if (getpath(fd, guest_path) == 0 && !guest_path.empty())
     out.st_dev = static_cast<dev_t>(identity_mount_of(guest_path).fsid);
   return 0;
 }
-int Vfs::access(int at, const std::string& name, int mode, bool effective) const {
-  if (mode & ~7) return d::EINVAL_;
+int Vfs::access(int at, const std::string& name, int mode, uint32_t flags) const {
+  if ((mode & ~7) || (flags & ~kAccessFlags)) return d::EINVAL_;
+  const bool beneath = flags & 0x2000u;  // AT_RESOLVE_BENEATH
+  if (beneath && (name.empty() || name.front() == '/' || !no_parent_component(name)))
+    return d::EXDEV_;
   std::string path;
   if (int e = full_path(at, name, path)) return e;
-  {
-    std::string host_view;
-    const int view = launchd_view(path, host_view);
-    if (view < 0) return d::ENOENT_;
-    if (view > 0) {
-      if (mode & W_OK) return d::EROFS_;
-      return ::access(host_view.c_str(), mode) < 0 ? host_error() : 0;
-    }
-  }
+  const bool no_links = flags & d::AT_SYMLINK_NOFOLLOW_ANY_;
+  const bool as_dir = path.back() == '/';
+  const bool link_itself = !as_dir && (no_links || (flags & d::AT_SYMLINK_NOFOLLOW_));
+  const int path_flags = as_dir ? O_DIRECTORY : (link_itself ? O_NOFOLLOW : 0);
+  std::string host_view;
+  const int view = launchd_view(path, host_view);
+  if (view < 0) return d::ENOENT_;
   OwnedFd pinned;
-  if (int e = pin(path, 0, false, pinned)) return e;
+  if (view > 0) {
+    if (mode & W_OK) return d::EROFS_;
+    if (!no_parent_component(path)) return d::EACCES_;
+    pinned.reset(::open(host_view.c_str(), O_PATH | O_CLOEXEC | path_flags));
+    if (pinned.get() < 0) return host_error();
+  } else if (beneath && !tmp_suffix(path) && !device(kind(path))) {
+    // A relative symlink can also escape the starting directory. Anchor the
+    // lookup at the validated dirfd rather than just checking the spelling.
+    const int base = at == d::AT_FDCWD_ ? (cwd_.get() < 0 ? root_ : cwd_.get())
+                                        : lookup(at)->fd.get();
+    if (base < 0) return d::ENOENT_;
+    open_how how{};
+    how.flags = O_PATH | O_CLOEXEC | path_flags;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
+    if (no_links) how.resolve |= RESOLVE_NO_SYMLINKS;
+    pinned.reset(static_cast<int>(::syscall(SYS_openat2, base, name.c_str(), &how, sizeof(how))));
+    if (pinned.get() < 0) return host_error();
+  } else if (no_links && link_itself) {
+    if (int e = pin_nofollow_any(path, pinned)) return e;
+  } else if (int e = pin(path, path_flags, no_links, pinned)) {
+    return e;
+  }
   if ((mode & W_OK) && kind(path) != Kind::Null && !tmp_suffix(path) && !writable_root_)
     return d::EROFS_;
-  return ::syscall(SYS_faccessat2, pinned.get(), "", mode,
-                   AT_EMPTY_PATH | (effective ? AT_EACCESS : 0)) < 0 ? host_error() : 0;
+  if (link_itself) {
+    struct stat st{};
+    if (::fstat(pinned.get(), &st)) return host_error();
+    if (S_ISLNK(st.st_mode)) return 0;
+  }
+  return pinned_access(pinned.get(), mode, flags & d::AT_EACCESS_);
 }
 Result Vfs::readlink(int at, const std::string& name, char* buf, size_t n) const {
   std::string path;
@@ -1586,32 +1908,42 @@ Result Vfs::readlink(int at, const std::string& name, char* buf, size_t n) const
   if (!S_ISLNK(st.st_mode)) return {.err = d::EINVAL_};
   return host_result(::readlinkat(pinned.get(), "", buf, n));
 }
-int Vfs::check_io(int fd, bool writing) const {
-  auto* s = lookup(fd);
+int Vfs::check_io(int fd, bool writing, const uint64_t* guard_id) const {
+  const auto* s = lookup(fd);
   if (!s) return d::EBADF_;
-  auto mode = s->flags & d::O_ACCMODE_;
+  if (guard_id) {
+    if (int e = s->guard.check(Guard::Write, guard_id)) return e;
+  }
+  if (s->flags & d::O_SEARCH_) return d::EBADF_;
+  const auto mode = s->flags & d::O_ACCMODE_;
   if (writing && mode == d::O_RDONLY_)
-    return s->kind == Kind::File && !s->writable_view ? d::EROFS_ : d::EBADF_;
+    return s->kind == Kind::File && !s->writable_view && !s->guard.attrs ? d::EROFS_ : d::EBADF_;
   if (!writing && mode == d::O_WRONLY_) return d::EBADF_;
-  return 0;
+  return writing && !guard_id ? s->guard.check(Guard::Write) : 0;
 }
 int Vfs::backing_fd(int guest_fd, int* host_fd_out, uint64_t* file_size_out) const {
   if (!host_fd_out || !file_size_out) return d::EINVAL_;
   *host_fd_out = -1;
   *file_size_out = 0;
   const auto* s = lookup(guest_fd);
-  if (!s) return d::EBADF_;
+  if (!s || (s->flags & d::O_SEARCH_)) return d::EBADF_;
   if (s->kind != Kind::File) return d::ENODEV_;
-  if ((s->flags & d::O_ACCMODE_) != d::O_RDONLY_) return d::EACCES_;
+  const uint32_t access = s->flags & d::O_ACCMODE_;
+  const bool read_write = access == d::O_RDWR_ && s->writable_view;
+  if (access != d::O_RDONLY_ && !read_write) return d::EACCES_;
   struct stat st{};
   if (::fstat(s->fd.get(), &st) < 0) return host_error();
   if (!S_ISREG(st.st_mode)) return d::ENODEV_;
   // Check the actual open-file mode as well as the guest's stored flags.
   const int mode = ::fcntl(s->fd.get(), F_GETFL);
   if (mode < 0) return host_error();
-  if ((mode & O_ACCMODE) != O_RDONLY || (mode & O_PATH)) return d::EACCES_;
+  if ((mode & O_PATH) || (mode & O_ACCMODE) != (read_write ? O_RDWR : O_RDONLY))
+    return d::EACCES_;
   if (st.st_size < 0) return d::EIO_;
-  const int copy = ::fcntl(s->fd.get(), F_DUPFD_CLOEXEC, 3);
+  // dup cannot drop write access. Reopen the pinned inode, not its guest
+  // path (possibly renamed/unlinked); Guest::map_file snapshots it via pread.
+  const int copy = read_write ? ::open(procfd(s->fd.get()).c_str(), O_RDONLY | O_CLOEXEC)
+                              : ::fcntl(s->fd.get(), F_DUPFD_CLOEXEC, 3);
   if (copy < 0) return host_error();
   *host_fd_out = copy;
   *file_size_out = static_cast<uint64_t>(st.st_size);
@@ -1623,8 +1955,9 @@ Result Vfs::read(int fd, void* buf, size_t n, const int64_t* offset) {
   int h = slots_[fd].fd.get();
   return host_result(offset ? ::pread(h, buf, n, *offset) : ::read(h, buf, n));
 }
-Result Vfs::write(int fd, const void* buf, size_t n, const int64_t* offset) {
-  if (int e = check_io(fd, true)) return {.err = e};
+Result Vfs::write(int fd, const void* buf, size_t n, const int64_t* offset,
+                  const uint64_t* guard_id) {
+  if (int e = check_io(fd, true, guard_id)) return {.err = e};
   auto& s = slots_[fd];
   if (s.tmp_backed) {
     if (!tmp_still_isolated()) return {.err = d::EACCES_};
@@ -1640,7 +1973,7 @@ Result Vfs::write(int fd, const void* buf, size_t n, const int64_t* offset) {
 }
 Result Vfs::direntries(int fd, uint8_t* out, size_t n, int64_t* base) {
   auto* s = lookup(fd);
-  if (!s) return {.err = d::EBADF_};
+  if (!s || (s->flags & d::O_SEARCH_)) return {.err = d::EBADF_};
   if (s->kind != Kind::File) return {.err = d::ENOTDIR_};
   struct stat st{};
   if (::fstat(s->fd.get(), &st)) return {.err = host_error()};
@@ -1742,7 +2075,9 @@ Result Vfs::pack_getattrlist(const std::string& guest_path_in, int node_fd,
   using cider::upstream::bsd_abi::common_attr_size;
   using cider::upstream::bsd_abi::vnode_type;
   FileMetadata meta;
+  const uint32_t flags = guest_metadata(node_fd, st, attrs.common);
   d::stat_from_linux(st, &meta.stat);
+  meta.stat.flags = flags;
   meta.stat.dev = identity_mount_of(guest_path).fsid;
   meta.link_count = static_cast<uint32_t>(st.st_nlink);
   meta.birthtime_valid = true;
@@ -1753,8 +2088,8 @@ Result Vfs::pack_getattrlist(const std::string& guest_path_in, int node_fd,
   if (have_sx && (sx.stx_mask & STATX_BTIME)) {
     meta.stat.birthtime = {sx.stx_btime.tv_sec, sx.stx_btime.tv_nsec};
   }
-  meta.flags_valid = have_sx && sx.stx_mask != 0;
-  if (meta.flags_valid) {
+  meta.flags_valid = true;
+  if (have_sx) {
     // Report host restrictions without changing them, as getattrlistbulk does.
     if (sx.stx_attributes & STATX_ATTR_NODUMP) meta.stat.flags |= 1;
     if (sx.stx_attributes & STATX_ATTR_IMMUTABLE) meta.stat.flags |= 0x00020000;
@@ -2066,7 +2401,7 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
   if (!written || !out) return {.err = d::EFAULT_};
   *written = 0;
   const auto* slot = lookup(fd);
-  if (!slot) return {.err = d::EBADF_};
+  if (!slot || (slot->flags & d::O_SEARCH_)) return {.err = d::EBADF_};
   if (slot->kind != Kind::File) return {.err = d::ENOTDIR_};
   struct stat parent{};
   if (::fstat(slot->fd.get(), &parent)) return {.err = host_error()};
@@ -2141,7 +2476,9 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
       }
       cider::upstream::bsd_abi::FileMetadata metadata;
       if (!e) {
+        const uint32_t flags = guest_metadata(item.get(), st, attrs.common);
         d::stat_from_linux(st, &metadata.stat);
+        metadata.stat.flags = flags;
         metadata.stat.dev = identity_mount_of(path).fsid;
         metadata.link_count = static_cast<uint32_t>(st.st_nlink);
         metadata.user_access = access;
@@ -2149,8 +2486,8 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
         metadata.birthtime_valid = (sx.stx_mask & STATX_BTIME) != 0;
         if (metadata.birthtime_valid)
           metadata.stat.birthtime = {sx.stx_btime.tv_sec, sx.stx_btime.tv_nsec};
-        metadata.flags_valid = sx.stx_mask != 0;
-        if (metadata.flags_valid) {
+        metadata.flags_valid = true;
+        if (sx.stx_mask) {
           // Report restrictions from Linux without changing them.
           if (sx.stx_attributes & STATX_ATTR_NODUMP) metadata.stat.flags |= 1;
           if (sx.stx_attributes & STATX_ATTR_IMMUTABLE) metadata.stat.flags |= 0x00020000;

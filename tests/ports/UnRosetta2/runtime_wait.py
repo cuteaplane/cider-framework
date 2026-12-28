@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Private finite ulock waits through the real runtime on synthetic ARM64 code.
+"""Private ulock and workloop waits through the real runtime on synthetic ARM64 code.
 
 No firmware, Apple libraries, external processes or host synchronization
 objects are used by the fixtures. Run against each translated backend:
@@ -190,6 +190,43 @@ def wake_case() -> bytes:
     return finish(a)
 
 
+def workloop_case() -> bytes:
+    # The waiter and worker submit kevent_id changes with a shared event
+    # buffer, as in libdispatch. A successful wake-and-drop returns no error
+    # event. A second delete must see ENOENT, not another successful wake.
+    a = guest.Arm64()
+
+    def change(flags: int, notes: int, errors: int = 0) -> None:
+        a.mov_const(6, 0xffef | (flags << 16))  # EVFILT_WORKLOOP
+        str64(a, 6, 22, 8)
+        a.movz(6, notes)
+        str64(a, 6, 22, 24)
+        a.mov_reg(0, 22)
+        a.mov_reg(1, 22)
+        a.movz(2, 1)
+        a.mov_reg(3, 22)
+        a.movz(4, 1)
+        a.movz(5, 0)
+        a.movz(6, 0)
+        a.movz(7, 0x403)
+        call(a, 375)
+        result(a, errors)
+
+    prepare_threads(a)
+    call(a, (-27) & MASK64)  # main thread_self_trap
+    str64(a, 0, 22)
+    change(0x9, 0x4)  # EV_ADD | EV_DISABLE, SYNC_WAIT
+    main_child_finish(a, "main_msg")
+    child_entry(a)
+    call(a, 20)  # let main park after thread_self_trap
+    change(0x6, 0x28)  # EV_DELETE | EV_ENABLE, SYNC_WAKE | END_OWNERSHIP
+    change(0x6, 0x28, 1)
+    a.ldr64(6, 22, 32)
+    equal(a, 6, ENOENT)
+    main_child_finish(a, "child_msg")
+    return finish(a)
+
+
 def timeouts_case() -> bytes:
     a = guest.Arm64()
     prepare_threads(a)
@@ -279,12 +316,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--ordinary-only", action="store_true",
-                        help="run only ordinary private-word wait fixtures, without the signal case")
+                        help="run only ordinary private-word waits, without signals or workloops")
     args = parser.parse_args()
     env = dict(os.environ)
     env["UNROSETTA2_ENABLE_SCHEDULER"] = "1"
     cases = [
         ("wake", wake_case, (b"MC", b"CM")),
+        ("workloop_wake_delete", workloop_case, (b"MC",)),
         ("all_idle_deadlines", timeouts_case, (b"MC", b"CM")),
         ("mapping_replacement", replacement_case, (b"MC", b"CM")),
         ("signal_before_resume", signal_case, (b"MC", b"CM")),
@@ -292,8 +330,8 @@ def main() -> int:
     ]
     failures = 0
     for name, make, outputs in cases:
-        if args.ordinary_only and name == "signal_before_resume":
-            print("SKIP runtime_wait/signal_before_resume")
+        if args.ordinary_only and name in ("signal_before_resume", "workloop_wake_delete"):
+            print(f"SKIP runtime_wait/{name}")
             continue
         with tempfile.TemporaryDirectory(prefix="cider-runtime-wait-") as tmp:
             root = Path(tmp) / "root"

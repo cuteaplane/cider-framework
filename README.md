@@ -116,6 +116,7 @@ ctest --test-dir build/ports --output-on-failure
 Runtime 保留 Cider ikernel 处理 `exit`、`shared_region_check_np`（支持缓存基址查询，无缓存返回 `ENOMEM`）和平台调用 `x16=0x80000000` 的 set/get cthread（x18 与 `TPIDRRO_EL0`）。新增的 Darwin 服务层包括：
 
 - 只读 Guest VFS（`vfs.{h,cpp}` / `bsd.{h,cpp}`）：512 项 FD 表、stdio、根目录 `openat2(RESOLVE_IN_ROOT)` 路径隔离、`open/read/write/close/lseek/pread/dup/dup2/fcntl`、`stat64/fstat64/lstat64`（Darwin arm64 144 字节布局）、`access/readlink/getcwd/chdir`、`getentropy/gettimeofday`、基本身份与 `getdirentries64`；根内写入返回 `EROFS`，`/dev/null` 与随机设备单独合成。
+- 受保护的文件描述符：支持 `guarded_open_np`、`guarded_open_dprotected_np`、`guarded_kqueue_np`、`change_fdguard_np`、受保护的写入和关闭。按 guard 属性限制普通写入、复制、关闭和 fileport 导出；违规返回 `EPERM`，暂不投递 XNU 的致命 `EXC_GUARD`。`fork` 和 `execve` 分别清理 `CLOFORK`、`CLOEXEC` 描述符。
 - BSD 内存（`bsd_memory.{h,cpp}`、`Guest::map_file`）：匿名与只读文件型 `mmap`、`mprotect`、`munmap`、`madvise`；文件映射通过 VFS 只读 backing fd 导出与 `MAP_PRIVATE` 复制。
 - Mach 服务（`mach_service.{h,cpp}`）：`_kernelrpc_mach_vm_allocate/deallocate/protect/map_trap`、端口分配/构造/引用、`mach_reply_port`、自省陷阱、`mach_timebase_info_trap`（24 MHz，125/3）；`mach_msg`/`mach_msg2` 转发到 Cider ikernel 的 IPC/MIG，并镜像 deferred reclamation buffer。
 - 元数据服务（`darwin_info.{h,cpp}`）：`sysctl` / `sysctlbyname`（arm64e/macOS 27 风格值）、`csops` 状态/CDHASH、AMFI dyld policy。

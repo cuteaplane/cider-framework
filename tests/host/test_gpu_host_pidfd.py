@@ -37,8 +37,7 @@ class GpuHostPidfdTest(unittest.TestCase):
         bsd = (ROOT / "kernel/bsd.cpp").read_text()
         info = (ROOT / "kernel/bsd_proc.cpp").read_text()
         proc = (ROOT / "kernel/proc.cpp").read_text()
-        setup = gpu[gpu.index("    const int pfd = pidfd::open(peer.pid);"):]
-        setup = setup[:setup.index("\n  }\n  ::close(fd);")]
+        setup = function(gpu, "static void remember_host(")
         spawn = proc[proc.index("  // File actions ("):proc.index("  if (flags & 0x400)")]
         start = bsd.index("Sys bsd(Ctx& c,")
         front = bsd[start:bsd.index("  switch (n) {", start)]
@@ -49,6 +48,7 @@ class GpuHostPidfdTest(unittest.TestCase):
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -73,11 +73,13 @@ std::string g_host = "@pidfd-fixture";
 int g_host_pidfd = -1;
 pid_t g_host_pid = -1;
 ''' + function(gpu, "bool is_host_pidfd(") + "\n" + function(gpu, "bool has_host(") + r'''
-void adopt_peer(pid_t pid) { ucred peer{}; peer.pid = g_host_pid = pid;
 ''' + setup + r'''
 }
-}
 namespace fileport { bool is_endpoint(int) { return false; } bool is_internal_fd(int) { return false; } }
+namespace fsevents {
+void forget(int fd) { assert(!gpu::is_host_pidfd(fd)); }
+void fd_duplicated(int from, int to) { forget(from); forget(to); }
+}
 namespace kevent { bool is_internal_fd(int) { return false; } void fd_gone(int) {} void fd_duplicated(int, int) {} }
 namespace wifi { bool is_internal_fd(int) { return false; } }
 namespace path {
@@ -96,11 +98,20 @@ struct Ctx {};
 struct Sys { int err; static Sys ok() { return {0}; } static Sys fail(int e) { return {e}; } };
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
+bool is_internal_exec_fd(int fd) {
+  return proc::is_image_fd(fd) || fileport::is_internal_fd(fd) ||
+         kevent::is_internal_fd(fd) || wifi::is_internal_fd(fd) || gpu::is_host_pidfd(fd) ||
+         is_open_receiver(fd) || net_is_internal_fd(fd);
+}
 void net_fd_closed(int) {}
 void necp_duplicated(int, int) {}
 void note_exec_pipe(int) {}
+uint64_t exec_fd_gen(int) { return 0; }
+void forget_exec_fd(int, uint64_t) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
+int g_collector_fd = -1;
+void fd_replaced(int fd) { assert(!gpu::is_host_pidfd(fd)); }
 std::vector<int> g_pending_opens, g_pending_pipe_dups;
 ''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
@@ -179,7 +190,22 @@ int main() {
   pid_t pid = fork(); assert(pid >= 0);
   if (!pid) { ::close(stop[1]); char c; while (read(stop[0], &c, 1) < 0 && errno == EINTR) {} _exit(0); }
   ::close(stop[0]); Host host{pid, stop[1]};
-  gpu::adopt_peer(pid);
+#ifdef SO_PEERPIDFD
+  int pair[2];
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+  int peer_fd = -1;
+  socklen_t len = sizeof peer_fd;
+  if (getsockopt(pair[0], SOL_SOCKET, SO_PEERPIDFD, &peer_fd, &len) == 0) {
+    ::close(peer_fd);
+    gpu::remember_host(pair[0], 0);
+    if (!check(gpu::has_host(), "live peer pidfd with no namespace-visible PID")) return 1;
+    ::close(gpu::g_host_pidfd);
+    gpu::g_host_pidfd = -1;
+    if (!check(!gpu::has_host(), "PID zero never falls back to the process group")) return 1;
+  }
+  ::close(pair[0]); ::close(pair[1]);
+#endif
+  gpu::remember_host(-1, pid);
   int fd = gpu::g_host_pidfd;
   assert(fd >= fileport::kPrivate && gpu::has_host());
   if (!check(rejected(trap::close_guest_slot(fd)) && gpu::has_host(), "guest close must preserve the host pidfd")) return 1;

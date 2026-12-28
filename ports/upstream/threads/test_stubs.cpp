@@ -110,6 +110,12 @@ void kobject_destroy(uint32_t /*name*/) {
   cider::k6_test::stubs().kobject_destroy_calls.fetch_add(1);
 }
 
+int thread_set_voucher_by_key(uint64_t key, uint32_t voucher) {
+  if (!key) return 4;
+  cider::k6_test::stubs().worker_voucher.store(voucher);
+  return 0;
+}
+
 int port_deallocate(uint32_t /*name*/) {
   cider::k6_test::stubs().port_deallocate_calls.fetch_add(1);
   return 0;
@@ -142,7 +148,7 @@ int workq_collect(uint64_t /*changes*/, int /*nchanges*/, uint64_t list, uint64_
 
 int workloop_collect(uint64_t /*id*/, uint64_t /*changes*/, int /*nchanges*/, uint64_t list,
                      uint64_t /*data_buf*/, uint64_t /*data_size*/, uint64_t* data_left,
-                     bool /*returning*/, uint32_t /*thread*/) {
+                     bool /*returning*/, uint32_t /*thread*/, WorkloopSync* /*sync*/) {
   using cider::k6_test::stubs;
   stubs().wl_collect_calls.fetch_add(1);
   if (data_left) *data_left = 0;

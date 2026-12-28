@@ -2,9 +2,14 @@
 
 #include "memobj.h"
 
+#include "gpu.h"
+
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -23,6 +28,7 @@
 #include <vector>
 
 #include "entry_maps.h"
+#include "fileport.h"
 #include "ipc.h"
 #if defined(__aarch64__)
 #include "isa_compat.h"
@@ -30,6 +36,7 @@
 #include "lock.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "open_guard.h"
 #include "path.h"
 #include "proc.h"
 #include "region_notes.h"
@@ -142,6 +149,10 @@ struct Table {
   std::atomic<int64_t> dead_bytes_collect_at;  // collect when `dead_bytes` reaches this
   int64_t collect_started_ns;
   uint64_t collect_token;
+  std::atomic<uint32_t> collector_wake;
+  std::atomic<uint32_t> collector_sleeping;
+  std::atomic<uint32_t> collector_stop;
+  std::atomic<int32_t> collector_pid;
   uint64_t remote_cursor;
   int32_t remote_hint;
   std::atomic<uint32_t> remote_generation[ipc::kMaxTasks];
@@ -150,6 +161,8 @@ struct Table {
 };
 
 Table* g;
+pthread_t g_collector_thread{};
+pid_t g_collector_owner_pid = 0;
 
 // Per-process cache of memory-entry mappings and write-protected CoW snapshot ranges.
 // Protected by a futex Lock that is never held across guest memory dereferences, so
@@ -554,28 +567,54 @@ void finish_collect_locked(uint64_t claim_token, bool complete, const bool* exam
   *used_out = used;
 }
 
-bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
+bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining, bool track_fd = false) {
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   bool complete = true;
   for (int k = 0; k < n && complete && remaining; ++k) {
     char p[64];
     path::format_proc_pid(p, sizeof p, pids[k], "/maps");
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    int fd;
+    if (track_fd) {
+      // Move the maps fd into the private range so guest syscalls cannot reach it,
+      // and track it for open_after_fork(true) cleanup if launchd forks mid-read.
+      Hold open_guard(trap::g_open_lock);
+      int raw = open(p, O_RDONLY | O_CLOEXEC);
+      if (raw >= 0) {
+        int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+        if (hi >= 0) {
+          close(raw);
+          fd = hi;
+        } else {
+          fd = raw;
+        }
+        trap::g_collector_fd = fd;
+      } else {
+        fd = -1;
+      }
+    } else {
+      fd = open(p, O_RDONLY | O_CLOEXEC);
+    }
     if (fd < 0) {
       // Gone is fine; a process that cannot be looked at may map anything.
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
     complete = exclude_mapped_entries(cand, remaining, [fd](char* buf, size_t n) { return read(fd, buf, n); });
-    close(fd);
+    if (track_fd) {
+      Hold open_guard(trap::g_open_lock);
+      close(fd);
+      trap::g_collector_fd = -1;
+    } else {
+      close(fd);
+    }
   }
   return complete;
 }
 
 // Frees the entries that no port names and no process maps, scanning /proc/<pid>/maps outside
 // the global cross-process g->lock.
-void collect_unlocked(uint64_t claim_token = 0) {
+void collect_unlocked(uint64_t claim_token = 0, bool track_fd = false) {
   bool cand[kEntries] = {};
   bool examined[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
@@ -610,7 +649,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
   }
   // Once every candidate has a mapping, no further scan can change what
   // this pass can unlink.
-  const bool complete = scan_mapped_entries(cand, remaining);
+  const bool complete = scan_mapped_entries(cand, remaining, track_fd);
   {
     shm::Hold h(g->lock);
     if (complete) {
@@ -645,6 +684,51 @@ uint64_t claim_threshold_collect() {
   return g->collect_token;
 }
 
+void reclaim_dead_remote();
+
+bool request_async_collect() {
+  const int32_t cpid = g->collector_pid.load(std::memory_order_acquire);
+  if (cpid <= 0) return false;
+  if (kill(cpid, 0) != 0 && errno != EPERM) {
+    int32_t exp = cpid;
+    g->collector_pid.compare_exchange_strong(exp, 0, std::memory_order_acq_rel);
+    return false;
+  }
+  g->collector_wake.fetch_add(1, std::memory_order_seq_cst);
+  if (g->collector_sleeping.load(std::memory_order_seq_cst) != 0)
+    shm::futex_wake_one(&g->collector_wake);
+  return true;
+}
+
+void* collector_main(void*) {
+  prctl(PR_SET_NAME, "ik-memobj-gc", 0, 0, 0);
+  setpriority(PRIO_PROCESS, 0, 10);
+  uint32_t seen = 0;
+  for (;;) {
+    if (g->collector_stop.load(std::memory_order_acquire) != 0) return nullptr;
+    uint32_t cur = g->collector_wake.load(std::memory_order_acquire);
+    if (cur == seen) {
+      g->collector_sleeping.store(1, std::memory_order_seq_cst);
+      if (g->collector_stop.load(std::memory_order_seq_cst) != 0) {
+        g->collector_sleeping.store(0, std::memory_order_relaxed);
+        return nullptr;
+      }
+      cur = g->collector_wake.load(std::memory_order_seq_cst);
+      if (cur == seen) {
+        shm::wait_raw(&g->collector_wake, seen, -1);
+        g->collector_sleeping.store(0, std::memory_order_relaxed);
+        continue;
+      }
+      g->collector_sleeping.store(0, std::memory_order_relaxed);
+    }
+    seen = cur;
+    if (g->collector_stop.load(std::memory_order_acquire) != 0) return nullptr;
+    if (!threshold_reached_unlocked()) continue;
+    reclaim_dead_remote();
+    if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok, /*track_fd=*/true);
+  }
+}
+
 // One more port names entry i. False if there is no such entry (any more).
 bool retain(int i, bool* is_immutable = nullptr) {
   shm::Hold h(g->lock);
@@ -677,6 +761,38 @@ void reclaim_dead_remote() {
       }
     }
   }
+}
+
+// Makes the code in a new mapping of [addr, addr + len) visible to instruction fetch. Only in the
+// pages that are in memory: a cache maintenance instruction faults a page in like a load, which for
+// shared memory allocates it, and WebKit maps its 512 MB of JIT memory a second time before there
+// is any code in it. The host does the same for a page brought in later, as it maps it executable.
+void clear_code_cache(uint64_t addr, uint64_t len) {
+  static const bool host_pages = sysconf(_SC_PAGESIZE) == static_cast<long>(kHostPage);
+  unsigned char in[1024];
+  const uint64_t end = addr + len;
+  uint64_t run = addr;  // [run, at): in memory, and still to do
+  uint64_t at = addr;
+  const auto flush = [&] {
+    if (run < at) __builtin___clear_cache(reinterpret_cast<char*>(run), reinterpret_cast<char*>(at));
+  };
+  while (at < end) {
+    const uint64_t n = std::min<uint64_t>(end - at, sizeof in * kHostPage);
+    const bool known = host_pages && !(at & (kHostPage - 1)) && ::mincore(reinterpret_cast<void*>(at), n, in) == 0;
+    if (!known) {
+      at += n;
+      continue;
+    }
+    for (uint64_t k = 0; k < n; k += kHostPage) {
+      const uint64_t page = std::min(kHostPage, n - k);
+      if (!(in[k / kHostPage] & 1)) {
+        flush();
+        run = at + page;
+      }
+      at += page;
+    }
+  }
+  flush();
 }
 
 // Read and protect the complete snapshot before touching the destination.
@@ -803,13 +919,16 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
 
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone,
                 bool reserved = false) {
-  if (threshold_reached_unlocked()) {
+  if (threshold_reached_unlocked() && !request_async_collect()) {
     reclaim_dead_remote();
     if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
   }
   int idx = -1;
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
-    if (pass == 1) collect_unlocked();
+    if (pass == 1) {
+      reclaim_dead_remote();
+      collect_unlocked();
+    }
     shm::Hold h(g->lock);
     init_thresholds_locked();
     for (int i = 1; i < kEntries; ++i)
@@ -1097,8 +1216,10 @@ int classify_copy_target(uint64_t dst, uint64_t size, CopyTarget* target, int* p
     visit_maps(dst, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool shared, const char*) {
       if (lo > addr) return false;
       const uint64_t next = std::min(hi, end);
-      // A CoW snapshot keeps its pages read-only until they are written.
-      const bool writable = (host_prot & PROT_WRITE) || writable_cow_range(addr, next);
+      // A CoW snapshot or actively watched GPU Shared pool mapping keeps its host pages
+      // read-only until written while remaining logically writable.
+      const bool writable = (host_prot & PROT_WRITE) || writable_cow_range(addr, next) ||
+                            gpu::is_watched_writable(addr, next);
       if (!writable) {
         denied = addr;
         kr = mapping_access_failure(addr, host_prot);
@@ -1233,6 +1354,17 @@ int zero_refused_at(uint64_t addr) {
   return kr ? kr : kKernInvalidAddress;  // writable, and past the end of what it maps
 }
 
+// Shared anonymous memory (MAP_JIT's too) gives its pages back and reads as zeroes through every
+// mapping of it. WebKit asks that of its whole 512 MB of JIT memory as it starts: written over,
+// all of it would stay in memory. Not for a memfd, whose pages the GPU's host may hold.
+bool give_back_shared(uint64_t lo, uint64_t hi, const char* path) {
+  while (*path == ' ') ++path;
+  if (strncmp(path, "/dev/zero", 9)) return false;
+  for (uint64_t at = lo; at < hi; at += kHostPage)
+    if (!can_store(at)) return false;
+  return madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_REMOVE) == 0;
+}
+
 // zero() for the writable pages [lo, hi) of whatever mappings are there, in order: each is
 // written over, up to the first that is not to be zeroed.
 int zero_mappings(uint64_t lo, uint64_t hi) {
@@ -1242,6 +1374,7 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
   visit_maps(lo, [&](uint64_t map_lo, uint64_t map_hi, uint64_t, int prot, bool shared, const char* path) {
     kr = map_lo > at ? kKernInvalidAddress : zero_refusal(at, prot, shared, path);
     const uint64_t end = std::min(map_hi, hi);
+    if (!kr && shared && give_back_shared(at, end, path)) at = end;
     while (!kr && at < end) {
       const uint64_t n = std::min(vm::round_down(at) + vm::kPage, end) - at;
       // All of the guest page or none of it: what it maps may end inside.
@@ -1299,12 +1432,19 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
 bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
   if (orig_prot & PROT_EXEC) return false;
   LocalGuard lg;
-  remove_overlap_locked(addr, addr + len);
-  LocalMap m{addr, addr + len, 0, 0, orig_prot, true, false, true};
+  const uint64_t end = addr + len;
+  // Never replace an existing CoW guard or snapshot record: a concurrent or fallback caller
+  // reading host /proc/self/maps sees PROT_READ and would clobber orig_prot (dropping PROT_WRITE
+  // permanently), or steal another thread's in-flight guard before commit/abort.
+  for (int i = 0; i < g_local_used; ++i) {
+    if (g_local[i].cow_ro && g_local[i].lo < end && g_local[i].hi > addr) return false;
+  }
+  remove_overlap_locked(addr, end);
+  LocalMap m{addr, end, 0, 0, orig_prot, true, false, true};
   if (!insert_slot_locked(m)) return false;
   if (orig_prot & PROT_WRITE) {
     if (guest_protect_at(addr, len, orig_prot & ~PROT_WRITE) != 0) {
-      remove_overlap_locked(addr, addr + len);
+      remove_overlap_locked(addr, end);
       return false;
     }
   }
@@ -1423,7 +1563,7 @@ bool copy_sparse_snapshot(void* dst, uint64_t src, uint64_t len, int idx, const 
 // Allocates a sub-range view (or retains the root entry directly when whole-object)
 // sharing the same backing file. imm_filter: -1 = any, 0 = mutable only, 1 = immutable only.
 int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
-  if (threshold_reached_unlocked()) reclaim_dead_remote();
+  if (threshold_reached_unlocked() && !request_async_collect()) reclaim_dead_remote();
   int root_id = -1;
   uint64_t root_off = 0;
   bool root_immutable = false;
@@ -1449,12 +1589,15 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     root_ledger = root.ledger;
     need_collect = threshold_reached_locked();
   }
-  if (need_collect) {
+  if (need_collect && !request_async_collect()) {
     if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
   }
   int idx = -1;
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
-    if (pass == 1) collect_unlocked();
+    if (pass == 1) {
+      reclaim_dead_remote();
+      collect_unlocked();
+    }
     shm::Hold h(g->lock);
     for (int i = 1; i < kEntries; ++i)
       if (!g->entries[i].used) {
@@ -1486,6 +1629,31 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
 }  // namespace
 
 void init() { ensure_table(); }
+
+void start_collector() {
+  ensure_table();
+  const int32_t self = static_cast<int32_t>(getpid());
+  int32_t expected = 0;
+  if (!g->collector_pid.compare_exchange_strong(expected, -1, std::memory_order_acq_rel)) return;
+  g->collector_stop.store(0, std::memory_order_release);
+  if (create_host_thread(&g_collector_thread, nullptr, collector_main, nullptr) == 0) {
+    g_collector_owner_pid = self;
+    g->collector_pid.store(self, std::memory_order_release);
+  } else {
+    g->collector_pid.store(0, std::memory_order_release);
+  }
+}
+
+void stop_collector() {
+  if (!g || g_collector_owner_pid != getpid()) return;
+  g->collector_pid.store(0, std::memory_order_release);
+  g->collector_stop.store(1, std::memory_order_seq_cst);
+  g->collector_wake.fetch_add(1, std::memory_order_seq_cst);
+  shm::futex_wake_one(&g->collector_wake);
+  pthread_join(g_collector_thread, nullptr);
+  g_collector_owner_pid = 0;
+  g->collector_stop.store(0, std::memory_order_release);
+}
 
 namespace {
 
@@ -1880,10 +2048,11 @@ bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
-  if (!len || g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+  if (!len) return false;
+  bool changed = gpu::prepare_write(addr, len);
+  if (g_cow_count.load(std::memory_order_relaxed) == 0) return changed;
   uint64_t hi = addr + len;
-  if (hi < addr) return false;
-  bool changed = false;
+  if (hi < addr) return changed;
   LocalGuard lg;
   for (int i = g_local_used - 1; i >= 0; --i) {
     LocalMap& m = g_local[i];
@@ -1909,6 +2078,7 @@ void note_fresh(uint64_t addr, uint64_t len) { g_fresh.add(addr, addr + vm::roun
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  gpu::on_unmap(addr, len);
   bump_maps_gen(addr, addr + len);
   g_regions.forget(addr, addr + len);
   g_fresh.forget(addr, addr + len);
@@ -1995,6 +2165,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
+  gpu::on_protect(addr, len, new_prot);
   bump_maps_gen();
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   g_fresh.forget(addr, addr + len);
@@ -2086,6 +2257,8 @@ void reset_lock_after_fork() {
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
+  if (!(host_prot & PROT_WRITE) && gpu::is_watched_writable(addr, addr + 1))
+    host_prot |= PROT_WRITE;
   if (g_cow_count.load(std::memory_order_relaxed) == 0) return host_prot;
   LocalGuard lg;
   for (int i = 0; i < g_local_used; ++i) {
@@ -2096,6 +2269,7 @@ int logical_prot(uint64_t addr, int host_prot) {
 }
 
 bool uniform_logical_prot(uint64_t lo, uint64_t hi, int host_prot, int* out_prot) {
+  if (!(host_prot & PROT_WRITE) && gpu::is_watched_writable(lo, hi)) host_prot |= PROT_WRITE;
   if (g_cow_count.load(std::memory_order_relaxed) == 0) {
     *out_prot = host_prot;
     return true;
@@ -2150,6 +2324,11 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (size < kCowMinSize || ((src | dst | size) & (vm::kPage - 1)) ||
       (src < dst + size && dst < src + size))
     return copy_bytes(src, size, dst, /*dst_checked=*/false);
+
+  // Restore writability on any watch-protected GPU Shared pool pages before classifying the
+  // destination, otherwise classify_copy_target sees PROT_READ and fails with
+  // KERN_PROTECTION_FAILURE.
+  gpu::prepare_write(dst, size);
 
   CopyTarget target;
   int dst_prot;
@@ -3120,7 +3299,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     }
   }
   if (dst_prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    clear_code_cache(addr, len);
   if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
   // inout 输出为源实际当前/最大保护（XNU vm_map_remap 语义），而非输入要求值。
@@ -3335,6 +3514,19 @@ void sync_remote_maps(uint32_t& seen) {
     port_gone(file_id);
     if (kr) ILOG(kVm, "translated remote map at %#llx failed: %d", (unsigned long long)addr, kr);
   }
+}
+
+bool remote_pending(uint64_t addr) {
+  if (!g || addr < kRemoteLo || addr >= kRemoteHi) return false;
+  int self_task = ipc::current_task();
+  for (int i = 0; i < kRemoteMaps; ++i) {
+    const RemoteMap& rm = g->remote[i];
+    uint32_t st = rm.state.load(std::memory_order_acquire);
+    if ((st == 1 || st == 2) && rm.target_task.load(std::memory_order_relaxed) == self_task &&
+        addr >= rm.addr.load(std::memory_order_relaxed) && addr < rm.end.load(std::memory_order_relaxed))
+      return true;
+  }
+  return false;
 }
 
 bool on_remote_fault(uint64_t fault_addr) {

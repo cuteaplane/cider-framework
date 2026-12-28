@@ -12,7 +12,9 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
+#include "launch_boost.h"
 #include "log.h"
+#include "pthread_cancel.h"
 #include "signals.h"
 #include "proc.h"
 #include "vm.h"
@@ -24,15 +26,20 @@ namespace {
 // memory, which is this process's memory).
 void log_frames(int tid, const ucontext_t* uc) {
   char buf[1024];
+  constexpr int kCap = static_cast<int>(sizeof buf) - 1;
   int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
                    (unsigned long long)uc->uc_mcontext.regs[30]);
+  if (n < 0) n = 0;
+  else if (n > kCap) n = kCap;
   uint64_t fp = uc->uc_mcontext.regs[29];
   for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
-    memcpy(f, reinterpret_cast<void*>(fp), 16);
+    if (!copy_in(f, fp, sizeof f)) break;
     if (f[1] == 0) break;
-    n += snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
-    if (n >= static_cast<int>(sizeof buf) - 24 || f[0] <= fp) break;
+    int wrote = snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
+    if (wrote < 0) break;
+    n = wrote >= kCap - n ? kCap : n + wrote;
+    if (n >= kCap - 24 || f[0] <= fp) break;
     fp = f[0];
   }
   logf("%s", buf);
@@ -51,6 +58,43 @@ const char* mach_name(int n) {
   return "?";
 }
 
+// BSD syscalls that call __pthread_testcancel(1) on entry in XNU (bsd/kern/kern_sig.c,
+// bsd/kern/sys_ulock.c): clear UT_NOTCANCELPT while active and return EINTR before argument
+// validation or blocking when cancellation is pending and enabled.
+// (B___semwait_signal and B_psynch_cvwait enter their cancellation points in bsd.cpp after
+// mutex handoff / validation, matching XNU's __pthread_testcancel(0) semantics.)
+struct CancelableBsdTable {
+  static constexpr int kMax = 576;
+  uint64_t bits[kMax / 64] = {};
+  constexpr CancelableBsdTable() {
+    constexpr int kCalls[] = {
+        gen::B_read,      gen::B_write,     gen::B_open,        gen::B_close,
+        gen::B_wait4,     gen::B_recvmsg,   gen::B_sendmsg,     gen::B_recvfrom,
+        gen::B_accept,    gen::B_msync,     gen::B_fcntl,       gen::B_select,
+        gen::B_fsync,     gen::B_connect,   gen::B_sigsuspend,  gen::B_readv,
+        gen::B_writev,    gen::B_sendto,    gen::B_pread,       gen::B_pwrite,
+        gen::B_waitid,    gen::B_fdatasync, gen::B_poll,        gen::B_msgsnd,
+        gen::B_msgrcv,    gen::B_sem_wait,  gen::B_aio_suspend, gen::B___sigwait,
+        gen::B_pselect,   gen::B_connectx,  gen::B_openat,      gen::B_preadv,
+        gen::B_pwritev,
+    };
+    for (int n : kCalls) bits[n / 64] |= 1ull << (n % 64);
+  }
+  constexpr bool test(int n) const {
+    return static_cast<unsigned>(n) < static_cast<unsigned>(kMax) &&
+           ((bits[n / 64] >> (n % 64)) & 1ull) != 0;
+  }
+};
+static constexpr CancelableBsdTable kCancelableBsd{};
+
+static bool is_cancelable_bsd(int n, uint64_t a0) {
+  if (__builtin_expect(kCancelableBsd.test(n), 0)) return true;
+  if (__builtin_expect(n == gen::B_ulock_wait || n == gen::B_ulock_wait2, 0)) {
+    return (static_cast<uint32_t>(a0) & pthread_cancel::kUlfWaitCancelPoint) != 0;
+  }
+  return false;
+}
+
 static void call(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
@@ -58,6 +102,7 @@ static void call(ucontext_t* uc) {
   // Looking at the clock costs a third of the shortest traps: each thread does it at its first
   // one and then at every 16th.
   if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
+  if (__builtin_expect(launch_boost::active(), 0)) launch_boost::tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
@@ -131,14 +176,26 @@ static void call(ucontext_t* uc) {
     }
     return;
   }
-  Sys r = bsd(c, n, a);
+  const bool cancelable = c.th != nullptr && is_cancelable_bsd(n, a[0]);
+  Sys r;
+  if (__builtin_expect(cancelable, 0)) {
+    pthread_cancel::CancelPointGuard cancel_guard(&c.th->cancel_flags);
+    // XNU's __pthread_testcancel(1) calls unix_syscall_return(EINTR) directly (carry=1, x0=EINTR)
+    // even for ulock_wait/ulock_wait2 with ULF_NO_ERRNO, while mid-wait interruption goes through
+    // ulock_result (carry=0, x0=-EINTR); verified against XNU in tests/abi/expected/pthread_cancel.txt.
+    r = cancel_guard.should_cancel_now() ? Sys::fail(darwin::EINTR_) : bsd(c, n, a);
+  } else {
+    r = bsd(c, n, a);
+  }
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
        (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
   constexpr uint64_t kCarry = 1ull << 29;
   if (__builtin_expect(r.err != 0, 0)) {
-    if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr, 0)) {
+    if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr &&
+                         !(cancelable && pthread_cancel::should_cancel_atomic(&c.th->cancel_flags)),
+                         0)) {
       switch (n) {
         case gen::B_read: case gen::B_read_nocancel:
         case gen::B_write: case gen::B_write_nocancel:
@@ -184,6 +241,10 @@ void dispatch(ucontext_t* uc) {
 void guest_crashed(int sig) {
   logf("ikernel: guest process ends on signal %d", sig);
   proc::on_exit(proc::linux_signal_to_darwin(sig));
+  sigset_t unblock;
+  sigemptyset(&unblock);
+  sigaddset(&unblock, sig);
+  sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
   signal(sig, SIG_DFL);
   raise(sig);  // the parent's wait sees the signal
   _exit(128 + sig);

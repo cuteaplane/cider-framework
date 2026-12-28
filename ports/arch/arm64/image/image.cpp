@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -612,6 +613,21 @@ bool parse_image(const InputFile& file, Role role, Image& image,
         ranges.push_back(VmRange{vmaddr, end, label});
       }
 
+      // As for native dyld, malformed optional metadata must neither reject
+      // the image nor publish an address outside the containing data segment.
+      if (role == Role::Dyld && !parsed.dyld_info.size &&
+          (name == "__DATA" || name == "__DATA_DIRTY")) {
+        for (uint32_t j = 0; j < nsects; ++j) {
+          const auto* sect = cmd_ptr + kSegmentCommand64Size + j * kSection64Size;
+          if (std::memcmp(sect, "__all_image_info", 16) ||
+              std::memcmp(sect + 16, cmd_ptr + 8, 16)) continue;
+          const uint64_t addr = read_u64(sect + 32), size = read_u64(sect + 40);
+          if (!size || addr < vmaddr || addr >= end || size > end - addr) continue;
+          parsed.dyld_info = {addr, size};
+          break;
+        }
+      }
+
       if (fileoff == 0 && filesize > 0) {
         if (role != Role::Static) {
           if (has_header_segment) {
@@ -799,6 +815,7 @@ bool parse_image(const InputFile& file, Role role, Image& image,
     }
     entry += slide;
     header_address += slide;
+    if (parsed.dyld_info.size) parsed.dyld_info.address += slide;
   }
   parsed.header = header_address;
 

@@ -2,7 +2,11 @@
 
 #include "iosurface.h"
 #include "../ports/api/guest_memory_provider.h"
+#ifdef CIDER_TRANSLATED_DISPLAY
+#include "../ports/api/host_shared_buffer.h"
+#endif
 
+#include <memory>
 #include <mutex>
 #include <new>
 
@@ -29,7 +33,9 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "proc.h"
 #include "shm.h"
+#include "trap.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -55,7 +61,8 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
                    kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
                    kStBulkMac = 0x30,  // macOS 15 IOSurfaceClientGetBulkAttachments
-                   kStBulkIos = 0x34;  // iOS 27 / macOS 26+ bulk attachments
+                   kStBulkIos = 0x34,  // iOS 27 / macOS 26+ bulk attachments
+                   kStMatrix = kStBulkIos + 58;  // of them, the Y'CbCr matrix (1 byte)
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -82,6 +89,7 @@ struct Surface {
   uint64_t ram_at, ram_len;
   Registration* unconfirmed = nullptr;
   uint64_t poller = 0;  // host pid:tid, zero while unclaimed
+  bool crowded = false;  // it had a holder more than cells: a cell may not say all a process has
 };
 
 constexpr size_t kKvLockStripes = 64;
@@ -95,6 +103,10 @@ struct KvStripe {
 };
 static_assert(sizeof(KvStripe) == 64);
 
+// The processes counted as holders of one surface. The references of one more are not counted,
+// and stay behind if it ends without giving them back.
+constexpr int kHolders = 8;
+
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
@@ -106,6 +118,17 @@ struct Table {
   uint32_t cursor;
   std::atomic<uint64_t> retiring[kMaxSurfaces / 64];
   KvStripe kv_locks[kKvLockStripes];
+  // Whose references `refs` counts, for a process that ends with some: guest pid << 32 | how many
+  // (guest pids are not used again), 0 for a free cell. A process's cells change under the lock,
+  // by it alone while it lives, and never say more than it has. The references of ports, of
+  // a request to the GPU's host and of keep() are in `refs` only. A cell of a crowded surface may
+  // stay with none, for the uses it has.
+  std::atomic<uint64_t> holders[kMaxSurfaces][kHolders];
+  // How many of the surface's uses (kStUseCount) each of those processes added, never more than it
+  // did: they go with its last reference. Under the lock.
+  std::atomic<uint64_t> uses[kMaxSurfaces][kHolders];
+  uint32_t slots_used;  // one past the highest slot that ever had a surface
+  bool uncounted;       // a surface had a holder more than cells, which the log says once
 };
 
 Table* g;
@@ -116,9 +139,19 @@ struct Local {
   uint32_t id;
   uint64_t addr, len;
   int refs;
-  uint32_t busy;  // in-flight KV ops retaining this mapping across a concurrent detach
+  uint32_t busy;  // in-flight operations retaining this mapping across a concurrent detach
   bool in_ram;
   uint64_t ram_at;
+  uint32_t writers = 0;  // outstanding write locks taken through this mapping
+  int requests = 0;  // how many of refs are pages_for_gpu's, which are no holder's
+#ifdef CIDER_TRANSLATED_DISPLAY
+  // A translated client's host view is l.addr; the guest only ever sees
+  // guest_addr, a provider range start aliasing the SAME device-backed bytes.
+  bool translated = false;
+  uint64_t guest_addr = 0;
+  cider::api::GuestAllocation mapped{};
+  std::shared_ptr<cider::api::HostOwnedSharedBuffer> backing;
+#endif
 };
 struct OrphanMapping {
   uint64_t addr, len;
@@ -126,16 +159,115 @@ struct OrphanMapping {
 std::mutex g_local_lock;
 std::vector<Local> g_local;
 std::vector<OrphanMapping> g_fork_orphans;
+#ifdef CIDER_TRANSLATED_DISPLAY
+std::vector<cider::api::GuestAllocation> g_guest_release_pending;
+void release_guest_pending();
+#endif
 
+// A fork's child has none of its parent's references, so it keeps no mapping either: a surface
+// can go while the child runs, and its memory to another.
 void collect_fork_orphans_locked() {
-  for (size_t i = g_local.size(); i > 0; --i) {
-    Local& l = g_local[i - 1];
-    l.busy = 0;
-    if (l.refs <= 0) {
-      g_fork_orphans.push_back({l.addr, l.len});
-      g_local.erase(g_local.begin() + static_cast<long>(i - 1));
+  for (const Local& l : g_local) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+    if (l.translated) {
+      if (l.mapped.lifetime) g_guest_release_pending.push_back(l.mapped);
+      continue;
     }
+#endif
+    g_fork_orphans.push_back({l.addr, l.len});
   }
+  g_local.clear();
+}
+
+#ifdef CIDER_TRANSLATED_DISPLAY
+constexpr auto kGuestRW =
+    cider::api::MemoryProtection::read | cider::api::MemoryProtection::write;
+
+bool translated_provider_active() { return cider::api::current_guest_access() != nullptr; }
+
+bool translated_backed_available() {
+  auto* provider = cider::api::current_guest_memory_provider();
+  if (!provider || !cider::api::guest_host_shared_mapping_provider(provider)) return false;
+  int fd = -1;
+  uint64_t size = 0;
+  return gpu::surface_ram(&fd, &size);
+}
+
+bool guest_alias_valid(const Local& l) {
+  if (!l.translated || !l.mapped.lifetime || !l.guest_addr) return false;
+  auto* provider = cider::api::current_guest_memory_provider();
+  return provider && provider->mapping_lifetime(l.guest_addr, l.len, kGuestRW) == l.mapped.lifetime;
+}
+
+// Revalidate a translated mapping's guest receipt at a stopped-guest boundary;
+// if the Guest dropped or replaced it, map a fresh alias of the SAME backing.
+bool ensure_guest_alias(Local& l) {
+  if (!l.translated || !l.backing) return false;
+  auto* provider = cider::api::current_guest_memory_provider();
+  if (!provider) return false;
+  auto* mapper = cider::api::guest_host_shared_mapping_provider(provider);
+  if (!mapper) return false;
+  if (guest_alias_valid(l)) return true;
+  cider::api::VmError error{};
+  cider::api::GuestAllocation remapped{};
+  if (mapper->map_host_shared(*l.backing, 0, kGuestRW, false, remapped, error) !=
+      cider::api::VmStatus::ok)
+    return false;
+  if (remapped.range.size() != l.len || !remapped.lifetime ||
+      provider->mapping_lifetime(remapped.range.start, remapped.range.size(), kGuestRW) !=
+          remapped.lifetime) {
+    cider::api::VmError rollback{};
+    (void)provider->release(remapped, rollback);
+    return false;
+  }
+  // The prior receipt may belong to another Guest (or be already gone); keep it
+  // for a later safe-point release instead of silently forgetting it.
+  if (l.mapped.lifetime) g_guest_release_pending.push_back(l.mapped);
+  l.mapped = remapped;
+  l.guest_addr = remapped.range.start;
+  return true;
+}
+
+void queue_guest_release_locked(const Local& l) {
+  if (l.translated && l.mapped.lifetime) g_guest_release_pending.push_back(l.mapped);
+}
+
+void release_guest_pending() {
+  auto* provider = cider::api::current_guest_memory_provider();
+  if (!provider) return;
+  std::vector<cider::api::GuestAllocation> pending;
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    pending.swap(g_guest_release_pending);
+  }
+  for (const auto& allocation : pending) {
+    cider::api::VmError error{};
+    (void)provider->release(allocation, error);
+  }
+}
+#else
+bool translated_provider_active() { return cider::api::current_guest_access() != nullptr; }
+#endif
+
+bool guest_writable(uint64_t addr, size_t length) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (auto* access = cider::api::current_guest_access()) {
+    cider::api::VmError error{};
+    return access->accessible(addr, length, cider::api::MemoryProtection::write, error) ==
+           cider::api::VmStatus::ok;
+  }
+#endif
+  return vm::range_in_guest(addr, length);
+}
+
+bool guest_copy_out(uint64_t addr, const void* src, size_t length) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (auto* access = cider::api::current_guest_access()) {
+    cider::api::VmError error{};
+    return access->copy_out(addr, src, length, error) == cider::api::VmStatus::ok;
+  }
+#endif
+  return trap::copy_out(addr, src, length);
 }
 
 void file_of(uint32_t id, char* out, size_t cap) {
@@ -401,10 +533,14 @@ bool write_all_fd(int fd, const uint8_t* data, size_t len) {
 bool write_file_atomic(const char* dst, const uint8_t* data, size_t len) {
   static std::atomic<uint64_t> tmp_seq{0};
   char tmp[path::kMax + 128];
-  const int n = snprintf(tmp, sizeof tmp, "%s.tmp.%d.%llu", dst, static_cast<int>(getpid()),
-                         static_cast<unsigned long long>(tmp_seq.fetch_add(1, std::memory_order_relaxed)));
-  if (n < 0 || static_cast<size_t>(n) >= sizeof tmp) return false;
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  int fd = -1;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const int n = snprintf(tmp, sizeof tmp, "%s.tmp.%d.%llu", dst, static_cast<int>(getpid()),
+                           static_cast<unsigned long long>(tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+    if (n < 0 || static_cast<size_t>(n) >= sizeof tmp) return false;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0 || errno != EEXIST) break;
+  }
   if (fd < 0) return false;
   bool ok = write_all_fd(fd, data, len);
   if (close(fd) != 0) ok = false;
@@ -530,6 +666,70 @@ bool local(uint32_t id, Local* out) {
   for (auto& l : g_local)
     if (l.id == id && l.refs > 0) { *out = l; return true; }
   return false;
+}
+
+// A use count is two of 32 bits in one word, one a category (the framework has two).
+constexpr uint32_t uses_of(uint64_t uses, uint32_t category) {
+  return static_cast<uint32_t>(uses >> (32 * category));
+}
+
+// `by` uses of a category more or fewer, from 0 to the most it can count; how many there were.
+uint32_t change_uses(std::atomic<uint64_t>& uses, uint32_t category, bool more, uint32_t by = 1) {
+  uint64_t was = uses.load(std::memory_order_acquire), now;
+  do {
+    const uint32_t had = uses_of(was, category);
+    const uint64_t change = uint64_t{std::min(by, more ? UINT32_MAX - had : had)} << (32 * category);
+    now = more ? was + change : was - change;
+  } while (!uses.compare_exchange_weak(was, now, std::memory_order_acq_rel, std::memory_order_acquire));
+  return uses_of(was, category);
+}
+
+// The cell of this process's uses of s, under g->lock; null where it is not counted. `last`: only
+// if it has one reference left, and no other that was not counted.
+std::atomic<uint64_t>* uses_here(const Surface& s, bool last = false) {
+  const uint64_t me = static_cast<uint64_t>(proc::self_pid());
+  const size_t slot = &s - g->s;
+  for (int i = 0; i < kHolders; ++i) {
+    const uint64_t v = g->holders[slot][i].load(std::memory_order_relaxed);
+    if (v >> 32 == me) return last && (static_cast<uint32_t>(v) != 1 || s.crowded) ? nullptr : &g->uses[slot][i];
+  }
+  return nullptr;
+}
+
+// Counts one of s.refs as this process's (change 1), or no longer (-1), under g->lock. A process
+// killed on the way may leave a reference behind, but no count of one it does not have: so this
+// comes after adding to refs and before taking from it, and the fences hold the compiler to that.
+void count_holder(Surface& s, int change) {
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  const uint64_t me = static_cast<uint64_t>(proc::self_pid());
+  std::atomic<uint64_t>* cell = nullptr;
+  std::atomic<uint64_t>* uses = nullptr;
+  uint32_t held = 0;
+  bool known = false;
+  for (int i = 0; i < kHolders && !known; ++i) {
+    auto& h = g->holders[&s - g->s][i];
+    auto& u = g->uses[&s - g->s][i];
+    const uint64_t v = h.load(std::memory_order_relaxed);
+    known = v >> 32 == me;
+    if (known) held = static_cast<uint32_t>(v);
+    if (known || (!cell && (!v || (!static_cast<uint32_t>(v) && !u.load(std::memory_order_relaxed))))) cell = &h, uses = &u;
+  }
+  if (cell && (held || change > 0)) {
+    if (!known) uses->store(0, std::memory_order_relaxed);
+    held += change;
+    std::atomic_signal_fence(std::memory_order_seq_cst);  // a new cell has no uses
+    // Of a crowded surface the process may have a reference that is not counted, and its uses with it:
+    // the cell stays until they are given back, by it or at its end.
+    const bool stays = held || (s.crowded && uses->load(std::memory_order_relaxed));
+    cell->store(stays ? me << 32 | held : 0, std::memory_order_relaxed);
+  }
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if (!cell && change > 0) s.crowded = true;
+  if (!cell && change > 0 && !g->uncounted) {
+    g->uncounted = true;
+    logf("ikernel: IOSurface %u has more than %d processes: pid %d leaves it behind if it is killed", s.id,
+         kHolders, static_cast<int>(me));
+  }
 }
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -689,14 +889,91 @@ bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
-// its part of the surface RAM from `ram_at`.
-bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
+// its part of the surface RAM from `ram_at`. A translated client gets a real guest
+// alias of the SAME device-backed bytes, while l.addr keeps the distinct host view
+// for all existing state-page and GPU-lifetime operations.
+bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false,
+            uint64_t ram_at = 0, bool need_guest = true) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id) { l.refs++; *out = l; return true; }
+  for (auto& l : g_local) {
+    if (l.id != id) continue;
+#ifdef CIDER_TRANSLATED_DISPLAY
+    if (translated_provider_active()) {
+      if (!l.translated) {
+        if (need_guest) return false;
+      } else if (need_guest && !ensure_guest_alias(l)) {
+        return false;
+      }
+    }
+#endif
+    l.refs++;
+    *out = l;
+    return true;
+  }
+#ifndef CIDER_TRANSLATED_DISPLAY
+  (void)need_guest;
+#endif
   char f[path::kMax + 64];
   const uint64_t alloc_len = in_ram ? align(alloc_size, kSurfaceRamGranule) : alloc_size;
   uint64_t len = kStatePage + alloc_len;
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (translated_provider_active()) {
+    if (!in_ram) return false;
+    auto* provider = cider::api::current_guest_memory_provider();
+    auto* mapper = provider ? cider::api::guest_host_shared_mapping_provider(provider) : nullptr;
+    if (need_guest && (!provider || !mapper)) return false;
+    int ram_fd = -1;
+    uint64_t ram_size = 0;
+    if (!gpu::surface_ram(&ram_fd, &ram_size) || ram_at > ram_size ||
+        len > ram_size - ram_at ||
+        len > cider::api::HostOwnedSharedBuffer::kMaxDeviceBytes) {
+      logf("ikernel: IOSurface %u: no device-backed guest range for its %llu bytes at %#llx", id,
+           (unsigned long long)len, (unsigned long long)ram_at);
+      return false;
+    }
+    cider::api::VmError error{};
+    std::unique_ptr<cider::api::HostOwnedSharedBuffer> staged;
+    if (cider::api::HostOwnedSharedBuffer::create_device_range(ram_fd, ram_at, len, staged, error) !=
+            cider::api::VmStatus::ok ||
+        !staged) {
+      logf("ikernel: IOSurface %u: device range failed (%d)", id, error.host_errno);
+      return false;
+    }
+    const auto host = staged->host_bytes();
+    if (host.size() != static_cast<size_t>(len)) return false;
+    cider::api::GuestAllocation mapped{};
+    if (provider && mapper) {
+      if (mapper->map_host_shared(*staged, 0, kGuestRW, false, mapped, error) !=
+          cider::api::VmStatus::ok) {
+        if (need_guest) return false;
+        mapped = {};
+      } else if (mapped.range.size() != len || !mapped.lifetime ||
+                 provider->mapping_lifetime(mapped.range.start, mapped.range.size(), kGuestRW) !=
+                     mapped.lifetime) {
+        cider::api::VmError rollback{};
+        (void)provider->release(mapped, rollback);
+        if (need_guest) return false;
+        mapped = {};
+      }
+    } else if (need_guest) {
+      return false;
+    }
+    Local l{};
+    l.id = id;
+    l.addr = reinterpret_cast<uint64_t>(host.data());
+    l.len = len;
+    l.refs = 1;
+    l.in_ram = in_ram;
+    l.ram_at = ram_at;
+    l.translated = true;
+    l.guest_addr = mapped.lifetime ? mapped.range.start : 0;
+    l.mapped = mapped;
+    l.backing = std::shared_ptr<cider::api::HostOwnedSharedBuffer>(staged.release());
+    g_local.push_back(std::move(l));
+    *out = g_local.back();
+    return true;
+  }
+#endif
   int fd = -1;
   uint64_t ram_size = 0;
   if (in_ram) {
@@ -725,27 +1002,60 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     return false;
   }
   memobj::bump_maps_gen();
-  g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at});
+  Local l{};
+  l.id = id;
+  l.addr = addr;
+  l.len = len;
+  l.refs = 1;
+  l.in_ram = in_ram;
+  l.ram_at = ram_at;
+  g_local.push_back(std::move(l));
   *out = g_local.back();
   return true;
 }
 
-bool detach(uint32_t id) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id || g_local[i].refs <= 0) continue;
-    if (--g_local[i].refs > 0 || g_local[i].busy > 0) return true;
-    vm::release(g_local[i].addr, g_local[i].len);
-    g_local.erase(g_local.begin() + static_cast<long>(i));
-    return true;
+// Lets go of one reference to the mapping. A request's (pages_for_gpu) goes once: where the guest
+// let go too often and took it, registration_done finds none, and takes no other's.
+bool detach(uint32_t id, bool request = false) {
+  bool erased = false;
+#ifdef CIDER_TRANSLATED_DISPLAY
+  bool translated_erased = false;
+#endif
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    for (size_t i = 0; i < g_local.size(); ++i) {
+      Local& l = g_local[i];
+      if (l.id != id || (request ? l.requests : l.refs) <= 0) continue;
+      --l.refs;
+      if (request || l.refs < l.requests) --l.requests;
+      if (l.refs > 0 || l.busy > 0) return true;
+#ifdef CIDER_TRANSLATED_DISPLAY
+      if (l.translated) {
+        queue_guest_release_locked(l);
+        translated_erased = true;
+      } else
+#endif
+      vm::release(l.addr, l.len);
+      g_local.erase(g_local.begin() + static_cast<long>(i));
+      erased = true;
+      break;
+    }
   }
-  return false;
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (translated_erased) release_guest_pending();
+#endif
+  return erased;
 }
 
-uint64_t pin_local(uint32_t id) {
+enum class Access { Attachment, Read, LockWrite, UnlockWrite };
+
+uint64_t pin_local(uint32_t id, Access access) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local) {
     if (l.id != id) continue;
+    if (access != Access::Attachment && l.refs <= 0) return 0;
+    if (access == Access::LockWrite && l.writers != UINT32_MAX) ++l.writers;
+    if (access == Access::UnlockWrite && l.writers) --l.writers;
     ++l.busy;
     return l.addr;
   }
@@ -753,14 +1063,37 @@ uint64_t pin_local(uint32_t id) {
 }
 
 void unpin_local(uint32_t id) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    if (g_local[i].busy > 0) --g_local[i].busy;
-    if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
-      vm::release(g_local[i].addr, g_local[i].len);
-      g_local.erase(g_local.begin() + static_cast<long>(i));
+#ifdef CIDER_TRANSLATED_DISPLAY
+  bool translated_erased = false;
+#endif
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    for (size_t i = 0; i < g_local.size(); ++i) {
+      if (g_local[i].id != id) continue;
+      if (g_local[i].busy > 0) --g_local[i].busy;
+      if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+        if (g_local[i].translated) {
+          queue_guest_release_locked(g_local[i]);
+          translated_erased = true;
+        } else
+#endif
+        vm::release(g_local[i].addr, g_local[i].len);
+        g_local.erase(g_local.begin() + static_cast<long>(i));
+      }
+      break;
     }
+  }
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (translated_erased) release_guest_pending();
+#endif
+}
+
+void undo_lock_write(uint32_t id) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (auto& l : g_local) {
+    if (l.id != id) continue;
+    if (l.writers) --l.writers;
     return;
   }
 }
@@ -876,15 +1209,41 @@ void retire_surfaces(int fd, bool polling, uint32_t released_gpu = 0) {
   }
 }
 
-void drop_global(uint32_t id) {
+void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at);
+
+// Takes a process's uses of a surface back from its count, as the process lets go of it or is
+// gone; the caller has a reference. Nothing else would: the surface would be in use for good,
+// and the pool it is of would not give it out again.
+void return_uses(uint32_t id, bool in_ram, uint64_t ram_at, uint64_t uses) {
+  void* state = map_state_page(id, in_ram, ram_at);
+  if (!state) return;
+  auto& all = *reinterpret_cast<std::atomic<uint64_t>*>(static_cast<uint8_t*>(state) + kStUseCount);
+  for (uint32_t category = 0; category < 2; ++category)
+    change_uses(all, category, false, uses_of(uses, category));
+  munmap(state, kStatePage);
+}
+
+// Lets go of one reference; `counted`: one that count_holder counted.
+void drop_global(uint32_t id, bool counted = false) {
+  shm::QuiesceGuard quiesce;
   bool gone = false, in_ram = false;
+  uint64_t uses = 0, ram_at = 0;
   uint32_t released_gpu = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
-    if (s && s->refs > 1) --s->refs;
-    else if (s) {
+    // A process's last reference takes its uses along. They go first, while the reference is still
+    // counted: another thread may have taken one more by then.
+    if (auto* mine = s && counted && s->refs > 1 ? uses_here(*s, true) : nullptr)
+      uses = mine->exchange(0, std::memory_order_relaxed), in_ram = s->in_ram, ram_at = s->ram_at;
+    if (s && counted && !uses) count_holder(*s, -1);
+    if (uses) {
+    } else if (s && s->refs > 1) {
+      --s->refs;
+    } else if (s) {
       gone = true;
+      if (s->crowded)  // cells that stayed for their uses, which go with the surface
+        for (auto& h : g->holders[s - g->s]) h.store(0, std::memory_order_relaxed);
       in_ram = s->in_ram;
       if (in_ram) {
         // Publish before trying to open the backing fd. The last port can
@@ -895,6 +1254,10 @@ void drop_global(uint32_t id) {
         s->refs = 0;
       } else s->used = false;
     }
+  }
+  if (uses) {
+    return_uses(id, in_ram, ram_at, uses);
+    return drop_global(id, true);
   }
   if (!gone) return;
   {
@@ -923,9 +1286,15 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   auto u64 = [&](size_t off, uint64_t v) { memcpy(b + off, &v, 8); };
   auto u32 = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
   auto u16 = [&](size_t off, uint16_t v) { memcpy(b + off, &v, 2); };
-  u64(0x00, l.addr + kStatePage);
-  u64(0x08, l.addr);
-  u64(0x10, l.addr + kState2);
+  // Translated clients receive only their provider range start; never a host pointer.
+#ifdef CIDER_TRANSLATED_DISPLAY
+  const uint64_t base = l.translated ? l.guest_addr : l.addr;
+#else
+  const uint64_t base = l.addr;
+#endif
+  u64(0x00, base + kStatePage);
+  u64(0x08, base);
+  u64(0x10, base + kState2);
   u32(0x18, id);
   u64(0x20, p.alloc_size);
   u64(0x28, p.width);
@@ -995,7 +1364,7 @@ void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
   return p == MAP_FAILED ? nullptr : p;
 }
 
-// Pins a live surface's global refcount and shared state page across KV file I/O so
+// Pins a live surface's global refcount and shared state page across KV file I/O or a GPU call so
 // drop_global cannot unlink ios-<id>-kv or recycle the slot, and a concurrent detach
 // cannot unmap the state page before attachment metadata is published. QuiesceGuard
 // stays active until drop_global finishes so an exiting sibling cannot park this thread
@@ -1008,7 +1377,7 @@ struct SurfacePin {
   uint64_t state_addr;
   void* temp_state;
 
-  explicit SurfacePin(uint32_t id_)
+  explicit SurfacePin(uint32_t id_, Access access = Access::Attachment)
       : id(id_), pinned(false), local_pinned(false), state_addr(0), temp_state(nullptr) {
     bool in_ram = false;
     uint64_t ram_at = 0;
@@ -1017,16 +1386,18 @@ struct SurfacePin {
       Surface* s = find(id);
       if (s) {
         s->refs++;
+        count_holder(*s, 1);
         pinned = true;
         in_ram = s->in_ram;
         ram_at = s->ram_at;
       }
     }
     if (!pinned) return;
-    state_addr = pin_local(id);
+    state_addr = pin_local(id, access);
     if (state_addr) {
       local_pinned = true;
-    } else {
+    } else if (access == Access::Attachment) {
+      // Only attachment methods can work without a live local client.
       temp_state = map_state_page(id, in_ram, ram_at);
       state_addr = reinterpret_cast<uint64_t>(temp_state);
     }
@@ -1035,7 +1406,7 @@ struct SurfacePin {
   ~SurfacePin() {
     if (local_pinned) unpin_local(id);
     else if (temp_state) munmap(temp_state, kStatePage);
-    if (pinned) drop_global(id);
+    if (pinned) drop_global(id, true);
   }
 
   // Callers check state_addr != 0 before updating or reading attachment metadata.
@@ -1065,11 +1436,12 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     Surface* s = find(id);
     if (!s) return kIOReturnNotFound;
     s->refs++;
+    count_holder(*s, 1);
     p = s->p;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id); return kIOReturnNoMemory; }
+  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return kIOReturnNoMemory; }
   reply(p, id, l, out);
   return 0;
 }
@@ -1262,6 +1634,43 @@ bool layout(Props& p) {
 
 void port_gone(uint32_t id) { drop_global(id); }
 
+void process_gone(int32_t pid) {
+  if (!g) return;
+  const uint32_t slots = __atomic_load_n(&g->slots_used, __ATOMIC_RELAXED);
+  for (uint32_t i = 0; i < slots; ++i)
+    for (auto& cell : g->holders[i]) {
+      // Looked for without the lock, and again under it: a free cell can be another process's.
+      if (static_cast<int32_t>(cell.load(std::memory_order_relaxed) >> 32) != pid) continue;
+      uint32_t id;
+      uint64_t uses = 0, ram_at = 0;
+      bool in_ram = false;
+      {  // its uses first, as in drop_global, and its last holder's too: one may look it up meanwhile
+        shm::Hold h(g->lock);
+        Surface& s = g->s[i];
+        const uint64_t v = cell.load(std::memory_order_relaxed);
+        if (static_cast<int32_t>(v >> 32) != pid) continue;
+        if (!static_cast<uint32_t>(v)) {  // it stayed for its uses: a reference keeps the surface meanwhile
+          ++s.refs;
+          std::atomic_signal_fence(std::memory_order_seq_cst);
+          cell.store(v | 1, std::memory_order_relaxed);
+        }
+        uses = g->uses[i][&cell - g->holders[i]].exchange(0, std::memory_order_relaxed);
+        id = s.id, in_ram = s.in_ram, ram_at = s.ram_at;
+      }
+      if (uses) return_uses(id, in_ram, ram_at, uses);
+      {
+        shm::Hold h(g->lock);
+        const uint64_t v = cell.load(std::memory_order_relaxed);
+        const uint32_t held = static_cast<uint32_t>(v);
+        if (static_cast<int32_t>(v >> 32) != pid || !held) continue;
+        cell.store(0, std::memory_order_relaxed);
+        g->s[i].refs -= static_cast<int32_t>(held) - 1;
+        id = g->s[i].id;
+      }
+      drop_global(id);  // the last of them, as any release
+    }
+}
+
 void init() {
   if (!g) g = shm::make<Table>();
   g->next_id = 1;
@@ -1277,21 +1686,28 @@ void reset() {
   new (&g_local_lock) std::mutex();
   g_local.clear();
   g_fork_orphans.clear();
+#ifdef CIDER_TRANSLATED_DISPLAY
+  g_guest_release_pending.clear();
+#endif
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
+  process_gone(proc::self_pid());
 }
 
 void before_fork() {
   g_local_lock.lock();
-  size_t orphans = 0;
-  for (const auto& l : g_local)
-    if (l.refs <= 0) ++orphans;
-  if (orphans > 0) g_fork_orphans.reserve(g_fork_orphans.size() + orphans);
+  g_fork_orphans.reserve(g_fork_orphans.size() + g_local.size());
+#ifdef CIDER_TRANSLATED_DISPLAY
+  g_guest_release_pending.reserve(g_guest_release_pending.size() + g_local.size());
+#endif
 }
 
 void after_fork(bool child) {
   if (child) collect_fork_orphans_locked();
   g_local_lock.unlock();
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (child) release_guest_pending();
+#endif
 }
 
 void reset_after_fork() {
@@ -1310,6 +1726,9 @@ void finish_fork_cleanup() {
     orphans.swap(g_fork_orphans);
   }
   for (const auto& o : orphans) vm::release(o.addr, o.len);
+#ifdef CIDER_TRANSLATED_DISPLAY
+  release_guest_pending();
+#endif
 }
 
 // A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
@@ -1368,22 +1787,23 @@ static int32_t set_bulk_attachments_for(uint32_t id, const uint8_t* from, uint64
   const BulkLayout lay = bulk_layout_of(layout);
   if (have > lay.bytes) return kIOReturnBadArgument;
   const bool seed_empty_dict = from && changed && have >= lay.bytes;
-  // Take the per-surface KV stripe outside g->lock so empty-dict metadata initialization
-  // cannot overwrite a concurrent selector 9/11 update, while keeping the live local
-  // reference check (no SurfacePin fallback).
+  // Pin both the global surface and the local state mapping before taking kv_lock_for(id)
+  // so a concurrent detach or final trap(5) cannot unmap or recycle its backing RAM while
+  // waiting for the stripe or mutating metadata, and so unpin_local/drop_global never run
+  // under kv_locks or g->lock.
+  SurfacePin pin(id, Access::Read);
+  if (!pin.state_addr) return kIOReturnNotFound;
   std::optional<shm::Hold> kh;
   if (seed_empty_dict) kh.emplace(kv_lock_for(id));
-  Local l;
-  if (!local(id, &l)) return kIOReturnNotFound;
   shm::Hold h(g->lock);  // two processes changing different ones
   if (Surface* s = find(id)) s->bulk_layout = layout;
-  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + lay.state_offset), from, have, changed);
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(pin.state_addr + lay.state_offset), from, have, changed);
   // QuartzCore calls IOSurfaceCopyAllValues on surfaces with bulk attachments and passes the
   // result directly to CFDictionaryGetValue; IOSurfaceClientCopyAllValues returns NULL if
   // kStAttachSize is 0. Expose an empty dict (8B OSSerializeBinary) until KV entries exist.
-  if (seed_empty_dict && word(l, kStAttachSize)->load() == 0) {
-    word(l, kStAttachSize)->store(8);
-    if (word(l, kStAttachSeed)->load() == 0) word(l, kStAttachSeed)->store(3);
+  if (seed_empty_dict && word(pin.state_addr, kStAttachSize)->load() == 0) {
+    word(pin.state_addr, kStAttachSize)->store(8);
+    if (word(pin.state_addr, kStAttachSeed)->load() == 0) word(pin.state_addr, kStAttachSeed)->store(3);
   }
   return 0;
 }
@@ -1391,21 +1811,28 @@ static int32_t set_bulk_attachments_for(uint32_t id, const uint8_t* from, uint64
 // Trap 9 removes the fields of the mask from whatever layout the surface last used. A
 // surface that never had method 27 called has zeroed bulk attachments at every layout.
 static int32_t remove_bulk_attachments(uint32_t id, uint64_t changed) {
-  Local l;
-  if (!local(id, &l)) return kIOReturnNotFound;
+  SurfacePin pin(id, Access::Read);
+  if (!pin.state_addr) return kIOReturnNotFound;
   shm::Hold h(g->lock);
   Surface* s = find(id);
   if (!s || !s->bulk_layout) return 0;
   const BulkLayout lay = bulk_layout_of(s->bulk_layout);
-  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + lay.state_offset), nullptr, lay.bytes, changed);
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(pin.state_addr + lay.state_offset), nullptr, lay.bytes, changed);
   return 0;
 }
 
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
-  // Local and SurfacePin carry host-identity shared state pointers. The
-  // current translated provider has no shared/pinned backing capability.
-  if (cider::api::current_guest_access()) return kIOReturnUnsupported;
+  // Native clients use their host identity mapping. A translated provider is
+  // served only through real device-backed guest aliases (create_device_range
+  // + map_host_shared), never by handing out host pointers.
+#ifdef CIDER_TRANSLATED_DISPLAY
+  const bool translated = translated_provider_active();
+  if (translated && !translated_backed_available()) return kIOReturnUnsupported;
+  if (translated) release_guest_pending();
+#else
+  if (translated_provider_active()) return kIOReturnUnsupported;
+#endif
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
@@ -1433,10 +1860,21 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       const uint64_t ram_len = kStatePage + align(p.alloc_size, kSurfaceRamGranule);
       bool polling = false;
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size, &polling);
+#ifdef CIDER_TRANSLATED_DISPLAY
+      // A translated client can only receive a device-backed guest alias.
+      if (translated &&
+          (!in_ram || ram_len > cider::api::HostOwnedSharedBuffer::kMaxDeviceBytes)) {
+        create_failed("no device-backed surface range", p, kIOReturnNoMemory);
+        return kIOReturnNoMemory;
+      }
+#endif
       if (in_ram && pending_retirement()) retire_surfaces(ram_fd, polling);
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+#ifdef CIDER_TRANSLATED_DISPLAY
+        if (!translated || in_ram)
+#endif
         for (auto& s : g->s)
           if (!s.used) {
             // A poller may have died just after marking this slot free.
@@ -1444,16 +1882,23 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
             id = g->next_id++;
             if (!id) id = g->next_id++;
             s = {true, id, 1, p, in_ram, false, 0, ram_at, ram_len};
+            g->slots_used = std::max(g->slots_used, static_cast<uint32_t>(&s - g->s) + 1);
+            count_holder(s, 1);
             break;
           }
       }
       if (!id) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+        create_failed(translated ? "no device-backed surface room" : "surface table full", p,
+                      kIOReturnNoMemory);
+#else
         create_failed("surface table full", p, kIOReturnNoMemory);
+#endif
         return kIOReturnNoMemory;
       }
       Local l;
       if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
-        drop_global(id);
+        drop_global(id, true);
         create_failed("cannot map its memory", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
       }
@@ -1462,9 +1907,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
       word(l, kStSeed)->store(1);
       reply(p, id, l, struct_out);
+      uint64_t logged_at = l.addr;
+#ifdef CIDER_TRANSLATED_DISPLAY
+      if (l.translated) logged_at = l.guest_addr;
+#endif
       ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
            (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
-           (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
+           (unsigned long long)p.alloc_size, (unsigned long long)logged_at);
       return 0;
     }
     case 4:  // lookup(id) -> lock result
@@ -1493,12 +1942,19 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     case 35: {  // create a mach port(id, options) -> name
       if (in.empty()) return kIOReturnBadArgument;
       const uint32_t id = static_cast<uint32_t>(in[0]);
+      bool on_gpu;
       {
         shm::Hold h(g->lock);
         Surface* s = find(id);
         if (!s) return kIOReturnNotFound;
+        on_gpu = s->on_gpu;
         s->refs++;  // held until the last send right goes away
       }
+      // A producer can publish successive frames without dropping its write lock
+      // (Camera's panorama strip). Make the GPU read the shared pages again at
+      // the handoff, without reporting an unlock to IOSurface clients.
+      Local l;
+      if (on_gpu && local(id, &l) && l.writers) gpu::surface_publish(id);
       const uint32_t port = ipc::kobject_port(mig::Kobj::kIoSurface, id);
       if (!port) {
         drop_global(id);
@@ -1634,6 +2090,17 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return set_bulk_attachments_for(id, reinterpret_cast<const uint8_t*>(struct_in.data()),
                                       have, changed, layout);
     }
+    // IOSurfaceClientQueryTransactionList on iOS 24B156.
+    // The five scalars name a surface, a record buffer, its capacity and two
+    // query parameters. No producer queues IOSurface transactions here. Like
+    // XNU for an idle surface, leave the buffer untouched and return three zeros.
+    case 58: {
+      if (in.size() != 5 || out.size() != 3 || !struct_in.empty()) return kIOReturnBadArgument;
+      Local l;
+      if (!local(static_cast<uint32_t>(in[0]), &l)) return kIOReturnBadArgument;
+      std::fill(out.begin(), out.end(), 0);
+      return 0;
+    }
     // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
     // timestamps, accelerator binding, notifications.
     case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
@@ -1646,31 +2113,60 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
 }
 
 uint64_t trap(uint32_t index, const uint64_t* p) {
-  if (cider::api::current_guest_access()) return static_cast<uint32_t>(kIOReturnUnsupported);
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (translated_provider_active() && !translated_backed_available())
+    return static_cast<uint32_t>(kIOReturnUnsupported);
+  if (translated_provider_active()) release_guest_pending();
+#else
+  if (translated_provider_active()) return static_cast<uint32_t>(kIOReturnUnsupported);
+#endif
   uint32_t id = static_cast<uint32_t>(p[0]);
   switch (index) {
-    case 0: case 1: {  // increment / decrement the global use count (id, category)
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      auto* n = reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
+    case 0: case 1: {  // one use more / fewer (id, category), which IOSurfaceIsInUse reads
+      const uint32_t category = static_cast<uint32_t>(p[1]);
+      // Held to the end: another thread's last release would unmap the surface, and the next one
+      // could get its address.
+      std::lock_guard<std::mutex> hold(g_local_lock);
+      const auto l = std::find_if(g_local.begin(), g_local.end(),
+                                  [&](const Local& l) { return l.id == id && l.refs > 0; });
+      if (l == g_local.end()) return static_cast<uint32_t>(kIOReturnNotFound);
+      if (category > 1) return 0;
+      auto& all = *reinterpret_cast<std::atomic<uint64_t>*>(l->addr + kStUseCount);
+      shm::Hold h(g->lock);
+      Surface* s = find(id);
+      std::atomic<uint64_t>* mine = s ? uses_here(*s) : nullptr;
+      // It let go of the surface: only a request to the GPU's host, or a release under way, has it mapped.
+      if (!mine && !(s && s->crowded)) return static_cast<uint32_t>(kIOReturnNotFound);
+      // Killed between the two, it leaves a use behind, and takes no other's.
       if (index == 0) {
-        n->fetch_add(1);
-      } else {
-        uint64_t cur = n->load(std::memory_order_acquire);
-        while (cur != 0 && !n->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {}
+        change_uses(all, category, true);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        if (mine) change_uses(*mine, category, true);
+      } else if ((mine && change_uses(*mine, category, false)) || s->crowded) {
+        // (Of a crowded surface it may have added this use while it had no cell, or another.)
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        change_uses(all, category, false);
       }
       return 0;
     }
     case 2: case 3: {  // lock / unlock (id, options, seed*): writers change the seed
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
+      if (p[2] && !guest_writable(p[2], 4)) return static_cast<uint32_t>(kIOReturnBadArgument);
       bool read_only = p[1] & 1;
-      // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
-      // is given, and what a CPU writes under it the GPU reads at its next use.
-      if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
-      if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
+      const Access access = read_only ? Access::Read : (index == 2 ? Access::LockWrite : Access::UnlockWrite);
+      uint32_t seed = 0;
+      {
+        SurfacePin pin(id, access);
+        const uint64_t addr = pin.state_addr;
+        if (!addr) return static_cast<uint32_t>(kIOReturnNotFound);
+        // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
+        // is given, and what a CPU writes under it the GPU reads at its next use.
+        if (index == 2 && word(addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+        seed = (index == 3 && !read_only) ? word(addr, kStSeed)->fetch_add(1) + 1 : word(addr, kStSeed)->load();
+      }
+      if (p[2] && !guest_copy_out(p[2], &seed, 4)) {
+        if (index == 2 && !read_only) undo_lock_write(id);
+        return static_cast<uint32_t>(kIOReturnBadArgument);
+      }
       return 0;
     }
     case 4: {
@@ -1685,11 +2181,17 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // keeps one client a surface in a process, and calls this for each lookup that found
       // the client it already had, and once more as that client ends.
       if (!detach(id)) return static_cast<uint32_t>(kIOReturnNotFound);
-      drop_global(id);
+      drop_global(id, true);
       return 0;
     }
-    case 8:  // remove bridged values
-      return 0;
+    case 8:  // remove bridged values (id, out): clear YCbCr matrix / primaries / transfer (0xe0)
+      // When WebKit.GPU recycles a 420v IOSurface after WindowServer retagged byte 59
+      // (chg=0x40, e.g. 1 -> 2), leaving the stale color tags causes CoreVideo to skip
+      // rewriting them and VideoMediaSampleRenderer to fail with -12743
+      // (kCMSampleBufferError_InvalidMediaFormat). Clearing bytes 58..60 lets CoreVideo
+      // repopulate the decoded frame's colorimetry while keeping bytes 56, 61..63, 92..99,
+      // 100 (non-premultiplied alpha), and KV attachments intact.
+      return static_cast<uint32_t>(remove_bulk_attachments(id, 0xe0));
     case 9:  // remove bulk attachments (id, which: the mask of method 27)
       return static_cast<uint32_t>(remove_bulk_attachments(id, p[1]));
     default:
@@ -1699,7 +2201,14 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
 }
 
 bool hold(uint32_t id, Props* layout_out, void** base) {
-  if (cider::api::current_guest_access()) return false;
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (translated_provider_active()) {
+    if (!translated_backed_available()) return false;
+    release_guest_pending();
+  }
+#else
+  if (translated_provider_active()) return false;
+#endif
   Props p;
   bool in_ram;
   uint64_t ram_at;
@@ -1709,44 +2218,86 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
     if (!s) return false;
     p = s->p;
     s->refs++;
+    count_holder(*s, 1);
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id); return false; }
+  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at, /*need_guest=*/false)) {
+    drop_global(id, true);
+    return false;
+  }
+  {
+    shm::Hold h(g->lock);  // bulk-attachment updates write it
+    const Surface* s = find(id);
+    const BulkLayout lay = bulk_layout_of(s ? s->bulk_layout : 0);
+    p.matrix = *reinterpret_cast<const uint8_t*>(l.addr + lay.state_offset + (kStMatrix - kStBulkIos));
+  }
   *layout_out = p;
+  // Always the distinct host view, never a guest address.
   *base = reinterpret_cast<void*>(l.addr + kStatePage);
   return true;
 }
 
 void unhold(uint32_t id) {
-  if (detach(id)) drop_global(id);
+  if (detach(id)) drop_global(id, true);
 }
 
 bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (translated_provider_active()) release_guest_pending();
+#endif
   Local l;
-  if (!local(id, &l) || !l.in_ram || base < l.addr + kStatePage || length > l.len ||
-      base - l.addr > l.len - length)
+  if (!local(id, &l) || !l.in_ram) return false;
+#ifdef CIDER_TRANSLATED_DISPLAY
+  const uint64_t map_base = l.translated ? (guest_alias_valid(l) ? l.guest_addr : 0) : l.addr;
+  if (!map_base) return false;
+#else
+  const uint64_t map_base = l.addr;
+#endif
+  if (base < map_base + kStatePage || length > l.len ||
+      base - map_base > l.len - length)
     return false;
-  *at = l.ram_at + (base - l.addr);
+  *at = l.ram_at + (base - map_base);
   return true;
 }
 
+bool keep(uint32_t id) {
+  shm::Hold h(g->lock);
+  Surface* s = find(id);
+  if (s) ++s->refs;  // no holder's
+  return s;
+}
+
+void let_go(uint32_t id) { drop_global(id); }
+
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
+#ifdef CIDER_TRANSLATED_DISPLAY
+  if (translated_provider_active()) release_guest_pending();
+#endif
   // Keep both the local state page and the global slot until the GPU host
   // has seen the request. A poll before the block is made would see a false
   // absence and could recycle the pixels while the request is in flight.
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local) {
     if (l.id != id || l.refs <= 0) continue;
-    if (!l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
+    if (!l.in_ram) return false;
+#ifdef CIDER_TRANSLATED_DISPLAY
+    // The translated GPU bundle names guest pixels, never the host view pointer.
+    const uint64_t pixel_base =
+        l.translated ? (guest_alias_valid(l) ? l.guest_addr + kStatePage : 0)
+                     : l.addr + kStatePage;
+#else
+    const uint64_t pixel_base = l.addr + kStatePage;
+#endif
+    if (!pixel_base || base != pixel_base || length > l.len - kStatePage) return false;
     {
       shm::Hold h(g->lock);
       Surface* s = find(id);
       if (!s || !s->in_ram) return false;
-      ++s->refs;
+      ++s->refs;  // no holder's: the host may read the request after this process is killed
       s->on_gpu = true;
     }
-    ++l.refs;
+    ++l.refs, ++l.requests;
     word(l, kStOnGpu)->store(1);
     *at = l.ram_at + kStatePage;
     *pages_length = l.len - kStatePage;
@@ -1768,19 +2319,19 @@ void registration_done(uint32_t id, uint64_t client) {
     }
     if (pin) shm::free(pin);
   }
-  unhold(id);
+  if (detach(id, true)) drop_global(id);
 }
 
 void cpu_reads(uint32_t id) {
-  Local l;
-  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+  SurfacePin pin(id, Access::Read);
+  if (pin.state_addr && word(pin.state_addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
 }
 
 void cpu_writes(uint32_t id) {
-  Local l;
-  if (!local(id, &l)) return;
-  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
-  word(l, kStSeed)->fetch_add(1);
+  SurfacePin pin(id, Access::Read);
+  if (!pin.state_addr) return;
+  if (word(pin.state_addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
+  word(pin.state_addr, kStSeed)->fetch_add(1);
 }
 
 }  // namespace idroid::iosurface

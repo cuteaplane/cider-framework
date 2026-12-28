@@ -10,6 +10,28 @@
 
 namespace cider::upstream::bsd {
 
+// Snapshot of another guest process for cross-PID proc_info queries. The
+// host owns the lookup; guest arguments can never supply it. A multi-process
+// profile (such as unrosetta2) populates this from its shared process table;
+// an isolated single-process profile leaves lookup_process null, so any
+// non-self PID is ESRCH exactly as before.
+struct GuestProcessInfo {
+  int32_t ppid = 0;
+  int64_t start_sec = 0;
+  int32_t start_usec = 0;
+  uint32_t ruid = 0;
+  uint32_t euid = 0;
+  uint32_t svuid = 0;
+  uint32_t rgid = 0;
+  uint32_t egid = 0;
+  uint32_t svgid = 0;
+  uint64_t coalition_resource = 1;
+  uint64_t coalition_jetsam = 2;
+  char executable[1024] = {};
+};
+
+using GuestProcessLookup = bool (*)(const void*, int32_t pid, GuestProcessInfo& out);
+
 // Host-owned context for a stopped or serialized guest boundary. The caller
 // grants access only to its own validated guest memory; every returned span
 // must remain valid and protected until dispatch ends, including any host I/O.
@@ -25,6 +47,11 @@ struct GuestBsdContext {
   // Guest-specific absolute ticks; never infer a host clock/timebase here.
   uint64_t (*absolute_ticks)(const void*) = nullptr;
   uint32_t parent_pid = 0;  // Guest process table only, never the host parent.
+  // Optional cross-PID process lookup for a multi-process guest profile.
+  // Called only for a PIDINFO request naming a PID other than self; false
+  // means ESRCH. Never consulted for single-process self queries.
+  const void* process_context = nullptr;
+  GuestProcessLookup lookup_process = nullptr;
 };
 
 // Ordinary BSD service for the isolated, single-process guest profile.

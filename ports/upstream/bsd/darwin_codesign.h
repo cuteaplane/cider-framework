@@ -12,6 +12,9 @@ struct AttachedSignature {
   uint32_t flags = 0;
   uint8_t platform = 0;
   bool has_cms = false;
+  // True only when the signed entitlements plist explicitly contains the
+  // boolean com.apple.security.cs.disable-library-validation entitlement.
+  bool disable_library_validation = false;
   char identifier[256]{};
   char team_id[64]{};
 };

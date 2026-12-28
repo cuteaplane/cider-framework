@@ -14,6 +14,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -30,6 +31,7 @@
 #include <ctime>
 #include <thread>
 
+#include "gpu.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "log.h"
@@ -42,6 +44,11 @@
 namespace idroid {
 
 uint32_t g_log_mask = 0;
+
+int create_host_thread(pthread_t* thread, const pthread_attr_t* attr,
+                       void* (*entry)(void*), void* arg) {
+  return pthread_create(thread, attr, entry, arg);
+}
 
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -59,6 +66,15 @@ void logf(const char* fmt, ...) {
   fputc('\n', stderr);
   abort();
 }
+
+// No GPU pool is mapped in this fixture. Match the inactive watch path
+// while exercising the real memobj protection and unmap callbacks.
+namespace gpu {
+bool prepare_write(uint64_t, uint64_t) { return false; }
+bool is_watched_writable(uint64_t, uint64_t) { return false; }
+void on_protect(uint64_t, uint64_t, int) {}
+void on_unmap(uint64_t, uint64_t) {}
+}  // namespace gpu
 
 namespace isa_compat {
 void forget(uint64_t, uint64_t) {}

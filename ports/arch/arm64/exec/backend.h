@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,10 @@ struct Mapping {
   uint32_t protection, maximum;
   uint8_t* host;
   uint64_t epoch = 0;  // opaque backing lifetime; split keeps this value
+  uint64_t object_offset = 0;
+  uint64_t object_id = epoch;  // aliases share identity but not allocation receipts
+  bool shared = false;
+  bool external = false;
 };
 
 // Dynarmic updates its inline translation table, Unicorn updates its memory API.
@@ -62,14 +67,20 @@ struct Guest {
   uint64_t wait_identity(uint64_t address, uint64_t length, uint32_t access) const noexcept;
   int allocate(uint64_t slot, uint64_t size, uint64_t mask, uint32_t flags, uint32_t protection);
   int map_anonymous(uint64_t address, uint64_t size, uint32_t protection, bool fixed,
-                    uint64_t* out);
+                    uint64_t* out, bool shared = false);
+  // mach_vm_remap within this translated address space. Copies (or, where a
+  // shared alias is unavailable, snapshots) the source range and optionally
+  // replaces the fixed destination. Returns a Darwin kern_return_t and emits
+  // the source's actual protections through cur/max.
+  int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src,
+            bool copy, int* cur, int* max, bool prot_inout = false);
   // Explicit BSD MAP_FIXED replacement; unlike exact no-replace allocation,
   // stage a zero-filled backing before replacing any old mapped interval.
   // Returns 0 or a positive Darwin errno, retaining the old mappings on
   // preparation/observer failure. A failed observer restoration makes the
   // guest unusable rather than continuing with a desynchronized backend.
   int map_anonymous_fixed_replace(uint64_t address, uint64_t size, uint32_t protection,
-                                  uint64_t* out);
+                                  uint64_t* out, bool shared = false);
   // Optional synthetic shared backing, created only by the trusted host
   // factory. Exact placement is no-replace. Mapped maximum is exactly the
   // requested nonexecutable permissions, not the anonymous-allocation max.
@@ -91,7 +102,7 @@ struct Guest {
                                    uint64_t expected_epoch = 0);
 
  private:
-  int publish_mapping(const Mapping& candidate, bool replace);
+  int publish_mappings(std::span<const Mapping> candidates, bool replace);
   bool vm_consistent_ = true;
   void split(uint64_t address);
 };

@@ -37,9 +37,11 @@ class HostSharedView {
   size_t size_ = 0;
 };
 
-// Anonymous, fixed-size, host-created storage for a deliberately bounded
-// synthetic shared-memory capability. There is no import from a path,
-// existing file descriptor, arbitrary host pointer, device or GPU handle.
+// Fixed-size, host-created storage for a deliberately bounded synthetic
+// shared-memory capability. Ordinary owners are anonymous; the trusted
+// kernel-only factories accept an existing ikernel memory-entry file or, for
+// the GPU window, a bounded regular non-executable O_RDWR device-region range.
+// There is no import from a path, arbitrary host pointer, or guest handle.
 // Host mappings remain separate from guest mappings, and length can never
 // change underneath either. Not executable, not an OS-image backing API.
 class HostOwnedSharedBuffer {
@@ -49,6 +51,10 @@ class HostOwnedSharedBuffer {
 
   // Read-only data files can exceed the synthetic/writable buffer bound.
   static constexpr size_t kMaxReadOnlyFileBytes = 64 * 1024 * 1024;
+
+  // A GPU device range is bounded to one state page plus the largest 512 MiB
+  // surface; ordinary anonymous/read-only owners keep the smaller limits above.
+  static constexpr size_t kMaxDeviceBytes = (size_t{512} << 20) + kAlignment;
 
   // On failure, out retains its original owner.
   [[nodiscard]]   static VmStatus create(size_t aligned_size,
@@ -63,11 +69,21 @@ class HostOwnedSharedBuffer {
   [[nodiscard]] static VmStatus create_from_file(int fd, size_t aligned_size,
                                                  std::unique_ptr<HostOwnedSharedBuffer>& out,
                                                  VmError& error) noexcept;
+  // Trusted kernel-only owner for an aligned, file-covered range of the GPU's
+  // region file. The descriptor must be an existing regular, non-executable,
+  // O_RDWR file; offset and aligned_size are 16 KiB aligned and the file must
+  // cover [offset, offset+aligned_size). Both host_bytes() and map_guest_view()
+  // map that same file offset, so the region offset relation is preserved.
+  // This is not an import path for guest or caller-supplied files.
+  [[nodiscard]] static VmStatus create_device_range(int fd, uint64_t offset, size_t aligned_size,
+                                                    std::unique_ptr<HostOwnedSharedBuffer>& out,
+                                                    VmError& error) noexcept;
   ~HostOwnedSharedBuffer();
   HostOwnedSharedBuffer(const HostOwnedSharedBuffer&) = delete;
   HostOwnedSharedBuffer& operator=(const HostOwnedSharedBuffer&) = delete;
 
   size_t size() const noexcept { return host_.size(); }
+  bool device_range() const noexcept { return device_; }
   // For the trusted host owner only. Synchronization is the owner's
   // responsibility; tests use stopped guest boundaries, not live workers.
   std::span<uint8_t> host_bytes() noexcept { return {host_.data(), host_.size()}; }
@@ -81,12 +97,17 @@ class HostOwnedSharedBuffer {
                                          VmError& error) const noexcept;
 
  private:
-  HostOwnedSharedBuffer(int fd, HostSharedView&& host, bool sealed, bool writable) noexcept
-      : fd_(fd), host_(std::move(host)), sealed_(sealed), writable_(writable) {}
+  HostOwnedSharedBuffer(int fd, HostSharedView&& host, bool sealed, bool writable,
+                        uint64_t offset, size_t limit, bool device) noexcept
+      : fd_(fd), host_(std::move(host)), sealed_(sealed), writable_(writable),
+        offset_(offset), limit_(limit), device_(device) {}
   int fd_ = -1;
   HostSharedView host_;
   bool sealed_ = true;
   bool writable_ = true;
+  uint64_t offset_ = 0;
+  size_t limit_ = kMaxBytes;
+  bool device_ = false;
 };
 
 // Optional capability: no change to GuestMemoryProvider's ordinary private

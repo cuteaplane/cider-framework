@@ -24,9 +24,7 @@ struct State {
 uint64_t dispatch(Guest& guest, State& state, int trap, const uint64_t* args);
 
 // iokit_user_client_trap(connect, index, p1..p6) for the translated ARM64e
-// guest. Only a verified IOSurfaceRoot connection held by the current task is
-// served (through the display adapter's translated surface store); everything
-// else returns an honest IOReturn and never reaches the native iokit path.
+// guest. Bind the current guest for IOSurface and scalar IOGPU traps.
 uint64_t iokit_user_client_trap(Guest& guest, const uint64_t* args);
 
 }  // namespace cider::unrosetta2::mach

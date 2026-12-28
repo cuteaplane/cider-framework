@@ -23,6 +23,7 @@ def main() -> int:
             ports / "arch/arm64/contract/adapter.cpp",
             ports / "arch/arm64/vm/guest_memory.cpp",
             ports / "host/linux/vm/host_shared_buffer.cpp",
+            ports / "host/linux/vm/shared_mapping_provider.cpp",
         ]
         subprocess.run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra",
                         "-Wpedantic", "-Werror", "-I", str(ports), "-I", str(ROOT / "kernel"),

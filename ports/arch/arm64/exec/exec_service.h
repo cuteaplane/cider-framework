@@ -65,6 +65,7 @@ int stage(const Guest& old, const Prepared& req, const Layout& layout,
 struct ImageTag {
   api::ArchSlice process_slice = api::ArchSlice::unknown;
   api::ArchSlice entry_slice = api::ArchSlice::unknown;
+  DyldInfo dyld_info{};
 };
 using Transaction = api::StagedImage<Guest, ImageTag>;
 int stage(const Guest& old, const Prepared& req, const Layout& layout,

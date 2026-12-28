@@ -3,6 +3,7 @@
 
 #include "api/guest_memory_provider.h"
 #include "api/host_shared_buffer.h"
+#include "upstream/memory/translated_remap.h"
 #include "adapter.h"
 
 namespace cider::unrosetta2::contract {
@@ -11,7 +12,8 @@ namespace cider::unrosetta2::contract {
 // all mappings, epochs and observer transitions; there is no second ledger.
 // Bind around synchronous kernel dispatch only (not a persistent GPU pin).
 class ArmGuestMemoryProvider final : public api::GuestMemoryProvider,
-                                     public api::GuestHostSharedMappingProvider {
+                                     public api::GuestHostSharedMappingProvider,
+                                     public idroid::vm::TranslatedRemap {
  public:
   explicit ArmGuestMemoryProvider(Guest& guest) : guest_(guest), memory_(guest) {}
 
@@ -35,6 +37,10 @@ class ArmGuestMemoryProvider final : public api::GuestMemoryProvider,
   api::VmStatus release(const api::GuestAllocation& allocation, api::VmError& error) override;
   api::MappingLifetime mapping_lifetime(uint64_t address, uint64_t length,
                                         api::MemoryProtection access) const noexcept override;
+  bool region(uint64_t address, uint64_t residency_limit,
+              idroid::vm::TranslatedRegion& out) const noexcept override;
+  int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src,
+            bool copy, int* cur, int* max, bool prot_inout) override;
 
  private:
   Guest& guest_;

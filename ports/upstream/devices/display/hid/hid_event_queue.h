@@ -64,15 +64,6 @@ struct HidPointerEventData {
 } __attribute__((packed));
 static_assert(sizeof(HidPointerEventData) == 48);
 
-// macOS 15 x86_64 pointer layout: signed 16.16 fixed-point axes.
-struct HidPointerEventDataFixed {
-  uint32_t size, type, options;
-  uint8_t depth, reserved[3];
-  int32_t x, y, z;
-  uint32_t button_mask;
-} __attribute__((packed));
-static_assert(sizeof(HidPointerEventDataFixed) == 32);
-
 struct HidButtonEventData {
   uint32_t size, type, options;
   uint8_t depth, reserved[3];
@@ -328,50 +319,8 @@ class EventQueue {
                        double y, bool absolute, uint64_t timestamp) {
     previous_buttons_ = buttons;
     const uint32_t changed = previous ^ buttons;
-#if defined(__x86_64__)
-    struct {
-      HidEventHeader h;
-      HidPointerEventDataFixed e;
-      HidButtonEventData children[kPointerButtonCount];
-    } __attribute__((packed)) q{};
-    q.h.timestamp = timestamp;
-    q.h.sender = sender;
-    q.h.options = absolute ? kHidOptAbsolute : 0;
-    q.h.event_count = 1;
-    q.e.size = sizeof q.e;
-    q.e.type = 17;  // kIOHIDEventTypePointer
-    q.e.options = absolute ? kHidOptAbsolute : 0;
-    const double vx = absolute ? (x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x) : x;
-    const double vy = absolute ? (y < 0.0 ? 0.0 : y > 1.0 ? 1.0 : y) : y;
-    auto to_fixed = [](double v) -> int32_t {
-      const double scaled = v * 65536.0;
-      if (scaled >= 2147483647.0) return INT32_MAX;
-      if (scaled <= -2147483648.0) return INT32_MIN;
-      return static_cast<int32_t>(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
-    };
-    q.e.x = to_fixed(vx);
-    q.e.y = to_fixed(vy);
-    q.e.z = 0;
-    q.e.button_mask = buttons;
-    uint32_t n = 0;
-    for (uint32_t bit = 0; bit < kPointerButtonCount && (changed >> bit); ++bit) {
-      const uint32_t mask = 1u << bit;
-      if (!(changed & mask)) continue;
-      HidButtonEventData button{};
-      button.size = sizeof button;
-      button.type = 2;
-      button.options = kHidOptAbsolute;
-      button.depth = 1;
-      button.mask = buttons;
-      button.number = static_cast<uint8_t>(bit + 1);
-      button.clicks = 1;
-      button.state = (buttons & mask) != 0;
-      button.pressure = button.state << 16;
-      q.children[n++] = button;
-    }
-    q.h.event_count += n;
-    return enqueue(&q, sizeof q.h + sizeof q.e + n * sizeof(HidButtonEventData));
-#else
+    // This queue serves translated ARM64, even on an x86_64 host. macOS 27
+    // uses double axes and a complete event header for each button child.
     struct Child {
       HidEventHeader h;
       HidButtonEventData e;
@@ -414,7 +363,6 @@ class EventQueue {
       q.children[i].h.options = kHidOptAbsolute;
     }
     return enqueue(&q, sizeof q.h + sizeof q.e + n * sizeof(Child));
-#endif
   }
 
   bool enqueue_scroll(uint64_t sender, float x, float y, uint64_t timestamp) {

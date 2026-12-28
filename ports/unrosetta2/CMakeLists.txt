@@ -63,7 +63,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
   set(DYNARMIC_USE_LLVM OFF)
   FetchContent_MakeAvailable(dynarmic)
   target_sources(cider_unrosetta2_core PRIVATE ../arch/arm64/exec/dynarmic.cpp)
-  target_link_libraries(cider_unrosetta2_core PRIVATE dynarmic)
+  target_link_libraries(cider_unrosetta2_core PRIVATE dynarmic merry::mcl)
 elseif(CIDER_UNROSETTA2_BACKEND STREQUAL "unicorn")
   find_path(UNICORN_INCLUDE_DIR NAMES unicorn/unicorn.h REQUIRED)
   # The Linux wheel ships the versioned shared library without a .so symlink.
@@ -112,6 +112,11 @@ if(CIDER_BUILD_TESTS)
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/services.py"
             --runner $<TARGET_FILE:unrosetta2>)
   set_tests_properties(unrosetta2_services PROPERTIES TIMEOUT 30)
+  if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
+    add_test(NAME unrosetta2_fp16_compare
+      COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/services.py"
+              --runner $<TARGET_FILE:unrosetta2> --fp16-compare)
+  endif()
   add_test(NAME unrosetta2_attr_bulk
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/attr_bulk.py"
             --runner $<TARGET_FILE:unrosetta2>)
@@ -263,7 +268,8 @@ if(CIDER_BUILD_TESTS)
   cider_add_arm_model_test(unrosetta2_darwin_proc_info
     "${_unrosetta2_test_src}/darwin_proc_info_test.cpp"
     "${_unrosetta2_arm_src}/machine/darwin_proc_info.cpp")
-  cider_add_arm_model_test(unrosetta2_darwin_sysctl_regression
+  # darwin_info reads the boot volume UUID through the kernel IOKit registry.
+  cider_add_arm_kernel_test(unrosetta2_darwin_sysctl_regression cider_ports_api
     "${_unrosetta2_test_src}/darwin_sysctl_regression_test.cpp"
     "${_unrosetta2_arm_src}/machine/darwin_info.cpp")
   cider_add_arm_model_test(unrosetta2_deowt_event_wait
@@ -273,13 +279,17 @@ if(CIDER_BUILD_TESTS)
     "${_unrosetta2_arm_src}/threads/event_readiness_scan.cpp")
   cider_add_arm_kernel_test(unrosetta2_guest_memory_bounds_regression cider_arm64_vm
     "${_unrosetta2_test_src}/guest_memory_bounds_regression_test.cpp")
-  # This fixture supplies its own kernel stubs, so link only the event kernel
-  # source it exercises alongside the runtime errno/rusage helpers.
+  # Keep the fixture's fail-fast nonordinary callbacks. Link the real kevent
+  # copy_in/copy_out from bsd_sysctl without pulling in unrelated sysctls.
   cider_add_arm_model_test(unrosetta2_guest_ordinary_event_regression
     "${_unrosetta2_test_src}/guest_ordinary_event_regression_test.cpp"
     "${CIDER_REPO_ROOT}/kernel/kevent.cpp"
+    "${CIDER_REPO_ROOT}/kernel/bsd_sysctl.cpp"
     "${CIDER_REPO_ROOT}/kernel/darwin.cpp"
     "${CIDER_REPO_ROOT}/kernel/path.cpp")
+  target_compile_options(unrosetta2_guest_ordinary_event_regression PRIVATE
+    -ffunction-sections -fdata-sections)
+  target_link_options(unrosetta2_guest_ordinary_event_regression PRIVATE -Wl,--gc-sections)
   target_include_directories(unrosetta2_guest_ordinary_event_regression PRIVATE
     "${CIDER_REPO_ROOT}")
   cider_add_arm_kernel_test(unrosetta2_guest_vfs_adversarial cider_guest_vfs

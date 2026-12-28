@@ -320,6 +320,12 @@ wrap+=(
   --setenv TMPDIR "$STATE/tmp"
   --setenv CIDER_ARM64E_WRITABLE_ROOT 1
 )
+if [[ "$ENABLE_GPU" == "1" && -d "$BUNDLE" ]]; then
+  driver="$(realpath -e -- "$BUNDLE/Contents/MacOS/reims-graphics")"
+  wrap+=(--setenv CIDER_ARM64E_GPU_DRIVER "$driver")
+else
+  wrap+=(--unsetenv CIDER_ARM64E_GPU_DRIVER)
+fi
 if [[ "$TRACE" == "1" ]]; then
   wrap+=(--setenv UNROSETTA2_TRACE_SYSCALLS 1)
 fi
@@ -348,11 +354,14 @@ fi
 cmd=("${wrap[@]}" "$CIDER" "${cider_args[@]}" "${gpu_args[@]}" "${EXTRA_CIDER[@]}"
      --dyld -- /sbin/launchd "${LAUNCHD_ARGS[@]}")
 log="$STATE/logs/boot.log"
+# ikernel opens its own append-only description. Keep runtime stderr in
+# append mode too, so concurrent guest traces cannot overwrite kernel lines.
+: >"$log"
 rc=0
 if [[ "$TIMEOUT" != "0" ]]; then
-  timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$log" 2>&1 || rc=$?
+  timeout -k 5s "$TIMEOUT" "${cmd[@]}" >>"$log" 2>&1 || rc=$?
 else
-  "${cmd[@]}" >"$log" 2>&1 || rc=$?
+  "${cmd[@]}" >>"$log" 2>&1 || rc=$?
 fi
 tail -n 80 "$log" >&2 || true
 exit "$rc"

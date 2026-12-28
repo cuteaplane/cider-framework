@@ -370,9 +370,9 @@ void build_reply(const TranslatedSurface& s, std::vector<uint8_t>& out) {
   const uint32_t n = p.plane_count ? p.plane_count : 1;
   out.assign(0x88 + static_cast<size_t>(n) * 0x98ull, 0);
   uint8_t* b = out.data();
-  put_u64(b, 0x00, s.state_guest);
-  put_u64(b, 0x08, s.pixels_guest);
-  put_u64(b, 0x10, s.pixels_guest + TranslatedSurfaceStore::kState2);
+  put_u64(b, 0x00, s.pixels_guest);
+  put_u64(b, 0x08, s.state_guest);
+  put_u64(b, 0x10, s.state_guest + TranslatedSurfaceStore::kState2);
   put_u32(b, 0x18, s.id);
   put_u64(b, 0x20, p.alloc_size);
   put_u64(b, 0x28, p.width);

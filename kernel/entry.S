@@ -8,7 +8,8 @@
 // idroid_signal_entry on the alternate stack. Two registers differ between the worlds:
 //   x18        guest: its thread pointer (Apple leaves x18 to the platform)
 //              host: Android's shadow call stack
-//   TPIDR_EL0  guest: ThreadHost* (guest `mrs xN, tpidr_el0` reads are rewritten to 0)
+//   TPIDR_EL0  guest: ThreadHost* (guest `mrs xN, tpidr_el0` reads are rewritten: in the
+//              shared cache to the thread's CPU, ThreadHost::cpu_register, elsewhere to 0)
 //              host: bionic's TLS
 // The host values live in the ThreadHost block at the base of the alternate stack.
 
@@ -129,13 +130,19 @@ idroid_fast_svc_entry:
     b    .Lfast_svc_slow
 
 .Lfast_time:
-    // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, child
-    // auto-reap, or any unmasked guest signal is pending, so tight clock loops cannot
-    // defer signal delivery or suspend. Auto-reap is checked as call_leave() does: with
-    // SIGCHLD ignored, a later child exit only sets the process's child_exited flag, so
-    // the slow path must run whenever auto-reaping is on.
+    // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, a hold of the
+    // process (pid_suspend), child auto-reap, or any unmasked guest signal is pending, so
+    // tight clock loops cannot defer signal delivery or suspend. Auto-reap is checked as
+    // call_leave() does: with SIGCHLD ignored, a later child exit only sets the process's
+    // child_exited flag, so the slow path must run whenever auto-reaping is on.
     ldr  w15, [x17, #TH_SUSPEND]
     cbnz w15, .Lfast_svc_slow
+    adrp x15, g_task_hold
+    ldr  x15, [x15, :lo12:g_task_hold]
+    cbz  x15, .Lfast_time_no_hold
+    ldr  w15, [x15]                     // TaskHold::held
+    cbnz w15, .Lfast_svc_slow
+.Lfast_time_no_hold:
     adrp x15, g_need_reap_children
     ldrb w15, [x15, :lo12:g_need_reap_children]
     cbnz w15, .Lfast_svc_slow
@@ -307,6 +314,11 @@ idroid_signal_entry:
     ret
     .size idroid_signal_entry, .-idroid_signal_entry
 
+// Fault-contained guest memory helpers in their own section so host tests linking entry.S
+// with --gc-sections do not pull in the syscall/signal entry points above.
+    .section .text.guest_word,"ax",@progbits
+    .p2align 2
+
 // A port name is a single guest word. Give a plain store the same fault
 // recovery as compare-exchange, avoiding a process_vm_writev per name.
     .globl idroid_guest_word_fault_lo
@@ -322,9 +334,11 @@ idroid_guest_store32:
     .size idroid_guest_store32, .-idroid_guest_store32
 
 // int idroid_guest_write(void* dst, const void* src, size_t n)
-// Copies n bytes into guest memory. A store that cannot be made (unmapped or
-// write-protected guest page; CoW writes are retried by the signal handler) faults
-// inside [fault_lo, fault_hi), which signals.cpp redirects to recover (-1).
+// Copies n bytes into or out of guest memory. An access that cannot be made (unmapped
+// page, or a store to a write-protected one; CoW writes are retried by the signal handler)
+// faults inside [fault_lo, fault_hi), which signals.cpp redirects to recover (-1).
+// An aligned 2, 4 or 8 bytes is one load and one store, as XNU's copyin and copyout keep a
+// word whole: another guest thread never sees half a port name.
     .globl idroid_guest_write
     .type idroid_guest_write, %function
 idroid_guest_write:
@@ -336,10 +350,15 @@ idroid_guest_write:
     sub x2, x2, #8
     b.ne 1b
     b 3f
-2:  ldrb w3, [x1], #1
-    strb w3, [x0], #1
-    subs x2, x2, #1
-    b.ne 2b
+2:  tbz x2, #2, 4f
+    ldr w3, [x1], #4
+    str w3, [x0], #4
+4:  tbz x2, #1, 5f
+    ldrh w3, [x1], #2
+    strh w3, [x0], #2
+5:  tbz x2, #0, 3f
+    ldrb w3, [x1]
+    strb w3, [x0]
 3:  mov w0, #0
     ret
     .size idroid_guest_write, .-idroid_guest_write
@@ -357,7 +376,6 @@ idroid_guest_cas32:
     cmp w4, w3
     b.ne 2f
     stlxr w5, w2, [x0]
-idroid_guest_word_fault_hi:
     cbnz w5, 1b
     mov w0, #1
     ret
@@ -365,10 +383,162 @@ idroid_guest_word_fault_hi:
     str w4, [x1]
     mov w0, #0
     ret
+    .size idroid_guest_cas32, .-idroid_guest_cas32
+
+// int idroid_guest_load_acq(const void* addr, uint64_t* out, unsigned size)
+// Fault-contained load-acquire (1, 2, 4, or 8 bytes) on guest memory for software
+// FEAT_LRCPC2 emulation. Naturally aligned accesses use ldar{b,h,w,x}; unaligned accesses
+// use ldr{h,w,x} + dmb ishld so hosts without FEAT_LSE2 do not take an alignment fault.
+// Returns 0 on success (*out zero-extended), -1 on SIGSEGV/SIGBUS.
+    .globl idroid_guest_load_acq
+    .type idroid_guest_load_acq, %function
+idroid_guest_load_acq:
+    cmp w2, #1
+    b.eq .Lla_1
+    cmp w2, #2
+    b.eq .Lla_2
+    cmp w2, #4
+    b.eq .Lla_4
+    cmp w2, #8
+    b.eq .Lla_8
+    mov w0, #-1
+    ret
+.Lla_1:
+    ldarb w3, [x0]
+    b .Lla_done
+.Lla_2:
+    tst x0, #1
+    b.ne .Lla_2u
+    ldarh w3, [x0]
+    b .Lla_done
+.Lla_2u:
+    ldrh w3, [x0]
+    dmb ishld
+    b .Lla_done
+.Lla_4:
+    tst x0, #3
+    b.ne .Lla_4u
+    ldar w3, [x0]
+    b .Lla_done
+.Lla_4u:
+    ldr w3, [x0]
+    dmb ishld
+    b .Lla_done
+.Lla_8:
+    tst x0, #7
+    b.ne .Lla_8u
+    ldar x3, [x0]
+    b .Lla_done
+.Lla_8u:
+    ldr x3, [x0]
+    dmb ishld
+.Lla_done:
+    str x3, [x1]
+    mov w0, #0
+    ret
+    .size idroid_guest_load_acq, .-idroid_guest_load_acq
+
+// int idroid_guest_store_rel(void* addr, uint64_t val, unsigned size)
+// Fault-contained store-release (1, 2, 4, or 8 bytes) on guest memory for software
+// FEAT_LRCPC2 emulation. Naturally aligned accesses use stlr{b,h,w,x}; unaligned accesses
+// issue dmb ish before str{h,w,x}. Returns 0 on success, -1 on SIGSEGV/SIGBUS.
+    .globl idroid_guest_store_rel
+    .type idroid_guest_store_rel, %function
+idroid_guest_store_rel:
+    cmp w2, #1
+    b.eq .Lsr_1
+    cmp w2, #2
+    b.eq .Lsr_2
+    cmp w2, #4
+    b.eq .Lsr_4
+    cmp w2, #8
+    b.eq .Lsr_8
+    mov w0, #-1
+    ret
+.Lsr_1:
+    stlrb w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_2:
+    tst x0, #1
+    b.ne .Lsr_2u
+    stlrh w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_2u:
+    dmb ish
+    strh w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_4:
+    tst x0, #3
+    b.ne .Lsr_4u
+    stlr w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_4u:
+    dmb ish
+    str w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_8:
+    tst x0, #7
+    b.ne .Lsr_8u
+    stlr x1, [x0]
+    mov w0, #0
+    ret
+.Lsr_8u:
+    dmb ish
+    str x1, [x0]
+    mov w0, #0
+    ret
+    .size idroid_guest_store_rel, .-idroid_guest_store_rel
+
+idroid_guest_word_fault_hi:
 idroid_guest_word_recover:
     clrex
     mov w0, #-1
     ret
-    .size idroid_guest_cas32, .-idroid_guest_cas32
+
+// Zero-window cancelable Linux syscall helper, in its own section so host tests linking
+// entry.S with --gc-sections do not pull it in unless referenced.
+// long idroid_cancel_syscall(const uint32_t* cancel_flags, long num,
+//                            long a0, long a1, long a2, long a3, long a4, long a5)
+// Checks (flags & (UT_NOTCANCELPT|UT_CANCELDISABLE|UT_CANCEL|UT_CANCELED)) == UT_CANCEL
+// ((flags & 0x3c) == 0x08) immediately before `svc #0`. Any kCancelSignal delivered while
+// PC is in [idroid_cancel_syscall_lo, idroid_cancel_syscall_hi) redirects PC to
+// idroid_cancel_syscall_eintr (-EINTR), closing the lost-wakeup window before kernel entry.
+    .section .text.cancel_syscall,"ax",@progbits
+    .p2align 2
+    .globl idroid_cancel_syscall
+    .globl idroid_cancel_syscall_lo
+    .globl idroid_cancel_syscall_hi
+    .globl idroid_cancel_syscall_eintr
+    .type idroid_cancel_syscall, %function
+idroid_cancel_syscall:
+    mov  x9, x0
+    mov  x8, x1
+    mov  x0, x2
+    mov  x1, x3
+    mov  x2, x4
+    mov  x3, x5
+    mov  x4, x6
+    mov  x5, x7
+    cbz  x9, .Lcs_plain
+idroid_cancel_syscall_lo:
+    ldar w10, [x9]
+    and  w10, w10, #0x3c
+    cmp  w10, #0x08
+    b.eq idroid_cancel_syscall_eintr
+    svc  #0
+idroid_cancel_syscall_hi:
+    ret
+.Lcs_plain:
+    svc  #0
+    ret
+idroid_cancel_syscall_eintr:
+    mov  x0, #-4                // -EINTR
+    ret
+    .size idroid_cancel_syscall, .-idroid_cancel_syscall
 
     .section .note.GNU-stack,"",%progbits

@@ -17,6 +17,12 @@ int sysctlbyname(const char* name, void* oldp, size_t* oldlenp, const void* newp
 // sysctl.name2oid ({CTL_UNSPEC, 3}): translate a dotted name into the MIB
 // accepted by sysctl(). Returns 0, ENOENT, or another Darwin errno.
 int name_to_oid(const char* name, int* oid, unsigned* namelen);
+
+// Maximum data copyout for a read-only CTL_KERN.KERN_PROC MIB, or zero
+// for an unrelated/unknown MIB. Size probes may also include growth room.
+inline constexpr size_t kKinfoProcSize = 648;
+size_t kern_proc_reply_limit(const int* mib, unsigned namelen);
+
 int sysctl(const int* mib, unsigned namelen, void* oldp, size_t* oldlenp,
            const void* newp, size_t newlen, api::ArchSlice slice = api::ArchSlice::unknown);
 

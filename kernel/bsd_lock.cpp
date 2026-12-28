@@ -7,6 +7,7 @@
 #include "bsd_lock.h"
 
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <time.h>
 
 #include <cerrno>
@@ -14,25 +15,17 @@
 
 #include "darwin.h"
 #include "proc.h"
+#include "pthread_cancel.h"
 #include "threads.h"
-#include "vm.h"
 
 namespace idroid::trap {
 
 namespace d = idroid::darwin;
 
-namespace {
-
-template <typename T>
-T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
-
-}  // namespace
-
 Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
   // Darwin's struct flock: start, len, pid, type (1 read, 2 unlock, 3 write), whence.
   struct DFlock { int64_t start, len; int32_t pid; int16_t type, whence; } df;
-  if (!vm::range_in_guest(arg, sizeof df)) return Sys::fail(d::EFAULT_);
-  memcpy(&df, gp<uint8_t>(arg), sizeof df);
+  if (!copy_in(&df, arg, sizeof df)) return Sys::fail(d::EFAULT_);
   struct flock64 lf {};
   // An unknown type must never become an unlock. XNU also accepts
   // F_UNLCK in a query, where only a conflicting writer is reported.
@@ -54,8 +47,8 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait:
     // cap each sleep at 5 ms and count actual elapsed time since the first conflict.
     struct { int64_t sec, nsec; } to;
-    if (!vm::range_in_guest(arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
-    memcpy(&to, gp<uint8_t>(arg + sizeof df), sizeof to);
+    if (arg > UINT64_MAX - sizeof df || !copy_in(&to, arg + sizeof df, sizeof to))
+      return Sys::fail(d::EFAULT_);
     // Widen before scaling the guest's 64-bit seconds; keep sub-ms timeouts intact.
     const auto timeout_ns = static_cast<__int128>(to.sec) * 1000000000 + to.nsec;
     int64_t start_ns = -1;
@@ -74,14 +67,26 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
       int nr;
       {
         threads::BlockingGuard bg;
-        nr = nanosleep(&delay, nullptr);
+        nr = pthread_cancel::use_cancel_syscall()
+                 ? static_cast<int>(pthread_cancel::raw_or_cancel(
+                       SYS_nanosleep, reinterpret_cast<long>(&delay), 0))
+                 : nanosleep(&delay, nullptr);
       }
-      if (nr < 0 && errno != EINTR) return Sys::fail(d::err(errno));
+      if (nr < 0) {
+        if (errno != EINTR) return Sys::fail(d::err(errno));
+        if (pthread_cancel::should_cancel_active(pthread_cancel::t_active_cancel_flags))
+          return Sys::fail(d::EINTR_);
+      }
     }
   }
   {
-    threads::BlockingGuard bg(lcmd == F_SETLKW64 || lcmd == F_OFD_SETLKW);
-    if (fcntl(fd, lcmd, &lf) != 0) return Sys::fail(d::err(errno));
+    const bool blocking = lcmd == F_SETLKW64 || lcmd == F_OFD_SETLKW;
+    threads::BlockingGuard bg(blocking);
+    int r = (blocking && pthread_cancel::use_cancel_syscall())
+                ? static_cast<int>(pthread_cancel::raw_or_cancel(
+                      SYS_fcntl, fd, lcmd, reinterpret_cast<long>(&lf)))
+                : fcntl(fd, lcmd, &lf);
+    if (r != 0) return Sys::fail(d::err(errno));
   }
   if (cmd == 7 || cmd == 92) {
     df.type = lf.l_type == F_RDLCK ? 1 : lf.l_type == F_WRLCK ? 3 : 2;
@@ -91,7 +96,7 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     // XNU reports the owner process's pid, and -1 for a lock it cannot name one for
     // (an OFD or flock lock). The host's pid is not the guest's.
     df.pid = lf.l_pid > 0 ? proc::guest_pid_of(lf.l_pid) : lf.l_pid;
-    memcpy(gp<uint8_t>(arg), &df, sizeof df);
+    if (!copy_out(arg, &df, sizeof df)) return Sys::fail(d::EFAULT_);
   }
   return Sys::ok();
 }

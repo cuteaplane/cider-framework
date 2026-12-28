@@ -728,6 +728,35 @@ void test_swaps_and_display(Fixture& f) {
           "sink refusing present makes SwapEnd fail explicitly");
     f.sink.allow_present = true;
   }
+  {
+    const uint32_t ids[5] = {189, 7, 0, 0, 0};
+    const int32_t dst[4] = {0, 0, 32, 32};
+    const auto req = method_wire(kSelSwapEnd, {},
+        swap_state(0x6e0, false, ids, 0x80000007, dst, 0), 0, 0);
+    const auto packed = desktop->pic;
+    desktop->pic.plane_count = 2;
+    check(call_method(f, req, r) && r.ret == kIOReturnUnsupported,
+          "planar BGRA is not a supported display texture");
+    check(call_method(f, method_wire(kSelSwapWait, {189, 0, 1}, {}, 0, 0), r) &&
+              r.ret == kIOReturnTimeout,
+          "a refused swap has no successful wait");
+    desktop->pic.pixel_format = 0x62336138;
+    check(call_method(f, req, r) && r.ret == kIOReturnSuccess && f.sink.last_swap == 189,
+          "macOS two-plane b3a8 scanout reaches the display sink");
+    check(call_method(f, method_wire(kSelSwapWait, {189, 0, 0}, {}, 0, 0), r) &&
+              r.ret == kIOReturnSuccess && r.scalars.empty(),
+          "SwapWait acknowledges a completed synchronous swap");
+    check(call_method(f, method_wire(kSelSwapWait, {253, 0, 0}, {}, 0, 0), r) &&
+              r.ret == kIOReturnNotReady,
+          "reusing a history slot does not complete a future swap");
+    check(call_method(f, method_wire(kSelSwapWait, {189, 0}, {}, 0, 0), r) &&
+              r.ret == kIOReturnBadArgument,
+          "SwapWait requires all three input scalars");
+    desktop->pic.plane_count = 0;
+    check(call_method(f, req, r) && r.ret == kIOReturnUnsupported,
+          "b3a8 cannot fall back to a packed pixel view");
+    desktop->pic = packed;
+  }
   // Malformed SwapEnd and null sink/source.
   {
     std::vector<uint8_t> short_state(0xab, 0);
@@ -868,6 +897,36 @@ void test_frame_info_queue_exchange(Fixture& f) {
   }
 }
 
+void test_delayed_swap_wait() {
+  Fixture f;
+  f.source.add(7, 32, 32);
+  f.source.add(9, 4, 4);
+  MobileReply r;
+  auto end = [&](uint32_t id, bool cursor) {
+    const uint32_t ids[5] = {id, cursor ? 0u : 7u, cursor ? 9u : 0u, 0, 0};
+    const int32_t dst[4] = {0, 0, 4, 4};
+    auto state = swap_state(0x2d0, false, ids, cursor ? 2 : 1, dst, 0);
+    return call_method(f, method_wire(kSelSwapEnd, {}, state, 0, 0), r) && r.ret == kIOReturnSuccess;
+  };
+  auto wait = [&](uint32_t id, int32_t expected) {
+    return call_method(f, method_wire(kSelSwapWait, {id, 0x80000000, 0}, {}, 0, 0), r) &&
+           r.ret == expected;
+  };
+  for (uint32_t id = 1; id <= 130; ++id) {
+    check(call_method(f, method_wire(kSelSwapBegin, {}, {}, 0, 1), r) &&
+              r.ret == kIOReturnSuccess && r.scalars[0] == id, "allocate shared swap sequence");
+    if (id != 2) check(end(id, id != 1), "submit desktop and intervening cursor updates");
+  }
+  check(wait(1, kIOReturnSuccess) && wait(129, kIOReturnSuccess),
+        "cursor traffic cannot evict an older desktop completion");
+  check(wait(0, kIOReturnNotReady) && wait(2, kIOReturnNotReady) && wait(131, kIOReturnNotReady),
+        "zero, outstanding and future swaps remain incomplete");
+  check(end(2, false) && wait(1, kIOReturnSuccess) && wait(2, kIOReturnSuccess) &&
+            wait(130, kIOReturnSuccess), "out-of-order completion joins both successful runs");
+  f.display.reset(&f.source, &f.sink);
+  check(wait(1, kIOReturnNotReady), "reset forgets old completions");
+}
+
 void test_reset(Fixture& f) {
   // reset releases the pinned front surface and clears the queue owner.
   f.source.add(7, 32, 32);
@@ -915,6 +974,7 @@ int main() {
   test_events_power_matrix_and_frames(f);
   test_swaps_and_display(f);
   test_frame_info_queue_exchange(f);
+  test_delayed_swap_wait();
   test_reset(f);
 
   if (g_failures) {

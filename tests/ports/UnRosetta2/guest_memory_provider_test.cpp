@@ -172,9 +172,91 @@ void synthetic_file_snapshot() {
   assert(::pread(readonly,output.data(),8,0)==8 && output==data);
   assert(::close(readonly)==0 && ::close(writable)==0);
 }
+void translated_remap() {
+  Observer observer;
+  r::Guest guest;
+  guest.observer = &observer;
+  Provider provider(guest);
+  a::VmError error{};
+  constexpr P RX = P::read | P::execute;
+  constexpr uint32_t kFixedOverwrite = 0x4000u;
+  const uint64_t Src = Base, Dst = Base + 4 * Page;
+  a::GuestAllocation src{}, dst{}, none_src{}, rollback_dst{};
+  assert(provider.allocate_anonymous(Src, Page, RW, true, src, error) == S::ok);
+  const std::array<uint8_t, 16> pattern{0xaa, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                         0x88, 0x99, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0x01};
+  assert(provider.copy_out(Src + Page / 2, pattern.data(), pattern.size(), error) == S::ok);
+  assert(provider.protect(src.range, RX, error) == S::ok);
+  assert(provider.allocate_anonymous(Dst, 3 * Page, RW, true, dst, error) == S::ok);
+  const std::array<uint8_t, 8> sentinel{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4};
+  assert(provider.copy_out(Dst + Page, sentinel.data(), sentinel.size(), error) == S::ok);
+
+  {
+    a::ScopedGuestMemoryProvider scope(provider);
+    assert(idroid::vm::translated_remap_provider(&provider) == &provider);
+    uint64_t addr = Dst + Page;
+    int cur = 0, max = 0;
+    assert(provider.remap(&addr, Page, 0, kFixedOverwrite, Src, true, &cur, &max, false) == 0);
+    assert(addr == Dst + Page);
+    assert(cur == static_cast<int>(RX) && max == static_cast<int>(P::read | P::write | P::execute));
+    std::array<uint8_t, 16> out{};
+    assert(provider.copy_in(out.data(), Dst + Page + Page / 2, pattern.size(), error) == S::ok &&
+           out == pattern);
+    assert(provider.accessible(Dst + Page, Page, P::execute, error) == S::ok);
+    assert(provider.copy_out(Dst + Page, pattern.data(), pattern.size(), error) ==
+           S::permission_denied);
+    assert(provider.accessible(Dst, Page, RW, error) == S::ok);
+    assert(provider.accessible(Dst + 2 * Page, Page, RW, error) == S::ok);
+    assert(observer.entries.size() == 4);
+    assert(observer.entries.at(Dst + Page).protection == static_cast<uint32_t>(RX));
+  }
+
+  // Fixed remap without OVERWRITE refuses the occupied destination.
+  {
+    uint64_t addr = Dst;
+    int cur = 0, max = 0;
+    assert(provider.remap(&addr, Page, 0, 0, Src, true, &cur, &max, false) != 0 &&
+           addr == Dst);
+  }
+  // Missing source page and unreadable copy source fail before changing VM state.
+  {
+    uint64_t addr = Dst;
+    int cur = 0, max = 0;
+    assert(provider.remap(&addr, Page, 0, 1 /*ANYWHERE*/, Base + 30 * Page, true, &cur, &max,
+                          false) == 1);
+    assert(provider.allocate_anonymous(Base + 8 * Page, Page, RW, true, none_src, error) ==
+           S::ok);
+    assert(provider.protect(none_src.range, P::none, error) == S::ok);
+    addr = Dst + 2 * Page;
+    assert(provider.remap(&addr, Page, 0, kFixedOverwrite, Base + 8 * Page, true, &cur, &max,
+                          false) == 2);
+    assert(provider.accessible(Dst + 2 * Page, Page, RW, error) == S::ok);
+    cur = 1;
+    max = 7;
+    assert(provider.remap(&addr, Page, 0, 1, Src, true, &cur, &max, true) == 2);
+  }
+  // A backend rejecting the new mapping restores the replaced destination.
+  assert(provider.allocate_anonymous(Base + 10 * Page, Page, RW, true, rollback_dst, error) ==
+         S::ok);
+  std::array<uint8_t, 8> rollback_bytes{};
+  assert(provider.copy_out(Base + 10 * Page, sentinel.data(), sentinel.size(), error) == S::ok);
+  const auto entries_before = observer.entries;
+  observer.fail_map = true;
+  {
+    uint64_t addr = Base + 10 * Page;
+    int cur = 0, max = 0;
+    assert(provider.remap(&addr, Page, 0, kFixedOverwrite, Src, true, &cur, &max, false) != 0);
+  }
+  assert(guest.memory_consistent());
+  assert(observer.entries == entries_before);
+  assert(provider.copy_in(rollback_bytes.data(), Base + 10 * Page, rollback_bytes.size(), error) ==
+         S::ok && rollback_bytes == sentinel);
+}
+
 int main() {
   anonymous_copy();
   separate_guests();
   synthetic_file_snapshot();
+  translated_remap();
   std::puts("PASS ARM guest memory provider: actual VM copies, readonly snapshot, no-replace, receipt lifetime and transactional release");
 }

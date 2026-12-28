@@ -6,6 +6,9 @@
 #include "backend.h"
 #include "arch/arm64/threads/thread_scheduler.h"
 
+#include <dynarmic/common/fp/fpcr.h>
+#include <dynarmic/common/fp/fpsr.h>
+#include <dynarmic/common/fp/op/FPMulAdd.h>
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 
@@ -13,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -29,7 +33,90 @@ constexpr unsigned kFastPageShift = 12;  // Dynarmic x86sim page table granulari
 constexpr unsigned kFastAddressBits = 35;
 constexpr size_t kFastEntries = size_t{1} << (kFastAddressBits - kFastPageShift);
 constexpr auto kSvc = HaltReason::UserDefined1;
+constexpr auto kInterpreted = HaltReason::UserDefined3;
 constexpr uint64_t kTopByteMask = 0x00ffffffffffffffULL;
+
+using Halves = std::array<uint16_t, 8>;
+
+// Use Dynarmic's software binary16 rounding and exception handling for
+// scalar forms absent from the decoder. Do not widen and round twice.
+bool scalar_half(a64::Jit& jit, uint32_t insn) {
+  const bool multiply = (insn & 0xffc0f400u) == 0x5f009000u;  // FMUL Hd,Hn,Vm.H[index]
+  const bool add_pair = (insn & 0xfffffc00u) == 0x5e30d800u;  // FADDP Hd,Vn.2H
+  if (!multiply && !add_pair) return false;
+
+  const auto src = std::bit_cast<Halves>(jit.GetVector((insn >> 5) & 31));
+  constexpr uint32_t kTrapEnables = 0x9f00;
+  const uint32_t control = jit.GetFpcr();
+  Dynarmic::FP::FPCR fpcr(control & ~kTrapEnables);
+  fpcr.AHP(false);  // alternate format applies to conversions, not arithmetic
+  Dynarmic::FP::FPSR raised(0);
+  uint16_t value;
+  if (multiply) {
+    const unsigned index = ((insn >> 9) & 4) | ((insn >> 20) & 3);  // H:L:M
+    const auto rhs = std::bit_cast<Halves>(jit.GetVector((insn >> 16) & 15))[index];
+    // A zero addend of the product's sign preserves negative zero.
+    const uint16_t zero = (src[0] ^ rhs) & 0x8000;
+    value = Dynarmic::FP::FPMulAdd(zero, src[0], rhs, fpcr, raised);
+  } else {
+    value = Dynarmic::FP::FPMulAdd<uint16_t>(src[0], src[1], 0x3c00, fpcr, raised);
+  }
+  if (raised.Value() & (control >> 8) & 0x9f) return false;
+  if (raised.Value()) jit.SetFpsr(jit.GetFpsr() | raised.Value());
+  jit.SetVector(insn & 31, Vector{value, 0});
+  return true;
+}
+
+// Binary16 magnitude bits sort numerically, including infinity; opposite
+// signs compare correctly once both signed zeroes are folded to 0.
+bool compare_half(a64::Jit& jit, uint32_t insn) {
+  constexpr uint32_t kQ = 1u << 30;
+  constexpr uint32_t kScalar = 1u << 28;
+  constexpr uint32_t kStrict = 1u << 23;
+  constexpr uint32_t kAbsolute = 1u << 11;
+  constexpr uint32_t kOperands = (31u << 16) | (31u << 5) | 31u;
+  if ((insn & kScalar) && !(insn & kQ)) return false;
+  bool strict, absolute = false, reverse = false;
+  Halves rhs{};
+  if ((insn & ~(kQ | kScalar | kStrict | kAbsolute | kOperands)) == 0x2e402400) {
+    rhs = std::bit_cast<Halves>(jit.GetVector((insn >> 16) & 31));
+    strict = insn & kStrict;
+    absolute = insn & kAbsolute;
+  } else {
+    switch (insn & ~(kQ | kScalar | 0x3ffu)) {
+      case 0x0ef8c800: strict = true; break;                    // FCMGT #0
+      case 0x2ef8c800: strict = false; break;                   // FCMGE #0
+      case 0x0ef8e800: strict = true; reverse = true; break;    // FCMLT #0
+      case 0x2ef8d800: strict = false; reverse = true; break;   // FCMLE #0
+      default: return false;
+    }
+  }
+  const auto lhs = std::bit_cast<Halves>(jit.GetVector((insn >> 5) & 31));
+  const unsigned lanes = insn & kScalar ? 1 : insn & kQ ? 8 : 4;
+  const uint32_t fpcr = jit.GetFpcr();
+  const auto ordered = [=](uint16_t bits) {
+    const int magnitude = bits & 0x7fff;
+    if ((fpcr & (1u << 19)) && magnitude < 0x400) return 0;  // FZ16
+    return !absolute && (bits & 0x8000) ? -magnitude : magnitude;
+  };
+  Halves result{};
+  bool invalid = false;
+  for (unsigned i = 0; i < lanes; ++i) {
+    // FCMGT/FCMGE and FACGT/FACGE signal invalid even for a quiet NaN.
+    if ((lhs[i] & 0x7fff) > 0x7c00 || (rhs[i] & 0x7fff) > 0x7c00) {
+      invalid = true;
+      continue;
+    }
+    const int a = ordered(lhs[i]), b = ordered(rhs[i]);
+    if ((reverse ? a < b : a > b) || (!strict && a == b)) result[i] = 0xffff;
+  }
+  if (invalid) {
+    if (fpcr & (1u << 8)) return false;  // do not mask an enabled invalid trap
+    jit.SetFpsr(jit.GetFpsr() | 1u);
+  }
+  jit.SetVector(insn & 31, std::bit_cast<Vector>(result));
+  return true;
+}
 
 class Callbacks final : public a64::UserCallbacks {
  public:
@@ -109,10 +196,21 @@ class Callbacks final : public a64::UserCallbacks {
     jit->HaltExecution(HaltReason::UserDefined2);
   }
 
-  void InterpreterFallback(uint64_t address, size_t) override {
-    fault_pc = address;
-    fault = "instruction not supported by Dynarmic";
-    jit->HaltExecution(HaltReason::UserDefined2);
+  void InterpreterFallback(uint64_t address, size_t count) override {
+    for (size_t i = 0; i < count; ++i, address += 4) {
+      const auto insn = MemoryReadCode(address);
+      if (!insn || !(compare_half(*jit, *insn) || scalar_half(*jit, *insn))) {
+        jit->SetPC(address);
+        fault_pc = address;
+        fault = insn ? "instruction not supported by Dynarmic" : "instruction fetch fault";
+        jit->HaltExecution(HaltReason::UserDefined2);
+        return;
+      }
+    }
+    jit->SetPC(address);
+    // Return with host MXCSR still active. Otherwise the dispatcher's cold
+    // block lookup runs under guest MXCSR and can spuriously set FPSR.IXC.
+    jit->HaltExecution(kInterpreted);
   }
 
   void InstructionCacheOperationRaised(a64::InstructionCacheOperation op,
@@ -313,6 +411,7 @@ class DynarmicEngine final : public Engine {
         save(context);
         return {api::ExecutionStop::Syscall, nullptr, context.pc};
       }
+      if (reason == kInterpreted) continue;
       if (!!reason && !Dynarmic::Has(reason, HaltReason::CacheInvalidation)) {
         save(context);
         return {api::ExecutionStop::Fault, "unexpected Dynarmic halt", jit_->GetPC()};

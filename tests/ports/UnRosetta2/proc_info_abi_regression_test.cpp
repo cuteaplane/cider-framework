@@ -2,7 +2,7 @@
 // Standalone ABI regression tests for the guest proc_info implementation in
 // GuestService. Synthetic guest memory only: no host process table, real guest
 // execution, or system files are used. Exercises real GuestService and
-// GuestBsdContext dispatch through B_proc_info.
+// GuestBsdContext dispatch through proc_info and proc_info_extended_id.
 #include "upstream/bsd/guest_service.h"
 #include "api/vm.h"
 #include "darwin.h"
@@ -160,6 +160,12 @@ struct Harness {
   b::Result pidinfo(int32_t req_pid, uint32_t flavor, uint64_t buf, uint64_t cap,
                     uint64_t arg = 0) {
     return call(kCallPidInfo, req_pid, flavor, arg, buf, cap);
+  }
+  b::Result extended(int32_t req_pid, uint32_t flavor, uint32_t flags, uint64_t id,
+                     uint64_t buf, uint64_t cap) {
+    const uint64_t args[] = {kCallPidInfo, static_cast<uint64_t>(req_pid), flavor,
+                             flags, id, 0, buf, cap};
+    return service.dispatch(context, idroid::gen::B_proc_info_extended_id, args);
   }
 };
 
@@ -456,6 +462,230 @@ void buffer_boundaries_and_faults(Harness& h) {
   CHECK(h.memory.read(straddle + kBsdSize) == kPoison);
 }
 
+void executable_path(Harness& h) {
+  constexpr uint64_t buf = kBase + kRegion - 5;
+  constexpr uint32_t flavor = 11;
+  h.memory.poison();
+  expect_err(h.pidinfo(kGuestPid, flavor, buf, 1024), d::ESRCH_);
+  h.service.set_main_executable("/sbin/launchd");
+  expect_err(h.pidinfo(kGuestPid, flavor, buf, 1023), d::ENOMEM_);
+  expect_err(h.pidinfo(kGuestPid, flavor, buf, 4097), d::EOVERFLOW_);
+  CHECK(h.memory.all_poison());
+  for (const char* path : {"/sbin/launchd", "/Library/Example.bundle/Contents/MacOS/tool"}) {
+    h.service.set_main_executable(path);
+    h.memory.poison();
+    expect_ok(h.pidinfo(kGuestPid, flavor, buf, 4096), 0);
+    const std::string expected(path);
+    CHECK(h.memory.bytes(buf, expected.size()) ==
+          std::vector<uint8_t>(expected.begin(), expected.end()));
+    expect_zero_bytes(h.memory, buf + expected.size(), 4096 - expected.size());
+    CHECK(h.memory.poison_except(buf, 4096));
+    const auto plain = h.memory.bytes(buf, 4096);
+    h.memory.poison();
+    expect_ok(h.extended(0, flavor, 2, kGuestPid, buf, 4096), 0);
+    CHECK(h.memory.bytes(buf, 4096) == plain);
+    CHECK(h.memory.poison_except(buf, 4096));
+    h.memory.poison();
+    expect_ok(h.extended(kGuestPid, flavor, 1, 1, buf, 1024), 0);
+    CHECK(h.memory.bytes(buf, 1024) == std::vector<uint8_t>(plain.begin(), plain.begin() + 1024));
+    CHECK(h.memory.poison_except(buf, 1024));
+  }
+}
+
+struct ProcessTable {
+  struct Entry {
+    int32_t pid;
+    b::GuestProcessInfo info;
+  };
+  std::vector<Entry> entries;
+
+  Entry& add(int32_t pid, const char* path) {
+    b::GuestProcessInfo info{};
+    info.executable[0] = '\0';
+    std::snprintf(info.executable, sizeof info.executable, "%s", path);
+    entries.push_back({pid, info});
+    return entries.back();
+  }
+  const Entry* find(int32_t pid) const {
+    for (const auto& entry : entries)
+      if (entry.pid == pid) return &entry;
+    return nullptr;
+  }
+  static bool lookup(const void* opaque, int32_t pid, b::GuestProcessInfo& out) {
+    const auto& self = *static_cast<const ProcessTable*>(opaque);
+    const Entry* entry = self.find(pid);
+    if (!entry) return false;
+    out = entry->info;
+    return true;
+  }
+};
+
+void cross_pid_proc_info(Harness& h) {
+  constexpr int32_t kTargetPid = 5151;
+  constexpr const char* kTargetPath =
+      "/System/Library/PrivateFrameworks/AmbientDisplay.framework/Versions/A/XPCServices/"
+      "com.apple.AmbientDisplayAgent.xpc/Contents/MacOS/com.apple.AmbientDisplayAgent";
+  constexpr uint64_t buf = kBase + kRegion;  // two contiguous regions
+  constexpr uint32_t kPathSize = 2048;       // secinitd's PIDPATHINFO probe capacity
+  constexpr uint32_t kProcInfoCallPidPath = 11;
+
+  // Without a host-owned lookup, an isolated profile still reports ESRCH.
+  h.memory.poison();
+  expect_err(h.pidinfo(kTargetPid, kFlavorPlatform, buf, kPlatformSize), d::ESRCH_);
+  expect_err(h.pidinfo(kTargetPid, kProcInfoCallPidPath, buf, kPathSize), d::ESRCH_);
+  expect_err(h.extended(kTargetPid, kProcInfoCallPidPath, 1, 1, buf, 4096), d::ESRCH_);
+  CHECK(h.memory.all_poison());
+
+  ProcessTable table;
+  table.entries.reserve(4);
+  auto& caller = table.add(kGuestPid, "/usr/libexec/secinitd");
+  caller.info.euid = 0;
+  caller.info.ruid = 0;
+  auto& target = table.add(kTargetPid, kTargetPath);
+  target.info.ppid = 77;
+  target.info.start_sec = 1700000000;
+  target.info.start_usec = 123456;
+  target.info.ruid = 501;
+  target.info.euid = 501;
+  target.info.svuid = 501;
+  target.info.rgid = 20;
+  target.info.egid = 20;
+  target.info.svgid = 20;
+  target.info.coalition_resource = 9;
+  target.info.coalition_jetsam = 11;
+  h.context.process_context = &table;
+  h.context.lookup_process = &ProcessTable::lookup;
+
+  // secinitd's two failing cross-PID probes: platform info and executable path.
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorPlatform, buf, kPlatformSize), kPlatformSize);
+  CHECK(h.memory.poison_except(buf, kPlatformSize));
+  CHECK(h.memory.u32(buf) == 1);  // PLATFORM_MACOS
+
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kProcInfoCallPidPath, buf, kPathSize), 0);
+  CHECK(h.memory.poison_except(buf, kPathSize));
+  const std::string expected_path(kTargetPath);
+  CHECK(h.memory.bytes(buf, expected_path.size()) ==
+        std::vector<uint8_t>(expected_path.begin(), expected_path.end()));
+  expect_zero_bytes(h.memory, buf + expected_path.size(),
+                    kPathSize - expected_path.size());
+
+  // proc_pidpath_audittoken supplies token[7] as the idversion. Both forms
+  // of identity comparison must resolve to the same guest path and raw zero.
+  for (uint32_t flags : {1u, 2u}) {
+    h.memory.poison();
+    const uint64_t id = flags == 1 ? 1 : kTargetPid;
+    expect_ok(h.extended(kTargetPid, kProcInfoCallPidPath, flags, id, buf, 4096), 0);
+    CHECK(h.memory.bytes(buf, expected_path.size()) ==
+          std::vector<uint8_t>(expected_path.begin(), expected_path.end()));
+    expect_zero_bytes(h.memory, buf + expected_path.size(), 4096 - expected_path.size());
+    CHECK(h.memory.poison_except(buf, 4096));
+  }
+  h.memory.poison();
+  auto path = [&](uint32_t flags, uint64_t id, uint64_t dst, uint64_t cap) {
+    return h.extended(kTargetPid, kProcInfoCallPidPath, flags, id, dst, cap);
+  };
+  expect_err(path(1, 0x100000001ULL, buf, 4096), d::ESRCH_);
+  expect_err(path(2, kGuestPid, buf, 4096), d::ESRCH_);
+  expect_err(path(3, 0, buf, 4096), d::EINVAL_);
+  expect_err(path(1, 1, buf, 1023), d::ENOMEM_);
+  expect_err(path(1, 1, buf, 4097), d::EOVERFLOW_);
+  expect_err(path(1, 1, 0, 4096), d::EFAULT_);
+  h.memory.set_region_prot(4, P::read);
+  expect_err(path(1, 1, buf, 4096), d::EFAULT_);
+  h.memory.set_region_prot(4, P::read | P::write);
+  CHECK(h.memory.all_poison());
+
+  // Capacity failures leave guest memory untouched, as for self PIDPATHINFO.
+  h.memory.poison();
+  expect_err(h.pidinfo(kTargetPid, kProcInfoCallPidPath, buf, 1023), d::ENOMEM_);
+  expect_err(h.pidinfo(kTargetPid, kProcInfoCallPidPath, buf, 4097), d::EOVERFLOW_);
+  CHECK(h.memory.all_poison());
+
+  // Cross-PID bsdinfo reports the target's parent, credentials and start time.
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorBsdInfo, buf, kBsdSize + 16), kBsdSize);
+  CHECK(h.memory.poison_except(buf, kBsdSize));
+  CHECK(h.memory.u32(buf + 0) == kProcFlagLp64);
+  CHECK(h.memory.u32(buf + 4) == kSrun);
+  CHECK(h.memory.u32(buf + 12) == static_cast<uint32_t>(kTargetPid));
+  CHECK(h.memory.u32(buf + 16) == 77);
+  CHECK(h.memory.u32(buf + 20) == 501);  // pbi_uid
+  CHECK(h.memory.u32(buf + 24) == 20);   // pbi_gid
+  CHECK(h.memory.u32(buf + 28) == 501);  // pbi_ruid
+  CHECK(h.memory.u32(buf + 32) == 20);   // pbi_rgid
+  CHECK(h.memory.u32(buf + 36) == 501);  // pbi_svuid
+  CHECK(h.memory.u32(buf + 40) == 20);   // pbi_svgid
+  CHECK(h.memory.u32(buf + 100) == static_cast<uint32_t>(kTargetPid));
+  CHECK(h.memory.u64(buf + 120) == 1700000000);
+  CHECK(h.memory.u64(buf + 128) == 123456);
+
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorShortBsd, buf, kShortSize), kShortSize);
+  CHECK(h.memory.u32(buf + 0) == static_cast<uint32_t>(kTargetPid));
+  CHECK(h.memory.u32(buf + 4) == 77);
+  CHECK(h.memory.u32(buf + 8) == static_cast<uint32_t>(kTargetPid));
+  CHECK(h.memory.u32(buf + 12) == kSrun);
+
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorUniqId, buf, kUniqSize), kUniqSize);
+  CHECK(h.memory.u64(buf + 16) == static_cast<uint64_t>(kTargetPid));
+  CHECK(h.memory.u64(buf + 24) == 77);  // p_puniqueid
+  CHECK(h.memory.u32(buf + 32) == 1);
+
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorCoalition, buf, kCoalitionSize),
+            kCoalitionSize);
+  CHECK(h.memory.u64(buf + 0) == 9);
+  CHECK(h.memory.u64(buf + 8) == 11);
+
+  // Root callers may inspect task info; same-uid callers may as well, others EPERM.
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorTaskAll, buf, kTaskAllSize), kTaskAllSize);
+  CHECK(h.memory.u32(buf + 12) == static_cast<uint32_t>(kTargetPid));
+  CHECK(h.memory.u32(buf + 16) == 77);
+  CHECK(h.memory.u64(buf + kBsdSize + 0) == (uint64_t{1} << 32));
+
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorTaskInfo, buf, kTaskSize), kTaskSize);
+  CHECK(h.memory.u64(buf + 0) == (uint64_t{1} << 32));
+
+  caller.info.euid = 501;
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorTaskAll, buf, kTaskAllSize), kTaskAllSize);
+  h.memory.poison();
+  expect_ok(h.pidinfo(kTargetPid, kFlavorTaskInfo, buf, kTaskSize), kTaskSize);
+
+  target.info.euid = 502;
+  h.memory.poison();
+  expect_err(h.pidinfo(kTargetPid, kFlavorTaskAll, buf, kTaskAllSize), d::EPERM_);
+  expect_err(h.pidinfo(kTargetPid, kFlavorTaskInfo, buf, kTaskSize), d::EPERM_);
+  expect_err(h.extended(kTargetPid, kFlavorTaskInfo, 1, 1, buf, kTaskSize), d::EPERM_);
+  CHECK(h.memory.all_poison());
+
+  // A lookup that finds no such PID is ESRCH for every flavor and writes nothing.
+  const std::array<uint32_t, 5> flavors{
+      kFlavorTaskAll, kFlavorBsdInfo, kFlavorUniqId, kFlavorCoalition,
+      kFlavorPlatform};
+  for (uint32_t flavor : flavors) {
+    h.memory.poison();
+    expect_err(h.pidinfo(kTargetPid + 1000, flavor, buf, 512), d::ESRCH_);
+    CHECK(h.memory.all_poison());
+  }
+
+  h.context.lookup_process = nullptr;
+  h.context.process_context = nullptr;
+
+  // Self PIDUNIQIDENTIFIERINFO reports the guest parent's unique id too.
+  h.context.parent_pid = 77;
+  h.memory.poison();
+  expect_ok(h.pidinfo(0, kFlavorUniqId, buf, kUniqSize), kUniqSize);
+  CHECK(h.memory.u64(buf + 16) == static_cast<uint64_t>(kGuestPid));
+  CHECK(h.memory.u64(buf + 24) == 77);
+  h.context.parent_pid = 0;
+}
+
 void pid_update(Harness& h) {
   constexpr uint64_t buf = kBase + 3 * kRegion + 16;
   h.memory.poison();
@@ -494,6 +724,8 @@ int main() {
   unknown_requests(h);
   buffer_boundaries_and_faults(h);
   pid_update(h);
+  executable_path(h);
+  cross_pid_proc_info(h);
   std::printf("proc_info_abi_regression: %u synthetic assertions passed\n", g_checks);
   return 0;
 }

@@ -1275,29 +1275,13 @@ Result dispatch(Guest& guest, State& s, uint64_t number, const uint64_t* a) {
                   arm_memory, reinterpret_cast<uint64_t>(data.data()),
                   reinterpret_cast<uint64_t>(data.data() + data.size()));
               const idroid::ScopedTranslatedThread binding(guest.thread);
+              auto sync = workloop_sync(s.scheduler);
               n = idroid::kevent::workloop_collect(
                   id, changes.empty() ? 0 : reinterpret_cast<uint64_t>(changes.data()),
                   static_cast<int>(changes.empty() ? 0 : nchanges),
                   reinterpret_cast<uint64_t>(list),
                   reinterpret_cast<uint64_t>(data.data()), kDataSize, &left, true,
-                  s.thread_port);
-            }
-            // libdispatch may hand a sync owner the queue as part of worker
-            // return, without a separate kevent_id syscall.
-            if (n >= 0) {
-              for (size_t i = 0; i < changes.size(); i += 72) {
-                const auto* slot = changes.data() + i;
-                int16_t filter;
-                uint16_t cflags;
-                uint32_t notes;
-                uint64_t ident;
-                std::memcpy(&filter, slot + 8, sizeof filter);
-                std::memcpy(&cflags, slot + 10, sizeof cflags);
-                std::memcpy(&notes, slot + 24, sizeof notes);
-                std::memcpy(&ident, slot, sizeof ident);
-                if (filter == -17 && (notes & 0x208u) == 8u)
-                  s.scheduler.wake_workloop(id, ident, (cflags & 0x2u) != 0);
-              }
+                  s.thread_port, &sync);
             }
             if (std::getenv("UNROSETTA2_TRACE_SYSCALLS"))
               std::fprintf(stderr, "unrosetta2: wl_return collect id=%#llx n=%d left=%llu\n",

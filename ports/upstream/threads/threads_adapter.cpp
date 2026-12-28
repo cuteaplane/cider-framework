@@ -151,6 +151,7 @@ namespace {
 
 struct Worker;
 thread_local Worker* t_worker = nullptr;
+std::atomic<uint32_t> g_worker_open_signals{0};
 // Live worker host-thread count (defined with the workqueue state below; used by
 // host_thread_main and kill_others).
 extern std::atomic<int> g_active_workers;
@@ -161,9 +162,10 @@ struct Start {
   uint64_t port_key = 0;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
-  uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  uint32_t sigmask = 0;       // creator's Darwin signal mask (ordinary pthreads)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
+  uint32_t initial_policy_state = 0;
 };
 
 bool park_until_request(Worker* w);
@@ -255,13 +257,16 @@ void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
-  guest_signals_set_mask(th, s.sigmask);
+  guest_signals_set_mask(th, s.worker ? kWorkerSigmask : s.sigmask);
   th->thread_port_key = s.port_key;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   // A thread made by a background worker has its niceness: a plain thread starts at the
   // process's own (a worker's is set as it takes its work).
-  if (!s.worker) qos_nice_apply(0);
+  if (!s.worker) {
+    th->qos_policy_state = s.initial_policy_state;
+    set_nice_delta(qos_nice::effective_nice_delta(s.initial_policy_state));
+  }
   if (s.worker) {
     t_worker = s.worker;
     g_active_workers.fetch_add(1, std::memory_order_acq_rel);
@@ -293,10 +298,19 @@ void* host_thread_main(void* arg) {
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
   // once (as every thread did before), rather than wait for ever.
   const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  if (hold) {
+    __atomic_store_n(&th->unstarted, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  }
   if (s.ready) sem_post(s.ready);
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  if (hold) {
+    while (__atomic_exchange_n(&th->startup_lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    __atomic_store_n(&th->unstarted, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&th->startup_lock, 0, __ATOMIC_RELEASE);
+  }
+  wait_task_hold();
   // Arm per-thread syscall-user-dispatch with the guest dispatcher before running
   // guest code, so this thread's guest syscalls (bsdthread_terminate included) are
   // routed to the ikernel instead of executing as raw Linux syscalls. The stub in
@@ -824,6 +838,9 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   Worker* w = t_worker;
   if (!w || !c.th) return false;
   sync_worker_port(c.th, w);
+  const uint32_t closed = c.th->guest_sigmask | (kWorkerSigmask & ~g_worker_open_signals.load());
+  if (closed != c.th->guest_sigmask) guest_signals_set_mask(c.th, closed);
+  ipc::thread_set_voucher_by_key(w->port_key, 0);
   GuestRegs r;
   if (workloop) {
     // Same workloop again if it still has work (its changes applied first).
@@ -1025,6 +1042,12 @@ void kevent_request(bool manager) {
   batch.flush();
 }
 
+int allow_worker_signals(uint32_t mask) {
+  if (mask & ~kWorkerSigmask) return darwin::EINVAL_;
+  g_worker_open_signals.fetch_or(mask);
+  return 0;
+}
+
 void registered() {
   Hold h(g_wq_lock);
   g_wq_draining.store(false, std::memory_order_release);
@@ -1032,7 +1055,11 @@ void registered() {
 
 void qos_nice_set_self(qos_nice::SetSelfAction act) { (void)act; }
 
-void qos_nice_reset_self() {}
+void qos_nice_reset_self(uint32_t initial_qos) {
+  if (auto* th = current_thread())
+    th->qos_policy_state = qos_nice::pack_state(initial_qos, false, false);
+  qos_nice_apply(initial_qos);
+}
 
 bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act) {
   (void)act;
@@ -1047,8 +1074,7 @@ int spawn_state(const GuestState& st, uint32_t port) {
   return spawn(r, port, false, 0);
 }
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_qos) {
-  (void)initial_qos;
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_policy_state) {
   sem_t ready;
   if (sem_init(&ready, 0, 0)) return errno;
   auto* s = new Start{};
@@ -1057,6 +1083,7 @@ int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_qo
   s->port_key = ipc::kobject_key(port, mig::Kobj::kThread);
   s->ready = &ready;
   s->suspended = suspended;
+  s->initial_policy_state = initial_policy_state;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   init_host_thread_attr(&attr, 64 * 1024);
@@ -1123,7 +1150,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.gs_base = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx flags %#x", port,
        (unsigned long long)a[3], flags.upcall());
-  if (int err = spawn(r, port, suspended)) {
+  if (int err = spawn(r, port, suspended, qos_nice::decode_bsdthread_create_state(a[4]))) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
     return trap::Sys::fail(darwin::err(err));

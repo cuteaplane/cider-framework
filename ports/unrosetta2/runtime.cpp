@@ -5,6 +5,8 @@
 
 #include "upstream/machine/platform_clock.h"
 #include "upstream/boot/desktop_services.h"
+#include "upstream/devices/display/translated_gpu_wait.h"
+#include "iosurface.h"
 #include "arch/arm64/exec/backend.h"
 #include "bsd.h"
 #include "arch/arm64/vm/bsd_memory.h"
@@ -50,6 +52,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -58,11 +61,14 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "ipc.h"
+#include "kcdata.h"
 #include "memobj.h"
 #include "kevent.h"
 #include "log.h"
 #include "path.h"
 #include "proc.h"
+#include "pthread_cancel.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
 #include "trap.h"
@@ -220,6 +226,10 @@ struct ProcessContext {
   std::vector<Segment>* cache_segments = nullptr;
   std::array<std::byte, kPageSize> commpage{};
   exec::Transaction pending_exec;
+  bool kernel_exec_images = false;
+  std::string pending_path;
+  int32_t pending_asid = 0;
+  bool pending_spawn_child = false;
   bool preserve_exec_signal_state = false;
   bool main_exited = false;
   bool exit_via_runtime = false;
@@ -498,10 +508,17 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
     return {result.err, result.v0, result.v1};
   }
   if (number == gen::B_kqueue || number == gen::B_guarded_kqueue_np) {
+    bsd::Vfs::Guard guard{};
+    if (number == gen::B_guarded_kqueue_np) {
+      guard.attrs = static_cast<uint32_t>(a[1]);
+      if (!bsd::Vfs::Guard::valid_attrs(guard.attrs)) return {.err = d::EINVAL_};
+      if (!copy_guest_in(guest, a[0], &guard.id, sizeof guard.id)) return {.err = d::EFAULT_};
+      if (!guard.id) return {.err = d::EINVAL_};
+    }
     const idroid::trap::Sys created = idroid::kevent::kqueue_create();
     if (created.err) return {.err = created.err};
     const int host_fd = static_cast<int>(created.v0);
-    const auto installed = vfs->install_kqueue(host_fd);
+    const auto installed = vfs->install_kqueue(host_fd, guard);
     if (installed.err) {
       idroid::kevent::fd_closed(host_fd);
       ::close(host_fd);
@@ -511,7 +528,6 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
       try {
         g_services->queue_bind(static_cast<int>(installed.v0), std::make_shared<OrdinaryQueue>());
       } catch (const std::bad_alloc&) {
-        idroid::kevent::fd_closed(host_fd);
         vfs->close(static_cast<int>(installed.v0));
         return {.err = d::ENOMEM_};
       }
@@ -548,8 +564,7 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
   uint64_t hargs[8] = {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]};
   hargs[0] = kevent_id ? a[0] : workq ? 0 : static_cast<uint64_t>(kq_host);
   bool workloop_thread_request = false;
-  uint64_t workloop_sync_wait = 0;
-  std::vector<std::pair<uint64_t, bool>> sync_wakes;
+  bool has_sync_wait = false;
   uint64_t workloop_request_qos = 0;
   if (nchanges) {
     if (!copy_guest_in(guest, a[1], changes.data(), changes.size()))
@@ -626,23 +641,13 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
         int32_t qos = 0;
         std::memcpy(&qos, slot + 12, sizeof qos);
         std::memcpy(&fflags, slot + 24, sizeof fflags);
-        if ((fflags & 0xcu) && !(fflags & 0x200u)) {
+        if ((fflags & 0x4u) && !(fflags & 0x200u)) {  // NOTE_WL_SYNC_WAIT
           uint64_t ident;
           std::memcpy(&ident, slot, sizeof ident);
-          if (fflags & 4u) {
-            if (!ident || !a[0] || workloop_sync_wait) return {.err = d::EINVAL_};
-            if (!g_services || !g_services->thread_state ||
-                !g_services->thread_state->scheduler.deferred_waits_enabled())
-              return {.err = d::ENOTSUP_};
-            if (guest.pid == 53) std::fprintf(stderr, "wl-wait pid=53 th=%#x id=%#llx ident=%#llx\n",
-                g_services && g_services->thread_state ? g_services->thread_state->thread_port : 0,
-                (unsigned long long)a[0], (unsigned long long)ident);
-            workloop_sync_wait = ident;
-          } else if (ident) {
-            uint16_t cflags = 0;
-            std::memcpy(&cflags, slot + 10, sizeof cflags);
-            sync_wakes.push_back({ident, (cflags & 0x2u) != 0});
-          }
+          if (!ident || !a[0] || has_sync_wait) return {.err = d::EINVAL_};
+          if (!g_services->thread_state->scheduler.deferred_waits_enabled())
+            return {.err = d::ENOTSUP_};
+          has_sync_wait = true;
         }
         if ((fflags & 0x1u /* NOTE_WL_THREAD_REQUEST */) && qos) {
           workloop_thread_request = true;
@@ -794,27 +799,9 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
       hargs[which == 363 ? 5 : 6] = reinterpret_cast<uint64_t>(immediate_timeout);
     }
   }
-  // Keep blocking waits off the host thread. Apply the other changes first,
-  // then suspend the caller at the serialized syscall boundary.
-  if (kevent_id && workloop_sync_wait) {
-    size_t kept = 0;
-    for (size_t i = 0; i < nchanges; ++i) {
-      uint8_t* slot = changes.data() + i * stride;
-      int16_t filter = 0;
-      uint32_t fflags = 0;
-      std::memcpy(&filter, slot + 8, sizeof filter);
-      std::memcpy(&fflags, slot + 24, sizeof fflags);
-      if (filter == -17 && (fflags & 0x4u)) continue;
-      if (kept != i) std::memmove(changes.data() + kept * stride, slot, stride);
-      ++kept;
-    }
-    if (kept == 0) {
-      g_services->deferred_wait = thread::DeferredWait{
-          {a[0], workloop_sync_wait, thread::kWorkloopSyncDomain}, 0, {}};
-      return {};
-    }
-    hargs[2] = kept;
-  }
+  // Register SYNC_WAIT in ikernel before parking the virtual CPU. A later
+  // SYNC_WAKE | EV_DELETE must find this exact knote, including on worker return.
+  auto sync = thread::workloop_sync(g_services->thread_state->scheduler);
   idroid::trap::Ctx dummy{};
   contract::ArmGuestMemoryProvider arm_memory(guest);
   idroid::ipc::TranslatedKeventReceive kevent_receive{&arm_memory, 0, 0};
@@ -826,7 +813,7 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
       idroid::ipc::set_translated_kevent_receive(&kevent_receive);
   const idroid::ScopedTranslatedThread binding(guest.thread);
   const idroid::trap::Sys result =
-      idroid::kevent::kevent(dummy, which, hargs);
+      idroid::kevent::kevent(dummy, which, hargs, kevent_id ? &sync : nullptr);
   idroid::ipc::set_translated_kevent_receive(previous_receive);
   if (kevent_id && (trace_selected_image || std::getenv("UNROSETTA2_TRACE_SYSCALLS") ||
                     trace_pid_enabled(guest.pid)))
@@ -834,10 +821,6 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
                  static_cast<unsigned long long>(a[0]), result.err,
                  static_cast<unsigned long long>(result.v0));
   if (result.err) return {.err = result.err, .v0 = result.v0, .v1 = result.v1};
-  if (g_services && g_services->thread_state) {
-    for (const auto& wake : sync_wakes)
-      g_services->thread_state->scheduler.wake_workloop(a[0], wake.first, wake.second);
-  }
   if (!result.v0) {
     for (const auto& [watch, add] : watch_changes) {
       std::erase(live_watches, watch);
@@ -967,9 +950,9 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
         {state.thread_port, state.tid, thread::kOrdinaryQueueDomain},
         ordinary_deadline, {}, std::move(ordinary_poll)};
   }
-  if (!result.v0 && workloop_sync_wait)
+  if (!result.v0 && sync.wait_ident)
     g_services->deferred_wait = thread::DeferredWait{
-        {a[0], workloop_sync_wait, thread::kWorkloopSyncDomain}, 0, {}};
+        {a[0], sync.wait_ident, thread::kWorkloopSyncDomain}, 0, {}};
   return {.v0 = result.v0, .v1 = result.v1};
 }
 
@@ -1043,18 +1026,41 @@ void rebind_child_after_fork(Guest& guest, int child_pid) {
     }
   }
   if (g_services->thread_state) g_services->thread_state->pid = child_pid;
-  if (g_services->bsd_service) g_services->bsd_service->set_pid(child_pid);
+  live_watches.clear();
+  closed_watches.clear();
+  g_services->queue_reset();
+  if (auto* service = g_services->bsd_service) {
+    service->vfs_for_exec()->forget_reset_kqueues();
+    service->vfs_for_exec()->close_on_fork();
+    service->set_pid(child_pid);
+  }
+}
+
+// The child must drop inherited surface aliases and GPU window receipts
+// against the copied address space, before resuming or installing a new one.
+Sys fork_guest(Guest& guest) {
+  const idroid::ScopedTranslatedThread binding(guest.thread);
+  contract::ArmGuestMemoryProvider memory(guest);
+  api::ScopedGuestMemoryProvider scope(memory);
+  return idroid::proc::fork();
+}
+
+void retire_gpu_client() {
+  if (!idroid::gpu::has_host()) return;
+  idroid::gpu::reset();  // shuts down in-flight sockets before joining readers
+  devices::display::g_gpu_wait.stop();
+  idroid::iosurface::reset();
 }
 
 bsd::Result fork_call(Guest& guest) {
   if (!g_services || !g_services->process) return {.err = d::ENOSYS_};
-  const idroid::ScopedTranslatedThread binding(guest.thread);
-  const idroid::trap::Sys fork = idroid::proc::fork();
+  const idroid::trap::Sys fork = fork_guest(guest);
   if (fork.err) return {.err = fork.err};
   if (fork.v1 == 0) return {.v0 = fork.v0};  // parent gets child guest pid
-  g_services->queue_reset();
   rebind_child_after_fork(guest, static_cast<int>(fork.v0));
-  return {.v0 = 0};
+  // XNU arm64 thread_set_child returns (child pid, 1). It is libsystem,
+  // not the syscall, that converts the child's return value to zero.
+  return {.v0 = fork.v0, .v1 = 1};
 }
 
 bsd::Result wait4_call(Guest& guest, const uint64_t* a) {
@@ -1220,29 +1226,28 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
 
 template <typename Fn>
 bsd::Result call_sysctl(Guest& guest, uint64_t oldp_addr, uint64_t oldlenp_addr,
-                        uint64_t newp_addr, uint64_t newlen, Fn&& fn) {
+                        uint64_t newp_addr, uint64_t newlen, Fn&& fn, size_t max_reply = SIZE_MAX) {
   size_t oldlen = 0;
   const bool has_oldlen = oldlenp_addr != 0;
-  if (has_oldlen && !copy_guest_in(guest, oldlenp_addr, &oldlen, sizeof oldlen))
+  if (oldp_addr && has_oldlen && !copy_guest_in(guest, oldlenp_addr, &oldlen, sizeof oldlen))
     return {.err = d::EFAULT_};
-  if (oldp_addr && oldlen > (1u << 20)) return {.err = d::ENOMEM_};
-  std::vector<uint8_t> oldbuf(oldp_addr ? oldlen : 0);
-  uint8_t dummy = 0;
-  void* oldp_host = nullptr;
-  if (oldp_addr) oldp_host = oldlen ? static_cast<void*>(oldbuf.data()) : &dummy;
+  // Bound process replies by the guest table even for a larger offered range.
+  oldlen = std::min(oldlen, max_reply);
+  if (oldlen > (1u << 20)) return {.err = d::ENOMEM_};
+  uint8_t record[darwin_info::kKinfoProcSize];
+  std::unique_ptr<uint8_t[]> large;
+  if (oldlen > sizeof record) large = std::make_unique_for_overwrite<uint8_t[]>(oldlen);
+  void* oldp_host = oldp_addr ? (large ? large.get() : record) : nullptr;
   if (newp_addr && newlen && !guest_range_ok(guest, newp_addr, newlen, Read))
     return {.err = d::EFAULT_};
   const void* newp_host = newp_addr ? reinterpret_cast<const void*>(1) : nullptr;
   const int err = fn(oldp_host, has_oldlen ? &oldlen : nullptr, newp_host, newlen);
+  if (err && err != d::ENOMEM_) return {.err = err};
+  if (!err && oldp_addr && oldlen && !copy_guest_out(guest, oldp_addr, oldp_host, oldlen))
+    return {.err = d::EFAULT_};
   if (has_oldlen && !copy_guest_out(guest, oldlenp_addr, &oldlen, sizeof oldlen))
     return {.err = d::EFAULT_};
-  if (err) return {.err = err};
-  if (oldp_addr && oldlen) {
-    const size_t n = std::min<size_t>(oldlen, oldbuf.size());
-    if (n && !copy_guest_out(guest, oldp_addr, oldbuf.data(), n))
-      return {.err = d::EFAULT_};
-  }
-  return {};
+  return {.err = err};
 }
 
 bsd::Result shared_file_mmap(Guest& guest, const uint64_t* a) {
@@ -1253,8 +1258,9 @@ bsd::Result shared_file_mmap(Guest& guest, const uint64_t* a) {
   const uint32_t flags = static_cast<uint32_t>(a[3]);
   const int fd = static_cast<int>(a[4]);
   const uint64_t offset = a[5];
-  if (!len || (protection & ~uint32_t{7}) || offset) return {.err = d::ENOTSUP_};
-  if (flags & d::MAP_FIXED_) return {.err = d::ENOTSUP_};
+  if (!len || (protection & ~uint32_t{7}) || offset > uint64_t(INT64_MAX) ||
+      (offset & (kPageSize - 1))) return {.err = d::EINVAL_};
+  if (offset || (flags & d::MAP_FIXED_)) return {.err = d::ENOTSUP_};
   if (len > api::HostOwnedSharedBuffer::kMaxReadOnlyFileBytes) return {.err = d::ENOTSUP_};
   const uint64_t map_len = (len + kPageSize - 1) & ~(kPageSize - 1);
   if (map_len > api::HostOwnedSharedBuffer::kMaxReadOnlyFileBytes) return {.err = d::ENOTSUP_};
@@ -1292,18 +1298,363 @@ bsd::Result shared_file_mmap(Guest& guest, const uint64_t* a) {
   return {.v0 = address};
 }
 
+// macOS 27 libsystem_sandbox uses one 64-bit slot per argument, not a packed
+// audit_token_t. sandbox_proc_getprofilename/getcontainer (0x33) put 0/1 in
+// slot 0, widen token words 5 and 7, and pass a buffer and a size_t * whose
+// value is copied back even on failure. secinitd compares length - 1 bytes:
+// the returned count includes the NUL. Call 4 instead passes capacity by value.
+bool sandbox_audit_target(uint64_t pid, uint64_t version) {
+  if (!pid || pid > INT32_MAX) return false;
+  const uint32_t generation = idroid::proc::generation_of_pid(static_cast<int32_t>(pid));
+  // TASK_AUDIT_TOKEN and Mach trailers use idversion 1. Tokens returned by
+  // responsibility queries may instead carry the process incarnation.
+  return generation && (version == 1 || version == generation);
+}
+
+void record_sandbox_image(const std::string& path) {
+  char canonical[idroid::path::kMax];
+  idroid::proc::record_exec_image(path.c_str(), canonical, sizeof canonical);
+  idroid::sandbox::on_exec(canonical);
+}
+
+bool sandbox_profile_name(int32_t pid, char* name, size_t capacity) {
+  // The shared process table records application of a profile, not a name
+  // for arbitrary compiled bytecode. Only return an actual named profile;
+  // neither the executable's basename nor an app container ID is one.
+  char path[idroid::path::kMax];
+  if (!idroid::proc::sandboxed(pid) || !idroid::proc::path_of(pid, path, sizeof path) ||
+      !path[0]) return false;
+  for (const char* key : {"com.apple.private.sandbox.profile", "seatbelt-profiles"}) {
+    if (idroid::trap::entitlement_strings(path, key, name, capacity) && name[0]) return true;
+  }
+  return false;
+}
+
+// proc::set_container stores at most 511 bytes plus NUL. Reject a longer
+// assignment instead of silently granting access to a truncated path.
+constexpr size_t kContainerCapacity = 512;
+
+int sandbox_container_call(Guest& guest, uint32_t call, uint64_t arg) {
+  if (call == 0x42) {
+    struct { uint64_t pid, version, path; } set;
+    if (!copy_guest_in(guest, arg, &set, sizeof set)) return d::EFAULT_;
+    if (!idroid::sandbox::caller_may_manage_containers()) return d::EPERM_;
+    if (!set.path) return d::EINVAL_;
+    std::string path;
+    if (int e = copy_guest_cstring(guest, set.path, path)) return e;
+    if (path.empty() || path.front() != '/') return d::EINVAL_;
+    if (path.size() >= kContainerCapacity) return d::ENAMETOOLONG_;
+    if (!sandbox_audit_target(set.pid, set.version) ||
+        !idroid::proc::set_container(static_cast<int32_t>(set.pid), path.c_str()))
+      return d::ESRCH_;
+    return 0;
+  }
+
+  uint64_t pid, version, buffer, capacity, size_ptr = 0;
+  bool profile = false;
+  if (call == 4) {
+    struct { uint64_t pid, version, buffer, capacity, audit; } get;
+    if (!copy_guest_in(guest, arg, &get, sizeof get)) return d::EFAULT_;
+    if (get.audit > 1) return d::EINVAL_;
+    pid = get.pid;
+    version = get.version;
+    buffer = get.buffer;
+    capacity = get.capacity;
+    if (get.audit) {
+      if (!sandbox_audit_target(pid, version)) return d::ESRCH_;
+    } else {
+      if (!pid) pid = guest.pid;
+      if (pid > INT32_MAX || !idroid::proc::generation_of_pid(static_cast<int32_t>(pid)))
+        return d::ESRCH_;
+    }
+  } else {
+    struct { uint64_t selector, pid, version, buffer, size_ptr; } get;
+    if (!copy_guest_in(guest, arg, &get, sizeof get)) return d::EFAULT_;
+    if (get.selector > 1) return d::EINVAL_;
+    profile = get.selector == 0;
+    pid = get.pid;
+    version = get.version;
+    if (!sandbox_audit_target(pid, version)) return d::ESRCH_;
+    buffer = get.buffer;
+    size_ptr = get.size_ptr;
+    if (!copy_guest_in(guest, size_ptr, &capacity, sizeof capacity) ||
+        !guest_range_ok(guest, size_ptr, sizeof capacity, Write)) return d::EFAULT_;
+  }
+  if (capacity && !guest_range_ok(guest, buffer, capacity, Write)) return d::EFAULT_;
+  const int32_t target = static_cast<int32_t>(pid);
+  char value[kContainerCapacity];
+  const bool found = profile ? sandbox_profile_name(target, value, sizeof value)
+                             : idroid::proc::container_of_pid(target, value, sizeof value);
+  if (call == 0x33 && std::getenv("UNROSETTA2_TRACE_SPECIAL_REPLY"))
+    std::fprintf(stderr, "sandbox-proc pid=%lu target=%d version=%lu %s=%s capacity=%lu\n",
+                 guest.pid, target, version, profile ? "profile" : "container",
+                 found ? value : "<none>", capacity);
+  if (!found) return profile ? d::ENOENT_ : d::ENOTSUP_;
+  const uint64_t need = std::strlen(value) + 1;
+  if (size_ptr && !copy_guest_out(guest, size_ptr, &need, sizeof need)) return d::EFAULT_;
+  if (capacity < need) return size_ptr ? d::ERANGE_ : d::ENOMEM_;
+  return copy_guest_out(guest, buffer, value, need) ? 0 : d::EFAULT_;
+}
+
+// App-container privacy registration belongs to the directory, not the open
+// descriptor or the process that registered it. Keep it in the boot's shared
+// arena: the firmware may be read-only, and a guest-writable xattr would not
+// be an authoritative registration. This is distinct from assigning a PID's
+// container, which may happen later when it consumes the secinitd extension.
+struct ProtectedContainers {
+  struct Entry {
+    dev_t device;
+    ino_t inode;
+    Entry* next;
+  };
+  idroid::shm::Lock lock;
+  Entry* head;
+
+  int apply(const struct stat& st, uint32_t call, uint8_t& flags) {
+    idroid::shm::Hold hold(lock);
+    Entry** link = &head;
+    while (*link && ((*link)->device != st.st_dev || (*link)->inode != st.st_ino))
+      link = &(*link)->next;
+    if (call == 0x4b && !*link) {
+      auto* entry = idroid::shm::make<Entry>();
+      *entry = {st.st_dev, st.st_ino, nullptr};
+      *link = entry;
+    } else if (call == 0x4c) {
+      auto* entry = *link;
+      if (!entry) return d::ENOENT_;
+      *link = entry->next;
+      idroid::shm::free(entry);
+    }
+    // _sandbox_check_protected_app_container unpacks bits 0 and 1 from
+    // one byte. Report the registration only; no additional protection.
+    flags = *link && call != 0x4c ? 1 : 0;
+    return 0;
+  }
+};
+ProtectedContainers* protected_containers;
+
+// rootless_mkdir_nounlink uses Sandbox calls 0x105 and 0x108 with the same
+// two-word request: a sign-extended fd followed by a pointer to the storage
+// class string. The overlay cannot persist APFS's com.apple.rootless xattr,
+// so retain the class by vnode identity for the paired set/check operations.
+constexpr size_t kStorageClassCapacity = 256;
+struct RootlessStorageClasses {
+  struct Entry {
+    dev_t device;
+    ino_t inode;
+    char value[kStorageClassCapacity];
+    Entry* next;
+  };
+  idroid::shm::Lock lock;
+  Entry* head;
+
+  int set(const struct stat& st, std::string_view value) {
+    if (value.size() >= kStorageClassCapacity) return d::ENAMETOOLONG_;
+    idroid::shm::Hold hold(lock);
+    Entry* entry = head;
+    while (entry && (entry->device != st.st_dev || entry->inode != st.st_ino))
+      entry = entry->next;
+    if (!entry) {
+      entry = idroid::shm::make<Entry>();
+      if (!entry) return d::ENOMEM_;
+      entry->device = st.st_dev;
+      entry->inode = st.st_ino;
+      entry->next = head;
+      head = entry;
+    }
+    std::memcpy(entry->value, value.data(), value.size());
+    entry->value[value.size()] = '\0';
+    return 0;
+  }
+
+  int check(const struct stat& st, std::string_view value) {
+    idroid::shm::Hold hold(lock);
+    for (Entry* entry = head; entry; entry = entry->next) {
+      if (entry->device != st.st_dev || entry->inode != st.st_ino) continue;
+      return std::string_view(entry->value) == value ? 0 : d::EPERM_;
+    }
+    return d::ENOATTR_;
+  }
+};
+RootlessStorageClasses* rootless_storage_classes;
+
+int sandbox_storage_class_call(Guest& guest, uint32_t call, uint64_t arg) {
+  // libsystem_sandbox's rootless_set_storage_class and
+  // rootless_mkdir_nounlink both pass { int64_t fd, const char* class }.
+  // The wrapper sign-extends the fd before storing it in the request.
+  struct { int64_t fd; uint64_t class_ptr; } request{};
+  if (!copy_guest_in(guest, arg, &request, sizeof request)) return d::EFAULT_;
+  if (!request.class_ptr) return d::EINVAL_;
+  if (request.fd < 0 || request.fd > INT32_MAX) return d::EBADF_;
+  std::string storage_class;
+  if (int e = copy_guest_cstring(guest, request.class_ptr, storage_class)) return e;
+  if (storage_class.empty()) return d::EINVAL_;
+  if (storage_class.size() >= kStorageClassCapacity) return d::ENAMETOOLONG_;
+  auto* vfs = g_services && g_services->bsd_service ?
+      g_services->bsd_service->vfs_for_exec() : nullptr;
+  if (!vfs) return d::EBADF_;
+  struct stat st{};
+  if (int e = vfs->fstat(static_cast<int>(request.fd), st)) return e;
+  if (!rootless_storage_classes) return d::ENOTSUP_;
+
+  const int fd = static_cast<int>(request.fd);
+  const std::string xattr = "com.apple.rootless";
+  int result = 0;
+  if (call == 261) {
+    // The guest root may be a read-only firmware view even though rootless
+    // metadata is mutable on the vnode. Persist the xattr when the overlay
+    // permits it, but always retain the class in the boot-shared vnode table;
+    // that table is authoritative when the host filesystem rejects xattrs.
+    const auto written = vfs->fsetxattr(fd, xattr, storage_class.data(),
+                                        storage_class.size(), 0);
+    (void)written;
+    result = rootless_storage_classes->set(st, storage_class);
+  } else {
+    char stored[kStorageClassCapacity]{};
+    const auto read = vfs->fgetxattr(fd, xattr, stored, sizeof stored, 0);
+    if (!read.err) {
+      if (read.v0 > sizeof stored) {
+        result = d::ERANGE_;
+      } else {
+        result = std::string_view(stored, static_cast<size_t>(read.v0)) == storage_class
+                   ? 0 : d::EPERM_;
+      }
+    } else if (read.err == d::ENOATTR_) {
+      // Host filesystems without user-xattr support are represented by the
+      // boot-shared vnode table populated by call 261.
+      result = rootless_storage_classes->check(st, storage_class);
+    } else {
+      result = read.err;
+    }
+  }
+  if (std::getenv("UNROSETTA2_TRACE_SECINIT"))
+    std::fprintf(stderr, "sandbox-storage pid=%lu call=%#x fd=%d class='%s' result=%d\n",
+                 guest.pid, call, fd, storage_class.c_str(), result);
+  return result;
+}
+
+// getpath returns the resolved guest path of the open file, not the spelling
+// supplied to open. macOS registers <id>/Data, including in the root home;
+// iOS's Data/Application/<id> directory is itself the data root.
+std::string_view app_container_root(const std::string& path) {
+  std::string_view dir(path);
+  constexpr std::string_view root_home = "/private/var/root/Library/Containers/";
+  if (dir.starts_with(root_home)) {
+    if (!dir.ends_with("/Data")) return {};
+    dir.remove_suffix(5);
+    if (dir.size() <= root_home.size() || dir.find('/', root_home.size()) != dir.npos)
+      return {};
+    return dir;
+  }
+  char root[idroid::sandbox::kMaxPathLen];
+  if (!idroid::sandbox::extract_app_container_root(path.c_str(), root, sizeof root)) return {};
+  if (dir.starts_with("/Users/")) {
+    if (!dir.ends_with("/Data")) return {};
+    dir.remove_suffix(5);
+  }
+  return dir == root ? dir : std::string_view{};
+}
+
+int sandbox_protection_call(Guest& guest, uint32_t call, uint64_t arg) {
+  // macOS 27: register/unregister take one sign-extended fd slot. Only
+  // check has a second slot, the address of an output byte.
+  struct { int64_t fd; uint64_t output; } request{};
+  if (!copy_guest_in(guest, arg, &request, call == 0x4d ? sizeof request : sizeof request.fd))
+    return d::EFAULT_;
+  auto* vfs = g_services && g_services->bsd_service ? g_services->bsd_service->vfs_for_exec() : nullptr;
+  if (!vfs || request.fd < 0 || request.fd > INT32_MAX) return d::EBADF_;
+  const int fd = static_cast<int>(request.fd);
+  struct stat st{};
+  if (int e = vfs->fstat(fd, st)) return e;
+  if (!S_ISDIR(st.st_mode)) return d::EINVAL_;
+  std::string path;
+  if (int e = vfs->getpath(fd, path)) return e;
+  const auto root = app_container_root(path);
+  if (root.empty()) return d::EPERM_;
+  if (call != 0x4d && !idroid::sandbox::caller_may_manage_containers()) {
+    char self[kContainerCapacity], canonical[idroid::sandbox::kMaxPathLen];
+    if (call != 0x4b || !idroid::proc::self_container(self, sizeof self) ||
+        !idroid::sandbox::normalize_guest_path(self, canonical, sizeof canonical) ||
+        (root != canonical && path != canonical)) return d::EPERM_;
+  }
+  uint8_t flags;
+  if (int e = protected_containers->apply(st, call, flags)) return e;
+  if (call == 0x4d && !copy_guest_out(guest, request.output, &flags, sizeof flags))
+    return d::EFAULT_;
+  if (std::getenv("UNROSETTA2_TRACE_SECINIT"))
+    std::fprintf(stderr, "sandbox-protection pid=%lu call=%#x fd=%d path=%s flags=%u\n",
+                 guest.pid, call, fd, path.c_str(), flags);
+  return 0;
+}
+
+int sandbox_extension_call(Guest& guest, uint32_t call, uint64_t arg) {
+  namespace sb = idroid::sandbox;
+  if (call == 7) {
+    int64_t handle;
+    if (!copy_guest_in(guest, arg, &handle, sizeof handle)) return d::EFAULT_;
+    return sb::release_extension(handle);
+  }
+  char token[sb::kMaxTokenLen];
+  if (call == 5) {
+    struct { uint64_t cls, type, subject, flags, output, pid, version; } issue;
+    if (!copy_guest_in(guest, arg, &issue, sizeof issue)) return d::EFAULT_;
+    // _sandbox_extension_issue_file_to_process sets both flags; the
+    // by-pid variant sets only the first and supplies no idversion.
+    if ((issue.flags & 0x20000) && !sandbox_audit_target(issue.pid, issue.version))
+      return d::ESRCH_;
+    if (issue.pid > INT32_MAX || ((issue.flags & 0x10000) && !issue.pid)) return d::ESRCH_;
+    const int32_t target = static_cast<int32_t>(issue.pid);
+    if (target && !(issue.flags & 0x20000) && !idroid::proc::generation_of_pid(target))
+      return d::ESRCH_;
+    std::string cls, subject;
+    if (issue.cls) {
+      if (int e = copy_guest_cstring(guest, issue.cls, cls)) return e;
+    } else {
+      cls = "com.apple.app-sandbox.read-write";
+    }
+    if (issue.subject) {
+      if (int e = copy_guest_cstring(guest, issue.subject, subject)) return e;
+    }
+    const bool container = cls == "com.apple.sandbox.container";
+    if (container && (subject.empty() || subject.front() != '/')) return d::EINVAL_;
+    if (container && subject.size() >= kContainerCapacity) return d::ENAMETOOLONG_;
+    if (int e = sb::issue_extension(cls.c_str(), static_cast<uint32_t>(issue.type),
+                                    subject.c_str(), issue.flags, target, token, sizeof token))
+      return e;
+    if (!copy_guest_out(guest, issue.output, token, std::strlen(token) + 1)) return d::EFAULT_;
+    if (container) idroid::proc::issue_container(target, subject.c_str());
+    return 0;
+  }
+  struct { uint64_t token, length, handle; } consume;
+  if (!copy_guest_in(guest, arg, &consume, sizeof consume)) return d::EFAULT_;
+  if (!consume.length || consume.length > sizeof token) return d::EINVAL_;
+  if (!copy_guest_in(guest, consume.token, token, consume.length) ||
+      (consume.handle && !guest_range_ok(guest, consume.handle, sizeof(int64_t), Write)))
+    return d::EFAULT_;
+  int64_t handle;
+  char path[sb::kMaxSubjectLen];
+  if (int e = sb::consume_extension(token, consume.length, &handle, path, sizeof path)) return e;
+  if (consume.handle && !copy_guest_out(guest, consume.handle, &handle, sizeof handle)) {
+    sb::release_extension(handle);
+    return d::EFAULT_;
+  }
+  if (path[0]) sb::assign_container(handle, path);
+  return 0;
+}
+
 bsd::Result info_call(Guest& guest, uint64_t number, const uint64_t* a) {
   const auto slice = g_services && g_services->process ?
       g_services->process->active_image.process_slice : api::ArchSlice::unknown;
   if (number == gen::B_sysctl) {
-    if (a[1] > 64) return {.err = d::EINVAL_};
-    std::vector<int> mib(static_cast<size_t>(a[1]));
-    if (!mib.empty() && !copy_guest_in(guest, a[0], mib.data(), mib.size() * sizeof(int)))
+    int mib[64];
+    if (a[1] > std::size(mib)) return {.err = d::EINVAL_};
+    const auto namelen = static_cast<unsigned>(a[1]);
+    if (namelen && !copy_guest_in(guest, a[0], mib, namelen * sizeof(int)))
       return {.err = d::EFAULT_};
     // libc's sysctlbyname(3) first resolves the name through sysctl.name2oid
     // ({CTL_UNSPEC, 3}): newp/newlen hold the name, oldp/oldlenp receive the
     // resulting MIB. It then issues an ordinary sysctl on that MIB.
-    if (mib.size() == 2 && mib[0] == 0 && mib[1] == 3) {
+    if (namelen == 2 && mib[0] == 0 && mib[1] == 3) {
       if (!a[4] || !a[5] || a[5] > 4096) return {.err = d::EINVAL_};
       std::string name(static_cast<size_t>(a[5]), '\0');
       if (!copy_guest_in(guest, a[4], name.data(), name.size())) return {.err = d::EFAULT_};
@@ -1331,20 +1682,17 @@ bsd::Result info_call(Guest& guest, uint64_t number, const uint64_t* a) {
         return {.err = d::EFAULT_};
       return {};
     }
-    if (a[4] && a[5]) {
-      // Writes to known OIDs are accepted and ignored, matching the native
-      // adapter; unknown OIDs still report ENOENT.
+    const size_t proc_limit = darwin_info::kern_proc_reply_limit(mib, namelen);
+    if (a[4] && a[5] && !proc_limit) {
+      // Writes to known static OIDs are accepted and ignored, matching the
+      // native adapter; unknown OIDs still report ENOENT.
       size_t required = 0;
-      if (int e = darwin_info::sysctl(mib.data(), static_cast<unsigned>(mib.size()),
-                                      nullptr, &required, nullptr, 0, slice))
-        return {.err = e};
-      return {};
+      return {.err = darwin_info::sysctl(mib, namelen, nullptr, &required, nullptr, 0, slice)};
     }
     return call_sysctl(guest, a[2], a[3], a[4], a[5],
                        [&](void* oldp, size_t* oldlenp, const void* newp, size_t newlen) {
-                         return darwin_info::sysctl(mib.data(), static_cast<unsigned>(mib.size()),
-                                                    oldp, oldlenp, newp, newlen, slice);
-                       });
+                         return darwin_info::sysctl(mib, namelen, oldp, oldlenp, newp, newlen, slice);
+                       }, proc_limit ? proc_limit : SIZE_MAX);
   }
   if (number == gen::B_sysctlbyname) {
     std::string name;
@@ -1395,41 +1743,6 @@ bsd::Result info_call(Guest& guest, uint64_t number, const uint64_t* a) {
       number == gen::B_coalition_ledger || number == gen::B_objc_bp_assist_cfg_np ||
       number == gen::B_pid_shutdown_sockets || number == gen::B_audit)
     return {};
-  if (number == gen::B_setaudit_addr) {
-    if (!a[0] || a[1] < 48) return {.err = d::EINVAL_};
-    uint8_t addr[48]{};
-    if (!copy_guest_in(guest, a[0], addr, sizeof addr)) return {.err = d::EFAULT_};
-    int32_t asid = 0;
-    std::memcpy(&asid, addr + 36, sizeof asid);
-    if (asid == -1 || asid == 0) {
-      asid = 100001;
-      std::memcpy(addr + 36, &asid, sizeof asid);
-      if (!copy_guest_out(guest, a[0], addr, sizeof addr)) return {.err = d::EFAULT_};
-    }
-    return {};
-  }
-  if (number == gen::B_getaudit_addr) {
-    if (!a[0] || !a[1] || a[1] > 4096) return {.err = d::EINVAL_};
-    std::vector<uint8_t> addr(static_cast<size_t>(a[1]), 0);
-    if (addr.size() >= 4) {
-      const int32_t auid = -1;
-      std::memcpy(addr.data(), &auid, sizeof auid);
-    }
-    if (addr.size() >= 40) {
-      const int32_t asid = 100001;
-      std::memcpy(addr.data() + 36, &asid, sizeof asid);
-    }
-    if (!copy_guest_out(guest, a[0], addr.data(), addr.size())) return {.err = d::EFAULT_};
-    return {};
-  }
-  if (number == gen::B_audit_session_self)
-    return {.v0 = idroid::ipc::kobject_port(idroid::mig::Kobj::kAuditSession, 1)};
-  if (number == gen::B_audit_session_port) {
-    if (!a[1]) return {.err = d::EFAULT_};
-    const uint32_t port = idroid::ipc::kobject_port(idroid::mig::Kobj::kAuditSession, 1);
-    if (!copy_guest_out(guest, a[1], &port, sizeof port)) return {.err = d::EFAULT_};
-    return {};
-  }
   if (number == gen::B___mac_syscall) {
     std::string policy;
     if (int e = copy_guest_cstring(guest, a[0], policy)) return {.err = e};
@@ -1441,16 +1754,19 @@ bsd::Result info_call(Guest& guest, uint64_t number, const uint64_t* a) {
       const uint32_t call = static_cast<uint32_t>(a[1]);
       const uint64_t arg = a[2];
       if (call == 0) {
-        // sandbox_init(3): Cider has no MAC sandbox enforcement backend. Match
-        // WSM and record the process as sandbox-initialized without pretending
-        // to enforce a profile; see security-gaps.md.
+        // Applying bytecode alone does not authenticate a container. secinitd
+        // separately issues a targeted extension that the client must consume.
+        idroid::proc::set_sandboxed();
         return {};
       }
-      if (call == 261) {
-        // rootless_convert_to_datavault: the overlay has no APFS datavault
-        // flag to convert; accept the compatibility request (see security gaps).
-        return {};
-      }
+      if (call == 4 || call == 0x33 || call == 0x42)
+        return {.err = sandbox_container_call(guest, call, arg)};
+      if (call >= 5 && call <= 7)
+        return {.err = sandbox_extension_call(guest, call, arg)};
+      if (call >= 0x4b && call <= 0x4d)
+        return {.err = sandbox_protection_call(guest, call, arg)};
+      if (call == 261 || call == 264)
+        return {.err = sandbox_storage_class_call(guest, call, arg)};
       if (call != 2 || !arg) return {.err = d::EPERM_};
       uint64_t words[8]{};
       if (!copy_guest_in(guest, arg, words, sizeof words)) return {.err = d::EFAULT_};
@@ -1460,6 +1776,10 @@ bsd::Result info_call(Guest& guest, uint64_t number, const uint64_t* a) {
        const uint64_t path_ptr = words[4];
        const uint64_t storage_ptr = words[7];
        uint64_t trusted = 0;
+       if (!op_ptr) {
+         const int32_t pid = static_cast<int32_t>(words[1]);
+         trusted = idroid::proc::sandboxed(pid ? pid : idroid::proc::self_pid());
+       }
        if (selector == 0xf0 && op_ptr) {
          std::string op, path;
          if (int e = copy_guest_cstring(guest, op_ptr, op)) return {.err = e};
@@ -1557,6 +1877,57 @@ bsd::Result info_call(Guest& guest, uint64_t number, const uint64_t* a) {
     return {.err = d::EPERM_};
   }
   return {.err = d::ENOSYS_};
+}
+
+// secinitd and its container service report registration errors in XPC replies
+// rather than on stderr. Never dump the reply's profile data or extensions.
+void trace_secinit_reply(Guest& guest, const uint64_t* args) {
+  const auto* vfs = g_services->bsd_service ? g_services->bsd_service->vfs_for_exec() : nullptr;
+  if (!vfs) return;
+  const auto& image = vfs->main_executable();
+  const bool mcm = image == "/usr/libexec/containermanagerd" ||
+                   image == "/usr/libexec/containermanagerd_system";
+  if (!mcm && image != "/usr/libexec/secinitd") return;
+  uint64_t address = args[0];
+  uint32_t size = static_cast<uint32_t>(args[2] >> 32);
+  if (args[1] & 0x100000000ULL) {  // mach_msg2 vector mode
+    uint64_t vector[3];
+    if (!copy_guest_in(guest, address, vector, sizeof vector)) return;
+    address = vector[0];
+    size = static_cast<uint32_t>(vector[2]);
+  }
+  char bytes[4096];
+  if (size < 64 || size > sizeof bytes || !copy_guest_in(guest, address, bytes, size)) return;
+  const std::string_view body(bytes, size);
+  static constexpr std::string_view secinit_keys[] = {
+      "SECINITD_REPLY_MESSAGE_FAILURE_REASON", "SECINITD_REPLY_MESSAGE_FAILURE_SIGNATURE",
+      "SECINITD_FAILURE_ERROR_DOMAIN", "SECINITD_FAILURE_ERROR_CODE"};
+  static constexpr std::string_view mcm_keys[] = {
+      "ErrorType", "ErrorCategory", "ErrorPOSIXErrno", "ErrorPath", "ErrorMessage"};
+  const std::span<const std::string_view> keys = mcm
+      ? std::span<const std::string_view>(mcm_keys) : std::span<const std::string_view>(secinit_keys);
+  for (const auto key : keys) {
+    const size_t pos = body.find(key);
+    if (pos == body.npos || pos + key.size() >= size || body[pos + key.size()] != '\0') continue;
+    // libxpc pads dictionary keys to four bytes, then writes a u32 type
+    // and either an int64 payload or a u32 length and terminated string.
+    const size_t value = (pos + key.size() + 4) & ~size_t{3};
+    if (value + 8 > size) continue;
+    uint32_t type, length;
+    std::memcpy(&type, bytes + value, 4);
+    std::memcpy(&length, bytes + value + 4, 4);
+    if (type == 0x9000 && length <= size - value - 8)
+      std::fprintf(stderr, "secinit-reply pid=%lu id=%#x remote=%#x %.*s=%.*s\n", guest.pid,
+                   static_cast<unsigned>(args[4] >> 32), static_cast<unsigned>(args[3]),
+                   static_cast<int>(key.size()), key.data(), static_cast<int>(length), bytes + value + 8);
+    else if ((type == 0x3000 || type == 0x4000) && value + 12 <= size) {
+      int64_t code;
+      std::memcpy(&code, bytes + value + 4, sizeof code);
+      std::fprintf(stderr, "secinit-reply pid=%lu id=%#x remote=%#x %.*s=%ld\n", guest.pid,
+                   static_cast<unsigned>(args[4] >> 32), static_cast<unsigned>(args[3]),
+                   static_cast<int>(key.size()), key.data(), code);
+    }
+  }
 }
 
 bsd::Result exit_call(Guest& guest, const uint64_t* args) {
@@ -1773,6 +2144,9 @@ void dispatch(Guest& guest, Trap& trap) {
           }
           result = static_cast<uint64_t>(static_cast<uint32_t>(kr));
         } else if (magnitude == 47) {
+          if ((args[1] & 1) && (args[4] >> 32) == 0x20000000 &&
+              std::getenv("UNROSETTA2_TRACE_SECINIT"))
+            trace_secinit_reply(guest, args);
           // A translated IOKit io_service_open_extended call may carry an empty
           // out-of-line descriptor for its optional properties dictionary.
           // The shared kobject path rejects all OOL inputs; an empty descriptor
@@ -1816,12 +2190,6 @@ void dispatch(Guest& guest, Trap& trap) {
             }
           }
           result = mach::dispatch(guest, *g_services->mach_state, magnitude, args);
-        } else if (magnitude == gen::M_iokit_user_client_trap) {
-          // iokit_user_client_trap(connect, index, p1..p6): the display
-          // adapter owns the translated IOSurfaceRoot trap ABI; the guest
-          // never receives a host pointer, so the arguments are forwarded
-          // exactly as decoded and the seed output stays in guest memory.
-          result = mach::dispatch(guest, *g_services->mach_state, magnitude, args);
         } else if (magnitude >= 51 && magnitude <= 53) {
           // macx_triggers / backing_store_suspend / backing_store_recovery:
           // there is no host swap or kernel backing-store daemon to drive.
@@ -1833,18 +2201,21 @@ void dispatch(Guest& guest, Trap& trap) {
           } else if (magnitude == 92) {
             result = static_cast<uint64_t>(static_cast<uint32_t>(
                 idroid::ipc::mk_timer_destroy(static_cast<uint32_t>(args[0]))));
-          } else if (magnitude == 93) {
-            result = static_cast<uint64_t>(static_cast<uint32_t>(
-                idroid::ipc::mk_timer_arm(static_cast<uint32_t>(args[0]), args[1])));
           } else if (magnitude == 94) {
             uint64_t when = 0;
             int kr = idroid::ipc::mk_timer_cancel(static_cast<uint32_t>(args[0]), &when);
-            if (!kr && args[1] && !copy_guest_out(guest, args[1], &when, sizeof when))
-              kr = 4;
-            result = static_cast<uint64_t>(static_cast<uint32_t>(kr));
+            if (!kr && args[1]) {
+              const auto ticks = api::ns_to_ticks(when, api::kArm64Clock);
+              if (!copy_guest_out(guest, args[1], &ticks, sizeof ticks)) kr = 4;
+            }
+            result = static_cast<uint32_t>(kr);
           } else {
-            result = static_cast<uint64_t>(static_cast<uint32_t>(
-                idroid::ipc::mk_timer_arm(static_cast<uint32_t>(args[0]), args[2])));
+            // The IPC timer queue compares absolute nanoseconds; ARM callers
+            // supply 24 MHz ticks. Round up so cancellation recovers the tick.
+            const uint64_t ticks = args[magnitude == 93 ? 1 : 2];
+            const auto deadline = api::ticks_to_ns_ceil(ticks, api::kArm64Clock);
+            result = static_cast<uint32_t>(
+                idroid::ipc::mk_timer_arm(static_cast<uint32_t>(args[0]), deadline));
           }
         } else {
           result = mach::dispatch(guest, *g_services->mach_state, magnitude, args);
@@ -2121,10 +2492,6 @@ void dispatch(Guest& guest, Trap& trap) {
       std::fprintf(stderr, "reboot request pid=%lu flags=%#lx reason=%.256s\n",
                    guest.pid, args[0], reason.c_str());
   }
-  if (number == gen::B_persona)
-    std::fprintf(stderr, "unrosetta2-persona-pc pid=%lu pc=%#llx\n",
-                 static_cast<unsigned long>(guest.pid),
-                 static_cast<unsigned long long>(guest.pc));
   uint64_t trace_args[8]{};
   if (trace) {
     for (size_t i = 0; i < std::size(trace_args); ++i) trace_args[i] = args[i];
@@ -2137,6 +2504,22 @@ void dispatch(Guest& guest, Trap& trap) {
         std::fprintf(stderr, "unrosetta2: %s: %s\n", what, text.c_str());
     };
     if (number == gen::B_openat) trace_string("openat", args[1], 1024);
+    // Foundation reports an uncaught exception via writev before libc++abi
+    // writes its much shorter termination message. Only trace guest stderr.
+    if ((number == gen::B_writev || number == gen::B_writev_nocancel) &&
+        args[0] == 2 && args[2] <= 1024 && args[1] <= UINT64_MAX - args[2] * 16) {
+      char text[4096];
+      size_t used = 0;
+      for (uint64_t i = 0; i < args[2] && used < sizeof text; ++i) {
+        uint64_t vec[2];
+        if (!copy_guest_in(guest, args[1] + i * sizeof vec, vec, sizeof vec)) break;
+        const size_t n = std::min<uint64_t>(vec[1], sizeof text - used);
+        if (n && !copy_guest_in(guest, vec[0], text + used, n)) break;
+        used += n;
+      }
+      if (used) std::fprintf(stderr, "unrosetta2: writev(2) pid=%lu: %.*s\n",
+                             static_cast<unsigned long>(guest.pid), static_cast<int>(used), text);
+    }
     if ((number == gen::B_write || number == gen::B_write_nocancel) &&
         (args[0] == 2 || args[0] == 3) && args[2] <= 4096) {
       // Only trace the human-readable stderr path; never dump guest files.
@@ -2162,7 +2545,8 @@ void dispatch(Guest& guest, Trap& trap) {
         }
       }
     }
-    if (number == gen::B_open || number == gen::B_open_nocancel)
+    if (number == gen::B_open || number == gen::B_open_nocancel ||
+        number == gen::B_guarded_open_np || number == gen::B_guarded_open_dprotected_np)
       trace_string("open", args[0], 1024);
     if (number == gen::B_abort_with_payload ||
         number == gen::B_terminate_with_payload) {
@@ -2242,12 +2626,25 @@ void dispatch(Guest& guest, Trap& trap) {
         },
         g_services ? g_services->bsd_service : nullptr);
     result = {r.err, r.v0, 0};
+  } else if (number == gen::B_setaudit_addr || number == gen::B_getaudit_addr ||
+             number == gen::B_audit_session_self || number == gen::B_audit_session_port ||
+             number == gen::B_audit_session_join || number == gen::B_auditon ||
+             number == gen::B_setauid || number == gen::B_getauid || number == gen::B_ptrace ||
+             number == gen::B_gethostuuid ||
+             ((number == gen::B_csops || number == gen::B_csops_audittoken) &&
+              g_services && g_services->process && g_services->process->kernel_exec_images)) {
+    // Mach audit trailers, session ports and BSD identity queries must all
+    // refer to the same ikernel process, including across fork and SETEXEC.
+    // gethostuuid likewise uses IOKit's per-installation device identity.
+    contract::ArmGuestMemoryProvider memory(guest);
+    api::ScopedGuestMemoryProvider scope(memory);
+    idroid::trap::Ctx context{nullptr, guest.thread};
+    const auto r = idroid::trap::bsd(context, static_cast<int>(number), args);
+    result = {r.err, r.v0, r.v1};
   } else if (number == gen::B_sysctl || number == gen::B_sysctlbyname ||
              number == gen::B_csops || number == gen::B_csops_audittoken ||
              number == gen::B___mac_syscall || number == gen::B_proc_rlimit_control ||
              number == gen::B_setlogin || number == gen::B_iopolicysys ||
-             number == gen::B_setaudit_addr || number == gen::B_getaudit_addr ||
-             number == gen::B_audit_session_self || number == gen::B_audit_session_port ||
              number == gen::B_system_override ||
              number == gen::B_process_policy || number == gen::B_proc_uuid_policy ||
              number == gen::B_usrctl || number == gen::B_ledger ||
@@ -2285,10 +2682,6 @@ void dispatch(Guest& guest, Trap& trap) {
   } else if (number == gen::B_close || number == gen::B_close_nocancel ||
              number == gen::B_guarded_close_np) {
     if (g_services && g_services->bsd_service) {
-      if (auto* vfs = g_services->bsd_service->vfs_for_exec()) {
-        const int host_fd = vfs->host_fd_of_guest(static_cast<int>(args[0]));
-        if (host_fd >= 0) idroid::kevent::fd_closed(host_fd);
-      }
       result = g_services->bsd_service->dispatch(guest, number, args);
       if (!result.err) {
         g_services->queue_bind(static_cast<int>(args[0]), nullptr);
@@ -2321,10 +2714,6 @@ void dispatch(Guest& guest, Trap& trap) {
     }
   } else if (g_services && g_services->bsd_service) {
     auto* vfs = g_services->bsd_service->vfs_for_exec();
-    const int replaced_host =
-        vfs && number == gen::B_dup2 && args[0] != args[1]
-            ? vfs->host_fd_of_guest(static_cast<int>(args[1]))
-            : -1;
     if (number == gen::B_proc_info && args[0] == 2 && args[2] == 20 &&
                g_services->process &&
                (args[1] == 0 ||
@@ -2338,7 +2727,8 @@ void dispatch(Guest& guest, Trap& trap) {
       else if (!copy_guest_out(guest, args[4], info, sizeof info)) result = {d::EFAULT_, 0, 0};
       else result = {0, sizeof info, 0};
     } else {
-      const uint32_t parent = (number == gen::B_getppid || number == gen::B_proc_info) &&
+      const uint32_t parent = (number == gen::B_getppid || number == gen::B_proc_info ||
+                               number == gen::B_proc_info_extended_id) &&
                               g_services->process && g_services->process->pid > 1
           ? static_cast<uint32_t>(idroid::proc::getppid().v0) : 0;
       result = g_services->bsd_service->dispatch(guest, number, args, parent);
@@ -2346,20 +2736,11 @@ void dispatch(Guest& guest, Trap& trap) {
           (number == gen::B_read || number == gen::B_read_nocancel) &&
           defer_watcher_read(guest, *vfs, number, args)) return;
     }
-    if (!result.err && vfs) {
-      auto notify_dup = [&](int from_guest, int to_guest) {
-        g_services->queue_dup(from_guest, to_guest);
-        const int from = vfs->host_fd_of_guest(from_guest);
-        const int to = vfs->host_fd_of_guest(to_guest);
-        if (from >= 0 && to >= 0 && from != to)
-          idroid::kevent::fd_duplicated(from, to);
-      };
-      if (number == gen::B_dup || number == gen::B_dup2)
-        notify_dup(static_cast<int>(args[0]), static_cast<int>(result.v0));
-      else if ((number == gen::B_fcntl || number == gen::B_fcntl_nocancel) &&
-               static_cast<int>(args[1]) == 0)
-        notify_dup(static_cast<int>(args[0]), static_cast<int>(result.v0));
-      if (replaced_host >= 0) idroid::kevent::fd_closed(replaced_host);
+    if (!result.err && g_services->ordinary_queue_waits) {
+      const bool fcntl_dup = (number == gen::B_fcntl || number == gen::B_fcntl_nocancel) &&
+          (static_cast<int>(args[1]) == 0 || static_cast<int>(args[1]) == 67);
+      if (number == gen::B_dup || number == gen::B_dup2 || fcntl_dup)
+        g_services->queue_dup(static_cast<int>(args[0]), static_cast<int>(result.v0));
     }
   } else {
     result = {.err = d::ENOSYS_};
@@ -2390,8 +2771,9 @@ void dispatch(Guest& guest, Trap& trap) {
     if (trace_oldlenp_index < 6 && args[trace_oldlenp_index]) {
       size_t oldlen = 0;
       if (copy_guest_in(guest, args[trace_oldlenp_index], &oldlen, sizeof oldlen))
-        std::fprintf(stderr, "unrosetta2: bsd %llu oldlen=%zu\n",
-                     static_cast<unsigned long long>(number), oldlen);
+        std::fprintf(stderr, "unrosetta2: bsd %llu oldlen=%zu pid=%lu\n",
+                     static_cast<unsigned long long>(number), oldlen,
+                     static_cast<unsigned long>(guest.pid));
     }
     std::fprintf(stderr,
                  "unrosetta2: bsd %llu[port=%#x](%#llx, %#llx, %#llx, %#llx, %#llx, %#llx) -> "
@@ -2486,17 +2868,23 @@ bool init_kernel(int pid, const runner::CliOptions* cli,
       return false;
     }
     // Same architecture-neutral service order as x86 upstream_boot.cpp.
-    return upstream::boot::init_translated_services(pid, *cli, *links, error);
+    if (!upstream::boot::init_translated_services(pid, *cli, *links, error)) return false;
+  } else {
+    idroid::log_init();
+    idroid::shm::init();
+    idroid::sandbox::init();
+    idroid::ipc::init(pid);
+    idroid::kcdata::init();
+    idroid::proc::init_first(pid);
   }
-  idroid::log_init();
-  idroid::shm::init();
-  idroid::ipc::init(pid);
-  idroid::proc::init_first(pid);
+  protected_containers = idroid::shm::make<ProtectedContainers>();
+  rootless_storage_classes = idroid::shm::make<RootlessStorageClasses>();
   return true;
 }
 
 uint64_t attach_main_thread(Guest& guest, int pid, idroid::ThreadHost& thread) {
   thread.magic = idroid::ThreadHost::kMagic;
+  thread.cancel_flags = idroid::pthread_cancel::kInitialFlags;
   thread.guest_tid = static_cast<uint64_t>(pid);
   thread.host_tid = static_cast<int32_t>(::gettid());
   thread.thread_port = idroid::ipc::kobject_port(idroid::mig::Kobj::kThread, 0);
@@ -2753,6 +3141,7 @@ struct WritableTmpDir {
 
 void init_thread_host(idroid::ThreadHost& host, uint32_t port, uint64_t tid, uint64_t tsd) {
   host.magic = idroid::ThreadHost::kMagic;
+  host.cancel_flags = idroid::pthread_cancel::kInitialFlags;
   host.guest_tid = tid;
   host.host_tid = static_cast<int32_t>(::gettid());
   host.thread_port = port;
@@ -2834,7 +3223,7 @@ bsd::Result exec_call(Guest& guest, const uint64_t* args) {
       prepared->dynamic && process.cache ? process.cache->size : 0;
   err = exec::stage(guest, *prepared, layout, process.pending_exec, why);
   if (err) return {.err = err};
-  services->bsd_service->set_main_executable(prepared->path);
+  process.pending_path = std::move(prepared->path);
   return {};
 }
 
@@ -2860,8 +3249,7 @@ int stage_prepared_exec(Guest& guest, ProcessContext& process,
   layout.cache_base = prepared.dynamic && process.cache ? process.cache->base : 0;
   layout.cache_size = prepared.dynamic && process.cache ? process.cache->size : 0;
   const int status = exec::stage(guest, prepared, layout, process.pending_exec, why);
-  if (status == 0 && g_services && g_services->bsd_service)
-    g_services->bsd_service->set_main_executable(prepared.path);
+  if (!status) process.pending_path = std::move(prepared.path);
   return status;
 }
 
@@ -2940,6 +3328,16 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
                    path.c_str(), static_cast<unsigned long long>(a[2]), e);
     return {.err = e};
   }
+  if (std::getenv("UNROSETTA2_TRACE_PERSONA")) {
+    uint64_t pair[2]{};
+    uint32_t persona[5]{};
+    if (a[2] && guest_read(a[2] + 80, pair, sizeof pair) && pair[0] >= sizeof persona)
+      guest_read(pair[1], persona, sizeof persona);
+    std::fprintf(stderr,
+                 "persona-spawn pid=%d path='%s' size=%llu id=%u flags=%#x uid=%u gid=%u ngroups=%u\n",
+                 process.pid, path.c_str(), static_cast<unsigned long long>(pair[0]),
+                 persona[0], persona[1], persona[2], persona[3], persona[4]);
+  }
   thread::State* spawn_thread_state = services->thread_state;
   std::array<bool, 512> spawn_keep_fds{};
   spawn::ApplyHooks spawn_hooks;
@@ -2969,7 +3367,9 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
         return e;
       }
       case spawn::FileActionKind::Inherit: {
-        const int e = vfs->control(action.fd, 2, 0).err;
+        const auto flags = vfs->control(action.fd, 1 /* F_GETFD */, 0);
+        if (flags.err) return flags.err;
+        const int e = vfs->control(action.fd, 2 /* F_SETFD */, flags.v0 & ~1u).err;
         if (!e) spawn_keep_fds[action.fd] = true;
         return e;
       }
@@ -2980,9 +3380,11 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
   };
   spawn_hooks.attributes = [spawn_thread_state, vfs, &spawn_keep_fds, &process](
                                const spawn::Attributes& attrs) -> int {
-    if (attrs.coalitions) {
+    if (attrs.jetsam_flags || attrs.coalitions) {
       process.jetsam_flags = attrs.jetsam_flags;
       process.jetsam_priority = attrs.jetsam_priority;
+    }
+    if (attrs.coalitions) {
       for (size_t i = 0; i < process.coalitions.size(); ++i) {
         const auto& group = (*attrs.coalitions)[i];
         if (group[0]) process.coalitions[i] = group;
@@ -3023,6 +3425,14 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
   };
   for (uint32_t name : spawn_plan.watch_ports)
     if (int e = spawn_hooks.validate_watch_port(name)) return {.err = e};
+  // Resolve the send right in the spawning task before fork. Only the
+  // replacement image adopts its session; never change the parent.
+  int32_t spawn_asid = 0;
+  for (uint32_t name : spawn_plan.audit_ports) {
+    uint64_t asid = 0;
+    if (idroid::ipc::kobject_of(name, &asid) == idroid::mig::Kobj::kAuditSession && asid)
+      spawn_asid = static_cast<int32_t>(asid);
+  }
   auto apply_port_actions = [&](int task) -> int {
     if (spawn_plan.special_ports.empty() && spawn_plan.registered_ports.empty())
       return 0;
@@ -3093,6 +3503,7 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
                      path.c_str(), e, why.c_str());
       return {.err = e};
     }
+    process.pending_asid = spawn_asid;
     if (trace_spawn)
       std::fprintf(stderr, "unrosetta2: spawn setexec ok path='%s' pid=%d\n",
                    path.c_str(), process.pid);
@@ -3102,8 +3513,7 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
     if (const auto* image = std::getenv("UNROSETTA2_TRACE_IMAGE")) trace_selected_image = path == image;
     return {.v0 = 0};
   }
-  const idroid::ScopedTranslatedThread binding(guest.thread);
-  const idroid::trap::Sys forked = idroid::proc::fork();
+  const idroid::trap::Sys forked = fork_guest(guest);
   if (forked.err) return {.err = forked.err};
   if (forked.v1 == 0) {
     const int32_t child_pid = static_cast<int32_t>(forked.v0);
@@ -3128,6 +3538,8 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
     std::fprintf(stderr, "unrosetta2: posix_spawn child stage failed: %s\n", why.c_str());
     ::_exit(runner::kExitExecutionError);
   }
+  process.pending_asid = spawn_asid;
+  process.pending_spawn_child = true;
   if (trace_spawn)
     std::fprintf(stderr, "unrosetta2: spawn ok path='%s' pid=%d\n",
                  path.c_str(), process.pid);
@@ -3199,6 +3611,10 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
   };
   if (!sync_thread()) return execution_error("missing main guest thread host", cpu.pc);
 
+  const idroid::ScopedThreadControl thread_control([](uint32_t port, bool suspend) {
+    if (!g_services || !g_services->thread_state) return 4;
+    return g_services->thread_state->scheduler.change_suspend_count(port, suspend);
+  });
   const bool trace_parked = std::getenv("UNROSETTA2_TRACE_PARKED") != nullptr;
   uint64_t next_park_trace = 0;
   uint32_t remote_generation = 0;
@@ -3211,7 +3627,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
     const size_t budget = sched ? size_t{1'000'000} : guest->budget;
     const api::ExecutionQuantumResult run = engine->run(*guest, cpu, budget);
     if (trace_parked && sched && counter_ticks() >= next_park_trace &&
-        trace_pid_enabled(process.pid)) {
+        (trace_selected_image || trace_pid_enabled(process.pid))) {
       auto& state = *services.thread_state;
       state.scheduler.trace_parked(*guest, process.pid);
       char line[512];
@@ -3360,20 +3776,22 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
           fp = frame[0];
         }
       }
-      // Some guest fatal helpers pass a diagnostic C string in x0 or keep it in x19.
+      // Guest fatal helpers may retain a multi-line diagnostic across calls.
       auto report_reason = [&](uint64_t address, const char* label) {
         if (!address) return;
         std::string message;
-        if (!copy_guest_cstring(*guest, address, message) &&
-            !message.empty() && message.size() <= 256 &&
-            std::all_of(message.begin(), message.end(), [](unsigned char c) {
-              return c >= 32 && c < 127;
-            }))
-          std::fprintf(stderr, "unrosetta2: fault pid=%d %s=%s\n",
-                       process.pid, label, message.c_str());
+        if (copy_guest_cstring(*guest, address, message) || message.empty() ||
+            message.size() > 2048) return;
+        for (char& c : message) {
+          if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+          else if (static_cast<unsigned char>(c) < 32 || c == 127) return;
+        }
+        std::fprintf(stderr, "unrosetta2: fault pid=%d %s=%s\n",
+                     process.pid, label, message.c_str());
       };
       report_reason(cpu.x[0], "message");
       report_reason(cpu.x[19], "x19");
+      report_reason(cpu.x[20], "x20");
       if (std::getenv("UNROSETTA2_TRACE_WAITS")) {
         uint8_t fault_bytes[16]{};
         if (copy_guest_in(*guest, run.pc, fault_bytes, sizeof fault_bytes)) {
@@ -3535,7 +3953,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
           fp = frame[0];
         }
       }
-      if (std::getenv("UNROSETTA2_TRACE_PERSONA") && trap.number == gen::B_persona) {
+      if (trap.number == gen::B_persona && std::getenv("UNROSETTA2_TRACE_PERSONA")) {
         std::fprintf(stderr, "persona-backtrace pid=%lu pc=%#llx lr=%#llx fp=%#llx\n",
                      static_cast<unsigned long>(process.pid),
                      static_cast<unsigned long long>(cpu.pc),
@@ -3745,6 +4163,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
           },
           [&](Guest& replacement, const exec::ImageTag& tag,
               const thread::CpuContext& next_cpu) noexcept {
+            retire_gpu_client();
             // All checked preparation completed. Moving the scheduler retires
             // old owned child rights and keeps the same borrowed main port.
             static_assert(std::is_nothrow_move_assignable_v<thread::State>);
@@ -3770,9 +4189,31 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
             closed_watches.clear();
             g_workloop_ids.clear();
             services.queue_reset();
+            idroid::kevent::reset_after_exec();
+            services.bsd_service->vfs_for_exec()->forget_reset_kqueues();
             services.bsd_service->close_on_exec();
           });
-      if (!err) continue;
+      const auto asid = std::exchange(process.pending_asid, 0);
+      const bool spawn_child = std::exchange(process.pending_spawn_child, false);
+      if (!err) {
+        if (asid) idroid::proc::set_asid(asid);
+        // exec::prepare refuses set-ID images. A successful ordinary exec
+        // saves the effective IDs and ends the previous image's set-ID taint.
+        auto& cred = idroid::proc::cred();
+        cred.svuid = cred.euid;
+        cred.svgid = cred.egid;
+        cred.sugid = false;
+        services.bsd_service->set_main_executable(process.pending_path);
+        if (process.kernel_exec_images)
+          record_sandbox_image(services.bsd_service->vfs_for_exec()->main_executable());
+        // launchd waits for xpcproxy's SETEXEC, not the initial spawn of
+        // xpcproxy. Publish only after the new image and credentials are live.
+        const auto& info = process.active_image.dyld_info;
+        idroid::proc::publish_dyld(info.address, info.size, !spawn_child);
+        process.pending_path.clear();
+        continue;
+      }
+      process.pending_path.clear();
       // No replacement was published: continue the original stopped guest
       // with a normal BSD error result and its pre-syscall x1.
       cpu.x[0] = static_cast<uint64_t>(err);
@@ -3803,7 +4244,8 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
       // Bound the host sleep, not the guest timeout. Even a long timed
       // wait must not prevent a Mach or workqueue event from waking its owner.
       const auto now = counter_ticks();
-      if (trace_parked && now >= next_park_trace && trace_pid_enabled(process.pid)) {
+      if (trace_parked && now >= next_park_trace &&
+          (trace_selected_image || trace_pid_enabled(process.pid))) {
         state.scheduler.trace_parked(*guest, process.pid);
         next_park_trace = now + 3 * kCounterHz;
       }
@@ -4018,7 +4460,8 @@ int run(int root_fd, std::span<char*> argv,
   process.cache = &cache;
   process.cache_segments = &cache_segments;
   process.active_image = {main_plan ? main_plan->arch_slice : image_slice(main_image),
-                          dyld_plan ? dyld_plan->arch_slice : image_slice(dyld_image)};
+                          dyld_plan ? dyld_plan->arch_slice : image_slice(dyld_image),
+                          dyld_image.dyld_info};
   process.commpage = build_commpage();
   add_common_segments(segments, layout.top(), layout.size, process.commpage);
 
@@ -4063,6 +4506,12 @@ int run(int root_fd, std::span<char*> argv,
     return runner::kExitImageError;
   }
   bsd_service.set_main_executable(argv[0]);
+  // The desktop uses the ikernel root bound by prepare_session or set_root
+  // above. A standalone CLI need not have an ikernel pathname namespace.
+  process.kernel_exec_images = desktop;
+  if (process.kernel_exec_images)
+    record_sandbox_image(bsd_service.vfs_for_exec()->main_executable());
+  idroid::proc::publish_dyld(dyld_image.dyld_info.address, dyld_image.dyld_info.size, false);
   if (!bsd_service.enable_sandbox_profile(service_error)) {
     std::fprintf(stderr, "unrosetta2: sandbox profile: %s\n", service_error.c_str());
     return runner::kExitImageError;
@@ -4074,8 +4523,20 @@ int run(int root_fd, std::span<char*> argv,
     std::fprintf(stderr, "unrosetta2: launchd profile: %s\n", service_error.c_str());
     return runner::kExitImageError;
   }
-  if (bsd::Vfs* vfs = bsd_service.vfs_for_exec())
+  if (bsd::Vfs* vfs = bsd_service.vfs_for_exec()) {
     vfs->set_volume_attr_pack(&pack_root_volume_attrs);
+    // Pin the host-selected driver's verified identity before launchd forks.
+    // Never derive this authority from the guest-writable overlay or argv.
+    if (pid == 1 && cli && cli->has_gpu_socket) {
+      if (const char* driver = std::getenv("CIDER_ARM64E_GPU_DRIVER")) {
+        bsd::OwnedFd fd(::open(driver, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (fd.get() < 0 || !vfs->register_gpu_driver(fd.get())) {
+          std::fprintf(stderr, "unrosetta2: cannot verify host GPU driver: %s\n", driver);
+          return runner::kExitImageError;
+        }
+      }
+    }
+  }
   if (const char* writable = std::getenv("CIDER_ARM64E_WRITABLE_ROOT");
       writable && std::strcmp(writable, "1") == 0 &&
       !bsd_service.enable_writable_root(service_error)) {
@@ -4111,6 +4572,7 @@ int run(int root_fd, std::span<char*> argv,
       (cli && cli->boot_mode == runner::BootMode::kLaunchd);
   const int status =
       run_machine(std::move(guest), services, process, &thread, want_scheduler);
+  retire_gpu_client();
   g_services = nullptr;
   return status;
 }

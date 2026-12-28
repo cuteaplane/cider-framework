@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Private BSD file mmap regression on a synthetic guest root.
+"""BSD file mmap regression on a synthetic guest root.
 
 Run against each integrated runner:
     python3 -B file_mmap.py --runner /path/to/unrosetta2
@@ -23,6 +23,7 @@ import guest  # noqa: E402
 PAGE = 0x4000
 READ, WRITE = 1, 2
 PRIVATE, SHARED, FIXED = 2, 1, 0x10
+NOCACHE, UNIX03 = 0x400, 0x40000
 SYS_READ, SYS_WRITE, SYS_OPEN, SYS_CLOSE = 3, 4, 5, 6
 SYS_MUNMAP, SYS_MPROTECT, SYS_MMAP, SYS_LSEEK = 73, 74, 197, 199
 EBADF, EACCES, EFAULT, ENODEV, EINVAL, EROFS, ENOTSUP = 9, 13, 14, 19, 22, 30, 45
@@ -128,6 +129,16 @@ def roundtrip() -> bytes:
     check_word(a, 20, PAGE - 8, 0, "zero_fill")
     check_word(a, 20, PAGE, 0, "zero_fill")
     check_word(a, 20, PAGE * 2 - 8, 0, "zero_fill")
+    # eligibility.plist uses MAP_NOCACHE on a regular file. Its contents
+    # must still come from the VFS, and an anonymous tag is not a file fd.
+    mmap(a, size=PAGE - 1, flags=PRIVATE | UNIX03 | NOCACHE)
+    success(a, "file_data", None)
+    a.mov_reg(22, 0)
+    check_word(a, 22, 0, int.from_bytes(FIRST, "little"), "file_data")
+    vm_range(a, SYS_MUNMAP, 22, PAGE)
+    success(a, "unmap_fail")
+    mmap(a, flags=PRIVATE | UNIX03 | NOCACHE, invalid_fd=0x4B000002)
+    error(a, EBADF, "bad_fd")
     # Entirely beyond EOF.
     mmap(a, offset=PAGE * 3)
     success(a, "zero_fill", None)
@@ -197,8 +208,22 @@ def roundtrip() -> bytes:
     a.mov_reg(19, 0)
     mmap(a, flags=SHARED, prot=READ | WRITE)
     error(a, EACCES, "readonly")
+    # A read-only shared mapping exposes the file contents, not a blank page.
     mmap(a, flags=SHARED)
-    error(a, ENOTSUP, "readonly")
+    success(a, "readonly", None)
+    a.mov_reg(20, 0)
+    check_word(a, 20, 0, int.from_bytes(FIRST, "little"), "readonly")
+    vm_range(a, SYS_MUNMAP, 20, PAGE)
+    success(a, "unmap_fail")
+    mmap(a, flags=SHARED, size=0)
+    error(a, EINVAL, "readonly")
+    mmap(a, flags=SHARED, prot=8)
+    error(a, EINVAL, "protection")
+    for offset in (-PAGE, 1):
+        mmap(a, flags=SHARED, offset=offset)
+        error(a, EINVAL, "bad_offset")
+    mmap(a, flags=SHARED, offset=PAGE)
+    error(a, ENOTSUP, "bad_offset")
     mmap(a, offset=-PAGE)
     error(a, EINVAL, "bad_offset")
     a.mov_reg(0, 19)

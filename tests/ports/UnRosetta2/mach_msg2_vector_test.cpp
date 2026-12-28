@@ -11,6 +11,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "memobj.h"
+#include "mig.h"
 #include "path.h"
 #include "proc.h"
 #include "shm.h"
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 
@@ -137,9 +139,43 @@ struct Harness {
   }
 };
 
+static void region_queries(Harness& h) {
+  const auto reply = channel();
+  auto query = [&](uint64_t address, uint32_t flavor, uint32_t count, bool recurse = false) {
+    Message m{CopySend | (21u << 8),48,i::kTaskName,reply,0,recurse ? 4815u : 4816u,{}};
+    m.body[4] = 1;
+    h.put(Send,m);
+    h.put(Send+32,address);
+    h.put(Send+40,flavor);
+    h.put(Send+44,count);
+    h.put(Vectors,Vector{Send,Receive,48,Capacity});
+    assert(h.call(SendMsg|ReceiveMsg|ReceiveTimeout,m,reply,1,1)==i::MACH_MSG_SUCCESS);
+    const auto header=h.get<Message>(Receive);
+    assert(header.id==m.id+100);
+    return header.size;
+  };
+  // Metal's no-copy validation walks readable regions and detects holes.
+  assert(query(Base+41,9,9)==104);
+  assert(h.get<uint32_t>(Receive+24)==1 && h.get<uint32_t>(Receive+28)==0);
+  assert(h.get<uint64_t>(Receive+48)==Base && h.get<uint64_t>(Receive+56)==Page);
+  assert(h.get<uint32_t>(Receive+64)==9 && h.get<uint32_t>(Receive+68)==3);
+  assert(h.get<uint32_t>(Receive+72)==7);
+  assert(query(Base-1,9,9)==104 && h.get<uint64_t>(Receive+48)==Base);
+  assert(query(Base+6*Page,9,9)==36 && h.get<uint32_t>(Receive+32)==1);
+  assert(query(Base,9,8)==36 && h.get<uint32_t>(Receive+32)==4);
+  assert(query(Base+Page,0,19,true)==136);
+  assert(h.get<uint64_t>(Receive+36)==Base+Page && h.get<uint32_t>(Receive+56)==19);
+  const auto id=h.get<uint64_t>(Receive+128);
+  assert(id && h.get<uint32_t>(Receive+104)==(2u<<24));
+  assert(query(Base+Page,0,12,true)==108);
+  assert(h.get<uint32_t>(Receive+88)==(2u<<24) && h.get<uint32_t>(Receive+100)==uint32_t(id));
+  destroy(reply);
+}
+
 int main() {
   Root root;
   Harness h;
+  region_queries(h);
   const uint32_t port = channel(), empty = channel();
   std::array<uint8_t,Capacity> sentinel{}; sentinel.fill(0x53);
 
@@ -183,16 +219,99 @@ int main() {
   h.received(Receive,104);
   assert(h.receive(port)==i::MACH_RCV_TIMED_OUT);
 
-  // Current supported subset excludes a second (auxiliary) vector. An
-  // otherwise ordinary request must fail explicitly before queueing data.
+  // An empty aux header is published only with a received message. A
+  // failed receive must leave both guest output vectors untouched.
   m = h.prepare(port,105);
   h.put(Receive,sentinel);
   h.put(Aux,std::array<uint32_t,2>{8,0});
   h.put(Vectors,std::array<Vector,2>{{
     {Send,Receive,sizeof(Message),Capacity}, {Aux,Aux,8,8}}});
-  assert(h.call(SendMsg|ReceiveMsg|ReceiveTimeout,m,port,2,2)==KernNotSupported);
+  assert(h.call(ReceiveMsg|ReceiveTimeout,Message{},empty,0,2)==i::MACH_RCV_TIMED_OUT);
+  assert(h.get<uint64_t>(Aux)==8);
+  assert(h.call(SendMsg|ReceiveMsg|ReceiveTimeout,m,port,3,2)==KernNotSupported);
   assert((!queued(port) && h.get<std::array<uint8_t,Capacity>>(Receive)==sentinel));
+  assert(h.call(SendMsg|ReceiveMsg|ReceiveTimeout,m,port,2,2)==i::MACH_MSG_SUCCESS);
+  h.received(Receive,105);
+  assert(!queued(port) && h.get<uint64_t>(Aux)==0);
+  h.put(Aux,uint64_t{8});
+  assert(h.call(SendMsg|ReceiveMsg|ReceiveTimeout,m,port,2,1)==i::MACH_MSG_SUCCESS);
+  h.received(Receive,105);
+  assert(!queued(port) && h.get<uint64_t>(Aux)==8);
 
   destroy(port); destroy(empty);
-  std::puts("PASS ARM mach_msg2 single data vector: shared/independent receive buffers, phase-only, one send, explicit auxiliary-vector rejection");
+
+  // Legacy 92-byte mach_vm_remap (4813) has out-only cur/max and a 44-byte
+  // inline payload. libobjc-trampolines uses it to copy its executable text
+  // over a fixed allocated destination. It must reach the translated Guest
+  // ledger rather than the native host vm/maps.
+  {
+    r::Guest remap_guest;
+    r::contract::ArmGuestMemoryProvider remap_memory(remap_guest);
+    a::GuestAllocation src{}, dst{};
+    a::VmError remap_error{};
+    constexpr uint64_t kRemapBase = 0x3'0000'0000ULL;
+    constexpr P kRX = P::read | P::execute;
+    const std::array<uint8_t, 16> pattern{0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x17, 0x28,
+                                          0x39, 0x4a, 0x5b, 0x6c, 0x7d, 0x8e, 0x9f, 0x10};
+    assert(remap_memory.allocate_anonymous(kRemapBase, Page, RW, true, src, remap_error) == S::ok);
+    assert(remap_memory.copy_out(kRemapBase + 64, pattern.data(), pattern.size(), remap_error) ==
+           S::ok);
+    assert(remap_memory.protect(src.range, kRX, remap_error) == S::ok);
+    assert(remap_memory.allocate_anonymous(kRemapBase + 4 * Page, Page, RW, true, dst,
+                                           remap_error) == S::ok);
+
+    uint8_t body[68] = {};
+    const uint32_t dcnt = 1, src_port = i::kTaskName;
+    memcpy(body, &dcnt, 4);
+    memcpy(body + 4, &src_port, 4);
+    body[15] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+    static constexpr uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+    memcpy(body + 16, kNdr, sizeof kNdr);
+    uint64_t target = kRemapBase + 4 * Page, size = Page, mask = 0, src_addr = kRemapBase;
+    uint32_t flags = 0x4000u;  // VM_FLAGS_OVERWRITE
+    int32_t copy = 1, inherit = 1;
+    memcpy(body + 24, &target, 8);
+    memcpy(body + 32, &size, 8);
+    memcpy(body + 40, &mask, 8);
+    memcpy(body + 48, &flags, 4);
+    memcpy(body + 52, &src_addr, 8);
+    memcpy(body + 60, &copy, 4);
+    memcpy(body + 64, &inherit, 4);
+    idroid::mig::Request rq{};
+    rq.bits = 0x80000000u | 0x1513u;
+    rq.size = 24 + sizeof body;
+    rq.remote = i::kTaskName;
+    rq.local = 0x2003;
+    rq.id = 4813;
+    rq.body = body;
+    rq.kobj_data = 0;
+    rq.kobj_pid = i::pid_of_task(0);
+    assert(idroid::mig::parse(rq) && rq.nports == 1 && rq.ports[0] == src_port &&
+           rq.data_size == 44);
+    uint8_t reply[128] = {};
+    uint32_t rsize = 0;
+    uint64_t notifier = 0;
+    idroid::trap::Ctx ctx{};
+    {
+      a::ScopedGuestMemoryProvider scope(remap_memory);
+      assert(a::current_guest_memory_provider() == &remap_memory);
+      idroid::mig::serve(ctx, idroid::mig::Kobj::kTask, rq, reply, sizeof reply, &rsize,
+                         &notifier);
+    }
+    int32_t rc = -1, rcur = 0, rmax = 0;
+    uint64_t raddr = 0;
+    memcpy(&rc, reply + 32, 4);
+    memcpy(&raddr, reply + 36, 8);
+    memcpy(&rcur, reply + 44, 4);
+    memcpy(&rmax, reply + 48, 4);
+    assert(rsize == 52 && rc == 0 && raddr == target &&
+           rcur == static_cast<int32_t>(kRX) &&
+           rmax == static_cast<int32_t>(P::read | P::write | P::execute));
+    std::array<uint8_t, 16> actual{};
+    assert(remap_memory.copy_in(actual.data(), target + 64, actual.size(), remap_error) ==
+           S::ok && actual == pattern);
+    assert(remap_memory.accessible(target, Page, P::execute, remap_error) == S::ok);
+  }
+
+  std::puts("PASS ARM mach_msg2 vectors: shared/independent buffers, phase-only, one send, auxiliary header and timeout");
 }

@@ -9,7 +9,7 @@
 //
 // Issued-selector audit (macOS 27 boot log, WindowServer pid 64):
 //   verified by replies/log or kernel ABI+tests:
-//     4 SwapBegin, 5 SwapEnd, 8 GetDisplaySize, 12 RequestPowerChange,
+//     4 SwapBegin, 5 SwapEnd, 6 SwapWait, 8 GetDisplaySize, 12 RequestPowerChange,
 //     18 IsMainDisplay, 25 GetPowerState, 28 GetDotPitch, 29 GetDisplayArea,
 //     55 IOMobileFramebufferSetMatrix(9, m), 72/73/74 frame info (type 3)
 //   observed on the same connection but without a verified protocol meaning:
@@ -48,6 +48,7 @@ inline constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
 // Verified IOMobileFramebufferShim external-method selectors.
 inline constexpr uint32_t kSelSwapBegin = 4;
 inline constexpr uint32_t kSelSwapEnd = 5;
+inline constexpr uint32_t kSelSwapWait = 6;
 inline constexpr uint32_t kSelGetDisplaySize = 8;
 inline constexpr uint32_t kSelRequestPowerChange = 12;
 inline constexpr uint32_t kSelIsMainDisplay = 18;
@@ -212,13 +213,14 @@ class MobileDisplay {
   void drop_front(MobileSurfaceSource* source);
   void queue_reset();
 
-  struct Asked {
-    uint32_t swap = 0;
-    uint64_t requested = 0;
-  };
-
   MobileConfig config_;
   uint32_t next_swap_id_ = 0;
+  // Cursor-only swaps share the desktop's ID sequence. A waiter can lag
+  // arbitrarily far behind them; keep successful runs, not the last N IDs.
+  struct CompletedRun { uint32_t first, last; };
+  std::vector<CompletedRun> completed_;
+  void complete(uint32_t id);
+  bool completed(uint32_t id) const;
   uint32_t front_surface_ = 0;
   bool front_held_ = false;
   std::unique_ptr<cider::api::HostOwnedSharedBuffer> queue_;
@@ -228,8 +230,6 @@ class MobileDisplay {
   uint32_t queue_mask_ = 0;
   bool queue_on_ = false;
   uint64_t queue_told_ = 0;
-  Asked asked_[64] = {};
-  uint32_t asked_next_ = 0;
 };
 
 // True only for selectors that appear in the ARM boot evidence but whose

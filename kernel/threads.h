@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <fcntl.h>
 #include <cstdint>
+#include <initializer_list>
 #include <ucontext.h>
 
 #include "qos_nice.h"
@@ -55,7 +56,8 @@ static_assert(sizeof(GuestState) == 68 * 4, "ARM_THREAD_STATE64_COUNT words");
 
 // Publishes a guest thread's port before returning, or returns a host pthread error.
 // `suspended`: the thread waits for thread_resume before it runs guest code (PTHREAD_START_SUSPENDED).
-int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false, uint32_t initial_qos = 0);
+int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false,
+          uint32_t initial_policy_state = 0);
 // thread_create_running: a thread of no pthread, starting at the state given (TSD base 0, as
 // XNU leaves TPIDRRO_EL0 of a thread it makes). Same contract as spawn.
 int spawn_state(const GuestState& st, uint32_t thread_port);
@@ -74,14 +76,31 @@ void kill_others();
 // The replacement image has provided its worker entry points.
 void registered();
 
-// iOS QoS and real-time policy mapped to host niceness (--no-qos-nice: off): RT -6,
-// user-interactive -4, user-initiated -2, default 0, utility +2, background/maintenance/+BG +6.
-// Host display, touch, and audio threads stay strictly ahead at -8.
+// The Darwin signals a workqueue thread starts with blocked, and blocks again whenever it returns
+// to the kernel (XNU's ~workq_threadmask): all but those of a fault (SIGILL, SIGTRAP, SIGEMT,
+// SIGFPE, SIGBUS, SIGSEGV, SIGSYS), SIGPIPE, SIGPROF, SIGKILL and SIGSTOP. A program that blocks
+// a signal to take it with sigwait does so before its threads are made, and cannot for these.
+constexpr uint32_t kWorkerSigmask = [] {
+  uint32_t open = 0;
+  for (int dsig : {4, 5, 7, 8, 9, 10, 11, 12, 13, 17, 27}) open |= 1u << (dsig - 1);
+  return ~open & 0x7fffffffu;
+}();
+// Signals that returning to the kernel no longer blocks (BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK).
+// A Darwin errno: EINVAL for one that is never blocked.
+int allow_worker_signals(uint32_t mask);
+
+// iOS QoS, fixed/precedence, and real-time policy mapped to host niceness (--no-qos-nice: off):
+// RT -6, high priority (48..63) -5, user-interactive -4, user-initiated -2, default 0,
+// utility +2, background/maintenance/+BG +6. Host display, touch, and audio stay strictly ahead at -8.
 extern bool g_qos_nice;
 void qos_nice_init();
-void qos_nice_reset_self();
+void qos_nice_reset_self(uint32_t initial_qos = 0);
 void qos_nice_apply(uint32_t qos);
 void qos_nice_background(bool background);
+// Run first on each new host thread (create_host_thread), once qos_nice_init found niceness
+// usable: a helper thread started by a background or boosted guest thread does not keep that
+// thread's niceness. The new thread resets itself, so its creator's is never touched.
+inline void (*g_nice_reset_new_thread)() = nullptr;
 void qos_nice_set_self(qos_nice::SetSelfAction act);
 bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act);
 

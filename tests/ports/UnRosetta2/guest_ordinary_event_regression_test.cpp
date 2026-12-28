@@ -52,6 +52,7 @@ namespace ipc {
 bool peek(uint32_t,uint32_t*,uint32_t*,uint64_t){unavailable("ipc peek");}
 uint64_t receive_into(uint32_t,uint64_t,uint64_t,uint32_t,uint32_t*,uint32_t*,bool*,uint64_t){unavailable("ipc receive");}
 uint64_t ready_hook_key(uint32_t){unavailable("ipc identity");}
+uint64_t kobject_key(uint32_t,mig::Kobj){unavailable("ipc workloop owner lookup");}
 uint64_t set_ready_hook(uint32_t,ReadyHook,uint64_t){unavailable("ipc observer");}
 void set_ready_batch_hook(ReadyBatchHook){unavailable("ipc batch observer");}
 void clear_ready_hook(uint32_t,uint64_t){unavailable("ipc observer teardown");}

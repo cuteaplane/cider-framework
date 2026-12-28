@@ -49,8 +49,13 @@ class Vfs {
   using VolumeAttrPack = int (*)(const AttrList&, uint64_t, uint8_t*, size_t, size_t*);
   void set_volume_attr_pack(VolumeAttrPack pack) { volume_attr_pack_ = pack; }
   Result open(int at, const std::string& name, uint32_t flags, uint32_t permissions = 0);
+  using Guard = bsd_abi::FdGuard;
+  Result open_guarded(const std::string& name, uint32_t flags, uint32_t permissions, Guard guard);
+  Result change_guard(int fd, const uint64_t* old_id, uint32_t old_attrs,
+                      const uint64_t* new_id, uint32_t new_attrs, int fdflags);
+  int fileport_fd(int fd, int& host_fd) const;
   Result mkdir(int at, const std::string& name, uint32_t mode);
-  Result unlink(int at, const std::string& name, bool directory);
+  Result unlink(int at, const std::string& name, bool directory, bool no_symlinks = false);
   Result rename(int from_at, const std::string& from, int to_at, const std::string& to);
   Result renameatx(int from_at, const std::string& from, int to_at, const std::string& to,
                    uint32_t flags);
@@ -58,6 +63,9 @@ class Vfs {
   Result link(int from_at, const std::string& from, int to_at, const std::string& to);
   Result chmod(int at, const std::string& name, uint32_t mode, bool follow);
   Result fchmod(int fd, uint32_t mode);
+  Result chflags(int at, const std::string& name, uint32_t flags, uint32_t uid,
+                 uint64_t options = 0);
+  Result fchflags(int fd, uint32_t flags, uint32_t uid);
   Result chown(int at, const std::string& name, bool follow);
   Result fchown(int fd);
   Result utimes(int at, const std::string& name, bool follow);
@@ -70,7 +78,14 @@ class Vfs {
   // Adopt a host descriptor as a guest-visible kernel queue. The VFS owns
   // and closes it like any other descriptor; the caller keeps vendor state
   // keyed by the returned host fd.
-  Result install_kqueue(int host_fd);
+  Result install_kqueue(int host_fd, Guard guard = {});
+  // The kernel removes watches while the old host fd is still valid, and
+  // tracks new aliases even when they were created by spawn file actions.
+  void set_fd_hooks(int (*closing)(int), void (*duplicated)(int, int)) {
+    closing_ = closing;
+    duplicated_ = duplicated;
+  }
+  void forget_reset_kqueues();
   // Resolve a guest AF_UNIX filesystem path to a host path for bind/connect,
   // creating missing parent directories in the writable overlay only.
   int socket_host_path(const std::string& name, std::string& out) const;
@@ -78,6 +93,12 @@ class Vfs {
   // The VFS owns the host descriptor from this point; access mode and CLOEXEC
   // are recorded in the guest descriptor state.
   Result install_file(int host_fd, uint32_t flags);
+  // Semaphore handles occupy guest slots, but only the semaphore syscalls
+  // may access their backing. Ordinary I/O, fileports and mmap must not.
+  Result install_semaphore(int host_fd);
+  int semaphore_fd(int fd) const;
+  // POSIX shared memory is data, not executable host file material.
+  mode_t shm_create_mode(uint32_t mode) const { return mode & 0666 & ~umask_; }
   // Adopt a host AF_UNIX socket descriptor. Tracks socket identity for
   // ENOTSOCK checks and bound-address metadata shared by dup aliases.
   Result install_socket(int host_fd, uint32_t flags);
@@ -104,7 +125,8 @@ class Vfs {
   Result fsync(int fd);
   Result fdatasync(int fd);
   Result umask(uint32_t mask);
-  Result close(int fd);
+  Result close(int fd, const uint64_t* guard_id = nullptr);
+  void close_on_fork() { slots_.close_on_fork(); }
   void close_on_exec();
   Result duplicate(int fd, int target, bool exact);
   Result control(int fd, int op, uint64_t arg);
@@ -113,6 +135,10 @@ class Vfs {
   // Record the signed identity of this guest process's main executable for
   // kernel-style library-validation checks (F_CHECK_LV).
   void set_main_executable(const std::string& path);
+  const std::string& main_executable() const { return main_executable_; }
+  // Boot-time host input, not a descriptor in the guest fd table. Only the
+  // verified CodeDirectory identity is inherited across guest fork/exec.
+  bool register_gpu_driver(int host_fd);
   int check_library_validation(int fd, int64_t slice_offset, std::string& message) const;
   int getpath(int fd, std::string& path) const;
   // Reverse lookup limited to descriptors currently open in this VFS (plus
@@ -123,16 +149,19 @@ class Vfs {
   int chdir(int at, const std::string& name);
   int fchdir(int fd);
   int stat(int at, const std::string& name, bool follow, struct stat& out) const;
-  int statat(int at, const std::string& name, uint32_t flags, struct stat& out) const;
-  int fstat(int fd, struct stat& out) const;
-  int access(int at, const std::string& name, int mode, bool effective) const;
+  int statat(int at, const std::string& name, uint32_t flags, struct stat& out,
+             uint32_t* file_flags = nullptr) const;
+  int fstat(int fd, struct stat& out, uint32_t* file_flags = nullptr) const;
+  static constexpr uint32_t kAccessFlags = idroid::darwin::AT_ATTR_FLAGS_ | idroid::darwin::AT_EACCESS_;
+  int access(int at, const std::string& name, int mode, uint32_t flags) const;
   Result readlink(int at, const std::string& name, char* buf, size_t n) const;
-  int check_io(int fd, bool writing) const;
-  // Returns an owned CLOEXEC duplicate of a readable, regular root file.
+  int check_io(int fd, bool writing, const uint64_t* guard_id = nullptr) const;
+  // Returns an owned read-only CLOEXEC handle pinned to the readable file.
   // The caller must close it, including after an unsuccessful mapping.
   int backing_fd(int guest_fd, int* host_fd_out, uint64_t* file_size_out) const;
   Result read(int fd, void* buf, size_t n, const int64_t* offset);
-  Result write(int fd, const void* buf, size_t n, const int64_t* offset = nullptr);
+  Result write(int fd, const void* buf, size_t n, const int64_t* offset = nullptr,
+               const uint64_t* guard_id = nullptr);
   Result direntries(int fd, uint8_t* out, size_t n, int64_t* base);
   Result getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
                          uint8_t* out, size_t cap, size_t* written) const;
@@ -172,7 +201,7 @@ class Vfs {
  private:
   enum class Kind {
     File, Input, Output, Null, Random, Urandom, Kqueue, Pipe,
-    Fsevents, FseventsWatcher
+    Fsevents, FseventsWatcher, Semaphore
   };
   struct Slot : cider::upstream::bsd_abi::DescriptorState {
     OwnedFd fd{};
@@ -189,11 +218,13 @@ class Vfs {
     void clear() {
       watcher_writer.reset();
       fd.reset(); kind = Kind::File; writable_view = false; tmp_backed = false;
-      flags = 0; cloexec = false; socket = false; file_id = 0;
+      flags = 0; setfd(0); guard = {}; socket = false; file_id = 0;
       socket_addr.clear(); socket_bound_host.clear();
     }
   };
   cider::upstream::bsd_abi::DescriptorTable<Slot, 512> slots_;
+  int (*closing_)(int) = nullptr;
+  void (*duplicated_)(int, int) = nullptr;
   int root_ = -1;  // borrowed, never closed
   VolumeAttrPack volume_attr_pack_ = nullptr;
   OwnedFd cwd_;
@@ -203,8 +234,11 @@ class Vfs {
    bool writable_root_ = false;
   std::string launchd_view_root_;
   std::string sandbox_view_root_;
+  std::string main_executable_;
   codesign::AttachedSignature main_signature_{};
   bool main_signature_valid_ = false;
+  uint8_t driver_hash_type_ = 0;
+  uint8_t driver_cdhash_[sizeof(codesign::AttachedSignature::cdhash)]{};
   int launchd_view(const std::string& path, std::string& host) const;
   uint32_t umask_ = 022;
   const char* tmp_suffix(const std::string& path) const;
@@ -213,8 +247,8 @@ class Vfs {
   int root_parent(const std::string& path, OwnedFd& parent, std::string& name,
                   bool no_symlinks = false) const;
   Result open_tmp(const std::string& path, uint32_t flags, uint32_t mode, int slot);
-  Result open_root_writable(const std::string& path, uint32_t flags, uint32_t mode,
-                            int slot);
+  Result open_root_writable(int base, const std::string& path, uint32_t flags,
+                            uint32_t mode, int slot);
   uint64_t new_file_id() { return next_file_id_++; }
   void claim_slot(int slot, int host_fd, Kind kind, uint32_t flags, bool is_socket,
                   bool writable, bool tmp);
@@ -223,7 +257,8 @@ class Vfs {
   int free_slot(int start) const;
   int relative_path(int hostfd, std::string& path) const;
   int full_path(int at, const std::string& name, std::string& path) const;
-  int pin(const std::string& path, int flags, bool no_symlinks, OwnedFd& out) const;
+  int pin(const std::string& path, int flags, bool no_symlinks, OwnedFd& out,
+          bool unique = false) const;
   int pin_nofollow_any(const std::string& path, OwnedFd& out) const;
   int xattr_pin(const std::string& path, uint64_t options, OwnedFd& out) const;
   Result pack_getattrlist(const std::string& guest_path, int node_fd,

@@ -42,6 +42,7 @@
 
 namespace idroid {
 char g_exe_path[1024];
+bool g_carplay = false;
 }
 
 namespace idroid::trap {
@@ -175,14 +176,13 @@ int read_all(int fd, uint64_t size, std::vector<uint8_t>& out) {
   return 0;
 }
 
-uint32_t parse_build_version_platform(const uint8_t* slice, uint64_t size,
-                                      uint32_t fallback) {
-  if (!slice || size < 32) return fallback;
+void read_image_metadata(const uint8_t* slice, uint64_t size, Image& image) {
+  if (!slice || size < 32) return;
   uint32_t magic = 0, ncmds = 0, sizeofcmds = 0;
   std::memcpy(&magic, slice, 4);
   std::memcpy(&ncmds, slice + 16, 4);
   std::memcpy(&sizeofcmds, slice + 20, 4);
-  if (magic != 0xFEEDFACFu || sizeofcmds > size - 32) return fallback;
+  if (magic != 0xFEEDFACFu || sizeofcmds > size - 32) return;
   const uint8_t* cmds = slice + 32;
   uint64_t off = 0;
   for (uint32_t i = 0; i < ncmds && off + 8 <= sizeofcmds; ++i) {
@@ -193,11 +193,12 @@ uint32_t parse_build_version_platform(const uint8_t* slice, uint64_t size,
     if (cmd == 0x32u && cmdsize >= 12) {  // LC_BUILD_VERSION
       uint32_t platform = 0;
       std::memcpy(&platform, cmds + off + 8, 4);
-      if (platform != 0) return platform;
+      if (platform != 0) image.platform = platform;
+    } else if (cmd == 0x1bu && cmdsize >= 24) {  // LC_UUID
+      std::memcpy(image.uuid, cmds + off + 8, sizeof image.uuid);
     }
     off += cmdsize;
   }
-  return fallback;
 }
 
 struct MappedRange {
@@ -388,9 +389,6 @@ int map_executable(const char* guest_path, Image* out) {
       plan.slice_size > bytes.size() - plan.slice_offset) {
     return 8;
   }
-  const uint32_t platform = parse_build_version_platform(
-      bytes.data() + plan.slice_offset, plan.slice_size, 1);
-
   std::vector<MappedRange> mapped;
   uint64_t mh = 0;
   e = map_segments(fd.fd, plan.slice_offset, plan.segments.data(), plan.segment_count, &mh,
@@ -409,11 +407,11 @@ int map_executable(const char* guest_path, Image* out) {
   out->all_image_info_size = 0;
   out->dev = dev;
   out->ino = ino;
-  out->platform = platform;
-  if (platform != 0) g_platform = platform;
+  read_image_metadata(bytes.data() + plan.slice_offset, plan.slice_size, *out);
+  g_platform = out->platform;
   ILOG(kLoad, "executable %s mh %#llx entry %#llx platform %u", canonical,
        static_cast<unsigned long long>(mh), static_cast<unsigned long long>(plan.entry_rip),
-       platform);
+       out->platform);
   return 0;
 }
 
@@ -468,8 +466,6 @@ int map_dylinker(const char* guest_path, Image* out) {
     unmap_ranges(mapped);
     return 8;
   }
-  const uint32_t platform = parse_build_version_platform(
-      bytes.data() + linker.slice_offset, linker.slice_size, 1);
   uint64_t all_info_addr = 0, all_info_size = 0;
   find_dyld_info(linker.mach_header_addr, linker.slide, &all_info_addr, &all_info_size);
 
@@ -483,7 +479,7 @@ int map_dylinker(const char* guest_path, Image* out) {
   img.all_image_info_size = all_info_size;
   img.dev = dev;
   img.ino = ino;
-  img.platform = platform;
+  read_image_metadata(bytes.data() + linker.slice_offset, linker.slice_size, img);
   g_exec.dyld_valid = true;
   g_exec.dyld_image = img;
   std::snprintf(g_exec.dyld_guest, sizeof g_exec.dyld_guest, "%s", guest_path);

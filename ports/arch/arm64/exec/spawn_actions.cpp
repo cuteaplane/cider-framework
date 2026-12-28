@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "spawn_actions.h"
+#include "arch/arm64/vm/layout.h"
 
 #include "darwin.h"
 
@@ -23,9 +24,8 @@ namespace {
 // bsd/sys/spawn.h, and libsyscall/wrappers/spawn/posix_spawn.c.
 // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/spawn_internal.h
 // https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/spawn/posix_spawn.c
-// The 9-pair descriptor also appears in xnu-11417.101.15. Decode the current
-// 248-byte attr layout including its last scalar field, and reject unknown
-// lengths rather than reading only a prefix and dropping requested effects.
+// The 9-pair descriptor also appears in xnu-11417.101.15. The seven
+// extension pointers are last in both the 248-byte and macOS 27 layouts.
 // kernel/proc.cpp independently confirms file-action offsets/stride.
 constexpr size_t kDescriptorSize = 144, kAttrSize = 248, kAttrSize27 = 256;
 constexpr size_t kFileHeader = 8, kFileRecord = 1040, kPathMax = 1024;
@@ -33,10 +33,16 @@ constexpr size_t kMaxActions = 256;
 constexpr int32_t kFdLimit = 512;  // current guest VFS slot capacity
 constexpr uint16_t kSetPgroup = 0x2, kSetSigDefault = 0x4, kSetSigMask = 0x8;
 constexpr uint16_t kSetExec = 0x40, kCloexecDefault = 0x4000;
+constexpr uint64_t kCpuMonitorDefaults = 0xfe;  // PROC_POLICY_CPUMON_DEFAULTS
+constexpr uint32_t kDarwinRoleUserInit = 7;  // last PRIO_DARWIN_ROLE in sys/resource_private.h
+constexpr uint16_t kJetsamSet = 0x8000, kJetsamUseEffectivePriority = 0x1;
+// bsd/sys/kern_memorystatus.h: IDLE_HEAD and DEFAULT aliases, then bands 0..210.
+constexpr int32_t kJetsamIdleHead = -2, kJetsamMax = 210;
 // Restrict this to flags actually understood by the current guest VFS.
 constexpr uint32_t kOpenFlags = d::O_ACCMODE_ | d::O_NOFOLLOW_ | d::O_DIRECTORY_ |
-    d::O_CLOEXEC_ | d::O_NONBLOCK_ | d::O_NOCTTY_ | d::O_NOFOLLOW_ANY_ |
-    d::O_SYMLINK_ | d::O_APPEND_ | d::O_EXCL_ | d::O_CREAT_ | d::O_TRUNC_;
+    d::O_CLOEXEC_ | d::O_CLOFORK_ | d::O_NONBLOCK_ | d::O_NOCTTY_ | d::O_NOFOLLOW_ANY_ |
+    d::O_SYMLINK_ | d::O_APPEND_ | d::O_EXCL_ | d::O_CREAT_ | d::O_TRUNC_ |
+    d::O_SHLOCK_ | d::O_EXLOCK_ | 0x1000u /* O_RESOLVE_BENEATH */ | 0x2000u /* O_UNIQUE */;
 
 template <class T>
 T le(std::span<const uint8_t> bytes, size_t offset) {
@@ -154,8 +160,9 @@ int file_actions(const GuestRead& read, uint64_t address, uint64_t size, Plan& p
   return 0;
 }
 
-int attributes(const GuestRead& read, uint64_t address, uint64_t size, Attributes& out,
-               uint64_t coalition_address, uint64_t ports_address) {
+int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Attributes& out) {
+  const uint64_t size = le<uint64_t>(descriptor, 0);
+  const uint64_t address = le<uint64_t>(descriptor, 8);
   if (!size) return 0;
   if (size != kAttrSize && size != kAttrSize27)
     return size < 16 ? d::EINVAL_ : d::ENOTSUP_;
@@ -163,30 +170,71 @@ int attributes(const GuestRead& read, uint64_t address, uint64_t size, Attribute
   if (!copy(read, address, std::span<uint8_t>(bytes).first(static_cast<size_t>(size))))
     return d::EFAULT_;
   const uint16_t flags = le<uint16_t>(bytes, 0);
-  // macOS 27 mirrors the descriptor's coalition pointer in the attr tail.
-  // Only accept the same validated block, never follow a second pointer.
-  if (ports_address && size == kAttrSize27) {
-    const uint64_t mirror = le<uint64_t>(bytes, 200);
-    if (mirror && mirror != ports_address) return d::EINVAL_;
-    std::fill_n(bytes.begin() + 200, 8, 0);
-  }
-  if (out.coalitions && size == kAttrSize27) {
-    const uint64_t mirror = le<uint64_t>(bytes, 216);
-    if (mirror && mirror != coalition_address) return d::EINVAL_;
-    std::fill_n(bytes.begin() + 216, 8, 0);
-    out.jetsam_flags = le<uint16_t>(bytes, 64);
-    if (out.jetsam_flags == 0x8001) {
-      out.jetsam_priority = i32(bytes, 68);
-      std::fill_n(bytes.begin() + 64, 2, 0);
-      std::fill_n(bytes.begin() + 68, 4, 0);
-    }
-  }
   if (flags & ~(kSetPgroup | kSetSigDefault | kSetSigMask | kSetExec |
                 kCloexecDefault))
     return d::ENOTSUP_;
 
-  // XNU _posix_spawnattr carries inert scheduling/policy fields that
-  // launchd initializes; only flags and fields we implement are interpreted.
+  // libsyscall mirrors descriptor pairs 2..8 in the attr tail. Only the
+  // descriptor supplies addresses to follow. Never trust an extra pointer
+  // here, including the conclave ID at +240 (248) or +248 (256).
+  constexpr size_t first_extension = 32;
+  constexpr size_t pointer_bytes = (kDescriptorSize - first_extension) / 2;
+  const size_t pointers = size - pointer_bytes;
+  for (size_t i = 0; i < pointer_bytes; i += 8) {
+    const uint64_t mirror = le<uint64_t>(bytes, pointers + i);
+    if (!mirror) continue;
+    const uint64_t target = le<uint64_t>(descriptor, first_extension + 2 * i + 8);
+    if (!target) return d::ENOTSUP_;
+    if (mirror != target) return d::EINVAL_;
+  }
+
+  // libsyscall's setcpumonitor_default requests the system defaults as
+  // (PROC_POLICY_CPUMON_DEFAULTS, 0), not a custom percentage or interval.
+  const uint64_t percent = le<uint64_t>(bytes, 40);
+  if ((percent && percent != kCpuMonitorDefaults) || le<uint64_t>(bytes, 48))
+    return d::ENOTSUP_;
+
+  // libsyscall initializes the obsolete coalition ID to 1 and unset limits/
+  // subtypes to -1. A zero-initialized descriptor is also valid.
+  if (!all(bytes, 16, 20) || le<uint64_t>(bytes, 56) > 1 ||
+      !all(bytes, 92, 14) || !all(bytes, 108, 4) || !all(bytes, 128, 20) ||
+      !all(bytes, 152, 4))
+    return d::ENOTSUP_;
+  // macOS 27 libsystem_kernel setters use +106 for CSM, +172 (u32) for
+  // task security and +176 (u8) for sanitizers. The 248-byte ABI instead
+  // has a u16 security word at +170. Do not interpret padding as policy.
+  if (size == kAttrSize27) {
+    if (bytes[106] || !all(bytes, 172, 5)) return d::ENOTSUP_;
+  } else if (le<uint16_t>(bytes, 170)) {
+    return d::ENOTSUP_;
+  }
+  // set_crash_count_np writes two advisory u32s (count, throttle timeout)
+  // at +172/+176 or +180/+184 on macOS 27. The following kqworkloop and
+  // conclave limits are always the last three words before the mirrors.
+  if (!all(bytes, pointers - 12, 12)) return d::ENOTSUP_;
+  // App type, QoS clamp, Darwin role and crash/launch policy are advisory
+  // in the guest. +88 encodes PRIO_DARWIN_ROLE, not a Mach task_role_t.
+  if (le<uint32_t>(bytes, 36) > 0x700 || le<uint64_t>(bytes, 80) > 3 ||
+      le<uint32_t>(bytes, 88) > kDarwinRoleUserInit ||
+      le<uint32_t>(bytes, 148) > 0xf || bytes[168] > 1)
+    return d::ENOTSUP_;
+
+  const uint16_t jetsam = le<uint16_t>(bytes, 64);
+  if (jetsam) {
+    // setjetsam_ext sets priority independently of coalition membership.
+    // Memory limits and fatal/other policy bits remain unsupported.
+    if (jetsam != kJetsamSet && jetsam != (kJetsamSet | kJetsamUseEffectivePriority))
+      return d::ENOTSUP_;
+    const int32_t priority = i32(bytes, 68);
+    if (priority < kJetsamIdleHead || priority > kJetsamMax) return d::EINVAL_;
+    out.jetsam_flags = jetsam;
+    out.jetsam_priority = priority;
+  }
+  for (size_t offset : {68u, 72u, 76u, 112u, 116u, 120u, 124u}) {
+    if (offset == 68 && jetsam) continue;
+    const int32_t value = i32(bytes, offset);
+    if (value != 0 && value != -1) return d::ENOTSUP_;
+  }
   if (flags & kSetExec) out.setexec = true;
   if (flags & kSetPgroup) {
     const int32_t pg = i32(bytes, 12);
@@ -223,7 +271,7 @@ int parse(const GuestRead& read, uint64_t desc, Plan& out) {
         if (index == 48 && size) {
           // _posix_spawn_mac_policy_extensions: {alloc, count, entries...};
           // Sandbox is applied by user-space secinitd after exec on Darwin.
-          if (size < 8 || size > 8 + 64 * 0x90) return d::EINVAL_;
+          if (size < 8 + 0x90 || size > 8 + 64 * 0x90) return d::EINVAL_;
           std::vector<uint8_t> block(size);
           if (!copy(read, address, block)) return d::EFAULT_;
           const uint32_t count = le<uint32_t>(block, 4);
@@ -237,9 +285,10 @@ int parse(const GuestRead& read, uint64_t desc, Plan& out) {
           continue;
         }
         if (index == 80 && size) {
-          // LP64 _posix_spawn_persona_info; accept the validated block.
-          if (size < 16) return d::EINVAL_;
-          std::array<uint8_t, 16> persona{};
+          // XNU expects the complete _posix_spawn_persona_info: five
+          // 32-bit fields, NGROUPS (16) gids and the membership uid.
+          std::array<uint8_t, 88> persona{};
+          if (size != persona.size()) return d::ERANGE_;
           if (!copy(read, address, persona)) return d::EFAULT_;
           continue;
         }
@@ -265,26 +314,32 @@ int parse(const GuestRead& read, uint64_t desc, Plan& out) {
                                  static_cast<size_t>(end - block.begin()));
           continue;
         }
-        if (index == 32 && size >= 32) {
-          // Darwin LP64 port-action array (also used by kernel/proc.cpp).
-          if (size > 8 + 10240 * 24 || (size - 8) % 24) return d::EINVAL_;
+        if (index == 32 && size) {
+          // XNU requires at least one port action, an exact count and no
+          // more than one 16 KiB guest page of port actions.
+          if (size < 8 + 24 || size > arch::arm64::kPageSize || (size - 8) % 24)
+            return d::EINVAL_;
           std::vector<uint8_t> block(size);
           if (!copy(read, address, block)) return d::EFAULT_;
           const uint32_t count = le<uint32_t>(block, 4);
-          if (!count || count > (size - 8) / 24) return d::EINVAL_;
+          if (count != (size - 8) / 24) return d::EINVAL_;
           for (uint32_t i = 0; i < count; ++i) {
             const size_t off = 8 + 24 * i;
             const uint32_t kind = le<uint32_t>(block, off);
             const uint32_t name = le<uint32_t>(block, off + 8);
             const uint32_t which = le<uint32_t>(block, off + 20);
             switch (kind) {
-              case 0: staged.special_ports.push_back({which, name}); break;
+              case 0:  // PSPA_SPECIAL: bootstrap, access, debug control, resource notify
+                if (which != 4 && which != 9 && which != 10 && which != 11)
+                  return d::EINVAL_;
+                staged.special_ports.push_back({which, name});
+                break;
               case 1: case 5: staged.validate_ports.push_back(name); break;
               case 2: staged.audit_ports.push_back(name); break;
               case 3: staged.watch_ports.push_back(name); break;
               case 4:
-                if (staged.registered_ports.size() < 3)
-                  staged.registered_ports.push_back(name);
+                if (staged.registered_ports.size() == 3) return d::EINVAL_;
+                staged.registered_ports.push_back(name);
                 break;
               default: return d::EINVAL_;
             }
@@ -298,10 +353,7 @@ int parse(const GuestRead& read, uint64_t desc, Plan& out) {
           return d::ENOTSUP_;
         }
       }
-      if (int e = attributes(read, le<uint64_t>(descriptor, 8),
-                             le<uint64_t>(descriptor, 0), staged.attrs, le<uint64_t>(descriptor, 72),
-                             le<uint64_t>(descriptor, 40)))
-        return e;
+      if (int e = attributes(read, descriptor, staged.attrs)) return e;
       if (int e = file_actions(read, le<uint64_t>(descriptor, 24),
                                le<uint64_t>(descriptor, 16), staged))
         return e;

@@ -4,8 +4,8 @@
 
 The manifest locks the read-only upstream iDroid commit/tree and records the
 classification, owner, patch rationale and upstream git blob SHA-1 for every
-kernel compilation unit in the 53-file upstream list. 41 files are compiled in
-place (27 direct + 14 patched; 27/41 byte-identical to upstream); 12 are
+kernel compilation unit in the 57-file upstream list. 45 files are compiled in
+place (29 direct + 16 patched); 12 are
 excluded/replaced by Cider platform components.
 
 Usage:
@@ -23,10 +23,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-UPSTREAM_COMMIT = "d10d0d8f85891c18aad847f340c556b81d1fc6ad"
-UPSTREAM_KERNEL_TREE = "b33cc1fbf3821db938ead40dacbbed274f876ee2"
-DOWNSTREAM_BASELINE_COMMIT = "d10d0d8f85891c18aad847f340c556b81d1fc6ad"
-DOWNSTREAM_SNAPSHOT_COMMIT = "75491525b617ca40a1ff440f566c4c82caae4199"
+UPSTREAM_COMMIT = "1d3faa5824a24e01d8e4f6dd60ac62a5e602fa2a"
+UPSTREAM_KERNEL_TREE = "7284baf79023148f15a4909f5f27581f08220845"
+DOWNSTREAM_BASELINE_COMMIT = UPSTREAM_COMMIT
+DOWNSTREAM_SNAPSHOT_COMMIT = "b387dcbef35d4d7d78b40cfd51d12d2b793dcef6"
 
 # Keep source order identical to the upstream CMakeLists.txt unit order.
 SOURCES = [
@@ -143,6 +143,13 @@ SOURCES = [
         "verification_focus": "与上游同步直编，验证链接与单测回归。",
     },
     {
+        "name": "sysv_shm.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "System V 共享内存的附加、分离和进程退出。",
+    },
+    {
         "name": "bsd_net.cpp",
         "classification": "direct",
         "owner": "none",
@@ -171,6 +178,13 @@ SOURCES = [
         "verification_focus": "核验私有 fd 上限、跨进程传递和回收。",
     },
     {
+        "name": "fsevents.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "文件事件订阅、过滤和读取。",
+    },
+    {
         "name": "codesign.cpp",
         "classification": "direct",
         "owner": "none",
@@ -188,22 +202,29 @@ SOURCES = [
         "name": "mig.cpp",
         "classification": "patched",
         "owner": "K4",
-        "patch_reason": "改 kb / 16、整段预留扣减、CPU 类型及子类型、host_page_size 和 note_copy；x86_64 下 MIG 202 返回 4096 与正确架构；2800-2899 段增加 Cider 显示 MIG 预分发钩子（完整 Cider 构建以强引用链接显示适配器，独立内核用弱引用在无适配器时跳过）。 MIG 201/202 与 200 的 HOST_PREFERRED_USER_ARCH 通过架构中立只读主机信息适配接口，在原 IPC 权限检查及对象解析后读取当前同步派发范围的客体版本、VM 页尺寸及 loader 确认的体系架构；未提供适配器或相应字段时沿用原 native 分派，未确认 guest slice 时不伪造 CPU 信息。",
-        "verification_focus": "验证 MIG 202 页面/CPU 字段与 host/task MIG 服务。",
+        "patch_reason": "改 kb / 16、整段预留扣减、CPU 类型及子类型、host_page_size 和 note_copy；x86_64 下 MIG 202 返回 4096 与正确架构；2800-2899 段增加 Cider 显示 MIG 预分发钩子（完整 Cider 构建以强引用链接显示适配器，独立内核用弱引用在无适配器时跳过）。 MIG 201/202 与 200 的 HOST_PREFERRED_USER_ARCH 通过架构中立只读主机信息适配接口，在原 IPC 权限检查及对象解析后读取当前同步派发范围的客体版本、VM 页尺寸及 loader 确认的体系架构；未提供适配器或相应字段时沿用原 native 分派，未确认 guest slice 时不伪造 CPU 信息。翻译进程的自身 vm_remap 在校验任务端口后使用客体地址空间，避免把客体地址当作宿主映射；IOKit 异步完成由延迟答复端口返回。",
+        "verification_focus": "验证 MIG 202 页面/CPU 字段与 host/task MIG 服务；IOKit 延迟答复不再生成第二条同步消息；检查翻译进程 mach_vm_remap 的任务端口、旧版 44 字节参数、可执行页复制与原子替换，以及 mach_vm_region 和递归查询返回的客体范围、权限与对象标识。",
     },
     {
         "name": "ipc.cpp",
         "classification": "patched",
         "owner": "cider",
-        "patch_reason": "Cider x86_64/macOS 15 适配或通用语义修复。 当前同步 GuestMemoryProvider 存在时，普通任务消息的 inline 与非 deallocate OOL 输入先完整快照；接收 OOL 使用客体 VM allocation receipt、失败回滚并一次性发布回复。内核自产 host payload 与 native 无 provider 路径保留。未验证的 translated kobject OOL 输入、发送方 deallocate 与需要 host 等待的 translated IPC 明确失败。",
+        "patch_reason": "通过 GuestMemoryProvider 快照 inline 与 OOL 输入，按客体页释放发送方指定的范围，接收时按映射凭据回滚并写入辅助头。异步 GPU 完成通知按端口代际投递一次性回复；保留内核自产 payload 和 native 路径。",
         "verification_focus": "唯一端口和消息队列，保留 MIG 转发、权利转移和超时；合成普通 inline/OOL 数据、端口数组、guarded 描述符，验证发送预验、接收映射及权利回滚、即时/零超时行为和 native 路径。",
+    },
+    {
+        "name": "kcdata.cpp",
+        "classification": "patched",
+        "owner": "K3",
+        "patch_reason": "回溯与崩溃快照通过客体 copyin/copyout 传输，翻译进程在自己的地址空间分配并按映射凭据回滚。",
+        "verification_focus": "检查 kcdata 快照内容、失效句柄和翻译映射失败后的回滚。",
     },
     {
         "name": "iosurface.cpp",
         "classification": "patched",
         "owner": "K7",
-        "patch_reason": "固定 16 KiB state 页并按 16 KiB 对齐 surface RAM 分配，匹配 x86_64 下 reims-vgpu surface block 粒度。 当前 translated provider scope 不支持依赖宿主地址恒等映射的共享 IOSurface state、method、trap 与 hold；native 行为保留，不伪造共享别名。",
-        "verification_focus": "保留 native IOKit/GPU/IOSurface 服务与零拷贝 surface RAM 分配对齐，合成验证 translated scope 明确拒绝未实现的真实共享映射。",
+        "patch_reason": "按 16 KiB 对齐 state 和 surface RAM；翻译执行时由客体 VM 与宿主分别映射同一段设备内存，按客体像素地址登记 GPU 访问，保留 native 路径。",
+        "verification_focus": "验证状态页、像素和种子共享，映射代际、跨进程引用、GPU 注册与 fork 清理。",
     },
     {
         "name": "scaler.cpp",
@@ -216,8 +237,8 @@ SOURCES = [
         "name": "gpu.cpp",
         "classification": "patched",
         "owner": "K7",
-        "patch_reason": "实现 RgfxAccelerator type 4 DisplayPipe 呈现闭环、动态 VRAM 探测及 GL surface (type 0x20) 适配。",
-        "verification_focus": "验证 DisplayPipe 事务提交、VBL 60Hz 相位与 gpu-host 零拷贝呈现。",
+        "patch_reason": "实现 DisplayPipe、显存探测和 GL surface；翻译执行时在客体 VM 预留 GPU 地址窗口，按设备文件偏移共享块。通过套接字对端 pidfd 跨 PID 命名空间检测 gpu-host 存活。",
+        "verification_focus": "验证 DisplayPipe 事务和 VBL、共享块映射及失效凭据、关闭与 fork、宿主退出检测。",
     },
     {
         "name": "shm.cpp",
@@ -244,8 +265,8 @@ SOURCES = [
         "name": "proc.cpp",
         "classification": "patched",
         "owner": "K5",
-        "patch_reason": "末端改为中性进程入口，补充稀疏映射统计。保留 exec、spawn、进程表和等待。",
-        "verification_focus": "承接 g_exe_path、映像及缓存接口，按上游 exec 次序接入 A1。",
+        "patch_reason": "末端改为中性进程入口，补充稀疏映射统计；开放按客体地址发布 dyld 信息与 NOTE_EXEC 的共享提交点。",
+        "verification_focus": "核对映像、缓存及进程表；初次 spawn 不发 NOTE_EXEC，execve 和 SETEXEC 提交后通知观察者。",
     },
     {
         "name": "memobj.cpp",
@@ -258,7 +279,7 @@ SOURCES = [
         "name": "iokit.cpp",
         "classification": "patched",
         "owner": "cider",
-        "patch_reason": "x86_64 HID/AGDC/IOClassNameOverride/ReimsGraphics 虚拟显示与加速器适配。 scoped GuestMemoryProvider 支持已核验同步 Registry/普通 metadata 缓冲区复制；未验证的 translated 持久映射、IOConnect traps、GPU/异步/宿主属性操作明确不支持，无 provider 时继续 native 服务。",
+        "patch_reason": "适配 HID/AGDC/IOClassNameOverride/ReimsGraphics；翻译执行时校验 Registry、metadata、IOGPU、DisplayPipe 及异步方法的参数与客体缓冲区，延迟答复 GPU 完成等待，避免阻塞客体调度器。无 provider 时继续 native 服务。",
         "verification_focus": "先验真实 Registry 服务、AGDC/DisplayPipe 与精准 16.16 HID 指针事件；合成校验同步普通 metadata guest 地址域、失败不回退宿主指针及未实现服务边界。",
     },
     {
@@ -267,6 +288,13 @@ SOURCES = [
         "owner": "none",
         "patch_reason": None,
         "verification_focus": "保留状态和通知，宿主无数据时不启用采集。",
+    },
+    {
+        "name": "cellular.cpp",
+        "classification": "direct",
+        "owner": "none",
+        "patch_reason": None,
+        "verification_focus": "蜂窝网络设备状态。",
     },
     {
         "name": "bluetooth.cpp",
@@ -312,9 +340,9 @@ SOURCES = [
     },
     {
         "name": "kevent.cpp",
-        "classification": "direct",
-        "owner": "none",
-        "patch_reason": None,
+        "classification": "patched",
+        "owner": "K6",
+        "patch_reason": "沿用 UnRosetta2 线程调度器的 workloop 过期 owner 清理和状态查询接口。",
         "verification_focus": "保留 kqueue、定时器、网络事件和工作队列通知。kMaxKnotes 是容量。",
     },
 ]
@@ -431,13 +459,13 @@ def build_manifest(repo: Path, upstream: Path) -> dict:
     subject = run_git(source, "log", "-1", "--format=%s", UPSTREAM_COMMIT).strip()
     blobs = upstream_blobs(source)
 
-    if len(SOURCES) != 41:
-        raise RuntimeError(f"expected 41 compiled sources, got {len(SOURCES)}")
+    if len(SOURCES) != 45:
+        raise RuntimeError(f"expected 45 compiled sources, got {len(SOURCES)}")
     direct = [s for s in SOURCES if s["classification"] == "direct"]
     patched = [s for s in SOURCES if s["classification"] == "patched"]
-    if len(direct) != 27 or len(patched) != 14:
+    if len(direct) != 29 or len(patched) != 16:
         raise RuntimeError(
-            f"expected 27 direct + 14 patched, got {len(direct)} + {len(patched)}"
+            f"expected 29 direct + 16 patched, got {len(direct)} + {len(patched)}"
         )
     if len(EXCLUDED) != 12:
         raise RuntimeError(f"expected 12 excluded sources, got {len(EXCLUDED)}")
@@ -503,7 +531,7 @@ def build_manifest(repo: Path, upstream: Path) -> dict:
         "policy": {
             "compile_in_place": True,
             "no_ports_copies": True,
-            "min_byte_identical_cpp": 27,
+            "min_byte_identical_cpp": 29,
             "direct_byte_identical_required": True,
             "toolchains": ["gcc-15.2.0", "clang-21.1.8"],
         },

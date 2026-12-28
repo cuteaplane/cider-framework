@@ -13,8 +13,13 @@
 #include <sys/types.h>
 #include <ucontext.h>
 
+#include "fsevents.h"
+
 namespace idroid {
 struct ThreadHost;
+namespace proc {
+struct ResponsibleProcess;
+}
 }
 
 namespace idroid::trap {
@@ -55,12 +60,19 @@ Sys bsd(Ctx& c, int num, const uint64_t* a);
 void task_counters(int host_pid, uint8_t (&task)[96], bool want_vsize = true);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
-// In a forked child: forget the parent's psynch mutex handoffs.
-void reset_sync_after_fork();
+// In a forked child, or on exec once the other threads have ended: forget the old psynch
+// mutex handoffs.
+void reset_sync_after_fork(bool exec = false);
 bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
 int guest_pipe2(int* fds, int flags);
 void close_exec_pipes();
+void begin_in_flight_cloexec() __attribute__((weak));
+void end_in_flight_cloexec() __attribute__((weak));
+void record_exec_cloexec(int fd) __attribute__((weak));
+void forget_exec_fd(int fd, uint64_t gen = 0) __attribute__((weak));
+void reconcile_exec_fds_after_fork() __attribute__((weak));
+int replace_matching_slot(int source, int target, dev_t old_dev, ino_t old_ino) __attribute__((weak));
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
@@ -71,6 +83,7 @@ void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
+void net_fd_received(int fd);
 bool net_is_internal_fd(int fd);
 bool icmp_poll_err_is_readable(int fd);
 ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, uint32_t offender_ip,
@@ -94,6 +107,7 @@ void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+Sys set_fd_nosigpipe(int fd, bool on);
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);
@@ -112,8 +126,8 @@ int replace_guest_slot(int from, int to, int flags);
 void init_ino_cache();
 // Optional Mac volume backed by an existing casefold directory. Set once at boot.
 bool set_casefold_volume(const char* guest);
-// Generate kern.bootsessionuuid once before the first fork so every guest process shares it.
-void init_boot_session_uuid();
+// Set kern.bootsessionuuid and kern.boottime once before any guest forks.
+void init_boot_session();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
@@ -239,13 +253,33 @@ bool volume_root(const char* guest);
 // Prefix for the physical spelling of a Mac firmlink, or nullptr.
 const char* firmlink_mount(const char* guest);
 
+// The FSEvents (fsevents.h) of a call that changes what is at a host path. For a file about to
+// be removed or renamed this is made before the call, and posted after it if it succeeded. It
+// looks nothing up unless a watcher wants the event.
+struct EventFile {
+  int32_t type;
+  bool known = false;
+  fsevents::File file;
+  EventFile(int32_t event, const char* host);
+  void post(const EventFile* to = nullptr) const;  // to: a rename's destination, before it
+};
+// After a file or directory was made at host.
+void event_created(const char* host);
+
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);
+
+// The persona a voucher received in a message has for this process (bsd_misc.cpp), given
+// the one it was sent with.
+uint32_t received_persona(uint32_t sent);
 
 // Snapshot membership and metadata across session adoption/reclamation. Call outside
 // the IPC lock; message construction already pins its lookup with that lock.
 struct AuditIdentity { int32_t asid, auid; };
 AuditIdentity audit_identity_of_pid(int32_t pid);
+// The same for the process that answers for pid (proc::responsible_process_of), with its
+// session's auid. false: no such process.
+bool responsible_identity(int32_t pid, proc::ResponsibleProcess* out, int32_t* auid);
 
 // fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner and the mode of a
 // descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser
@@ -254,13 +288,17 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
 
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);
+Sys freadlink(int fd, uint64_t buf, size_t cap);
 Sys named_sem_unlink(const char* name);
 
-// APFS fsctl/ffsctl handlers and path getattrlist (bsd_fs.cpp).
+// APFS fsctl/ffsctl handlers, path getattrlist, and fd setattrlist (bsd_fs.cpp).
 bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options, Sys* out);
 Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options);
+Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t options);
 
 const char* bsd_name(int num);
 const char* mach_name(int num);
+bool is_internal_exec_fd(int fd);
+void reset_darwin_proc_prio();
 
 }  // namespace idroid::trap

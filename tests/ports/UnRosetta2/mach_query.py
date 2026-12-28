@@ -8,6 +8,8 @@ import shlex
 import subprocess
 import tempfile
 
+from darwin_info_build import darwin_info_inputs
+
 ROOT = Path(__file__).resolve().parents[3]
 DISPATCH = ROOT / "ports" / "arch" / "arm64" / "dispatch"
 
@@ -360,7 +362,7 @@ def main():
         harness = Path(tmp) / "probe.cpp"
         harness.write_text(HARNESS, encoding="utf-8")
         for label, sources in [
-            ("guest profile", [str(ROOT / "ports" / "arch" / "arm64" / "machine" / "darwin_info.cpp")]),
+            ("guest profile", darwin_info_inputs(compiler, tmp)),
             ("boundary and provider failures", ["-DTEST_PROVIDER_FAILURES"]),
         ]:
             binary = Path(tmp) / "probe"

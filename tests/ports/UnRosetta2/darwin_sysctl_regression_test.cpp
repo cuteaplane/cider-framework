@@ -3,18 +3,15 @@
 #include "arch/arm64/machine/darwin_info.h"
 
 #include "darwin.h"
+#include "ipc.h"
+#include "proc.h"
+#include "shm.h"
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-
-// darwin_info.cpp only reaches idroid::iokit::boot_volume_uuid() for
-// kern.bootuuid, which these sysctl identity tests do not query. Returning no
-// volume UUID keeps the standalone test independent of host disks.
-namespace idroid::iokit {
-const char* boot_volume_uuid() { return nullptr; }
-}  // namespace idroid::iokit
+#include <unistd.h>
 
 namespace {
 
@@ -280,11 +277,183 @@ void sysctl_cases() {
   CHECK(sysctl(boot_oid, boot_oid_len, &value, &len, nullptr, 0) == 0);
   CHECK(len == sizeof value && value == 0);
 
+  // sysctl_io_number narrows a representable QUAD only for an int-sized read.
   raw.fill(0x5a);
-  len = 4;
+  len = sizeof(int32_t);
+  CHECK(sysctl(boot_oid, boot_oid_len, raw.data(), &len, nullptr, 0) == 0);
+  CHECK(len == 4 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0 &&
+        raw[4] == 0x5a);
+
+  raw.fill(0x5a);
+  len = sizeof(int32_t) - 1;
   CHECK(sysctl(boot_oid, boot_oid_len, raw.data(), &len, nullptr, 0) ==
         d::ENOMEM_);
   CHECK(len == 8 && raw[0] == 0x5a);
+
+  const int hw_memsize[2] = {6, 24};
+  len = sizeof(int32_t);
+  CHECK(sysctl(hw_memsize, 2u, raw.data(), &len, nullptr, 0) == d::ENOMEM_);
+  CHECK(len == 8 && raw[0] == 0x5a);
+}
+
+template <typename T>
+T field(const uint8_t* record, size_t offset) {
+  T value;
+  std::memcpy(&value, record + offset, sizeof value);
+  return value;
+}
+
+void kern_proc_pid_cases() {
+  namespace proc = idroid::proc;
+  constexpr int self = 120, child = 121;
+  constexpr size_t size = 648;
+  idroid::shm::init();
+  idroid::ipc::init(self);
+  proc::init_first(self);
+  proc::test_exec_process(self, "/usr/sbin/systemsoundserverd");
+  proc::cred() = {501, 502, 503, 20, 21, 22};
+  CHECK(proc::test_emplace_process(child, self, 0, 80, "/System/Library/CoreServices/loginwindow") == child);
+
+  int mib[] = {1, 14, 1, self, 0};
+  std::array<uint8_t, size + 2> storage;
+  storage.fill(0x5a);
+  auto* record = storage.data() + 1;  // unaligned, with a canary on each side
+  size_t len = 0;
+  CHECK(sysctl(mib, 4, nullptr, &len, nullptr, 0) == 0 && len == size);
+  CHECK(sysctl(mib, 4, record, &len, nullptr, 0) == 0 && len == size);
+  CHECK(storage.front() == 0x5a && storage.back() == 0x5a);
+  int64_t start_sec = 0;
+  int32_t start_usec = 0;
+  CHECK(proc::start_time_of(self, &start_sec, &start_usec));
+  const int64_t sec = field<int64_t>(record, 0);
+  CHECK(sec > 0 && sec >= start_sec - 1 && sec <= start_sec + 1);
+  CHECK(field<uint32_t>(record, 8) < 1'000'000);
+  CHECK(field<uint64_t>(record, 16) == 0);  // no kernel address
+  CHECK(field<uint32_t>(record, 32) == 4 && record[36] == 2);
+  CHECK(field<int32_t>(record, 40) == self && field<int32_t>(record, 560) == 0);
+  CHECK(field<int32_t>(record, 564) == self);
+  CHECK(std::memcmp(record + 243, "systemsoundserve", 17) == 0);
+  CHECK(field<uint32_t>(record, 392) == 501 && field<uint32_t>(record, 396) == 503);
+  CHECK(field<uint32_t>(record, 400) == 20 && field<uint32_t>(record, 404) == 22);
+  CHECK(field<uint32_t>(record, 420) == 502 && field<uint16_t>(record, 424) == 1);
+  CHECK(field<uint32_t>(record, 428) == 21);
+
+  // A non-root guest may query another uid's process, but may not set it.
+  mib[3] = child;
+  len = size + 1;
+  CHECK(sysctl(mib, 4, record, &len, nullptr, 0) == 0 && len == size);
+  CHECK(field<int32_t>(record, 40) == child && field<int32_t>(record, 560) == self);
+  CHECK(field<uint32_t>(record, 420) == 0 && field<uint32_t>(record, 428) == 80);
+  CHECK(std::memcmp(record + 243, "loginwindow", sizeof "loginwindow") == 0);
+  CHECK(storage.back() == 0x5a);
+  proc::test_exit_process(child);
+  CHECK(sysctl(mib, 4, record, &len, nullptr, 0) == 0 && len == size && record[36] == 5);
+
+  storage.fill(0x5a);
+  const auto original = storage;
+  for (size_t capacity : {size_t{0}, size - 1}) {
+    len = capacity;
+    CHECK(sysctl(mib, 4, record, &len, nullptr, 0) == d::ENOMEM_ && len == 0);
+    CHECK(storage == original);
+  }
+  CHECK(sysctl(mib, 4, record, nullptr, nullptr, 0) == d::EFAULT_);
+  CHECK(sysctl(mib, 4, nullptr, nullptr, nullptr, 0) == 0);
+  len = size;
+  CHECK(sysctl(mib, 4, record, &len, &child, sizeof child) == d::EPERM_);
+  CHECK(sysctl(mib, 3, record, &len, nullptr, 0) == d::ENOENT_);
+  CHECK(sysctl(mib, 5, record, &len, nullptr, 0) == d::ENOENT_);
+  CHECK(len == size && storage == original);
+
+  proc::test_reap_process(child);
+  for (int absent : {child, 0, -1, 999999}) {
+    mib[3] = absent;
+    len = size;
+    CHECK(sysctl(mib, 4, record, &len, nullptr, 0) == 0 && len == 0);
+    CHECK(storage == original);
+    len = size;
+    CHECK(sysctl(mib, 4, nullptr, &len, nullptr, 0) == 0 && len == 0);
+  }
+}
+
+void kern_proc_list_cases() {
+  namespace proc = idroid::proc;
+  constexpr size_t size = 648;
+  const int self = proc::self_pid();
+  // procs_matching excludes unstarted table slots. Use a real guest fork so
+  // that the list includes the child, even if it has already become a zombie.
+  proc::cred() = {501, 502, 503, 20, 21, 22};
+  const auto forked = proc::fork();
+  CHECK(!forked.err);
+  if (forked.err) return;
+  if (forked.v1) _exit(0);
+  const int child = static_cast<int>(forked.v0);
+  const int all[] = {1, 14, 0, 0, 0};
+  std::array<uint8_t, 2 * size + 2> storage;
+  storage.fill(0xa5);
+  auto* records = storage.data() + 1;
+  size_t len = 0;
+  // The fixture's default iOS identity restricts non-root lists to self.
+  CHECK(sysctl(all, 3, nullptr, &len, nullptr, 0) == 0 && len == 6 * size);
+  len = size;
+  CHECK(sysctl(all, 3, records, &len, nullptr, 0) == 0 && len == size);
+  CHECK(field<int32_t>(records, 40) == self);
+
+  proc::cred() = {};
+  for (unsigned n : {3u, 4u}) {
+    len = 0;
+    CHECK(sysctl(all, n, nullptr, &len, nullptr, 0) == 0 && len == 7 * size);
+    len = 2 * size;
+    CHECK(sysctl(all, n, records, &len, nullptr, 0) == 0 && len == 2 * size);
+    CHECK(storage.front() == 0xa5 && storage.back() == 0xa5);
+    const auto* first = field<int32_t>(records, 40) == self ? records : records + size;
+    const auto* second = first == records ? records + size : records;
+    CHECK(field<int32_t>(first, 40) == self && field<uint32_t>(first, 420) == 0);
+    CHECK(field<int32_t>(second, 40) == child && field<int32_t>(second, 560) == self);
+    CHECK(field<uint32_t>(second, 420) == 502 && field<uint32_t>(second, 392) == 501);
+    CHECK(field<int32_t>(second, 564) == self && field<uint64_t>(second, 16) == 0);
+  }
+  storage.fill(0xa5);
+  const auto original = storage;
+  for (size_t capacity : {size_t{0}, size, 2 * size - 1}) {
+    len = capacity;
+    CHECK(sysctl(all, 3, records, &len, nullptr, 0) == d::ENOMEM_ && len == 0);
+    CHECK(storage == original);
+  }
+  len = 2 * size;
+  CHECK(sysctl(all, 3, records, nullptr, nullptr, 0) == d::EFAULT_);
+  CHECK(sysctl(all, 3, nullptr, nullptr, nullptr, 0) == d::EFAULT_);
+  CHECK(sysctl(all, 3, records, &len, &child, sizeof child) == d::EPERM_);
+  CHECK(sysctl(all, 5, records, &len, nullptr, 0) == d::ENOENT_);
+  CHECK(len == 2 * size && storage == original);
+
+  auto selected = [&](int selector, int arg, size_t matches, int only_pid = 0) {
+    const int mib[] = {1, 14, selector, arg};
+    size_t n = 0;
+    CHECK(sysctl(mib, 4, nullptr, &n, nullptr, 0) == 0 && n == (matches + 5) * size);
+    n = 2 * size;
+    storage.fill(0xa5);
+    CHECK(sysctl(mib, 4, records, &n, nullptr, 0) == 0 && n == matches * size);
+    if (only_pid) CHECK(field<int32_t>(records, 40) == only_pid);
+    if (!matches) CHECK(storage == original);
+  };
+  selected(2, self, 2);  // PGRP
+  selected(2, child, 0);
+  selected(3, self, 0);  // no SESSION or TTY in the kernel selection API
+  selected(4, 0, 0);
+  selected(5, 502, 1, child);  // UID
+  selected(5, 501, 0);
+  selected(6, 501, 1, child);  // RUID
+  selected(6, 502, 0);
+  selected(5, 0, 1, self);
+  const int unknown[] = {1, 14, 99, 0};
+  CHECK(sysctl(unknown, 4, records, &len, nullptr, 0) == d::ENOENT_);
+
+  idroid::trap::Ctx ctx{};
+  const uint64_t args[] = {forked.v0, 0, 0, 0};
+  const auto waited = proc::wait4(ctx, args);
+  CHECK(!waited.err && waited.v0 == forked.v0);
+  selected(0, 0, 1, self);
+  selected(5, 502, 0);
 }
 
 void mempath_cases() {
@@ -491,6 +660,8 @@ int main() {
       {"name_to_oid", name_to_oid_cases},
       {"sysctlbyname", sysctlbyname_cases},
       {"sysctl", sysctl_cases},
+      {"kern.proc.pid", kern_proc_pid_cases},
+      {"kern.proc.list", kern_proc_list_cases},
       {"mempath state", mempath_cases},
       {"name2oid round-trip", name2oid_round_trip},
       {"status ERANGE/EFAULT", status_erange_efault_cases},

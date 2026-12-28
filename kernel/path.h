@@ -4,6 +4,7 @@
 // resolved here, component by component, so that absolute link targets stay inside the
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,6 +17,14 @@ inline constexpr size_t kMax = 4096;
 
 // Set once at startup on hosts that allow openat2.
 inline bool g_direct_lookup = false;
+
+// Whether a name ends in a slash (but is not "/"): it asks for the directory its last component
+// names, so namei follows a last link whatever the call's flags say (and refuses it under
+// *_NOFOLLOW_ANY), and what it finds has to be a directory. The resolver drops the slash.
+inline bool names_directory(const char* guest) {
+  const size_t n = guest ? strlen(guest) : 0;
+  return n > 1 && guest[n - 1] == '/';
+}
 
 // Fast decimal formatters for hot /proc and shm paths (avoids __vfprintf overhead).
 inline char* append_u64(char* dst, char* end, uint64_t v) {
@@ -96,6 +105,17 @@ inline bool has_nofollow_prefix(const char* guest) {
 void set_root(const char* host_root);
 const char* root();
 size_t root_len();
+// Installs a cross-process shared generation counter for the system path cache (optional;
+// falls back to a process-local counter in standalone tests).
+void init_shared_cache_gen(std::atomic<uint32_t>* shared_gen);
+// Maps a root-anchored shared generation page beside root() so independent ikernel
+// invocations sharing the same root (such as --scratch beside a booted guest) invalidate
+// each other's system path caches; falls back to fallback_gen if the parent is not writable.
+bool init_root_cache_gen(std::atomic<uint32_t>* fallback_gen = nullptr);
+// Invalidates cached system path components across all processes sharing the generation counter.
+void invalidate_sys_cache();
+// Invalidates the system path cache when a host-side guest mutation touches a cached iOS prefix.
+void maybe_invalidate_sys_cache_host(const char* host_path);
 
 // Strips root() from host_path when host_path is root() itself or a descendant under root()/.
 inline bool strip_root(const char* host_path, char* guest_out) {
@@ -149,9 +169,16 @@ int resolve_stat(const char* guest, bool follow_last, char* host_out, struct sta
                  bool* have_st, const char* base_guest = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
-// a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).
+// a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS),
+// /private/var/jb backups, or same-directory target-derived `.tmp` staged
+// publication. The staged `.tmp` copy fallback assumes the source file is
+// complete and will be discarded; filename matching does not make subsequent
+// writes through the source visible through the destination.
 // unlink_file follows unlink(2)'s return convention.
 int link_fallback(const char* src, const char* dst, int error);
 int unlink_file(const char* name);
+// Whether the host path name is one of the links link_fallback made for a WebKit cache body
+// (the hash in Blobs, a record) where a hard link was denied: body gets the file it stands for.
+bool blob_alias(const char* name, char* body);
 
 }  // namespace idroid::path

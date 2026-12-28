@@ -19,6 +19,7 @@ struct StubState {
   std::atomic<int> port_deallocate_calls{0};
   std::atomic<int> semaphore_signal_calls{0};
   std::atomic<uint32_t> last_semaphore{0};
+  std::atomic<uint32_t> worker_voucher{0};
 
   std::atomic<bool> fail_map_anon{false};
   std::atomic<int> map_anon_calls{0};

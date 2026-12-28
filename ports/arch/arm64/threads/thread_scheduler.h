@@ -168,6 +168,7 @@ class Scheduler {
   size_t wake_private(Guest& guest, upstream::threads::WaitAddress address,
                       size_t count = 1, uint32_t target = 0);
   bool has_thread(uint32_t port) const { return directory_.contains(port); }
+  int change_suspend_count(uint32_t port, bool suspend);
   int create(Guest& guest, const LocalState& current, const ThreadStart& start,
              uint32_t& port);
   // Launch a new runnable guest thread while the scheduler is idle (no

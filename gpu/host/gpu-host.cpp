@@ -435,7 +435,10 @@ class Host {
       // mapped here for the device, for as long as the process lives.
       ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
       void* at = MAP_FAILED;
-      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
+      // memfd defaults can include execute bits. Export only private data
+      // files to the translated VM, for both surface RAM and the GPU region.
+      if (ram_fd_ >= 0 && fchmod(ram_fd_, 0600) == 0 &&
+          ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
         at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
       if (at == MAP_FAILED) {
         say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
@@ -1112,7 +1115,7 @@ class Host {
     const bool same = load32(static_cast<uint8_t*>(probe) + kArmed) == (before ^ 1);
     store32(ring0_complete() + kArmed, before);
     munmap(probe, 4096);
-    if (!same) {
+    if (!same || fchmod(found, 0600) != 0) {
       close(found);
       return -1;
     }

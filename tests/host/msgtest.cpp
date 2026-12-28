@@ -98,9 +98,20 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(voi
   }
   return pthread_create(t, attr, fn, arg);
 }
-static std::atomic<uint64_t> g_test_abs_time{0};
+// Simulate suspend by advancing the counter, not by freezing it between
+// updates: on x86 the shared IPC spin budget uses this clock too.
+static std::atomic<uint64_t> g_suspend_ticks{0};
 namespace commpage {
-uint64_t absolute_time() { return g_test_abs_time.load(std::memory_order_acquire); }
+uint64_t absolute_time() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * kFrequency +
+         static_cast<uint64_t>(ts.tv_nsec) * kFrequency / 1000000000ull +
+         g_suspend_ticks.load(std::memory_order_acquire);
+}
+#if defined(__x86_64__)
+uint64_t host_frequency() { return kFrequency; }
+#endif
 }
 namespace memobj {
 void note_region(uint64_t, uint64_t) {}
@@ -127,6 +138,14 @@ Cred& cred() { return g_cred; }
 int32_t asid() { return g_cred.euid ? 100011 : 100000; }
 }  // namespace proc
 namespace trap {
+// This isolated IPC fixture uses local buffers and a single persona.
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  return idroid_guest_write(dst, reinterpret_cast<const void*>(src), n) == 0;
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  return idroid_guest_write(reinterpret_cast<void*>(dst), src, n) == 0;
+}
+uint32_t received_persona(uint32_t sent) { return sent; }
 std::atomic<unsigned> queries{0};
 int32_t audit_auid_of(int32_t asid) {
   ++queries;
@@ -3090,7 +3109,7 @@ int main(int argc, char** argv) {
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend
   // (both when the cached deadline elapsed and when partial suspend leaves mono behind).
   {
-    constexpr uint64_t kHz = 24000000ull;
+    constexpr uint64_t kHz = commpage::kFrequency;
     auto mono_ms = []() {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -3101,14 +3120,12 @@ int main(int argc, char** argv) {
     check(t1 != 0 && t2 != 0, "create mk_timers");
 
     // Case 1: full elapsed cached deadline across suspend.
-    g_test_abs_time.store(100 * kHz, std::memory_order_release);
-    check(ipc::mk_timer_arm(t1, 160 * kHz) == 0, "arm long timer before suspend");
+    check(ipc::mk_timer_arm(t1, commpage::absolute_time() + 60 * kHz) == 0,
+          "arm long timer before suspend");
     usleep(20000);
-    // Simulate 120s suspend jump in hardware counter while CLOCK_MONOTONIC stayed frozen.
-    g_test_abs_time.store(220 * kHz, std::memory_order_release);
-    check(ipc::mk_timer_arm(t2, 220 * kHz + kHz / 100) == 0, "arm short timer after full suspend");
-    usleep(15000);
-    g_test_abs_time.store(220 * kHz + kHz / 50, std::memory_order_release);
+    g_suspend_ticks.fetch_add(120 * kHz, std::memory_order_release);
+    check(ipc::mk_timer_arm(t2, commpage::absolute_time() + kHz / 100) == 0,
+          "arm short timer after full suspend");
     bool fired = false;
     for (int w = 0; w < 100; ++w) {
       uint32_t sz = 0;
@@ -3122,17 +3139,17 @@ int main(int argc, char** argv) {
     ipc::receive_into(t2, 2 | 0x100 /*RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(drain), sizeof drain, &osz);
 
     // Case 2: partial suspend jump (cached cntvct deadline > new cntvct deadline, but mono wake > want).
-    g_test_abs_time.store(300 * kHz, std::memory_order_release);
-    check(ipc::mk_timer_arm(t1, 300 * kHz + (kHz / 5)) == 0, "arm 200ms timer before partial suspend");
+    check(ipc::mk_timer_arm(t1, commpage::absolute_time() + kHz / 5) == 0,
+          "arm 200ms timer before partial suspend");
     usleep(20000);
     uint64_t t_arm = mono_ms();
-    g_test_abs_time.store(300 * kHz + (kHz * 150 / 1000), std::memory_order_release);
-    // +80ms from jumped time = 300.23s (> 300.20s cached), yet only 80ms away vs 180ms mono remaining.
-    check(ipc::mk_timer_arm(t2, 300 * kHz + (kHz * 230 / 1000)) == 0, "arm timer after partial suspend");
-    usleep(85000);
-    g_test_abs_time.store(300 * kHz + (kHz * 235 / 1000), std::memory_order_release);
+    g_suspend_ticks.fetch_add(kHz * 130 / 1000, std::memory_order_release);
+    // ~20ms elapsed + 130ms suspended + 80ms > 200ms cached, yet only 80ms
+    // away versus ~180ms remaining on the original monotonic wake.
+    check(ipc::mk_timer_arm(t2, commpage::absolute_time() + kHz * 80 / 1000) == 0,
+          "arm timer after partial suspend");
     fired = false;
-    for (int w = 0; w < 40; ++w) {
+    while (mono_ms() - t_arm < 160) {
       uint32_t sz = 0;
       if (ipc::peek(t2, &sz) && sz > 0) { fired = true; break; }
       usleep(2000);
@@ -3149,7 +3166,7 @@ int main(int argc, char** argv) {
     uint32_t timers[258];
     for (auto& t : timers) t = ipc::mk_timer_create();
     auto fires = [](uint32_t t) {
-      if (ipc::mk_timer_arm(t, g_test_abs_time.load())) return false;
+      if (ipc::mk_timer_arm(t, commpage::absolute_time())) return false;
       uint8_t buf[128];
       trap::Ctx ctx{};
       ipc::MsgArgs m{};
@@ -3466,7 +3483,6 @@ int main(int argc, char** argv) {
 
     // 6. Synthetic R_SEND messages (mk_timer and io_interest_notify) do not underflow p.srights.
     {
-      constexpr uint64_t kHz = 24000000ull;
       uint32_t t = ipc::mk_timer_create(), np = ipc::port_allocate(1), prev = 0;
       int32_t st[10];
       uint32_t got_id = 0, got_val = 0;
@@ -3474,9 +3490,7 @@ int main(int argc, char** argv) {
       check(ipc::port_request_notification(t, 70, 0, np, 21, &prev) == 0,
             "arm NO_SENDERS on mk_timer");
       for (int i = 0; i < 2; ++i) {
-        uint64_t now = (400 + static_cast<uint64_t>(i)) * kHz;
-        g_test_abs_time.store(now, std::memory_order_release);
-        check(ipc::mk_timer_arm(t, now) == 0, "arm immediate mk_timer");
+        check(ipc::mk_timer_arm(t, commpage::absolute_time()) == 0, "arm immediate mk_timer");
         bool fired = false;
         for (int w = 0; w < 100; ++w) {
           uint32_t sz = 0;
@@ -4042,6 +4056,21 @@ int main(int argc, char** argv) {
     bool ok = !ipc::mach_msg(ctx, a) && buf[1] == mig::kTestSize && buf[5] == a.id + 100;
     for (uint32_t i = 6; i < mig::kTestSize / 4; ++i) ok &= buf[i] == 0x12121212;
     check(ok, "full kobject reply survives handler return");
+    ipc::port_deallocate(a.remote);
+
+    // The other test object defers its reply (MIG_NO_REPLY). A combined
+    // send/receive must not mistake a discarded right for a completion.
+    a.remote = ipc::kobject_port(mig::Kobj::kIoObject, 43);
+    const uint64_t key = ipc::ready_hook_key(a.local);
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_RCV_TIMED_OUT,
+          "deferred kobject reply does not send a premature send-once notification");
+    const uint32_t value = 0x12345678;
+    check(ipc::kernel_reply_once(key, a.id + 100, &value, sizeof value),
+          "deferred kobject completion delivered to original port");
+    a.options = 2 | 0x100;
+    check(!ipc::mach_msg(ctx, a) && buf[1] == 28 && buf[5] == a.id + 100 && buf[6] == value &&
+              ipc::mach_msg(ctx, a) == ipc::MACH_RCV_TIMED_OUT,
+          "deferred kobject reply is the only message received");
     ipc::port_deallocate(a.remote);
     ipc::port_destruct(a.local, 0, 0);
   }

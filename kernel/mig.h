@@ -12,8 +12,9 @@
 
 namespace idroid::mig {
 
-enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName, kCount };
+enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName, kKcdata, kCount };
 inline constexpr int kKobjCount = static_cast<int>(Kobj::kCount);
+inline constexpr int32_t kMigNoReply = -305;  // MIG_NO_REPLY: service owns the reply
 
 // Identifies a port name as a kernel object of this process (0: not one).
 Kobj kobject(uint32_t name);
@@ -29,6 +30,7 @@ struct Request {
   uint32_t data_size = 0;
   uint32_t nports = 0;
   uint32_t ports[8] = {};
+  uint8_t port_disps[8] = {};
 };
 
 // Locates the inline data and the port descriptors of a request.
@@ -71,6 +73,7 @@ struct ReplySpec {
 
 // Builds the reply for a kernel-object request into out (capacity cap). Returns
 // the MACH_MSG return code for the receive side (0 on success) and the reply size.
+// A zero size for MIG_NO_REPLY means the service owns the send-once reply right.
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier);
 

@@ -35,20 +35,22 @@ Result mmap_call(Guest& guest, const uint64_t* a, BackingFdLookup backing_fd, vo
 
   if (!len || (protection & ~uint32_t{7})) return fail(d::EINVAL_);
   if ((flags & d::MAP_FIXED_) && (address & kPageMask)) return fail(d::EINVAL_);
+  constexpr uint32_t kMapUnix03 = 0x40000u;
+  const bool shared = (flags & d::MAP_SHARED_) != 0;
+  const bool is_private = (flags & d::MAP_PRIVATE_) != 0;
+  if ((flags & kMapUnix03) && !shared && !is_private) return fail(d::EINVAL_);
   if (!(flags & d::MAP_ANON_)) {
     // A read-only MAP_SHARED file mapping has no writeback or coherence requirement
     // (CoreFoundation's read-only language-id table uses one). It can share the same
     // snapshot-backed read-only pages as MAP_PRIVATE; writable shared file mappings are
     // not supported. Darwin's dyld maps dylibs from disk with benign advisory flags such
     // as MAP_UNIX03 (0x40000) and the resilient-code/media markers.
-    const bool shared = (flags & d::MAP_SHARED_) != 0;
-    const bool is_private = (flags & d::MAP_PRIVATE_) != 0;
     if (shared && is_private) return fail(d::EINVAL_);
     if (shared && (protection & Write)) return fail(d::EACCES_);
     constexpr uint32_t kBenignFileMapFlags =
-        0x40u /*MAP_NORESERVE*/ | 0x2000u /*MAP_RESILIENT_CODESIGN*/ |
+        d::MAP_NORESERVE_ | 0x400u /*MAP_NOCACHE*/ | 0x2000u /*MAP_RESILIENT_CODESIGN*/ |
         0x4000u /*MAP_RESILIENT_MEDIA*/ | 0x20000u /*MAP_TRANSLATED_ALLOW_EXECUTE*/ |
-        0x40000u /*MAP_UNIX03*/;
+        kMapUnix03;
     if ((!is_private && !shared) ||
         (flags & ~(d::MAP_FIXED_ | kBenignFileMapFlags | (shared ? d::MAP_SHARED_ : d::MAP_PRIVATE_))))
       return fail(d::ENOTSUP_);
@@ -63,7 +65,18 @@ Result mmap_call(Guest& guest, const uint64_t* a, BackingFdLookup backing_fd, vo
                                snapshot_fd.get(), file_size, a[5], &base)) return fail(e);
     return {0, base};
   }
-  if (fd != -1) return fail(d::ENODEV_);
+  // XNU kern_mman.c accepts -1 or a VM tag plus a subset of Mach flags,
+  // never a file descriptor. As in Guest::allocate, PURGABLE and 4GB_CHUNK
+  // do not affect placement; a purgeable object starts nonvolatile.
+  if (fd != -1) {
+    constexpr uint32_t kSuperpageMask = 0x70000u;
+    constexpr uint32_t kAnonFdFlags = 0xff000000u /*ALIAS_MASK*/ | kSuperpageMask |
+                                      0x2u /*PURGABLE*/ | 0x4u /*4GB_CHUNK*/;
+    const uint32_t vm_flags = static_cast<uint32_t>(fd);
+    if (vm_flags & ~kAnonFdFlags) return fail(d::ENODEV_);
+    // XNU vm_map_enter supports superpages only on x86_64.
+    if (vm_flags & kSuperpageMask) return fail(d::EINVAL_);
+  }
 
   uint64_t rounded_len = 0;
   if (!align_up_checked(len, rounded_len)) return fail(d::ENOMEM_);
@@ -73,9 +86,9 @@ Result mmap_call(Guest& guest, const uint64_t* a, BackingFdLookup backing_fd, vo
     // Stage and publish the replacement transactionally; a failed mapping
     // must not discard the old backing or its waiter identity. Preserve the
     // existing anonymous mmap errno policy for underlying VM failures.
-    if (guest.map_anonymous_fixed_replace(address, rounded_len, protection, &base) != 0)
+    if (guest.map_anonymous_fixed_replace(address, rounded_len, protection, &base, shared) != 0)
       return fail(d::ENOMEM_);
-  } else if (guest.map_anonymous(address, rounded_len, protection, false, &base) != 0) {
+  } else if (guest.map_anonymous(address, rounded_len, protection, false, &base, shared) != 0) {
     return fail(d::ENOMEM_);
   }
   // Anonymous offset is ignored, matching Darwin.

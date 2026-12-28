@@ -14,6 +14,8 @@ constexpr int kMaxKqs = 4096;
 
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
+// Materialize eventfd readiness for a kqueue fd (or dup alias) before host poll/select.
+void prepare_poll_fd(int fd);
 bool is_internal_fd(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
@@ -53,7 +55,16 @@ void after_fork(bool child);
 void reset_after_fork();
 // Discard the old image's watches under the existing event lock.
 void reset_after_exec();
-trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
+// Cooperative CPUs cannot sleep in a host futex. Keep registration, stale
+// checks and EV_DELETE in the same knote table as native execution, but hand
+// accepted waits and wakes to the caller's scheduler. Wake runs under g_lock
+// and must not re-enter kevent or switch guest contexts.
+struct WorkloopSync {
+  void* context;
+  void (*wake)(void*, uint64_t id, uint64_t ident, bool drop);
+  uint64_t wait_ident = 0;
+};
+trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a, WorkloopSync* sync = nullptr);
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`
 // (kevent_qos_s[nchanges]) to the workqueue kqueue, then collects up to 16 ready events
@@ -71,7 +82,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
 // goes in the 8 bytes before it). 0 events: the workloop needs no thread now.
 int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint64_t data_buf, uint64_t data_size, uint64_t* data_left, bool returning,
-                     uint32_t thread);
+                     uint32_t thread, WorkloopSync* sync = nullptr);
 // Updates a workloop's tracked servicer/owner port when the serving thread's Mach port
 // name changes (for example after the guest drops its TSD send right and calls thread_self).
 void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread);

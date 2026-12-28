@@ -58,6 +58,7 @@ struct Image {
 #else
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
 #endif
+  uint8_t uuid[16] = {};
   uint8_t cdhash[20] = {};
   bool has_cdhash = false;
 };
@@ -69,6 +70,11 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin or fat x86_64/x86_64h (or arm64/arm64e) MH_EXECUTE.
 // Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
+// Spawns a detached background E-core helper to mincore()-filter and MADV_WILLNEED
+// cold shared-cache framework segments referenced by the just-mapped executable.
+void start_cache_prefetch();
+// Cancels and waits for any in-flight cache prefetch helper (before fork/exec).
+void stop_cache_prefetch();
 
 // Allocates the main thread's stack and writes KernelArgs:
 //   [mh] [argc] argv... 0 envp... 0 apple... 0

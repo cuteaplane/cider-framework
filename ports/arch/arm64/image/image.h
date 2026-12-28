@@ -28,11 +28,17 @@ struct Segment {
 
 enum class Role { Static, Main, Dyld };
 
+struct DyldInfo {
+  uint64_t address = 0;
+  uint64_t size = 0;
+};
+
 struct Image {
   uint64_t header = 0;
   bool arm64e = false;
   uint64_t entry = 0;
   std::vector<Segment> segments;
+  DyldInfo dyld_info{};  // slid __all_image_info in the standalone dylinker
 };
 
 // Parses a little-endian arm64 Mach-O image for the requested role. `Static`

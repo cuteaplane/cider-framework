@@ -92,18 +92,21 @@ bool current_self_container(char* out, size_t cap) {
   return proc::self_container(out, cap);
 }
 
-bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
+bool evaluate_guest_path_denied(const char* guest_path, bool need_write,
+                                bool test_existence = false) {
+  if (should_deny_macos_sip_write(d::g_macos_ssv, guest_path, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;
   const uint32_t euid = proc::cred().euid;
   if (euid == 0 || g_bypass_entitlement) return false;
-  if (!is_potentially_protected_path(guest_path)) return false;
+  if (!is_potentially_protected_path(guest_path, test_existence)) return false;
   if (!proc::has_container()) return false;
 
   char self_container[kMaxPathLen];
   if (!current_self_container(self_container, sizeof self_container)) return false;
 
   char norm[kMaxSubjectLen];
-  if (!target_requires_extension(self_container, guest_path, norm, sizeof norm)) return false;
+  if (!target_requires_extension(self_container, guest_path, norm, sizeof norm, test_existence))
+    return false;
 
   std::lock_guard<std::mutex> lock(g_ext_mu);
   if (g_exts.allows(norm, need_write)) return false;
@@ -183,27 +186,49 @@ bool profile_vault_denied(const char* host_path, int fd) {
 
 
 bool host_path_denied(const char* host_path, bool need_write) {
-  if (!g_shared || !g_shared->ready) return false;
   const char* guest = guest_path_from_host(host_path);
   if (!guest) return false;
+  if (should_deny_macos_sip_write(d::g_macos_ssv, guest, need_write)) return true;
+  if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest, need_write);
 }
 
 bool guest_path_denied(const char* guest_path, bool need_write) {
-  if (!g_shared || !g_shared->ready || !guest_path || guest_path[0] != '/') return false;
+  if (!guest_path || guest_path[0] != '/') return false;
+  if (should_deny_macos_sip_write(d::g_macos_ssv, guest_path, need_write)) return true;
+  if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest_path, need_write);
 }
 
-CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write) {
-  if (!g_shared || !g_shared->ready || !guest_path || guest_path[0] != '/') {
-    return CheckResult::kAllow;
-  }
+bool fd_denied(int fd, bool need_write) {
+  if (!d::g_macos_ssv || !need_write || fd < 0) return false;
+  char proc[32], buf[path::kMax];
+  path::format_proc_self_fd(proc, sizeof proc, fd);
+  ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  return host_path_denied(buf, true);
+}
+
+CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write,
+                               bool test_existence) {
+  if (!guest_path || guest_path[0] != '/') return CheckResult::kAllow;
+  // Sealed System paths are enforced as EROFS by is_read_only_host_path()/is_read_only_fd();
+  // SIP-protected Data paths are enforced as EPERM by evaluate_guest_path_denied()/fd_denied().
+  const bool macos_write_denied =
+      should_deny_macos_sip_write(d::g_macos_ssv, guest_path, need_write) ||
+      (d::g_macos_ssv && need_write && d::is_macos_sealed_guest_path(guest_path));
   if (target_pid == 0 || target_pid == proc::self_pid()) {
-    return evaluate_guest_path_denied(guest_path, need_write) ? CheckResult::kDeny
-                                                              : CheckResult::kAllow;
+    if (macos_write_denied) return CheckResult::kDeny;
+    if (!g_shared || !g_shared->ready) return CheckResult::kAllow;
+    return evaluate_guest_path_denied(guest_path, need_write, test_existence)
+               ? CheckResult::kDeny
+               : CheckResult::kAllow;
   }
   proc::Cred cred{};
   if (!proc::cred_of_pid(target_pid, &cred)) return CheckResult::kNoSuchProcess;
+  if (macos_write_denied) return CheckResult::kDeny;
+  if (!g_shared || !g_shared->ready) return CheckResult::kAllow;
   if (cred.euid == 0) return CheckResult::kAllow;
 
   char target_container[kMaxPathLen];
@@ -212,7 +237,8 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
   }
 
   char norm[kMaxSubjectLen];
-  if (!target_requires_extension(target_container, guest_path, norm, sizeof norm)) {
+  if (!target_requires_extension(target_container, guest_path, norm, sizeof norm,
+                                 test_existence)) {
     return CheckResult::kAllow;
   }
 
@@ -296,6 +322,21 @@ int consume_extension(const char* tok, size_t tok_len, int64_t* handle_out,
     snprintf(container_out, container_cap, "%s", f.subject);
   }
   if (handle_out) *handle_out = handle;
+  return 0;
+}
+
+int container_expected(uint64_t uargs) {
+  uint64_t out[2];
+  if (!trap::copy_in(out, uargs, sizeof out)) return d::EFAULT_;
+  // The first answer is whether the caller was given a container. The second one's meaning is
+  // not known; zero is what the caller finds when nothing is written.
+  const uint64_t answer[2] = {proc::container_expected() ? 1u : 0u, 0};
+  // Both or neither: the second target is tried with its own bytes before the first is written.
+  uint64_t old;
+  if (out[1] && (!trap::copy_in(&old, out[1], sizeof old) || !trap::copy_out(out[1], &old, sizeof old)))
+    return d::EFAULT_;
+  for (int i = 0; i < 2; ++i)
+    if (out[i] && !trap::copy_out(out[i], &answer[i], sizeof answer[i])) return d::EFAULT_;
   return 0;
 }
 

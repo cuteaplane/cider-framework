@@ -104,6 +104,7 @@ Mapping clipped(const Mapping& m, uint64_t begin, uint64_t end) noexcept {
   result.begin = begin;
   result.end = end;
   result.host += begin - m.begin;
+  result.object_offset += begin - m.begin;
   return result;
 }
 
@@ -131,36 +132,53 @@ enum class ObserverChange { ok, rejected, rollback_failed };
 
 // The old ledger and host backing remain live throughout these callbacks.
 // Both checked deallocation and fixed replacement use the same restore path.
-ObserverChange notify_mapping_change(MemoryObserver* observer,
-                                     const std::vector<Mapping>& removed,
-                                     const Mapping* added) {
+// Atomic ledger replacement with one or more new mappings. Undo order is
+// reverse of publication: registered additions are unmapped before any old
+// mapping is restored, so a backend never observes two owners for one page.
+ObserverChange notify_mapping_changes(MemoryObserver* observer,
+                                      const std::vector<Mapping>& removed,
+                                      std::span<const Mapping> added) {
   if (!observer) return ObserverChange::ok;
-  auto restore = [&](size_t count) {
+  auto restore = [&](size_t removed_count, size_t added_count) {
     bool restored = true;
-    for (size_t i = 0; i < count; ++i)
+    for (size_t i = added_count; i > 0; --i) {
+      const auto& m = added[i - 1];
+      if (!observer->unmap(m.begin, m.end - m.begin)) restored = false;
+    }
+    for (size_t i = 0; i < removed_count; ++i)
       if (!observer->map(removed[i])) restored = false;
     return restored ? ObserverChange::rejected : ObserverChange::rollback_failed;
   };
   for (size_t i = 0; i < removed.size(); ++i) {
     const auto& m = removed[i];
-    if (!observer->unmap(m.begin, m.end - m.begin)) return restore(i);
+    if (!observer->unmap(m.begin, m.end - m.begin)) return restore(i, 0);
   }
-  if (added && !observer->map(*added)) return restore(removed.size());
+  for (size_t i = 0; i < added.size(); ++i) {
+    if (!observer->map(added[i])) return restore(removed.size(), i);
+  }
   return ObserverChange::ok;
 }
 
+// A shared anonymous VMA owns its backing without a file descriptor. Linux
+// keeps the object alive across fork and no-copy remaps until the last unmap.
+void* anonymous_backing(uint64_t size, uint32_t protection, bool shared) {
+  return mmap(nullptr, size, host_protection(protection),
+              MAP_ANONYMOUS | (shared ? MAP_SHARED : MAP_PRIVATE), -1, 0);
+}
+
 int insert_mapping(std::vector<Mapping>& mappings, MemoryObserver* observer, uint64_t base,
-                   uint64_t size, uint32_t protection, uint32_t maximum, uint64_t epoch) {
+                   uint64_t size, uint32_t protection, uint32_t maximum, uint64_t epoch,
+                   bool shared) {
   if (!epoch) return -1;
   try {
     mappings.reserve(mappings.size() + 1);
   } catch (const std::bad_alloc&) {
     return -1;
   }
-  void* raw = mmap(nullptr, size, host_protection(protection), MAP_PRIVATE | MAP_ANONYMOUS,
-                   -1, 0);
+  void* raw = anonymous_backing(size, protection, shared);
   if (raw == MAP_FAILED) return -1;
-  Mapping mapping{base, base + size, protection, maximum, static_cast<uint8_t*>(raw), epoch};
+  Mapping mapping{base, base + size, protection, maximum, static_cast<uint8_t*>(raw),
+                  epoch, 0, epoch, shared};
   auto pos = std::lower_bound(mappings.begin(), mappings.end(), base,
                               [](const Mapping& m, uint64_t a) { return m.begin < a; });
   pos = mappings.insert(pos, mapping);
@@ -249,7 +267,8 @@ bool Guest::install(std::vector<Segment>& segments, std::string& error) {
       error = "guest VM protection exceeds maximum";
       return false;
     }
-    mappings.push_back({s.address, s.address + s.size, s.protection, maximum, host, epoch});
+    mappings.push_back({s.address, s.address + s.size, s.protection, maximum, host, epoch,
+                        direct ? s.offset : 0, epoch, false, direct});
   }
   return true;
 }
@@ -266,7 +285,9 @@ uint8_t* Guest::translate(uint64_t address, uint64_t length, uint32_t access) co
 uint64_t Guest::wait_identity(uint64_t address, uint64_t length,
                               uint32_t access) const noexcept {
   if (!memory_consistent()) return 0;
-  if (!length || !access || (access & ~uint32_t{7}) || length > UINT64_MAX - address)
+  // access == none asks only that the range is mapped, ignoring protection
+  // (the PROT_NONE reservation's backing identity is still meaningful).
+  if (!length || (access & ~uint32_t{7}) || length > UINT64_MAX - address)
     return 0;
   const auto* m = find_mapping(mappings, address, access);
   if (!m || !m->host || (m->protection & access) != access || length > m->end - address)
@@ -282,8 +303,7 @@ void Guest::split(uint64_t address) {
   --it;
   if (address <= it->begin || address >= it->end) return;
   const size_t index = static_cast<size_t>(it - mappings.begin());
-  const Mapping tail{address, it->end, it->protection, it->maximum,
-                     it->host + (address - it->begin), it->epoch};
+  const Mapping tail = clipped(*it, address, it->end);
   // If vector growth fails, leave the original descriptor intact.
   mappings.insert(it + 1, tail);
   mappings[index].end = address;
@@ -439,7 +459,7 @@ api::VmStatus Guest::deallocate_checked(api::GuestRange range, api::VmError& err
   } catch (const std::bad_alloc&) {
     return fail(S::out_of_memory);
   }
-  switch (notify_mapping_change(observer, removed, nullptr)) {
+  switch (notify_mapping_changes(observer, removed, {})) {
     case ObserverChange::rejected: return fail(S::host_error);
     case ObserverChange::rollback_failed:
       vm_consistent_ = false;
@@ -454,7 +474,7 @@ api::VmStatus Guest::deallocate_checked(api::GuestRange range, api::VmError& err
 }
 
 int Guest::map_anonymous(uint64_t address, uint64_t size, uint32_t protection, bool fixed,
-                         uint64_t* out) {
+                         uint64_t* out, bool shared) {
   if (!memory_consistent()) return -1;
   if (!out || !size || size > kGuestAddressLimit || (protection & ~uint32_t{7})) return -1;
   const uint64_t map_size = align_up(size, kGuestPage);
@@ -475,7 +495,7 @@ int Guest::map_anonymous(uint64_t address, uint64_t size, uint32_t protection, b
   }
   // Preserve normal maximum-protection semantics; allocate a fresh backing ID.
   if (insert_mapping(mappings, observer, base, map_size, protection,
-                     Read | Write | Execute, new_mapping_epoch()) != 0)
+                     Read | Write | Execute, new_mapping_epoch(), shared) != 0)
     return -1;
   *out = base;
   return 0;
@@ -484,49 +504,48 @@ int Guest::map_anonymous(uint64_t address, uint64_t size, uint32_t protection, b
 // Build an entirely new ledger from clipped views of the OLD backing. The
 // current vector and all host pages remain intact until observer publication
 // completes; even a partial overlap cannot fragment the old ledger on error.
-int Guest::publish_mapping(const Mapping& candidate, bool replace) {
+int Guest::publish_mappings(std::span<const Mapping> candidates, bool replace) {
   namespace d = idroid::darwin;
   if (!memory_consistent()) return d::EIO_;
+  if (candidates.empty()) return 0;
+  for (size_t i = 1; i < candidates.size(); ++i)
+    if (candidates[i].begin != candidates[i - 1].end) return d::ENOMEM_;
+  const uint64_t lo = candidates.front().begin;
+  const uint64_t hi = candidates.back().end;
   std::vector<Mapping> future, removed;
   try {
-    future.reserve(mappings.size() + 3);
+    future.reserve(mappings.size() + candidates.size() + 2);
     removed.reserve(mappings.size());
     for (const auto& m : mappings) {
-      if (m.end <= candidate.begin || m.begin >= candidate.end) {
+      if (m.end <= lo || m.begin >= hi) {
         future.push_back(m);
         continue;
       }
       if (!replace) return d::ENOMEM_;
-      if (m.begin < candidate.begin)
-        future.push_back(clipped(m, m.begin, candidate.begin));
-      removed.push_back(clipped(m, std::max(m.begin, candidate.begin),
-                                   std::min(m.end, candidate.end)));
-      if (m.end > candidate.end)
-        future.push_back(clipped(m, candidate.end, m.end));
+      if (m.begin < lo) future.push_back(clipped(m, m.begin, lo));
+      removed.push_back(clipped(m, std::max(m.begin, lo), std::min(m.end, hi)));
+      if (m.end > hi) future.push_back(clipped(m, hi, m.end));
     }
-    const auto where = std::lower_bound(future.begin(), future.end(), candidate.begin,
+    const auto where = std::lower_bound(future.begin(), future.end(), lo,
         [](const Mapping& m, uint64_t address) { return m.begin < address; });
-    future.insert(where, candidate);
+    future.insert(where, candidates.begin(), candidates.end());
   } catch (const std::bad_alloc&) {
     return d::ENOMEM_;
   }
-
-  switch (notify_mapping_change(observer, removed, &candidate)) {
+  switch (notify_mapping_changes(observer, removed, candidates)) {
     case ObserverChange::rejected: return d::ENOMEM_;
     case ObserverChange::rollback_failed:
       vm_consistent_ = false;
       return d::EIO_;
     case ObserverChange::ok: break;
   }
-  // No allocation or fallible observer work remains. Old host fragments are
-  // freed only after the sole live ownership ledger refers to the new backing.
   mappings.swap(future);
   for (const auto& m : removed) munmap(m.host, m.end - m.begin);
   return 0;
 }
 
 int Guest::map_anonymous_fixed_replace(uint64_t address, uint64_t size, uint32_t protection,
-                                        uint64_t* out) {
+                                        uint64_t* out, bool shared) {
   namespace d = idroid::darwin;
   if (!memory_consistent()) return d::EIO_;
   if (!out || !size || (protection & ~uint32_t{7}) || (address & (kGuestPage - 1)))
@@ -537,13 +556,12 @@ int Guest::map_anonymous_fixed_replace(uint64_t address, uint64_t size, uint32_t
     return d::ENOMEM_;
   const uint64_t epoch = new_mapping_epoch();
   if (!epoch) return d::ENOMEM_;
-  void* raw = mmap(nullptr, map_size, host_protection(protection),
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void* raw = anonymous_backing(map_size, protection, shared);
   if (raw == MAP_FAILED) return d::err(errno);
   PendingBacking pending{raw, map_size};
   const Mapping candidate{address, address + map_size, protection, Read | Write | Execute,
-                          static_cast<uint8_t*>(raw), epoch};
-  if (int error = publish_mapping(candidate, true)) return error;
+                          static_cast<uint8_t*>(raw), epoch, 0, epoch, shared};
+  if (int error = publish_mappings({&candidate, 1}, true)) return error;
   pending.release();
   *out = address;
   return 0;
@@ -566,7 +584,10 @@ api::VmStatus Guest::map_host_shared(const api::HostOwnedSharedBuffer& backing, 
   if (!api::is_valid_protection(protection)) return fail(S::invalid_argument);
   if (api::has_protection(protection, api::MemoryProtection::execute))
     return fail(S::permission_denied);
-  if (!size || size > api::HostOwnedSharedBuffer::kMaxReadOnlyFileBytes || (size & (kGuestPage - 1)))
+  const size_t limit = backing.device_range()
+      ? api::HostOwnedSharedBuffer::kMaxDeviceBytes
+      : api::HostOwnedSharedBuffer::kMaxReadOnlyFileBytes;
+  if (!size || size > limit || (size & (kGuestPage - 1)))
     return fail(S::invalid_argument);
   if (hint >= kGuestAddressLimit) return fail(S::invalid_argument);
   uint64_t base = 0;
@@ -602,8 +623,9 @@ api::VmStatus Guest::map_host_shared(const api::HostOwnedSharedBuffer& backing, 
   }
   if (!view.data() || view.size() != size) return fail(S::host_error);
   const uint32_t permissions = static_cast<uint32_t>(protection);
-  const Mapping candidate{base, base + size, permissions, permissions, view.data(), epoch};
-  if (publish_mapping(candidate, false) != 0)
+  const Mapping candidate{base, base + size, permissions, permissions, view.data(), epoch,
+                          0, epoch, true, true};
+  if (publish_mappings({&candidate, 1}, false) != 0)
     return fail(memory_consistent() ? S::host_error : S::rollback_failed);
   // The guest VM ledger now owns the independent backing alias. Host owner
   // lifetime and guest receipt release remain separate.
@@ -675,9 +697,147 @@ int Guest::map_file(uint64_t address, uint64_t size, uint32_t protection, bool f
 
   const Mapping candidate{base, base + map_size, protection, Read | Write | Execute,
                           bytes, epoch};
-  if (int error = publish_mapping(candidate, fixed)) return error;
+  if (int error = publish_mappings({&candidate, 1}, fixed)) return error;
   pending.release();
   *out = base;
+  return 0;
+}
+
+// Remap shared views in place. Private mappings use the native path's
+// snapshot fallback, and copy=true always isolates later writes.
+int Guest::remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src,
+                 bool copy, int* cur, int* max, bool prot_inout) {
+  constexpr int kKernInvalidAddress = 1;
+  constexpr int kKernProtectionFailure = 2;
+  constexpr int kKernNoSpace = 3;
+  constexpr int kKernInvalidArgument = 4;
+  if (!memory_consistent()) return kKernNoSpace;
+  if (!addr_io || !cur || !max || !size) return kKernInvalidArgument;
+  const uint64_t off = src & (kGuestPage - 1);
+  if (size > UINT64_MAX - off || size + off > UINT64_MAX - (kGuestPage - 1))
+    return kKernInvalidAddress;
+  const uint64_t span = size + off;
+  const uint64_t len = align_up(span, kGuestPage);
+  const uint64_t start = src - off;
+  if (len < span || start >= kGuestAddressLimit || len > kGuestAddressLimit - start)
+    return kKernInvalidAddress;
+
+  // Gather the source mapping pieces so a range crossing protection
+  // boundaries keeps each piece's protection in the destination.
+  const uint64_t end = start + len;
+  const auto first = std::lower_bound(mappings.begin(), mappings.end(), start,
+      [](const Mapping& m, uint64_t address) { return m.end <= address; });
+  auto last = first;
+  for (uint64_t cursor = start; cursor < end; ++last) {
+    if (last == mappings.end() || last->begin > cursor || !last->host)
+      return kKernInvalidAddress;
+    cursor = last->end;
+  }
+  const std::span<const Mapping> pieces(first, last);
+
+  uint32_t req_cur = 0;
+  if (prot_inout) {
+    req_cur = static_cast<uint32_t>(*cur);
+    const auto req_max = static_cast<uint32_t>(*max);
+    if ((req_cur & ~7) || (req_max & ~7) || (req_cur & ~req_max))
+      return kKernInvalidArgument;
+    if ((req_max & (Write | Execute)) == (Write | Execute))
+      return kKernProtectionFailure;
+  }
+  for (const auto& piece : pieces) {
+    if (copy) {
+      if (!(piece.protection & Read)) return kKernProtectionFailure;
+    } else if (prot_inout && (piece.protection & req_cur) != req_cur) {
+      return kKernProtectionFailure;
+    }
+  }
+
+  uint64_t hint = *addr_io;
+  const bool anywhere = (flags & 1u) != 0;
+  const bool overwrite = (flags & 0x4000u) != 0;
+  uint64_t base = 0;
+  if (anywhere) {
+    const uint64_t reserved_end =
+        cache_size && cache_base <= kGuestAddressLimit - cache_size
+            ? cache_base + cache_size : 0;
+    if (!find_gap(mappings, hint, len, mask, cache_base, reserved_end, base))
+      return kKernNoSpace;
+  } else {
+    if ((hint & (kGuestPage - 1)) || (mask && (hint & mask)))
+      return kKernInvalidArgument;
+    if (hint < kMinimumAddress || hint > kGuestAddressLimit - len)
+      return kKernInvalidArgument;
+    base = hint;
+    for (const auto& m : mappings) {
+      if (m.begin < base + len && base < m.end) {
+        if (!overwrite) return kKernNoSpace;
+        break;
+      }
+    }
+  }
+
+  std::vector<Mapping> candidates;
+  try {
+    candidates.reserve(pieces.size());
+  } catch (const std::bad_alloc&) {
+    return kKernNoSpace;
+  }
+  auto discard = [&]() {
+    for (const auto& c : candidates)
+      if (c.host) munmap(c.host, static_cast<size_t>(c.end - c.begin));
+    candidates.clear();
+  };
+  for (const auto& m : pieces) {
+    const auto piece = clipped(m, std::max(m.begin, start), std::min(m.end, end));
+    const uint64_t dbegin = base + (piece.begin - start);
+    const uint64_t dend = base + (piece.end - start);
+    const uint64_t plen = dend - dbegin;
+    // Linux clones a shareable mapping at a new VA when old_size is zero.
+    // In particular an IOSurface alias must keep the same device pages.
+    const bool alias = !copy && piece.shared;
+    void* raw = alias ? mremap(piece.host, 0, plen, MREMAP_MAYMOVE) : MAP_FAILED;
+    if (raw == MAP_FAILED) {
+      if (alias) {
+        discard();
+        return kKernNoSpace;
+      }
+      if (!(piece.protection & Read)) {
+        discard();
+        return kKernProtectionFailure;
+      }
+      raw = mmap(nullptr, plen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (raw == MAP_FAILED) {
+        discard();
+        return kKernNoSpace;
+      }
+      std::memcpy(raw, piece.host, plen);
+      const int prot = host_protection(piece.protection);
+      if (prot != (PROT_READ | PROT_WRITE) && mprotect(raw, plen, prot) != 0) {
+        munmap(raw, plen);
+        discard();
+        return kKernProtectionFailure;
+      }
+    }
+    auto* dst = static_cast<uint8_t*>(raw);
+    const uint64_t epoch = new_mapping_epoch();
+    if (!epoch) {
+      munmap(raw, static_cast<size_t>(plen));
+      discard();
+      return kKernNoSpace;
+    }
+    uint32_t maximum = (piece.maximum ? piece.maximum : piece.protection) & 7u;
+    if ((piece.protection & ~maximum) != 0) maximum = piece.protection & 7u;
+    candidates.push_back({dbegin, dend, piece.protection & 7u, maximum, dst, epoch,
+                          alias ? piece.object_offset : 0, alias ? piece.object_id : epoch,
+                          alias, alias && piece.external});
+  }
+  if (publish_mappings(candidates, overwrite) != 0) {
+    discard();
+    return kKernNoSpace;
+  }
+  *cur = static_cast<int>(candidates.front().protection);
+  *max = static_cast<int>(candidates.front().maximum);
+  *addr_io = base + off;
   return 0;
 }
 
@@ -729,7 +889,7 @@ int Guest::allocate(uint64_t slot, uint64_t size, uint64_t mask, uint32_t flags,
 
   // Preserve Mach anonymous allocations' existing maximum-protection semantics.
   if (insert_mapping(mappings, observer, base, map_size, protection,
-                     Read | Write | Execute, epoch) != 0)
+                     Read | Write | Execute, epoch, false) != 0)
     return -1;
   if (auto* out = translate(slot, 8, Write)) std::memcpy(out, &base, 8);
   return 0;

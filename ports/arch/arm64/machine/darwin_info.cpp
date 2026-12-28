@@ -3,13 +3,17 @@
 #include "darwin_info.h"
 
 #include "darwin.h"
+#include "identity.h"
 #include "iokit.h"
+#include "proc.h"
 #include "api/guest_machine.h"
 #include "host/linux/platform_clock.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace cider::unrosetta2::darwin_info {
 namespace {
@@ -337,6 +341,88 @@ size_t value_size(const Value& value) {
   return 0;
 }
 
+namespace proc = idroid::proc;
+
+// Darwin LP64 extern_proc followed by eproc. Leave kernel pointers and
+// unreported fields zero, and allow an unaligned output buffer.
+void fill_kinfo_proc(const proc::Info& info, uint8_t* bytes) {
+  std::memset(bytes, 0, kKinfoProcSize);
+  auto put = [bytes](size_t offset, auto value) {
+    std::memcpy(bytes + offset, &value, sizeof value);
+  };
+  Timeval64 start{};
+  if (proc::start_time_of(info.pid, &start.sec, &start.usec)) put(0, start);
+  put(32, uint32_t{0x4});  // p_flag: P_LP64
+  bytes[36] = info.exited ? 5 : 2;  // p_stat: SZOMB / SRUN
+  put(40, info.pid);
+  std::memcpy(bytes + 243, info.comm, strnlen(info.comm, sizeof info.comm - 1));
+  put(392, info.cred.ruid);  // e_pcred
+  put(396, info.cred.svuid);
+  put(400, info.cred.rgid);
+  put(404, info.cred.svgid);
+  put(420, info.cred.euid);  // e_ucred.cr_uid
+  put(424, uint16_t{1});     // cr_ngroups
+  put(428, info.cred.egid);  // cr_groups[0]
+  put(560, info.ppid);
+  put(564, info.pgid);
+}
+
+int read_procs(int selector, int arg, void* oldp, size_t* oldlenp) {
+  const bool by_pid = selector == 1;
+  if (!oldlenp) return by_pid && !oldp ? 0 : d::EFAULT_;
+
+  proc::Info single;
+  std::vector<proc::Info> list;
+  const proc::Info* records = &single;
+  size_t count = 0;
+  if (proc::events_word()) {
+    if (by_pid) {
+      // Like kernel/bsd_sysctl.cpp, a direct PID query may cross uids.
+      count = proc::info_of_pid(arg, &single) ? 1 : 0;
+    } else {
+      // Darwin KERN_PROC selectors -> proc::procs_matching filter types.
+      // SESSION and TTY have no matches in the shared kernel's snapshot.
+      int type = 0;
+      switch (selector) {
+        case 0: type = 1; break;  // ALL
+        case 2: type = 2; break;  // PGRP
+        case 5: type = 4; break;  // UID (effective)
+        case 6: type = 5; break;  // RUID
+      }
+      if (type) {
+        const bool self_only = idroid::identity::ios() && proc::cred().euid != 0;
+        // One extra match suffices to detect overflow. A restricted caller
+        // must first find itself, even if it is at the end of the table.
+        size_t cap = proc::kMaxProcs;
+        if (oldp && !self_only) cap = std::min(cap, *oldlenp / kKinfoProcSize + 1);
+        list.resize(cap);
+        count = proc::procs_matching(type, static_cast<uint32_t>(arg), list.data(), cap);
+        records = list.data();
+        if (self_only) {
+          const int32_t self = proc::self_pid();
+          const auto* end = records + count;
+          records = std::find_if(records, end, [self](const auto& p) { return p.pid == self; });
+          count = records == end ? 0 : 1;
+        }
+      }
+    }
+  }
+  if (!oldp) {
+    // KERN_PROCSLOP: leave room for five arrivals between a list probe and read.
+    *oldlenp = (count + (by_pid ? 0 : 5)) * kKinfoProcSize;
+    return 0;
+  }
+  const size_t bytes = count * kKinfoProcSize;
+  if (*oldlenp < bytes) {
+    *oldlenp = 0;
+    return d::ENOMEM_;
+  }
+  for (size_t i = 0; i < count; ++i)
+    fill_kinfo_proc(records[i], static_cast<uint8_t*>(oldp) + i * kKinfoProcSize);
+  *oldlenp = bytes;
+  return 0;
+}
+
 int read_value(const Entry& entry, void* oldp, size_t* oldlenp, const void* newp,
                size_t newlen, api::ArchSlice slice) {
   if (newp != nullptr && newlen > 0) {
@@ -471,8 +557,17 @@ int sysctlbyname(const char* name, void* oldp, size_t* oldlenp, const void* newp
   return read_value(*entry, oldp, oldlenp, newp, newlen, slice);
 }
 
+size_t kern_proc_reply_limit(const int* mib, unsigned namelen) {
+  if (!mib || (namelen != 3 && namelen != 4) || mib[0] != 1 || mib[1] != 14) return 0;
+  // Only ALL accepts the three-element form. BSD ps supplies a fourth word too.
+  if (mib[2] < 0 || mib[2] > 6 || (namelen == 3 && mib[2] != 0)) return 0;
+  return kKinfoProcSize * (mib[2] == 1 ? 1 : proc::kMaxProcs);
+}
+
 int sysctl(const int* mib, unsigned namelen, void* oldp, size_t* oldlenp,
            const void* newp, size_t newlen, api::ArchSlice slice) {
+  if (kern_proc_reply_limit(mib, namelen))
+    return newp ? d::EPERM_ : read_procs(mib[2], namelen == 4 ? mib[3] : 0, oldp, oldlenp);
   const Entry* entry = find_by_mib(mib, namelen);
   if (!entry) return d::ENOENT_;
   return read_value(*entry, oldp, oldlenp, newp, newlen, slice);

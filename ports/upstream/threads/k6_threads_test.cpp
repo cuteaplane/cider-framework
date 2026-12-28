@@ -589,10 +589,12 @@ void test_workqueue() {
   // the saved x86_64 context to re-enter _pthread_wqthread with REUSE.
   reset_obs();
   g_do_restart.store(true);
+  st.worker_voucher.store(0x123);
   st.wq_collect_events.store(1);
   kevent_request(false);
   CHECK(wait_for(g_wq.done));
   CHECK(g_wq.restart_checked.load());
+  CHECK(st.worker_voucher.load() == 0);
   CHECK(g_wq.restart_err.load() == 0);
   CHECK(g_wq.restart_rip.load() == reinterpret_cast<uint64_t>(&k6_wqthread_entry));
   CHECK(g_wq.restart_rdi.load() == g_wq.self.load());
@@ -895,7 +897,11 @@ void test_kill_others_drain() {
                              (t1.tv_nsec - t0.tv_nsec) / 1000000;
   const auto to = cider::upstream::threads::kill_stats();
   CHECK(to.timed_out);
-  CHECK(to.active >= 1);
+  // The old image timed out with one worker. Its count is retired before
+  // kill_others returns, independently of the saved drain statistics.
+  CHECK(to.last_active == 1);
+  CHECK(to.last_stopped == 0);
+  CHECK(to.active == 0);
   CHECK(elapsed_ms >= 100 && elapsed_ms < 2000);  // bounded: it did not hang
   cider::upstream::threads::debug_set_active_workers(0);
   idroid::threads::reset_after_fork();

@@ -94,12 +94,39 @@ int exception_ports_set(ExcTarget target, uint64_t target_id, int32_t expected_p
 int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out);
+// Raises an exception of the calling thread (its port's kobject_key, its thread id): `type` is
+// EXC_* and `code` its two codes. The thread's, the task's and the host's handler are asked in
+// turn, as XNU's exception_triage does; each gets a message and is waited for. True: one handled
+// it, and `state` (arm_thread_state64, sent to those that ask for the state) is what it replied.
+// False: none is set or none handled it, or the thread was ended meanwhile.
+inline constexpr uint32_t kThreadState64Words = 68;  // ARM_THREAD_STATE64_COUNT
+bool exception_raise(uint64_t thread_key, uint64_t thread_id, uint32_t type, const int64_t code[2],
+                     uint32_t state[kThreadState64Words]);
+// Whether a handler is set for it: a fault of a program with none needs no more than this.
+bool exception_has_handler(uint64_t thread_key, uint32_t type);
+
+// Lightweight corpse exception delivery (host_exc[EXC_CORPSE_NOTIFY] with
+// MACH_EXCEPTION_BACKTRACE_PREFERRED -> mach_exception_raise_backtrace).
+bool has_corpse_backtrace_handler();
+bool deliver_corpse_backtrace(uint64_t kcdata_slot, int64_t code0, int64_t code1);
+
+// Per-thread adopted Mach voucher (bsdthread_ctl SET_SELF, workqueue return,
+// thread_{get,set}_mach_voucher, and persona GET/INFO).
+int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name);
+bool thread_voucher_persona_by_key(uint64_t thread_key, uint32_t* out_persona);
+int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name);
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
+                       bool allow_target);
 
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. A supplied signal name (even zero) must be checked before waiting.
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name = std::nullopt);
+// `cancel_th`: when non-null (cancelable __semwait_signal), aborts with KERN_ABORTED if
+// marked canceled before or during the wait.
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns,
+                        std::optional<uint32_t> signal_name = std::nullopt,
+                        idroid::ThreadHost* cancel_th = nullptr);
 // How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
 int semaphore_waiters(uint32_t name);
 
@@ -123,6 +150,10 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// A send right to IOKit's main port, the same port for every task.
+uint32_t io_main_port();
+// A send right to the wall-clock service (CALENDAR_CLOCK), one port like the main port above.
+uint32_t calendar_clock_port();
 // Includes rights queued in messages, not just names in a task's space.
 bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
@@ -146,6 +177,7 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_INVALID_VOUCHER = 0x10000005,
   MACH_SEND_INTERRUPTED = 0x10000007,
   MACH_SEND_MSG_TOO_SMALL = 0x10000008,
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
@@ -242,6 +274,10 @@ int port_send_waiters(int task, uint32_t name);
 bool port_send_queue_full(int task, uint32_t name, uint32_t bits);
 
 // --- messages ----------------------------------------------------------------------
+// XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the
+// 68-byte maximum Mach trailer on arm64 (osfmk/mach/message.h).
+inline constexpr uint32_t kMaxSendSize = 48u * 1024 * 1024 - 68;
+
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.
 struct MsgArgs {
   uint64_t options;  // mach_msg_option64_t
@@ -272,6 +308,11 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 // A nonzero key binds a knote to the original port generation, checked under the IPC lock.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
+// Byte size of the Mach message trailer selected by receive options.
+inline constexpr uint32_t trailer_size(uint64_t options) {
+  constexpr uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return kSizes[(options >> 24) & 7];
+}
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,
@@ -282,6 +323,9 @@ using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 // Current receive or port-set identity, or zero. Never changes or posts a hook.
 uint64_t ready_hook_key(uint32_t name);
+// Complete a deferred kernel RPC to the original receive right only. The key
+// is captured for a MAKE_SEND_ONCE reply; the body contains no descriptors.
+bool kernel_reply_once(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 // Returns the watched port identity, including its generation (0 if the name is invalid).
 uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void set_ready_batch_hook(ReadyBatchHook hook);

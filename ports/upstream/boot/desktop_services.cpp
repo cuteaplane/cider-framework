@@ -22,6 +22,7 @@
 #include "iosurface.h"
 #include "loader.h"
 #include "log.h"
+#include "kcdata.h"
 #include "memobj.h"
 #include "path.h"
 #include "proc.h"
@@ -31,6 +32,9 @@
 #include "session/path_safety.h"
 #include "shm.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
+#include "fsevents.h"
+#include "cellular.h"
 #include "tcp_endpoints.h"
 #include "threads.h"
 #include "torch.h"
@@ -135,7 +139,6 @@ bool init_translated_services(int first_pid, const runner::CliOptions& options,
   idroid::threads::qos_nice_init();
   clear_shm_dir();
 
-  idroid::trap::init_boot_session_uuid();
   idroid::device_id::init();
   idroid::cpu_topo::init();
   idroid::shm::init();
@@ -150,8 +153,10 @@ bool init_translated_services(int first_pid, const runner::CliOptions& options,
   }
   idroid::trap::init_status_lock();
   idroid::trap::init_ino_cache();
+  idroid::trap::init_boot_session();
   idroid::iokit::init_panel_power();
   idroid::battery::init();
+  idroid::cellular::init();
   idroid::sensors::init();
   idroid::wifi::init();
   if (!links.battery_socket.empty()) {
@@ -167,9 +172,13 @@ bool init_translated_services(int first_pid, const runner::CliOptions& options,
   idroid::ipc::init(first_pid);
   idroid::proc::init_first(first_pid);
   idroid::sysv_sem::init();
+  idroid::sysv_shm::init();
   idroid::fileport::init();
+  idroid::fsevents::init();
   if (idroid::darwin::g_macos_ssv) idroid::tcp_endpoints::init();
   idroid::memobj::init();
+  idroid::kcdata::init();
+  if (first_pid == 1) idroid::memobj::start_collector();
   idroid::iosurface::init();
   idroid::iokit::init_input();
   // Match upstream kernel/main.cpp: CoreVideo must know IOSurface's row

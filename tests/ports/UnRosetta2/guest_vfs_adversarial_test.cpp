@@ -150,7 +150,7 @@ struct AbstractRequest {
   bool represented_safely;
   bool confined_parent;
   bool ordinary_leaf;
-  bool resolved_root_identity;
+  bool resolved_volume_vnode;
   bool valid_volume_request;
   bool callback_configured;
 };
@@ -158,7 +158,7 @@ constexpr bool may_mutate(AbstractRequest r) {
   return r.writable && r.represented_safely && r.confined_parent && r.ordinary_leaf;
 }
 constexpr bool may_pack_volume(AbstractRequest r) {
-  return r.represented_safely && r.resolved_root_identity && r.valid_volume_request &&
+  return r.represented_safely && r.resolved_volume_vnode && r.valid_volume_request &&
          r.callback_configured;
 }
 static_assert(may_mutate({true,true,true,true,false,false,false}));
@@ -315,33 +315,36 @@ void root_volume_gate() {
   CHECK(vfs.getattrlist(root, ".", volume_attrs, 0, out.data(), out.size(), &written).err == 0);
   check_record(out, written);
   CHECK(spy.calls == 3);
-  // The alias targets an in-root non-root directory: neither of the
-  // follow modes is entitled to the root-volume packing callback.
+  // Both the link and its target belong to the virtual root volume.
+  // Follow options affect resolution only, not the packing callback.
   for (const auto opts : {uint64_t{0}, NoFollow, NoFollowAny}) {
+    const auto calls = spy.calls;
     out = buffer(); written = 123;
-    CHECK(vfs.getattrlist(Cwd, "/alias", volume_attrs, opts, out.data(), out.size(), &written).err == d::EINVAL_);
-    CHECK(out == buffer() && written == 0 && spy.calls == 3);
+    CHECK(vfs.getattrlist(Cwd, "/alias", volume_attrs, opts, out.data(), out.size(), &written).err == 0);
+    check_record(out, written);
+    CHECK(spy.calls == calls + 1 && spy.options == 0);
   }
   const int folder = open_file(vfs, root, "folder", d::O_RDONLY_ | d::O_DIRECTORY_);
   out = buffer(); written = 123;
-  CHECK(vfs.fgetattrlist(folder, volume_attrs, 0, out.data(), out.size(), &written).err == d::EINVAL_);
-  CHECK(out == buffer() && written == 0 && spy.calls == 3);
+  CHECK(vfs.fgetattrlist(folder, volume_attrs, 0, out.data(), out.size(), &written).err == 0);
+  check_record(out, written);
+  CHECK(spy.calls == 7 && spy.options == 0);
   CHECK(vfs.close(folder).err == 0);
   out = buffer(); written = 123;
   CHECK(unconfigured.getattrlist(Cwd, "/", volume_attrs, 0, out.data(), out.size(), &written).err == d::EINVAL_);
-  CHECK(out == buffer() && written == 0 && spy.calls == 3);
+  CHECK(out == buffer() && written == 0 && spy.calls == 7);
   // A normal non-volume query on this same VFS must not dispatch the spy.
   CHECK(vfs.getattrlist(root, "folder", name_attrs, 0, out.data(), out.size(), &written).err == 0);
-  CHECK(written > 0 && spy.calls == 3);
+  CHECK(written > 0 && spy.calls == 7);
   out = buffer(); written = 123;
   CHECK(vfs.getattrlist(Cwd, "/", volume_attrs, 0, out.data(), 2, &written).err == d::ERANGE_);
-  CHECK(out == buffer() && written == 0 && spy.calls == 4);
+  CHECK(out == buffer() && written == 0 && spy.calls == 8);
   auto malformed = volume_attrs; malformed.bitmapcount = 0;
   CHECK(vfs.getattrlist(Cwd, "/", malformed, 0, out.data(), out.size(), &written).err == d::EINVAL_);
-  CHECK(spy.calls == 4 && written == 0 && out == buffer());
+  CHECK(spy.calls == 8 && written == 0 && out == buffer());
   vfs.set_volume_attr_pack(nullptr);
   CHECK(vfs.getattrlist(Cwd, "/", volume_attrs, 0, out.data(), out.size(), &written).err == d::EINVAL_);
-  CHECK(spy.calls == 4 && written == 0 && out == buffer());
+  CHECK(spy.calls == 8 && written == 0 && out == buffer());
   CHECK(vfs.close(root).err == 0);
   CHECK(snapshot(f.source) == before);
 }

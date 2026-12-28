@@ -75,6 +75,20 @@ if(CIDER_UPSTREAM_MOUNT_ADAPTERS AND TARGET cider_upstream_kernel_objs
   add_test(NAME guest_vfs_test COMMAND guest_vfs_test)
 endif()
 
+# Synthetic Mach-O signatures exercise XML, binary-plist, and DER entitlement
+# parsing plus the F_CHECK_LV Team ID policy without Apple-proprietary fixtures.
+if(CIDER_UPSTREAM_MOUNT_ADAPTERS AND TARGET cider_upstream_kernel_objs
+    AND NOT TARGET darwin_codesign_test)
+  include("${CIDER_PORTS_DIR}/upstream/bsd/guest_vfs.cmake")
+  add_executable(darwin_codesign_test "${CMAKE_CURRENT_LIST_DIR}/darwin_codesign_test.cpp")
+  target_sources(darwin_codesign_test PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+  target_include_directories(darwin_codesign_test PRIVATE "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
+  target_link_libraries(darwin_codesign_test PRIVATE cider_guest_vfs cider_kernel_adapters cider_runner_cli Threads::Threads)
+  target_compile_features(darwin_codesign_test PRIVATE cxx_std_20)
+  target_compile_options(darwin_codesign_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  add_test(NAME darwin_codesign_test COMMAND darwin_codesign_test)
+endif()
+
 # One ordinary guest BSD service library, used by the translated runner and
 # the synthetic isolated-profile test. Native production dispatch remains in
 # the existing kernel/A4 model; tests reuse its already-compiled objects.

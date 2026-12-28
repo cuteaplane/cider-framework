@@ -2,6 +2,7 @@
 #include "darwin_codesign.h"
 
 #include "darwin.h"
+#include "../../../guest/installer/adhoc_sign.h"
 
 #include <algorithm>
 #include <array>
@@ -419,6 +420,279 @@ bool pread_exact(int fd, uint64_t offset, void* dst, size_t length) {
   return true;
 }
 
+namespace {
+constexpr char kDisableLibraryValidationEntitlement[] =
+    "com.apple.security.cs.disable-library-validation";
+
+bool parse_xml_entitlements(const uint8_t* data, size_t length, bool& enabled) {
+  enabled = false;
+  if (!data || length == 0 || length > 4 * 1024 * 1024) return false;
+  AdhocPlistVal* dict = nullptr;
+  if (!adhoc_plist_parse_xml(data, length, &dict) || !dict) return false;
+  const AdhocPlistVal* value =
+      adhoc_plist_dict_find(dict, kDisableLibraryValidationEntitlement);
+  if (value && value->kind == ADHOC_PLIST_BOOL) enabled = value->u.b;
+  adhoc_plist_free(dict);
+  return true;
+}
+
+bool parse_der_entitlements(const uint8_t* data, size_t length, bool& enabled) {
+  enabled = false;
+  if (!data || length == 0 || length > 4 * 1024 * 1024) return false;
+  AdhocPlistVal* dict = nullptr;
+  if (!adhoc_plist_parse_der(data, length, &dict) || !dict) return false;
+  const AdhocPlistVal* value =
+      adhoc_plist_dict_find(dict, kDisableLibraryValidationEntitlement);
+  if (value && value->kind == ADHOC_PLIST_BOOL) enabled = value->u.b;
+  adhoc_plist_free(dict);
+  return true;
+}
+
+struct BinaryPlistValue {
+  enum class Kind : uint8_t { Other, Bool, String, Dictionary } kind = Kind::Other;
+  bool bool_value = false;
+  bool is_disable_library_validation = false;
+};
+
+class BinaryPlistReader {
+ public:
+  BinaryPlistReader(const uint8_t* data, size_t length)
+      : data_(data), length_(length) {}
+
+  bool parse(bool& enabled) {
+    enabled = false;
+    if (!data_ || length_ < 40 || std::memcmp(data_, "bplist00", 8) != 0) return false;
+    const uint8_t* trailer = data_ + length_ - 32;
+    const uint8_t offset_size = trailer[6];
+    const uint8_t ref_size = trailer[7];
+    const uint64_t object_count = be64(trailer + 8);
+    const uint64_t top_object = be64(trailer + 16);
+    const uint64_t offset_table = be64(trailer + 24);
+    if ((offset_size != 1 && offset_size != 2 && offset_size != 4 && offset_size != 8) ||
+        (ref_size != 1 && ref_size != 2 && ref_size != 4 && ref_size != 8) ||
+        object_count == 0 || object_count > kMaxObjects || top_object >= object_count ||
+        offset_table < 8 || offset_table > length_ - 32 ||
+        object_count > (length_ - 32 - static_cast<size_t>(offset_table)) / offset_size)
+      return false;
+    object_count_ = static_cast<size_t>(object_count);
+    ref_size_ = ref_size;
+    offset_table_ = static_cast<size_t>(offset_table);
+    offsets_.resize(object_count_);
+    state_.assign(object_count_, 0);
+    values_.resize(object_count_);
+    for (size_t i = 0; i < object_count_; ++i) {
+      uint64_t offset = 0;
+      if (!read_uint(offset_table_ + i * offset_size, offset_size, offset) ||
+          offset < 8 || offset >= offset_table_ || (i && offset <= offsets_[i - 1]))
+        return false;
+      offsets_[i] = static_cast<size_t>(offset);
+    }
+    BinaryPlistValue root;
+    if (!parse_object(static_cast<size_t>(top_object), 0, root) ||
+        root.kind != BinaryPlistValue::Kind::Dictionary)
+      return false;
+    enabled = root.is_disable_library_validation;
+    return true;
+  }
+
+ private:
+  static constexpr size_t kMaxObjects = 262144;
+  static constexpr unsigned kMaxDepth = 32;
+
+  bool read_uint(size_t position, size_t width, uint64_t& value) const {
+    if (width == 0 || width > 8 || position > length_ || width > length_ - position) return false;
+    value = 0;
+    for (size_t i = 0; i < width; ++i) value = (value << 8) | data_[position + i];
+    return true;
+  }
+
+  bool object_bounds(size_t index, size_t& begin, size_t& end) const {
+    if (index >= object_count_) return false;
+    begin = offsets_[index];
+    end = index + 1 < object_count_ ? offsets_[index + 1] : offset_table_;
+    return begin < end && end <= length_ - 32;
+  }
+
+  bool read_count(uint8_t info, size_t& position, size_t end, size_t& count) const {
+    if (info < 0x0f) {
+      count = info;
+      return true;
+    }
+    if (position >= end || (data_[position] >> 4) != 0x1) return false;
+    const uint8_t int_info = data_[position++] & 0x0f;
+    if (int_info > 3) return false;
+    const size_t width = size_t{1} << int_info;
+    uint64_t value = 0;
+    if (position > end || width > end - position || !read_uint(position, width, value)) return false;
+    position += width;
+    if (value > kMaxObjects) return false;
+    count = static_cast<size_t>(value);
+    return true;
+  }
+
+  bool read_ref(size_t& position, size_t end, size_t& index) const {
+    uint64_t value = 0;
+    if (position > end || ref_size_ > end - position || !read_uint(position, ref_size_, value) ||
+        value >= object_count_)
+      return false;
+    position += ref_size_;
+    index = static_cast<size_t>(value);
+    return true;
+  }
+
+  bool parse_utf16_string(size_t begin, size_t units, size_t end, bool& target) const {
+    if (units > (end - begin) / 2 || begin + units * 2 != end) return false;
+    target = units == std::strlen(kDisableLibraryValidationEntitlement);
+    for (size_t i = 0; i < units; ++i) {
+      const uint16_t unit = uint16_t(data_[begin + i * 2]) << 8 | data_[begin + i * 2 + 1];
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (i + 1 >= units) return false;
+        const uint16_t next = uint16_t(data_[begin + (i + 1) * 2]) << 8 |
+                              data_[begin + (i + 1) * 2 + 1];
+        if (next < 0xdc00 || next > 0xdfff) return false;
+        ++i;
+        target = false;
+      } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+        return false;
+      } else if (target && (unit > 0x7f ||
+                           unit != static_cast<uint16_t>(kDisableLibraryValidationEntitlement[i]))) {
+        target = false;
+      }
+    }
+    return true;
+  }
+
+  bool parse_object(size_t index, unsigned depth, BinaryPlistValue& out) {
+    if (depth > kMaxDepth || index >= object_count_) return false;
+    if (state_[index] == 1) return false;
+    if (state_[index] == 2) {
+      out = values_[index];
+      return true;
+    }
+    size_t begin = 0, end = 0;
+    if (!object_bounds(index, begin, end) || begin >= end) return false;
+    state_[index] = 1;
+    BinaryPlistValue value;
+    const uint8_t type = data_[begin] >> 4;
+    const uint8_t info = data_[begin] & 0x0f;
+    size_t position = begin + 1;
+    auto fail = [&]() {
+      state_[index] = 0;
+      return false;
+    };
+    if (type == 0x0) {
+      if (info == 0x8 || info == 0x9) {
+        if (position != end) return fail();
+        value.kind = BinaryPlistValue::Kind::Bool;
+        value.bool_value = info == 0x9;
+      } else if (info == 0x0 && position == end) {
+        value.kind = BinaryPlistValue::Kind::Other;
+      } else {
+        return fail();
+      }
+    } else if (type == 0x1) {
+      if (info > 3) return fail();
+      const size_t width = size_t{1} << info;
+      if (width > end - position || position + width != end) return fail();
+      value.kind = BinaryPlistValue::Kind::Other;
+    } else if (type == 0x2) {
+      if (info != 2 && info != 3) return fail();
+      const size_t width = size_t{1} << info;
+      if (width > end - position || position + width != end) return fail();
+    } else if (type == 0x3) {
+      if (info != 3 || position + 8 != end) return fail();
+    } else if (type == 0x4 || type == 0x5 || type == 0x6) {
+      size_t count = 0;
+      if (!read_count(info, position, end, count)) return fail();
+      if (type == 0x4) {
+        if (count > end - position || position + count != end) return fail();
+      } else if (type == 0x5) {
+        if (count > end - position || position + count != end ||
+            std::memchr(data_ + position, '\0', count) != nullptr)
+          return fail();
+        value.kind = BinaryPlistValue::Kind::String;
+        value.is_disable_library_validation =
+            count == std::strlen(kDisableLibraryValidationEntitlement) &&
+            std::memcmp(data_ + position, kDisableLibraryValidationEntitlement, count) == 0;
+      } else {
+        bool target = false;
+        if (!parse_utf16_string(position, count, end, target)) return fail();
+        value.kind = BinaryPlistValue::Kind::String;
+        value.is_disable_library_validation = target;
+      }
+    } else if (type == 0x8) {
+      const size_t width = size_t(info) + 1;
+      if (width > 8 || width > end - position || position + width != end) return fail();
+    } else if (type == 0xa || type == 0xc) {
+      size_t count = 0;
+      if (!read_count(info, position, end, count) || count > (end - position) / ref_size_ ||
+          position + count * ref_size_ != end)
+        return fail();
+      for (size_t i = 0; i < count; ++i) {
+        size_t child = 0;
+        if (!read_ref(position, end, child)) return fail();
+        BinaryPlistValue ignored;
+        if (!parse_object(child, depth + 1, ignored)) return fail();
+      }
+    } else if (type == 0xd) {
+      size_t count = 0;
+      if (!read_count(info, position, end, count) || count > (end - position) / (2 * ref_size_) ||
+          position + count * 2 * ref_size_ != end)
+        return fail();
+      std::vector<size_t> keys(count);
+      for (size_t i = 0; i < count; ++i)
+        if (!read_ref(position, end, keys[i])) return fail();
+      bool disable = false;
+      for (size_t i = 0; i < count; ++i) {
+        size_t child = 0;
+        if (!read_ref(position, end, child)) return fail();
+        BinaryPlistValue key, val;
+        if (!parse_object(keys[i], depth + 1, key) || key.kind != BinaryPlistValue::Kind::String ||
+            !parse_object(child, depth + 1, val))
+          return fail();
+        if (key.is_disable_library_validation)
+          disable = val.kind == BinaryPlistValue::Kind::Bool && val.bool_value;
+      }
+      value.kind = BinaryPlistValue::Kind::Dictionary;
+      value.is_disable_library_validation = disable;
+    } else {
+      return fail();
+    }
+    state_[index] = 2;
+    values_[index] = value;
+    out = value;
+    return true;
+  }
+
+  const uint8_t* data_ = nullptr;
+  size_t length_ = 0;
+  size_t object_count_ = 0;
+  size_t offset_table_ = 0;
+  size_t ref_size_ = 0;
+  std::vector<uint64_t> offsets_;
+  std::vector<uint8_t> state_;
+  std::vector<BinaryPlistValue> values_;
+};
+
+bool parse_binary_entitlements(const uint8_t* data, size_t length, bool& enabled) {
+  return BinaryPlistReader(data, length).parse(enabled);
+}
+
+bool parse_entitlement_blob(const uint8_t* bytes, uint32_t length, uint32_t magic,
+                            bool& enabled) {
+  if (!bytes || length < 8 || be32(bytes) != magic || be32(bytes + 4) != length)
+    return false;
+  const uint8_t* payload = bytes + 8;
+  const size_t payload_length = length - 8;
+  if (magic == kCsMagicEmbeddedEntitlements) {
+    if (payload_length >= 8 && std::memcmp(payload, "bplist00", 8) == 0)
+      return parse_binary_entitlements(payload, payload_length, enabled);
+    return parse_xml_entitlements(payload, payload_length, enabled);
+  }
+  return parse_der_entitlements(payload, payload_length, enabled);
+}
+
+}  // namespace
 int verify_superblob(const uint8_t* blob, size_t blob_size, uint64_t slice_offset,
                      int fd, uint64_t file_size, AttachedSignature& out) {
   if (blob_size < 12 || be32(blob) != kCsMagicEmbeddedSignature) return kDarwinEBADEXEC;
@@ -493,6 +767,31 @@ int verify_superblob(const uint8_t* blob, size_t blob_size, uint64_t slice_offse
     if (std::memcmp(best.bytes + slot_offset, digest, best.effective_hash_size) != 0)
       return kDarwinEBADEXEC;
   }
+
+  // Entitlements are only trusted after their special-slot hashes have been
+  // checked.  When both representations are present, require both to parse
+  // and agree; a malformed or conflicting DER/XML plist never grants LV.
+  const Slot* xml_entitlements = nullptr;
+  const Slot* der_entitlements = nullptr;
+  for (const auto& slot : slots) {
+    if (slot.type == kCsSlotEntitlements) xml_entitlements = &slot;
+    if (slot.type == kCsSlotDerEntitlements) der_entitlements = &slot;
+  }
+  bool xml_enabled = false;
+  bool der_enabled = false;
+  const bool xml_valid =
+      !xml_entitlements ||
+      parse_entitlement_blob(xml_entitlements->bytes, xml_entitlements->length,
+                             kCsMagicEmbeddedEntitlements, xml_enabled);
+  const bool der_valid =
+      !der_entitlements ||
+      parse_entitlement_blob(der_entitlements->bytes, der_entitlements->length,
+                             kCsMagicEmbeddedDerEntitlements, der_enabled);
+  out.disable_library_validation =
+      xml_valid && der_valid &&
+      ((xml_entitlements && der_entitlements && xml_enabled && der_enabled) ||
+       (xml_entitlements && !der_entitlements && xml_enabled) ||
+       (!xml_entitlements && der_entitlements && der_enabled));
 
   const uint64_t page_bytes = uint64_t{1} << best.page_shift;
   const uint64_t pages_needed =

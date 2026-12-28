@@ -18,6 +18,7 @@
 
 #include "darwin.h"
 #include "gen/trap_names.inc"
+#include "pthread_cancel.h"
 #include "signals.h"
 #include "trap.h"
 
@@ -186,6 +187,26 @@ void fill_unknown_args(const TrapRequest& request, bool indirect,
   }
 }
 
+// Match iDroid trap.cpp's entry cancellation points; __semwait_signal and
+// psynch_cvwait enter theirs later, inside the BSD handler after handoff.
+bool cancel_on_entry(int n, uint64_t op) noexcept {
+  using namespace idroid::gen;
+  switch (n) {
+    case B_read: case B_write: case B_open: case B_close: case B_wait4:
+    case B_recvmsg: case B_sendmsg: case B_recvfrom: case B_accept: case B_msync:
+    case B_fcntl: case B_select: case B_fsync: case B_connect: case B_sigsuspend:
+    case B_readv: case B_writev: case B_sendto: case B_pread: case B_pwrite:
+    case B_waitid: case B_fdatasync: case B_poll: case B_msgsnd: case B_msgrcv:
+    case B_sem_wait: case B_aio_suspend: case B___sigwait: case B_pselect:
+    case B_connectx: case B_openat: case B_preadv: case B_pwritev:
+      return true;
+    case B_ulock_wait: case B_ulock_wait2:
+      return op & idroid::pthread_cancel::kUlfWaitCancelPoint;
+    default:
+      return false;
+  }
+}
+
 bool is_eintr_restartable_bsd(int n) noexcept {
   switch (n) {
     case idroid::gen::B_read:
@@ -306,10 +327,14 @@ DispatchDecision dispatch_bsd(TrapRequest& request, const Registers* original_re
   }
 
   idroid::trap::Ctx ctx{uc, th};
-  const idroid::trap::Sys r = idroid::trap::bsd(ctx, n, a.data());
+  auto* flags = th && cancel_on_entry(n, a[0]) ? &th->cancel_flags : nullptr;
+  idroid::pthread_cancel::CancelPointGuard guard(flags);
+  const auto r = guard.should_cancel_now() ? idroid::trap::Sys::fail(idroid::darwin::EINTR_)
+                                           : idroid::trap::bsd(ctx, n, a.data());
   if (r.err != 0) {
     decision.result = TrapResult::fail(r.err);
-    if (r.err == idroid::darwin::EINTR_ && is_eintr_restartable_bsd(n)) {
+    if (r.err == idroid::darwin::EINTR_ && is_eintr_restartable_bsd(n) &&
+        !idroid::pthread_cancel::should_cancel_atomic(flags)) {
       arm_eintr_restart(request, original_regs, th, decision.restart_armed);
     }
   } else {

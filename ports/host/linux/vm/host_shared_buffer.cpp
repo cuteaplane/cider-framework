@@ -2,6 +2,7 @@
 #include "api/host_shared_buffer.h"
 
 #include <cerrno>
+#include <limits>
 #include <new>
 #include <utility>
 
@@ -41,19 +42,24 @@ VmStatus host_failure(VmError& error, size_t length, int err) noexcept {
                 length, err);
 }
 
-bool verify_backing(int fd, size_t length, bool sealed) noexcept {
+bool verify_backing(int fd, uint64_t offset, size_t length, bool sealed, bool device) noexcept {
   struct stat st{};
   if (fstat(fd, &st) != 0) return false;
   bool size_ok = false;
-  if (sealed) {
-    size_ok = st.st_size == static_cast<off_t>(length);
-  } else if (st.st_size > 0) {
+  if (st.st_size > 0) {
     const auto file_size = static_cast<uint64_t>(st.st_size);
-    // A guest mmap length is rounded up to the guest page size, while the
-    // backing file keeps its requested length. The final partial page is
-    // zero-filled by the host mapping; a mapping inside a larger file is
-    // also valid.
-    size_ok = file_size >= length || length - file_size < HostOwnedSharedBuffer::kAlignment;
+    if (device) {
+      // The GPU region block must be wholly covered by the file.
+      size_ok = offset <= file_size && length <= file_size - offset;
+    } else if (sealed) {
+      size_ok = offset == 0 && file_size == length;
+    } else if (offset == 0) {
+      // A guest mmap length is rounded up to the guest page size, while the
+      // backing file keeps its requested length. The final partial page is
+      // zero-filled by the host mapping; a mapping inside a larger file is
+      // also valid.
+      size_ok = file_size >= length || length - file_size < HostOwnedSharedBuffer::kAlignment;
+    }
   }
   if (!S_ISREG(st.st_mode) || (st.st_mode & 0111) || !size_ok) {
     errno = EINVAL;
@@ -72,18 +78,21 @@ bool verify_backing(int fd, size_t length, bool sealed) noexcept {
 // A 16 KiB guest page can contain entire Linux pages past EOF. Accessing
 // those pages of a file mmap would raise SIGBUS. Supply zero pages only in
 // the tail of this newly acquired mapping, preserving shared file aliases.
-void* map_file_view(int fd, size_t length, int prot) noexcept {
+void* map_file_view(int fd, uint64_t offset, size_t length, int prot) noexcept {
   struct stat st{};
   if (fstat(fd, &st) != 0) return MAP_FAILED;
   const long page = sysconf(_SC_PAGESIZE);
-  if (page <= 0 || st.st_size <= 0) {
+  if (page <= 0 || st.st_size <= 0 ||
+      offset > static_cast<uint64_t>(st.st_size) ||
+      offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
     errno = EINVAL;
     return MAP_FAILED;
   }
-  void* base = mmap(nullptr, length, prot, MAP_SHARED, fd, 0);
-  if (base == MAP_FAILED || !base || static_cast<uint64_t>(st.st_size) >= length)
-    return base;
-  const size_t tail = (static_cast<size_t>(st.st_size) + page - 1) / page * page;
+  void* base = mmap(nullptr, length, prot, MAP_SHARED, fd, static_cast<off_t>(offset));
+  if (base == MAP_FAILED || !base) return base;
+  const uint64_t remaining = static_cast<uint64_t>(st.st_size) - offset;
+  if (remaining >= length) return base;
+  const size_t tail = (static_cast<size_t>(remaining) + page - 1) / page * page;
   if (tail < length && mmap(static_cast<uint8_t*>(base) + tail, length - tail, prot,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
     const int e = errno;
@@ -139,7 +148,7 @@ VmStatus HostOwnedSharedBuffer::create(size_t length,
                                           kCreateFlags));
   if (fd < 0) return host_failure(error, length, errno);
   if (ftruncate(fd, static_cast<off_t>(length)) != 0 ||
-      fcntl(fd, F_ADD_SEALS, kRequiredSeals) < 0 || !verify_backing(fd, length, true)) {
+      fcntl(fd, F_ADD_SEALS, kRequiredSeals) < 0 || !verify_backing(fd, 0, length, true, false)) {
     const int e = errno;
     close(fd);
     return host_failure(error, length, e);
@@ -152,7 +161,8 @@ VmStatus HostOwnedSharedBuffer::create(size_t length,
     return host_failure(error, length, e);
   }
   HostSharedView host(static_cast<uint8_t*>(raw), length);
-  auto* owner = new (std::nothrow) HostOwnedSharedBuffer(fd, std::move(host), true, true);
+  auto* owner = new (std::nothrow)
+      HostOwnedSharedBuffer(fd, std::move(host), true, true, 0, kMaxBytes, false);
   if (!owner) {
     close(fd);
     return result(error, VmStatus::out_of_memory, length, ENOMEM);
@@ -167,7 +177,7 @@ VmStatus HostOwnedSharedBuffer::create_from_file(int fd, size_t length,
   if (!length || length > kMaxReadOnlyFileBytes) return result(error, VmStatus::invalid_argument, length);
   if (length % kAlignment) return result(error, VmStatus::misaligned, length);
   if (fd < 0) return result(error, VmStatus::invalid_argument, length);
-  if (!verify_backing(fd, length, false)) {
+  if (!verify_backing(fd, 0, length, false, false)) {
     const int e = errno ? errno : EINVAL;
     return host_failure(error, length, e);
   }
@@ -185,7 +195,7 @@ VmStatus HostOwnedSharedBuffer::create_from_file(int fd, size_t length,
     return result(error, VmStatus::invalid_argument, length);
   }
   const int host_prot = PROT_READ | (writable ? PROT_WRITE : 0);
-  void* raw = map_file_view(dupfd, length, host_prot);
+  void* raw = map_file_view(dupfd, 0, length, host_prot);
   if (raw == MAP_FAILED || !raw) {
     const int e = raw == MAP_FAILED ? errno : EINVAL;
     if (!raw) munmap(raw, length);
@@ -193,7 +203,51 @@ VmStatus HostOwnedSharedBuffer::create_from_file(int fd, size_t length,
     return host_failure(error, length, e);
   }
   HostSharedView host(static_cast<uint8_t*>(raw), length);
-  auto* owner = new (std::nothrow) HostOwnedSharedBuffer(dupfd, std::move(host), false, writable);
+  auto* owner = new (std::nothrow) HostOwnedSharedBuffer(
+      dupfd, std::move(host), false, writable, 0,
+      writable ? kMaxBytes : kMaxReadOnlyFileBytes, false);
+  if (!owner) {
+    close(dupfd);
+    return result(error, VmStatus::out_of_memory, length, ENOMEM);
+  }
+  out.reset(owner);
+  return result(error, VmStatus::ok, length);
+}
+
+VmStatus HostOwnedSharedBuffer::create_device_range(
+    int fd, uint64_t offset, size_t length, std::unique_ptr<HostOwnedSharedBuffer>& out,
+    VmError& error) noexcept {
+  if (!length || length > kMaxDeviceBytes)
+    return result(error, VmStatus::invalid_argument, length);
+  if ((length % kAlignment) || (offset % kAlignment))
+    return result(error, VmStatus::misaligned, length);
+  if (fd < 0) return result(error, VmStatus::invalid_argument, length);
+  constexpr uint64_t kMaxOffset = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+  if (offset > kMaxOffset || length > kMaxOffset - offset)
+    return result(error, VmStatus::overflow, length);
+  const int access = fcntl(fd, F_GETFL);
+  if (access < 0) return host_failure(error, length, errno);
+  if ((access & O_ACCMODE) != O_RDWR || (access & O_PATH))
+    return result(error, VmStatus::permission_denied, length);
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return host_failure(error, length, errno);
+  if (!S_ISREG(st.st_mode) || (st.st_mode & 0111))
+    return result(error, VmStatus::permission_denied, length);
+  if (st.st_size < 0 || offset > static_cast<uint64_t>(st.st_size) ||
+      length > static_cast<uint64_t>(st.st_size) - offset)
+    return result(error, VmStatus::invalid_argument, length);
+  const int dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (dupfd < 0) return host_failure(error, length, errno);
+  void* raw = map_file_view(dupfd, offset, length, PROT_READ | PROT_WRITE);
+  if (raw == MAP_FAILED || !raw) {
+    const int e = raw == MAP_FAILED ? errno : EINVAL;
+    if (!raw) munmap(raw, length);
+    close(dupfd);
+    return host_failure(error, length, e);
+  }
+  HostSharedView host(static_cast<uint8_t*>(raw), length);
+  auto* owner = new (std::nothrow) HostOwnedSharedBuffer(
+      dupfd, std::move(host), false, true, offset, kMaxDeviceBytes, true);
   if (!owner) {
     close(dupfd);
     return result(error, VmStatus::out_of_memory, length, ENOMEM);
@@ -209,14 +263,14 @@ VmStatus HostOwnedSharedBuffer::map_guest_view(MemoryProtection protection, Host
       has_protection(protection, MemoryProtection::execute) ||
       (has_protection(protection, MemoryProtection::write) && !writable_))
     return result(error, VmStatus::permission_denied, length);
-  if (fd_ < 0 || !length || length > (writable_ ? kMaxBytes : kMaxReadOnlyFileBytes) || length % kAlignment)
+  if (fd_ < 0 || !length || length > limit_ || length % kAlignment)
     return result(error, VmStatus::invalid_argument, length);
-  if (!verify_backing(fd_, length, sealed_))
+  if (!verify_backing(fd_, offset_, length, sealed_, device_))
     return host_failure(error, length, errno);
   int prot = PROT_NONE;
   if (has_protection(protection, MemoryProtection::read)) prot |= PROT_READ;
   if (has_protection(protection, MemoryProtection::write)) prot |= PROT_WRITE;
-  void* raw = map_file_view(fd_, length, prot);
+  void* raw = map_file_view(fd_, offset_, length, prot);
   if (raw == MAP_FAILED || !raw) {
     const int e = raw == MAP_FAILED ? errno : EINVAL;
     if (!raw) munmap(raw, length);

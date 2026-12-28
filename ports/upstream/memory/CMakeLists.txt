@@ -35,6 +35,8 @@ if(NOT TARGET cider_host_linux_vm)
     "${CMAKE_CURRENT_BINARY_DIR}/host_linux_vm")
 endif()
 
+include("${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cmake")
+
 add_library(cider_upstream_memory STATIC
   memory_vm.cpp
 )
@@ -72,6 +74,7 @@ target_include_directories(k3_lock_order_test PRIVATE
 )
 target_link_libraries(k3_lock_order_test PRIVATE
   cider_host_linux_vm
+  cider_host_shared_buffer
   cider_ports_api
   Threads::Threads
 )

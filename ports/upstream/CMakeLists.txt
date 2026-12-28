@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Cider Framework upstream kernel integration build entry (K0).
-# Mounted by ports/CMakeLists.txt. Compiles the 34 selected upstream
+# Mounted by ports/CMakeLists.txt. Compiles the selected upstream
 # kernel/*.cpp files in place from ${CIDER_REPO_ROOT}/kernel (never copies
 # implementation files under ports/).
 
@@ -12,8 +12,7 @@ set(CIDER_UPSTREAM_KERNEL_DIR "${CIDER_REPO_ROOT}/kernel")
 set(CIDER_UPSTREAM_MANIFEST_JSON
   "${CMAKE_CURRENT_SOURCE_DIR}/manifest/upstream_manifest.json")
 
-# 34 units from section 2 of upstream_kernel_reuse_plan.md: 24 direct (直) +
-# 10 patched (补), listed in upstream CMakeLists.txt order.
+# Compiled in place, in upstream CMakeLists.txt order.
 set(CIDER_KERNEL_SOURCES
   log.cpp
   darwin.cpp
@@ -31,14 +30,17 @@ set(CIDER_KERNEL_SOURCES
   bsd_proc.cpp
   bsd_fs.cpp
   sysv_sem.cpp
+  sysv_shm.cpp
   bsd_net.cpp
   bsd_if.cpp
   bsd_misc.cpp
   fileport.cpp
+  fsevents.cpp
   codesign.cpp
   mach.cpp
   mig.cpp
   ipc.cpp
+  kcdata.cpp
   iosurface.cpp
   scaler.cpp
   gpu.cpp
@@ -49,6 +51,7 @@ set(CIDER_KERNEL_SOURCES
   memobj.cpp
   iokit.cpp
   battery.cpp
+  cellular.cpp
   bluetooth.cpp
   bluetooth_audio.cpp
   sensors.cpp
@@ -183,7 +186,7 @@ message(STATUS
   "report ${_report_txt}")
 
 # --- Direct in-place upstream kernel object target ---
-# Built by default: the production `cider` runner links these 34 objects plus
+# Built by default: the production `cider` runner links these objects plus
 # the K1-K7 adapters. No legacy bridge target is part of the default build.
 add_library(cider_upstream_kernel_objs OBJECT ${CIDER_KERNEL_SOURCE_PATHS})
 set_target_properties(cider_upstream_kernel_objs PROPERTIES
@@ -193,6 +196,11 @@ set_target_properties(cider_upstream_kernel_objs PROPERTIES
 # references in kernel/mig.cpp keep the adapter member in the link. Standalone
 # Android/Docker kernels leave this undefined and use weak references.
 target_compile_definitions(cider_upstream_kernel_objs PRIVATE CIDER_FULL_DISPLAY_MIG=1)
+if(CIDER_BUILD_UNROSETTA2)
+  set_property(SOURCE
+    "${CIDER_UPSTREAM_KERNEL_DIR}/gpu.cpp" "${CIDER_UPSTREAM_KERNEL_DIR}/iosurface.cpp"
+    "${CIDER_UPSTREAM_KERNEL_DIR}/iokit.cpp" APPEND PROPERTY COMPILE_DEFINITIONS CIDER_TRANSLATED_DISPLAY=1)
+endif()
 target_include_directories(cider_upstream_kernel_objs PRIVATE
   "${CIDER_UPSTREAM_KERNEL_DIR}")
 target_compile_features(cider_upstream_kernel_objs PRIVATE cxx_std_20)
@@ -273,7 +281,7 @@ if(_adapter_targets)
 endif()
 
 # --- Host boot executable (default production target) ---
-# `cider` directly links the 34 upstream kernel objects + K1-K7 adapters and
+# `cider` directly links the upstream kernel objects + K1-K7 adapters and
 # never links the legacy B5/D3/D4/minimal bridge or cider_runner_core.
 add_executable(cider
   boot/main.cpp

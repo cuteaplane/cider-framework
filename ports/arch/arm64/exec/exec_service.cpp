@@ -295,6 +295,7 @@ int stage(const Guest& old, const Prepared& req, const Layout& layout,
   const auto slice = [](const Image& image) {
     return image.arm64e ? api::ArchSlice::arm64e : api::ArchSlice::arm64;
   };
-  return transaction.publish(old, next, {slice(req.main), slice(entry_image)}) ? 0 : d::EINVAL_;
+  const ImageTag tag{slice(req.main), slice(entry_image), entry_image.dyld_info};
+  return transaction.publish(old, next, tag) ? 0 : d::EINVAL_;
 }
 }  // namespace cider::unrosetta2::exec

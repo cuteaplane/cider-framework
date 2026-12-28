@@ -286,7 +286,7 @@ int Scheduler::send(LocalState& current, const SignalActions& actions,
     for (const auto& [name, record] : directory_) {
       const auto mask = name == directory_.current() ? current.signal_mask
                                                     : record.payload.local.signal_mask;
-      if (record.state == threads::ThreadState::runnable &&
+      if (record.state == threads::ThreadState::runnable && !record.suspend_count &&
           !(mask & bit(sig) & ~ss::kUnblockable)) runnable_receiver = true;
     }
     if (!runnable_receiver) for (auto& [name, record] : directory_) {
@@ -462,6 +462,21 @@ int Scheduler::signal_return(Guest& guest, const LocalState& local,
   return 0;
 }
 
+int Scheduler::change_suspend_count(uint32_t port, bool suspend) {
+  auto it = directory_.find(port);
+  if (it == directory_.end() || it->second.state == threads::ThreadState::exiting)
+    return 4;  // KERN_INVALID_ARGUMENT
+  auto& count = it->second.suspend_count;
+  if (suspend) {
+    if (count == UINT32_MAX) return 5;
+    ++count;
+  } else {
+    if (!count) return 5;  // KERN_FAILURE
+    --count;
+  }
+  return 0;
+}
+
 Boundary Scheduler::boundary(Guest& guest, LocalState& local, SignalActions& actions,
                               CpuContext& cpu, int guest_pid, bool rotate) {
   if (!enabled_) return {};
@@ -489,7 +504,7 @@ Boundary Scheduler::boundary(Guest& guest, LocalState& local, SignalActions& act
     entry.local = local;
   }
   poll_waits(guest);
-  if (leaving || rotate) directory_.select_after(previous);
+  if (leaving || rotate || current->second.suspend_count) directory_.select_after(previous);
   return resume_selected(guest, local, actions, cpu, guest_pid, previous);
 }
 
@@ -516,7 +531,7 @@ bool Scheduler::rebind_main_thread(Guest& guest, LocalState& local, const CpuCon
 // An ordinary indefinite park (e.g. sigsuspend) retains its continuation.
 uint32_t Scheduler::idle_worker(uint64_t& pthread) const {
   for (const auto& [port, record] : directory_) {
-    if (record.payload.reusable_worker &&
+    if (record.payload.reusable_worker && !record.suspend_count &&
         record.state == upstream::threads::ThreadState::parked) {
       pthread = record.payload.pthread;
       return port;
@@ -530,7 +545,8 @@ int Scheduler::restart_worker(Guest& guest, uint32_t port, const ThreadStart& st
   if (it == directory_.end()) return d::ESRCH_;
   auto& record = it->second;
   auto& entry = record.payload;
-  if (!entry.reusable_worker || record.state != upstream::threads::ThreadState::parked ||
+  if (!entry.reusable_worker || record.suspend_count ||
+      record.state != upstream::threads::ThreadState::parked ||
       record.pending_wait || record.completion || entry.deferred || !entry.pthread ||
       entry.pthread != start.pthread || entry.cpu.tsd != start.cpu.tsd ||
       !valid_cpu(guest, start.cpu)) return d::EINVAL_;

@@ -23,12 +23,14 @@
 #include "log.h"
 #include "pacga.h"
 #include "plain_forms.h"
+#include "signals.h"
+#include "trap.h"
 #include "vm.h"
 
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_dit, g_sb, g_frintts;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_rcpc2, g_sha3, g_sha512, g_dit, g_sb, g_frintts;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
@@ -170,7 +172,7 @@ bool rewrite_page(uint64_t pc) {
     const uint64_t hi = r.hi < page_end ? r.hi : page_end;
     if (lo >= hi) continue;
     const size_t count = (hi - lo) / 4;
-    memcpy(words, reinterpret_cast<const void*>(lo), count * 4);
+    if (!trap::copy_in(words, lo, count * 4)) continue;
     bool changed = false;
     for (size_t k = 0; k < count; ++k)
       if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
@@ -186,7 +188,8 @@ bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
   if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
   Hold hold(g_ranges_lock);
-  return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
+  uint32_t insn = 0;
+  return g_ranges.contains(pc) && trap::copy_in(&insn, pc, sizeof insn) && plain_forms::is_plain(insn);
 }
 
 // The cache already contains unsigned addresses and ikernel disables guest
@@ -274,6 +277,54 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// FEAT_LRCPC2 (LDAPUR{B,H,SB,SH,SW,}, STLUR{B,H,}): unscaled-offset load-acquire RCpc and
+// store-release instructions introduced in Armv8.4-A. Apple Silicon binaries (such as
+// Firefox and Rustudio on macOS) emit these unconditionally, trapping with SIGILL on
+// hosts that have FEAT_LRCPC (HWCAP_LRCPC) but lack FEAT_LRCPC2 (HWCAP_ILRCPC).
+bool rcpc2(mcontext_t& m, uint32_t insn) {
+  const unsigned size_bits = insn >> 30;
+  const unsigned opc = (insn >> 22) & 3u;
+  // Unallocated encodings: size=10 opc=11, size=11 opc=10/11.
+  if ((size_bits == 2 && opc == 3) || (size_bits == 3 && opc >= 2)) return false;
+
+  const unsigned size = 1u << size_bits;
+  const unsigned rn = (insn >> 5) & 31u;
+  const unsigned rt = insn & 31u;
+  if (rn == 31 && (m.sp & 15)) return false;  // CheckSPAlignment()
+
+  const int raw_imm = static_cast<int>((insn >> 12) & 0x1ffu);
+  const int imm = raw_imm >= 256 ? raw_imm - 512 : raw_imm;
+  const uint64_t addr = (rn == 31 ? m.sp : m.regs[rn]) + static_cast<uint64_t>(static_cast<int64_t>(imm));
+  if (!vm::range_in_guest(addr, size)) return false;
+
+  if (opc == 0) {
+    const uint64_t value = rt == 31 ? 0 : m.regs[rt];
+    if (idroid_guest_store_rel(reinterpret_cast<void*>(addr), value, size) < 0) return false;
+    m.pc += 4;
+    return true;
+  }
+
+  uint64_t value = 0;
+  if (idroid_guest_load_acq(reinterpret_cast<const void*>(addr), &value, size) < 0) return false;
+  if (opc == 2) {
+    // Sign-extend to 64 bits (LDAPURSB X, LDAPURSH X, LDAPURSW X).
+    switch (size) {
+      case 1: value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(value))); break;
+      case 2: value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(value))); break;
+      default: value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value))); break;
+    }
+  } else if (opc == 3) {
+    // Sign-extend to 32 bits, zero-extended into the 64-bit register (LDAPURSB W, LDAPURSH W).
+    switch (size) {
+      case 1: value = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(value))); break;
+      default: value = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(value))); break;
+    }
+  }
+  if (rt != 31) m.regs[rt] = value;
+  m.pc += 4;
+  return true;
+}
+
 // FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
 // Installer Progress and SecurityAgent) emit these without a runtime capability check,
 // trapping with SIGILL on ARMv8.2-A CPUs like Cortex-A76/A55.
@@ -304,6 +355,30 @@ bool sha3(mcontext_t& m, uint32_t insn) {
     d[0] = std::rotr(n[0] ^ b[0], imm6);
     d[1] = std::rotr(n[1] ^ b[1], imm6);
     memcpy(&fp->vregs[rd], d, sizeof d);
+  } else if ((insn & 0xffe0f000u) == 0xce608000u || (insn & 0xfffffc00u) == 0xcec08000u) {
+    // FEAT_SHA512 (SHA512H, SHA512H2, SHA512SU1, SHA512SU0): BoringSSL's SHA-512 (Brave) uses
+    // them on Apple Silicon. Element 0 is the low half of each register.
+    uint64_t x[2], y[2], w[2], t[2];
+    memcpy(x, &fp->vregs[rn], sizeof x);
+    memcpy(y, &fp->vregs[rm], sizeof y);
+    memcpy(w, &fp->vregs[rd], sizeof w);
+    auto s1 = [](uint64_t v) { return std::rotr(v, 14) ^ std::rotr(v, 18) ^ std::rotr(v, 41); };
+    auto s0 = [](uint64_t v) { return std::rotr(v, 28) ^ std::rotr(v, 34) ^ std::rotr(v, 39); };
+    if ((insn & 0xfffffc00u) == 0xcec08000u) {  // SHA512SU0 Vd.2D, Vn.2D
+      t[0] = w[0] + (std::rotr(w[1], 1) ^ std::rotr(w[1], 8) ^ (w[1] >> 7));
+      t[1] = w[1] + (std::rotr(x[0], 1) ^ std::rotr(x[0], 8) ^ (x[0] >> 7));
+    } else if (((insn >> 10) & 3) == 0) {  // SHA512H Qd, Qn, Vm.2D
+      t[1] = ((y[1] & x[0]) ^ (~y[1] & x[1])) + s1(y[1]) + w[1];
+      const uint64_t tmp = t[1] + y[0];
+      t[0] = ((tmp & y[1]) ^ (~tmp & x[0])) + s1(tmp) + w[0];
+    } else if (((insn >> 10) & 3) == 1) {  // SHA512H2 Qd, Qn, Vm.2D
+      t[1] = ((x[0] & y[1]) ^ (x[0] & y[0]) ^ (y[1] & y[0])) + s0(y[0]) + w[1];
+      t[0] = ((t[1] & y[0]) ^ (t[1] & y[1]) ^ (y[1] & y[0])) + s0(t[1]) + w[0];
+    } else {  // SHA512SU1 Vd.2D, Vn.2D, Vm.2D
+      t[1] = w[1] + (std::rotr(x[1], 19) ^ std::rotr(x[1], 61) ^ (x[1] >> 6)) + y[1];
+      t[0] = w[0] + (std::rotr(x[0], 19) ^ std::rotr(x[0], 61) ^ (x[0] >> 6)) + y[0];
+    }
+    memcpy(&fp->vregs[rd], t, sizeof t);
   } else {
     return false;
   }
@@ -326,17 +401,19 @@ void init() {
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
+  g_rcpc2 = !(hwcap & HWCAP_ILRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
+  g_sha512 = !(hwcap & HWCAP_SHA512);
   g_dit = !(hwcap & HWCAP_DIT);
   g_sb = !(hwcap & HWCAP_SB);
   g_frintts = !(getauxval(AT_HWCAP2) & HWCAP2_FRINT);
   // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
   if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3 || g_dit || g_sb || g_frintts)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_rcpc2 || g_sha3 || g_sha512 || g_dit || g_sb || g_frintts)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
-         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "", g_dit ? " DIT" : "", g_sb ? " SB" : "",
+         g_rcpc ? " RCpc" : "", g_rcpc2 ? " RCpc2" : "", g_sha3 ? " SHA3" : "", g_sha512 ? " SHA512" : "", g_dit ? " DIT" : "", g_sb ? " SB" : "",
          g_frintts ? " FRINTTS" : "");
 }
 
@@ -382,7 +459,7 @@ void forget_all() {
 bool emulate(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
-  memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  if (!trap::copy_in(&insn, m.pc, sizeof insn)) return false;
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
   if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
@@ -425,11 +502,11 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_frintts && (insn & 0xffbe7c00u) == 0x1e284000u)  // FRINT{32,64}{Z,X} Sd/Dd
     return frintts(m, insn);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
-  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
+  if ((g_sha3 || g_sha512) && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
   if (g_generic_pac && pacga::is_pacga(insn)) {
     const unsigned rd = insn & 31;
@@ -443,6 +520,8 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
+  if (g_rcpc2 && (insn & 0x3f200c00u) == 0x19000000u)
+    return rcpc2(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
   return rewritten_meanwhile(m.pc);
 }

@@ -39,6 +39,7 @@ KERNEL_SETUP = r"""
 #include <initializer_list>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <vector>
 #include "kernel/gpu_link.h"
 namespace gpulink=idroid::gpulink;
@@ -48,7 +49,7 @@ bool frame_info_untold(){return false;}
 void frame_info_tell(uint32_t,uint64_t,uint64_t){}
 constexpr unsigned kSwapWaitMs=100;
 static int32_t answer_status=0;
-static uint64_t answer_value=0;
+static uint64_t answer_value=0,answer_out1=0;
 static unsigned waits=0,hides=0,view_posts=0,scans=0,scanouts=0;
 static bool wait_ok=true,hide_ok=true;
 static std::function<void()> recovery_probe;
@@ -66,15 +67,16 @@ void unhold(unsigned id){assert(holds[id]>0);--holds[id];}
 void cpu_reads(unsigned){}
 }
 namespace gpu {
-int32_t display_call(uint32_t op,std::initializer_list<uint64_t> args,uint64_t* out){
+int32_t display_call(uint32_t op,std::initializer_list<uint64_t> args,uint64_t* out,uint64_t* out1=nullptr){
  assert(args.size()==10 && args.begin()[8]==17 && args.begin()[9]==123456);
- assert(op==gpulink::kSwap);*out=answer_value;return answer_status;
+ assert(op==gpulink::kSwap);*out=answer_value;if(out1)*out1=answer_out1;return answer_status;
 }
 bool event_wait(uint64_t,uint64_t,uint32_t){
  ++waits;if(recovery_probe)recovery_probe();return wait_ok;
 }
-bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0,uint32_t=0,uint64_t=0){
+bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0,uint32_t=0,uint64_t=0,bool* hidden=nullptr,bool=false){
  if(copied)*copied=false;
+ if(hidden)*hidden=false;
  if(surface){++view_posts;return false;}
  ++hides;if(recovery_probe)recovery_probe();return hide_ok;
 }
@@ -85,7 +87,7 @@ struct PresentOutcome { bool copied=false, presented=false, on_host=false; };
 std::mutex g_pipe_present_lock;
 struct SwapEvent{uint64_t name,value;};
 struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
-struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; }g_front;
+struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; bool retired=false,missed_scan=false; }g_front;
 std::atomic<bool> g_front_on_host{false};
 thread_local uint32_t t_front_read=0;
 bool prepare_picture(uint32_t,uint32_t surface,hostlink::Picture* picture){
@@ -100,7 +102,7 @@ int main(){
  unsigned cases=0;
  for(unsigned old:{0u,7u,8u}) for(unsigned kind=0;kind<3;++kind)
  for(bool producer_ok:{false,true}) for(bool hidden:{false,true}){
-  g_front.id=old;g_front.picture.surface=old;
+  g_front.id=old;g_front.picture.surface=old;g_front.retired=g_front.missed_scan=false;
   iosurface::holds.clear();if(old)iosurface::holds[old]=1;
   auto pinned=iosurface::holds;if(old!=7)++pinned[7];
   waits=hides=view_posts=scans=scanouts=0;
@@ -131,11 +133,15 @@ int main(){
  }
  for(uint64_t value=1;value<=static_cast<uint64_t>(Result::Released);++value){
   answer_status=0;answer_value=value;waits=hides=0;
-  assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456)==static_cast<Result>(value));
-  assert(waits==0 && hides==0);
+  bool hidden=true;
+  assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456,&hidden)==static_cast<Result>(value));
+  assert(!hidden && waits==0 && hides==0);
  }
- answer_status=kIOReturnUnsupported;answer_value=0;waits=hides=0;
- assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456)==Result::Separate);
+ answer_value=static_cast<uint64_t>(Result::Panel);answer_out1=gpulink::kPresentHidden;
+ bool hidden=false;
+ assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456,&hidden)==Result::Panel && hidden);
+ answer_status=kIOReturnUnsupported;answer_value=answer_out1=0;waits=hides=0;
+ assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456,nullptr)==Result::Separate);
  assert(waits==0 && hides==0);
  assert(cases==36);
 }

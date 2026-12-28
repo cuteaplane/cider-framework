@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace cider::unrosetta2::contract {
 namespace {
@@ -158,6 +160,41 @@ api::VmStatus ArmGuestMemoryProvider::map_host_shared(
   return receipt(guest_, chosen, backing.size(), allocation, error);
 }
 
+bool ArmGuestMemoryProvider::region(uint64_t address, uint64_t residency_limit,
+                                    idroid::vm::TranslatedRegion& out) const noexcept {
+  if (!guest_.memory_consistent()) return false;
+  const auto& mappings = guest_.mappings;
+  const auto it = std::lower_bound(mappings.begin(), mappings.end(), address,
+      [](const Mapping& m, uint64_t a) { return m.end <= a; });
+  if (it == mappings.end()) return false;
+  out = {it->begin, it->end, it->object_offset, it->object_id, it->protection,
+         it->maximum, 0, it->shared, it->external};
+  if (!residency_limit) return true;
+
+  // mincore sees only our backing. Count a guest page once if any constituent
+  // host page is resident, including for mappings without read permission.
+  const size_t host_page = ::getpagesize();
+  if (kPageSize % host_page) return true;
+  const size_t per = kPageSize / host_page;
+  unsigned char vec[1024];
+  const size_t chunk = sizeof(vec) / per * kPageSize;
+  const uint64_t length = std::min(it->end - it->begin, residency_limit);
+  for (uint64_t pos = 0; pos < length; pos += chunk) {
+    const size_t bytes = std::min<uint64_t>(chunk, length - pos);
+    if (::mincore(it->host + pos, bytes, vec)) break;
+    for (size_t i = 0; i + per <= bytes / host_page; i += per) {
+      if (std::any_of(vec + i, vec + i + per, [](unsigned char v) { return v & 1; }))
+        ++out.resident;
+    }
+  }
+  return true;
+}
+
+int ArmGuestMemoryProvider::remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
+                                  uint64_t src, bool copy, int* cur, int* max, bool prot_inout) {
+  return guest_.remap(addr, size, mask, flags, src, copy, cur, max, prot_inout);
+}
+
 api::VmStatus ArmGuestMemoryProvider::protect(api::GuestRange range, api::MemoryProtection protection,
                                              api::VmError& error) {
   return memory_.protect(range, protection, error);
@@ -171,6 +208,7 @@ api::VmStatus ArmGuestMemoryProvider::release(const api::GuestAllocation& alloca
     return failure(S::not_reserved, allocation.range.start, allocation.range.size(), error);
   return guest_.deallocate_checked(allocation.range, error, allocation.lifetime.epoch);
 }
+
 api::MappingLifetime ArmGuestMemoryProvider::mapping_lifetime(
     uint64_t address, uint64_t length, api::MemoryProtection access) const noexcept {
   return memory_.mapping_lifetime(address, length, access);

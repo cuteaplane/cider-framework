@@ -2,7 +2,9 @@
 // Exercise the guest-scoped filesystem adapter directly with synthetic data.
 // The common VFS header has no ARM guest/register/backend dependency.
 #include "upstream/bsd/guest_vfs.h"
+#include "upstream/bsd/darwin_codesign.h"
 #include "bsd_fd.h"
+#include "../../../guest/installer/adhoc_sign.h"
 
 #include <array>
 #include <cassert>

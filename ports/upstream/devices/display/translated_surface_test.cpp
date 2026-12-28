@@ -329,8 +329,10 @@ int main() {
   CHECK(get64(reply.data(), 0x28) == 64 && get64(reply.data(), 0x30) == 32,
         "reply carries the geometry");
   CHECK(get64(reply.data(), 0x38) == 256, "reply carries the derived stride");
-  const uint64_t state_guest = get64(reply.data(), 0x00);
-  const uint64_t pixels_guest = get64(reply.data(), 0x08);
+  const uint64_t pixels_guest = get64(reply.data(), 0x00);
+  const uint64_t state_guest = get64(reply.data(), 0x08);
+  CHECK(get64(reply.data(), 0x10) == state_guest + 0x2000,
+        "the second shared block is inside the state page, not pixel data");
   CHECK(pixels_guest == state_guest + TranslatedSurfaceStore::kStatePage,
         "pixels start after the 16 KiB state page");
   CHECK(get64(reply.data(), 0x78) == 0x100001000ull + id, "reply carries the trace id");
@@ -403,7 +405,8 @@ int main() {
   std::vector<uint8_t> reply2;
   CHECK(store.lookup(id, &reply2) == kIOReturnSuccess, "lookup succeeds");
   CHECK(reply2.size() == reply.size(), "lookup reply has create's shape");
-  CHECK(get64(reply2.data(), 0x00) == state_guest, "lookup reuses the live mapping");
+  CHECK(get64(reply2.data(), 0x00) == pixels_guest && get64(reply2.data(), 0x08) == state_guest,
+        "lookup reuses the live pixels and state mappings");
 
   // ---- limits ----------------------------------------------------------------
   std::vector<uint8_t> limits;
