@@ -288,7 +288,15 @@ struct MsgArgs {
   uint64_t timeout_ms;
   uint64_t aux;       // vector receive's auxiliary buffer (empty aux header), 0 if none
 };
-uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
+// One translated receive continuation. No guest buffer, port reference or
+// host waiter survives the synchronous call. Zero-initialize for a new call.
+struct DeferredReceive {
+  uint32_t port = 0, generation = 0, moves = 0, sequence = 0;
+  int task = -1;
+  uint32_t name = 0;
+  bool unchanged() const;
+};
+uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m, DeferredReceive* deferred = nullptr);
 
 // Sends a message the kernel built (a MIG reply, a notification, a timer expiry) to
 // `port_name` in the task's space with `disposition` (MOVE_SEND_ONCE, ...). `msg` is a

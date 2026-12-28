@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <functional>
 
+namespace idroid::ipc { struct DeferredReceive; }
+
 namespace cider::unrosetta2::mach {
 
 struct State {
@@ -21,7 +23,8 @@ struct State {
 
 // Dispatches a positive Mach trap magnitude (e.g. 10, 27, 89) with guest
 // registers x0..x5 and returns a Darwin kern_return_t (0 on success).
-uint64_t dispatch(Guest& guest, State& state, int trap, const uint64_t* args);
+uint64_t dispatch(Guest& guest, State& state, int trap, const uint64_t* args,
+                  idroid::ipc::DeferredReceive* deferred = nullptr);
 
 // iokit_user_client_trap(connect, index, p1..p6) for the translated ARM64e
 // guest. Bind the current guest for IOSurface and scalar IOGPU traps.

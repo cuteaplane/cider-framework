@@ -2542,7 +2542,7 @@ uint32_t ready_port(uint32_t name, bool* bad, uint64_t key = 0) {
 uint64_t receive(uint32_t name, uint64_t options, uint64_t buf_addr, uint32_t cap, int64_t timeout_ms,
                  uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
                  uint64_t key = 0, uint64_t aux = 0, GuestMemoryProvider* provider = nullptr,
-                 bool host_out = false) {
+                 bool host_out = false, DeferredReceive* deferred = nullptr) {
   uint8_t* buf = (provider && !host_out) ? nullptr : reinterpret_cast<uint8_t*>(buf_addr);
   struct timespec deadline{};
   if (timeout_ms > 0) {
@@ -2556,6 +2556,13 @@ uint64_t receive(uint32_t name, uint64_t options, uint64_t buf_addr, uint32_t ca
   // port meanwhile), or the right has left since, even if it is back under the same name by
   // now, the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
   uint32_t slept_on = 0, slept_gen = 0, slept_moves = 0;
+  if (deferred && deferred->port) {
+    if (deferred->task != g_task || deferred->name != name || deferred->port >= kMaxPorts)
+      return MACH_RCV_PORT_CHANGED;
+    slept_on = deferred->port;
+    slept_gen = deferred->generation;
+    slept_moves = deferred->moves;
+  }
   while (true) {
     // thread_terminate has interrupted the wait (kTerminateSignal): the thread ends without
     // taking a message, which stays for another receiver, as XNU's aborted wait leaves it.
@@ -2659,7 +2666,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint64_t buf_addr, uint32_t ca
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         // The translated provider is scoped to a stopped synchronous guest.
         // A wait would block its only vCPU, not park the virtual thread.
-        if (provider) return MACH_RCV_INTERRUPTED;
+        if (provider) {
+          // Sample under the same lock as the empty check. A port set uses
+          // its own sequence, bumped also when a ready member joins.
+          if (deferred)
+            *deferred = {e->port, waitp.gen, waitp.recv_moves,
+                         waitp.seq.load(std::memory_order_relaxed), g_task, name};
+          return MACH_RCV_INTERRUPTED;
+        }
         waitp_ptr = &waitp;
         slept_on = e->port;
         slept_gen = waitp.gen;
@@ -5397,7 +5411,15 @@ void arm_send_possible_on_timeout(int t, Entry* re, Port& p, uint32_t name) {
 
 }  // namespace
 
-uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
+bool DeferredReceive::unchanged() const {
+  // Only seq is safe to read without the IPC lock. The fixed slot survives
+  // reuse. Arrival, receiver transfer, death and reallocation all advance
+  // seq. On change receive() validates the original right under the lock.
+  return port && port < kMaxPorts && task == g_task && !thread_ending() &&
+         g->ports[port].seq.load(std::memory_order_acquire) == sequence;
+}
+
+uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a, DeferredReceive* deferred) {
   GuestMemoryProvider* provider = cider::api::current_guest_memory_provider();
   if (!provider && cider::api::current_guest_access())
     return (a.options & 1) ? MACH_SEND_INVALID_DATA : MACH_RCV_INVALID_DATA;
@@ -5781,7 +5803,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
     const uint64_t rc = receive(a.rcv_name, a.options, a.buf, a.rcv_size, timeout, &out_size,
-                                nullptr, nullptr, 0, a.aux, provider);
+                                nullptr, nullptr, 0, a.aux, provider, false, provider ? deferred : nullptr);
     if (std::getenv("UNROSETTA2_TRACE_XPC") && g && g_task >= 0 && g_task < kMaxTasks &&
         g->tasks[g_task].used && (a.id & 0xffff0000u) == 0x40000000u &&
         (a.id & 0xffffu) <= 0x400u)

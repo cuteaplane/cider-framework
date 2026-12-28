@@ -117,7 +117,7 @@ struct Harness {
     put(Send,msg); return msg;
   }
   uint64_t call(uint64_t options,const Message& msg,uint32_t recv_port,
-                uint32_t send_vectors,uint32_t recv_vectors) {
+                uint32_t send_vectors,uint32_t recv_vectors,i::DeferredReceive* wait=nullptr) {
     const std::array<uint64_t,8> args{
       Vectors, VectorOption | options,
       uint64_t(msg.bits) | (uint64_t(send_vectors)<<32),
@@ -125,7 +125,7 @@ struct Harness {
       uint64_t(msg.voucher) | (uint64_t(msg.id)<<32),
       uint64_t(recv_port)<<32, recv_vectors, 0};
     assert(a::current_guest_memory_provider()==nullptr);
-    const uint64_t result = r::mach::dispatch(guest,state,TrapMachMsg2,args.data());
+    const uint64_t result = r::mach::dispatch(guest,state,TrapMachMsg2,args.data(),wait);
     assert(a::current_guest_memory_provider()==nullptr);
     return result;
   }
@@ -138,6 +138,101 @@ struct Harness {
     assert(actual.id==id && actual.size==sizeof(Message) && actual.body==body);
   }
 };
+
+static void deferred_receives(Harness& h) {
+  const auto request = channel(), reply = channel(), set = i::port_allocate(3);
+  assert(set);
+  auto resume = [&](uint32_t port, i::DeferredReceive& wait) {
+    h.put(Vectors,Vector{Receive,0,0,Capacity});
+    return h.call(ReceiveMsg,{},port,0,1,&wait);
+  };
+  auto post = [&](uint32_t id) {
+    auto m = h.prepare(reply,id);
+    h.put(Vectors,Vector{Send,0,sizeof(Message),0});
+    assert(h.call(SendMsg,m,0,1,0)==0);
+  };
+  i::DeferredReceive wait{};
+  assert(!wait.unchanged());
+  auto m = h.prepare(request,201);
+  h.put(Vectors,Vector{Send,Receive,sizeof(Message),Capacity});
+  assert(h.call(SendMsg|ReceiveMsg,m,reply,1,1,&wait)==i::MACH_RCV_INTERRUPTED);
+  assert(wait.unchanged() && queued(request));
+  assert(h.receive(request)==0 && !queued(request) && wait.unchanged());
+  h.received(Receive,201);
+  post(202);
+  assert(!wait.unchanged());
+  // Another receiver can win. Re-arm only after a locked empty check.
+  assert(h.receive(reply)==0);
+  assert(resume(reply,wait)==i::MACH_RCV_INTERRUPTED && wait.unchanged());
+  post(203);
+  assert(!wait.unchanged() && resume(reply,wait)==0 && !queued(request));
+  h.received(Receive,203);
+
+  wait = {};
+  assert(resume(set,wait)==i::MACH_RCV_INTERRUPTED && wait.unchanged());
+  post(204);
+  assert(wait.unchanged() && i::port_insert_member(reply,set)==0 && !wait.unchanged());
+  assert(i::port_extract_member(reply,set)==0);
+  assert(resume(set,wait)==i::MACH_RCV_INTERRUPTED && wait.unchanged());
+  assert(i::port_insert_member(reply,set)==0 && !wait.unchanged());
+  assert(resume(set,wait)==0);
+  h.received(Receive,204);
+  wait = {};
+  assert(resume(set,wait)==i::MACH_RCV_INTERRUPTED && wait.unchanged());
+  post(205);
+  assert(!wait.unchanged() && resume(set,wait)==0);
+  h.received(Receive,205);
+  wait = {};
+  assert(resume(set,wait)==i::MACH_RCV_INTERRUPTED);
+  destroy(set);
+  assert(!wait.unchanged() && resume(set,wait)==i::MACH_RCV_PORT_CHANGED);
+
+  wait = {};
+  assert(resume(reply,wait)==i::MACH_RCV_INTERRUPTED);
+  post(206);
+  auto stale = wait;
+  ++stale.moves;
+  assert(resume(reply,stale)==i::MACH_RCV_PORT_CHANGED && queued(reply));
+  stale = wait;
+  ++stale.generation;
+  assert(resume(reply,stale)==i::MACH_RCV_PORT_CHANGED && queued(reply));
+  assert(resume(reply,wait)==0);
+  // Move the receive right through a queued port descriptor, retaining
+  // the send right so copyout restores the exact same name and port.
+  wait = {};
+  assert(resume(reply,wait)==i::MACH_RCV_INTERRUPTED);
+  constexpr uint32_t bits = 0x80000000u | CopySend, move_receive = 16;
+  const std::array<uint32_t,10> transfer{
+      bits,40,request,0,0,207,1,reply,0,move_receive << 16};
+  h.put(Send,transfer);
+  const std::array<uint64_t,8> args{
+      Send,SendMsg,bits | (uint64_t{40}<<32),request,uint64_t{207}<<32,1,0,0};
+  assert(r::mach::dispatch(h.guest,h.state,TrapMachMsg2,args.data())==0);
+  assert(!wait.unchanged() && h.receive(request)==0);
+  assert(h.get<uint32_t>(Receive+28)==reply && i::port_is_receive(reply));
+  post(208);
+  assert(resume(reply,wait)==i::MACH_RCV_PORT_CHANGED && queued(reply));
+  assert(h.receive(reply)==0);
+  h.received(Receive,208);
+  wait = {};
+  assert(resume(reply,wait)==i::MACH_RCV_INTERRUPTED);
+  destroy(reply);
+  assert(!wait.unchanged() && resume(reply,wait)==i::MACH_RCV_PORT_CHANGED);
+  // Exercise actual name reuse across the free ring and six-bit generation.
+  uint32_t replacement = 0;
+  for (unsigned n = 0; n < 16384; ++n) {
+    replacement = channel();
+    if (replacement == reply) break;
+    destroy(replacement);
+  }
+  assert(replacement == reply);
+  post(209);
+  assert(!wait.unchanged() && resume(reply,wait)==i::MACH_RCV_PORT_CHANGED);
+  assert(h.receive(replacement)==0);
+  h.received(Receive,209);
+  destroy(replacement);
+  destroy(request);
+}
 
 static void region_queries(Harness& h) {
   const auto reply = channel();
@@ -175,6 +270,7 @@ static void region_queries(Harness& h) {
 int main() {
   Root root;
   Harness h;
+  deferred_receives(h);
   region_queries(h);
   const uint32_t port = channel(), empty = channel();
   std::array<uint8_t,Capacity> sentinel{}; sentinel.fill(0x53);

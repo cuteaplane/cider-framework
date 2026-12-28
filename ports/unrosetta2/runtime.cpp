@@ -2014,6 +2014,7 @@ void dispatch(Guest& guest, Trap& trap) {
                  signed_number, trap.x[0], trap.x[1], trap.x[2], trap.x[3]);
   if (signed_number < 0) {
     uint64_t result = 46;  // KERN_NOT_SUPPORTED
+    idroid::ipc::DeferredReceive receive;
     int magnitude = 0;
     if (g_services && g_services->mach_state &&
         signed_number != std::numeric_limits<int64_t>::min()) {
@@ -2224,7 +2225,7 @@ void dispatch(Guest& guest, Trap& trap) {
               }
             }
           }
-          result = mach::dispatch(guest, *g_services->mach_state, magnitude, args);
+          result = mach::dispatch(guest, *g_services->mach_state, magnitude, args, &receive);
         } else if (magnitude >= 51 && magnitude <= 53) {
           // macx_triggers / backing_store_suspend / backing_store_recovery:
           // there is no host swap or kernel backing-store daemon to drive.
@@ -2253,7 +2254,7 @@ void dispatch(Guest& guest, Trap& trap) {
                 idroid::ipc::mk_timer_arm(static_cast<uint32_t>(args[0]), deadline));
           }
         } else {
-          result = mach::dispatch(guest, *g_services->mach_state, magnitude, args);
+          result = mach::dispatch(guest, *g_services->mach_state, magnitude, args, &receive);
         }
       }
     }
@@ -2293,10 +2294,11 @@ void dispatch(Guest& guest, Trap& trap) {
         // phase retried after parking; never resend it.
         saved_args[1] &= ~1ull;
         auto* mach_state = g_services->mach_state;
-        poll->poll = [mach_state, magnitude, saved_args](Guest& polled_guest)
+        poll->poll = [mach_state, magnitude, saved_args, receive](Guest& polled_guest) mutable
             -> std::optional<upstream::threads::UlockResult> {
+          if (receive.unchanged()) return std::nullopt;
           const uint64_t r = mach::dispatch(polled_guest, *mach_state, magnitude,
-                                            saved_args.data());
+                                            saved_args.data(), &receive);
           if (std::getenv("UNROSETTA2_TRACE_POLL") &&
               r != idroid::ipc::MACH_RCV_INTERRUPTED) {
             uint32_t hdr[6]{};
@@ -2399,21 +2401,19 @@ void dispatch(Guest& guest, Trap& trap) {
           auto poll = std::make_shared<thread::OrdinaryQueuePoll>();
           std::array<uint64_t, 8> saved_args{};
           for (size_t i = 0; i < saved_args.size(); ++i) saved_args[i] = trap.x[i];
-          auto sent = std::make_shared<bool>(false);
           auto* mach_state = g_services->mach_state;
-          poll->poll = [mach_state, magnitude, saved_args, sent](Guest& polled_guest) mutable
+          poll->poll = [mach_state, magnitude, saved_args, receive](Guest& polled_guest) mutable
               -> std::optional<upstream::threads::UlockResult> {
+            if (receive.unchanged()) return std::nullopt;
             const uint64_t r = mach::dispatch(polled_guest, *mach_state, magnitude,
-                                              saved_args.data());
+                                              saved_args.data(), &receive);
             if (r == idroid::ipc::MACH_SEND_INTERRUPTED) return std::nullopt;
-            if (r == idroid::ipc::MACH_RCV_INTERRUPTED && !*sent) {
+            if (r == idroid::ipc::MACH_RCV_INTERRUPTED) {
               // The send phase completed and the receive phase now needs to
               // wait without resending the message.
-              *sent = true;
               saved_args[1] &= ~1ull;
               return std::nullopt;
             }
-            if (r == idroid::ipc::MACH_RCV_INTERRUPTED) return std::nullopt;
             return upstream::threads::UlockResult{0, runtime_wait::kMachResultTag | r};
           };
           poll->timeout_result = runtime_wait::kMachResultTag |

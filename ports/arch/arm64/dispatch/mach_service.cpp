@@ -103,7 +103,8 @@ bool put_u32(Guest& guest, uint64_t address, uint32_t value) {
   return true;
 }
 
-uint64_t forward_message(Guest& guest, const State& state, int trap, const uint64_t* input) {
+uint64_t forward_message(Guest& guest, const State& state, int trap, const uint64_t* input,
+                         idroid::ipc::DeferredReceive* deferred) {
   // Marshal only the scalar trap ABI here. The shared IPC implementation owns
   // the Mach protocol, rights, queues and MIG dispatch. All message pointers
   // remain guest VAs; the scoped memory provider validates and snapshots them.
@@ -237,7 +238,7 @@ uint64_t forward_message(Guest& guest, const State& state, int trap, const uint6
       msg.options &= ~1ull;
       msg.buf = receive_addr;
     }
-    result = idroid::ipc::mach_msg(context, msg);
+    result = idroid::ipc::mach_msg(context, msg, deferred);
   }
 
   // Preserve the existing deferred-reclamation compatibility mapping. The
@@ -289,7 +290,8 @@ uint64_t iokit_user_client_trap(Guest& guest, const uint64_t* args) {
                                                    static_cast<uint32_t>(args[1]), args + 2);
 }
 
-uint64_t dispatch(Guest& guest, State& state, int trap, const uint64_t* args) {
+uint64_t dispatch(Guest& guest, State& state, int trap, const uint64_t* args,
+                  idroid::ipc::DeferredReceive* deferred) {
   switch (trap) {
     case kTrapVmAllocate: {
       if (!task_matches(state, args)) return kKernInvalidArgument;
@@ -375,7 +377,7 @@ uint64_t dispatch(Guest& guest, State& state, int trap, const uint64_t* args) {
     case kTrapMachMsg:
     case kTrapMachMsgOverwrite:
     case kTrapMachMsg2:
-      return forward_message(guest, state, trap, args);
+      return forward_message(guest, state, trap, args, deferred);
     case kTrapPortGuard:
       if (!task_matches(state, args)) return kKernInvalidArgument;
       return static_cast<uint64_t>(
