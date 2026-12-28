@@ -175,6 +175,7 @@ struct LocalMap {
   bool cow_ro;        // true => host mapping is write-protected (orig_prot & ~PROT_WRITE)
   bool shared;        // true => MAP_SHARED on mutable mem-<entry_id>
   bool immutable;     // true => entry_id is an immutable CoW snapshot
+  uint64_t translated_epoch = 0;  // provider receipt, never inferred from the guest VA
 };
 
 RegionNotes g_regions;
@@ -2481,6 +2482,26 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         return 1;
       }
       if (len % api::HostOwnedSharedBuffer::kAlignment) return 1;
+      // Repeated exports must keep earlier clients attached to the writer.
+      // Only full-file aliases can be mapped by the translated provider.
+      // A guest may have freed and reused the same VA without notifying the
+      // native LocalMap ledger, so require the live allocation receipt too.
+      LocalMap prior;
+      if (!want_copy && find_local_covering(paddr, len, &prior) &&
+          prior.translated_epoch == lifetime.epoch && prior.shared && !prior.immutable &&
+          prior.lo == paddr && prior.hi == paddr + len && !prior.file_off) {
+        int allowed = PROT_READ;
+        if ((prior.orig_prot & PROT_WRITE) &&
+            provider->accessible(paddr, len, MemoryProtection::write, verr) == api::VmStatus::ok)
+          allowed |= PROT_WRITE;
+        if (permission & 0x40 /*VM_PROT_IS_MASK*/) prot &= allowed;
+        if (prot & ~allowed) return 2;  // KERN_PROTECTION_FAILURE
+        const int shared_id = new_view(prior.entry_id, 0, len, /*imm_filter=*/0);
+        if (shared_id < 0) return kKernResourceShortage;
+        *size = len;
+        *name = port_for(shared_id, prot);
+        return 0;
+      }
       int idx = -1;
       int fd = new_backing(len, &idx, /*immutable=*/want_copy, Ledger::kNone);
       if (fd < 0) {
@@ -2552,7 +2573,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         LocalGuard lg;
         remove_overlap_locked(paddr, paddr + len);
         (void)insert_slot_locked({paddr, paddr + len, idx, 0,
-                                  static_cast<int>(guest_prot), false, true, false});
+                                  static_cast<int>(guest_prot), false, true, false,
+                                  allocation.lifetime.epoch});
       }
       bump_maps_gen(paddr, paddr + len);
       *size = len;
@@ -2997,7 +3019,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
       LocalGuard lg;
       remove_overlap_locked(*addr_io, *addr_io + len);
       (void)insert_slot_locked({*addr_io, *addr_io + len, file_id, file_off, prot,
-                                false, true, false});
+                                false, true, false, allocation.lifetime.epoch});
     }
     bump_maps_gen(*addr_io, *addr_io + len);
     ILOG(kVm, "map shared memory entry %llu to translated guest %#llx+%#llx",

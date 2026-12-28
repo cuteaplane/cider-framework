@@ -1377,6 +1377,69 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
                 observed == value && remote != alias, "remote guest reads the shared control word");
       check(memory.copy_out(remote, &value, sizeof value, error) == VmStatus::permission_denied,
             "remote alias preserves read-only protection");
+      // Services export the same segment to more than one client. A second
+      // export must not detach earlier clients from subsequent server writes.
+      const auto source = control.range.start;
+      const auto original = memory.mapping_lifetime(source, size, MemoryProtection::read);
+      uint32_t again = 0;
+      check(idroid::memobj::make_entry(&size, source, 1, 0, &again) == 0 &&
+                idroid::ipc::kobject_of(again, &data) == idroid::mig::Kobj::kMemEntry &&
+                idroid::memobj::entry_prot(data) == 1,
+            "re-export the same segment with a read-only right");
+      uint64_t second = 0;
+      check(idroid::memobj::map_entry(idroid::memobj::entry_index(data), &second, size,
+                                      0, 1, 0, false, 1) == 0,
+            "map the second client's view");
+      auto sees = [&](uint64_t base, uint32_t expected) {
+        return memory.copy_in(&observed, base + 64, sizeof observed, error) == VmStatus::ok &&
+               observed == expected;
+      };
+      value = 73;
+      check(memory.copy_out(source + 64, &value, sizeof value, error) == VmStatus::ok &&
+                sees(remote, value) && sees(alias, value) && sees(second, value),
+            "all clients see the server update after re-export");
+      check(original && memory.mapping_lifetime(source, size, MemoryProtection::read) == original,
+            "re-export preserves the original allocation");
+      value = 91;
+      check(memory.copy_out(alias + 64, &value, sizeof value, error) == VmStatus::ok &&
+                sees(source, value) && sees(second, value),
+            "first writable alias still updates the server and second client");
+      uint32_t denied = 0;
+      check(idroid::memobj::make_entry(&size, remote, 3, 0, &denied) == 2 && !denied,
+            "a read-only remote mapping cannot grant write access on re-export");
+      uint32_t masked = 0;
+      check(idroid::memobj::make_entry(&size, remote, 0x40 | 3, 0, &masked) == 0 &&
+                idroid::ipc::kobject_of(masked, &data) == idroid::mig::Kobj::kMemEntry &&
+                idroid::memobj::entry_prot(data) == 1 && idroid::memobj::entry_index(data) == index,
+            "VM_PROT_IS_MASK narrows the right without changing the backing");
+      uint32_t snapshot = 0;
+      check(idroid::memobj::make_entry(&size, source, 0x200000 | 1, 0, &snapshot) == 0 &&
+                idroid::ipc::kobject_of(snapshot, &data) == idroid::mig::Kobj::kMemEntry &&
+                idroid::memobj::entry_index(data) != index,
+            "VM_COPY takes a separate snapshot of an exported page");
+      uint64_t frozen = 0;
+      check(idroid::memobj::map_entry(idroid::memobj::entry_index(data), &frozen, size,
+                                      0, 1, 0, false, 1) == 0,
+            "map the independent snapshot");
+      value = 105;
+      check(memory.copy_out(source + 64, &value, sizeof value, error) == VmStatus::ok &&
+                sees(frozen, 91) && sees(remote, value) && sees(second, value),
+            "only the snapshot remains unchanged after a write");
+      GuestAllocation replacement{};
+      check(memory.deallocate({source, source + size}, error) == VmStatus::ok &&
+                memory.allocate_anonymous(source, size, MemoryProtection::read | MemoryProtection::write,
+                                          true, replacement, error) == VmStatus::ok,
+            "reuse the server address for unrelated storage");
+      uint32_t fresh = 0;
+      check(idroid::memobj::make_entry(&size, source, 3, 0, &fresh) == 0 &&
+                idroid::ipc::kobject_of(fresh, &data) == idroid::mig::Kobj::kMemEntry &&
+                idroid::memobj::entry_index(data) != index && sees(source, 0) && sees(remote, value),
+            "a replacement allocation cannot revive the stale shared entry");
+      if (fresh) idroid::ipc::port_deallocate(fresh);
+      if (snapshot) idroid::ipc::port_deallocate(snapshot);
+      if (masked) idroid::ipc::port_deallocate(masked);
+      if (denied) idroid::ipc::port_deallocate(denied);
+      if (again) idroid::ipc::port_deallocate(again);
       idroid::ipc::port_deallocate(handle);
     } else {
       check(false, "control block exports a memory entry send right");

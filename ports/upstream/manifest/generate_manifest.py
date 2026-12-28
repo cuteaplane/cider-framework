@@ -272,8 +272,8 @@ SOURCES = [
         "name": "memobj.cpp",
         "classification": "patched",
         "owner": "K3",
-        "patch_reason": "MREMAP_FIXED、MAP_FIXED、maps 枚举统一走受管映射接口。隔离 ARM 指令缓存通知。",
-        "verification_focus": "宿主哨兵页、读写权限、跨区间失败和回滚。",
+        "patch_reason": "MREMAP_FIXED、MAP_FIXED、maps 枚举统一走受管映射接口。隔离 ARM 指令缓存通知。翻译执行时按映射生命周期复用整页共享内存条目。",
+        "verification_focus": "宿主哨兵页、读写权限、跨区间失败和回滚。重复导出时保持已有别名一致，检查只读权限、独立快照及地址复用。",
     },
     {
         "name": "iokit.cpp",
