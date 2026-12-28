@@ -397,7 +397,13 @@ class DynarmicEngine final : public Engine {
     // consistent without Apple hardware keys.
     config.ptrauth_generic_key =
         std::array<std::uint64_t, 2>{0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL};
+    // On x64 Dynarmic evicts the entire private JIT cache when it fills.
+    // The ARM64e login UI alone emits over 200 MiB of code. The Linux
+    // allocator faults pages in on demand, so small services stay small.
     config.code_cache_size = 64 * 1024 * 1024;
+#if defined(__linux__) && defined(__x86_64__)
+    if (guest.cache_size) config.code_cache_size = 256 * 1024 * 1024;
+#endif
     if (page_table_) {
       config.page_table = page_table_;
       config.page_table_address_space_bits = kFastAddressBits;
