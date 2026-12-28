@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -18,9 +19,13 @@ struct AttachedSignature {
   // True only when the signed entitlements plist explicitly contains the
   // boolean com.apple.security.cs.disable-library-validation entitlement.
   bool disable_library_validation = false;
-  // Retain only the top-level names needed for key-presence queries.
-  bool entitlement_keys_valid = false;
-  std::vector<std::string> entitlement_keys;
+  // A non-boolean value can satisfy presence, but never boolean equality.
+  struct Entitlement {
+    std::string name;
+    std::optional<bool> boolean;
+  };
+  bool entitlements_valid = false;
+  std::vector<Entitlement> entitlements;
   char identifier[256]{};
   char team_id[64]{};
 };

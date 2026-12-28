@@ -826,14 +826,18 @@ int verify_superblob(const uint8_t* blob, size_t blob_size, uint64_t slice_offse
     }
   }
 
-  // Evaluate presence against the signed image, never the path after exec.
+  // Evaluate queries against the signed image, never the path after exec.
   // An unverified slot or an unsupported encoding supplies no positive facts.
   if (xml_valid && der_valid && (!xml_entitlements || xml) &&
       (!xml || !der || adhoc_plist_equal(xml.get(), der.get()))) {
-    out.entitlement_keys_valid = true;
+    out.entitlements_valid = true;
     if (const auto* dict = der ? der.get() : xml.get()) {
-      for (size_t i = 0; i < dict->u.dict.count; ++i)
-        out.entitlement_keys.emplace_back(dict->u.dict.entries[i].key);
+      for (size_t i = 0; i < dict->u.dict.count; ++i) {
+        const auto& entry = dict->u.dict.entries[i];
+        std::optional<bool> boolean;
+        if (entry.val->kind == ADHOC_PLIST_BOOL) boolean = entry.val->u.b;
+        out.entitlements.push_back({entry.key, boolean});
+      }
     }
   }
 
@@ -881,8 +885,8 @@ bool integer_pair(Bytes& dict, std::string_view name, uint8_t number) {
   return pair_value(dict, name, 2, value) && value.size() == 1 && value[0] == number;
 }
 
-bool entitlement_query(Bytes input, Bytes& key) {
-  Bytes body, version, dict, reqs, entitlement, query, step, op;
+bool entitlement_query(Bytes input, Bytes& query) {
+  Bytes body, version, dict, reqs, entitlement;
   return take(input, 0x70, body) && input.empty() &&
          take(body, 2, version) && version.size() == 1 && version[0] == 1 &&
          take(body, 0xb0, dict) && body.empty() &&
@@ -890,21 +894,37 @@ bool entitlement_query(Bytes input, Bytes& key) {
          pair_value(dict, "reqs", 0xb0, reqs) &&
          integer_pair(dict, "vers", 1) && dict.empty() &&
          pair_value(reqs, "entitlements", 0xb0, entitlement) && reqs.empty() &&
-         pair_value(entitlement, "$query", 0x30, query) && entitlement.empty() &&
-         take(query, 0x30, step) && query.empty() &&
-         take(step, 2, op) && op.size() == 1 && op[0] == 1 &&
-         take(step, 0x0c, key) && step.empty() && !key.empty() &&
-         std::ranges::all_of(key, [](uint8_t c) { return c >= 0x21 && c <= 0x7e; });
+         pair_value(entitlement, "$query", 0x30, query) && entitlement.empty();
+}
+
+bool query_step(Bytes& query, uint8_t opcode, uint8_t tag, Bytes& operand) {
+  Bytes step, op;
+  return take(query, 0x30, step) && take(step, 2, op) &&
+         op.size() == 1 && op[0] == opcode &&
+         take(step, tag, operand) && step.empty();
 }
 
 }  // namespace
 
 ConstraintResult match_constraint(const AttachedSignature& signature, Bytes requirement) {
-  Bytes key;
-  if (!signature.entitlement_keys_valid || !entitlement_query(requirement, key))
+  Bytes query, key;
+  if (!signature.entitlements_valid || !entitlement_query(requirement, query) ||
+      !query_step(query, 1, 0x0c, key) || key.empty() ||
+      !std::ranges::all_of(key, [](uint8_t c) { return c >= 0x21 && c <= 0x7e; }))
     return ConstraintResult::Invalid;
-  for (const auto& name : signature.entitlement_keys)
-    if (std::ranges::equal(name, key)) return ConstraintResult::Match;
+  // XPC peer requirements can follow the key lookup with an equality
+  // operation. Only accept the observed boolean form and canonical DER.
+  std::optional<bool> expected;
+  if (!query.empty()) {
+    Bytes value;
+    if (!query_step(query, 5, 1, value) || !query.empty() || value.size() != 1 ||
+        (value[0] != 0 && value[0] != 0xff))
+      return ConstraintResult::Invalid;
+    expected = value[0] != 0;
+  }
+  for (const auto& entry : signature.entitlements)
+    if (std::ranges::equal(entry.name, key) && (!expected || entry.boolean == expected))
+      return ConstraintResult::Match;
   return ConstraintResult::NoMatch;
 }
 

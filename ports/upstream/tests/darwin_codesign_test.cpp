@@ -4,6 +4,7 @@
 #include "upstream/bsd/guest_vfs.h"
 #include "../../../guest/installer/adhoc_sign.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -164,11 +165,11 @@ void write_file(const std::string& path, const std::vector<uint8_t>& data) {
   assert(::write(fd.get(), data.data(), data.size()) == static_cast<ssize_t>(data.size()));
 }
 
-std::vector<uint8_t> query(std::string key, std::string extra = {}) {
+std::vector<uint8_t> query(std::string key, std::string steps = {}, std::string extra = {}) {
   const auto source = "<dict><key>ccat</key><integer>0</integer>"
       "<key>comp</key><integer>1</integer><key>reqs</key><dict>"
       "<key>entitlements</key><dict><key>$query</key><array><array>"
-      "<integer>1</integer><string>" + key + "</string></array></array></dict>" +
+      "<integer>1</integer><string>" + key + "</string></array>" + steps + "</array></dict>" +
       extra + "</dict><key>vers</key><integer>1</integer></dict>";
   AdhocPlistVal* root = nullptr;
   assert(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(source.data()), source.size(), &root));
@@ -182,12 +183,29 @@ std::vector<uint8_t> query(std::string key, std::string extra = {}) {
   return result;
 }
 
+const std::string equals_true = "<array><integer>5</integer><true/></array>";
+const std::string equals_false = "<array><integer>5</integer><false/></array>";
+
 void check_constraints(b::Vfs& fs) {
   using R = c::ConstraintResult;
   auto valid = query(kEntitlement);
   assert(fs.match_main_constraint(valid) == R::Match);
   assert(fs.match_main_constraint(query("test.missing")) == R::NoMatch);
-  assert(fs.match_main_constraint(query(kEntitlement, "<key>other</key><true/>")) == R::Invalid);
+  assert(fs.match_main_constraint(query(kEntitlement, {}, "<key>other</key><true/>")) == R::Invalid);
+  auto boolean = query(kEntitlement, equals_true);
+  assert(fs.match_main_constraint(boolean) == R::Match);
+  assert(fs.match_main_constraint(query(kEntitlement, equals_false)) == R::NoMatch);
+  assert(fs.match_main_constraint(query("test.missing", equals_false)) == R::NoMatch);
+  assert(fs.match_main_constraint(query(kEntitlement, equals_true + equals_true)) == R::Invalid);
+  assert(fs.match_main_constraint(query(kEntitlement,
+      "<array><integer>5</integer><integer>1</integer></array>")) == R::Invalid);
+  assert(fs.match_main_constraint(query(kEntitlement,
+      "<array><integer>6</integer><true/></array>")) == R::Invalid);
+  constexpr std::array<uint8_t, 3> der_true = {1, 1, 0xff};
+  auto value = std::search(boolean.begin(), boolean.end(), der_true.begin(), der_true.end());
+  assert(value != boolean.end());
+  value[2] = 1;  // Noncanonical DER true.
+  assert(fs.match_main_constraint(boolean) == R::Invalid);
   for (size_t i = 0; i < valid.size(); ++i)
     assert(fs.match_main_constraint(std::span(valid).first(i)) == R::Invalid);
   valid.push_back(0);
@@ -217,6 +235,9 @@ int main() {
                                                      "MAINTEAM", 27, 0));
   write_file(root_path + "no-entitlement", signed_image(xml_entitlement(false), true,
                                                           "MAINTEAM", 27, 0));
+  write_file(root_path + "false", signed_image(xml_entitlement(false), false, "MAINTEAM", 27, 0));
+  const std::string text = "<dict><key>test.string</key><string>true</string></dict>";
+  write_file(root_path + "string", signed_image({text.begin(), text.end()}, false, "MAINTEAM", 27, 0));
   write_file(root_path + "different-team", signed_image(xml_entitlement(false), true,
                                                           "OTHERTEAM", 0, 0));
   write_file(root_path + "same-team", signed_image(xml_entitlement(false), true,
@@ -236,8 +257,18 @@ int main() {
   assert(fs.match_main_constraint(query(kEntitlement)) == c::ConstraintResult::Invalid);
   check_lv(fs, "/different-team", d::EPERM_);
   fs.set_main_executable("/no-entitlement");
+  // The XML and DER slots disagree.
+  assert(fs.match_main_constraint(query(kEntitlement, equals_true)) == c::ConstraintResult::Invalid);
   check_lv(fs, "/different-team", d::EPERM_);
   check_lv(fs, "/same-team", 0);
+  fs.set_main_executable("/false");
+  assert(fs.match_main_constraint(query(kEntitlement)) == c::ConstraintResult::Match);
+  assert(fs.match_main_constraint(query(kEntitlement, equals_true)) == c::ConstraintResult::NoMatch);
+  assert(fs.match_main_constraint(query(kEntitlement, equals_false)) == c::ConstraintResult::Match);
+  fs.set_main_executable("/string");
+  assert(fs.match_main_constraint(query("test.string")) == c::ConstraintResult::Match);
+  assert(fs.match_main_constraint(query("test.string", equals_true)) == c::ConstraintResult::NoMatch);
+  assert(fs.match_main_constraint(query("test.string", equals_false)) == c::ConstraintResult::NoMatch);
   fs.set_main_executable("/entitled");
   check_lv(fs, "/same-team", 0);
 
