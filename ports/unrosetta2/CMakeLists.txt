@@ -191,6 +191,10 @@ if(CIDER_BUILD_TESTS)
   endfunction()
   cider_add_arm_synthetic_test(unrosetta2_mach_msg2_vector
     "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/mach_msg2_vector_test.cpp")
+  if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
+    cider_add_arm_synthetic_test(unrosetta2_cross_mapping
+      "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/cross_mapping_test.cpp")
+  endif()
   cider_add_arm_synthetic_test(cider_arm_shared_backend
     "${CIDER_PORTS_DIR}/upstream/tests/arm_shared_backend_test.cpp")
   set_tests_properties(cider_arm_shared_backend PROPERTIES SKIP_RETURN_CODE 77)

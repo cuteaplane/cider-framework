@@ -263,26 +263,48 @@ class Callbacks final : public a64::UserCallbacks {
  private:
   Guest& guest_;
 
-  uint8_t* access(uint64_t address, size_t size, uint32_t mode) {
-    auto* p = guest_.translate(address & kTopByteMask, size, mode);
-    if (!p) {
-      std::snprintf(fault_storage, sizeof fault_storage, "%s at %#llx (size %zu)",
-                    (mode & Write) ? "guest write fault" : "guest read fault",
-                    static_cast<unsigned long long>(address), size);
-      fault = fault_storage;
-      jit->HaltExecution(HaltReason::MemoryAbort);
+  // A normal A64 load/store may straddle two separately backed guest
+  // mappings. All mappings are guest-page aligned, and an access is at
+  // most 16 bytes. Resolve both pieces before changing either one.
+  template <uint32_t Mode, class T>
+  void access(uint64_t address, T& value) {
+    constexpr size_t size = sizeof(T);
+    static_assert(size <= 16);
+    auto* data = reinterpret_cast<uint8_t*>(&value);
+    const uint64_t va = address & kTopByteMask;
+    auto transfer = [](uint8_t* host, void* bytes, size_t count) {
+      if constexpr (Mode == Read) std::memcpy(bytes, host, count);
+      else std::memcpy(host, bytes, count);
+    };
+    if (auto* p = guest_.translate(va, size, Mode)) {
+      transfer(p, data, size);
+      return;
     }
-    return p;
+    const size_t first = kPageSize - va % kPageSize;
+    if (first < size) {
+      auto* left = guest_.translate(va, first, Mode);
+      auto* right = guest_.translate(va + first, size - first, Mode);
+      if (left && right) {
+        transfer(left, data, first);
+        transfer(right, data + first, size - first);
+        return;
+      }
+    }
+    std::snprintf(fault_storage, sizeof fault_storage, "%s at %#llx (size %zu)",
+                  Mode == Write ? "guest write fault" : "guest read fault",
+                  static_cast<unsigned long long>(address), size);
+    fault = fault_storage;
+    jit->HaltExecution(HaltReason::MemoryAbort);
   }
 
   template <class T> T load(uint64_t address) {
     T value{};
-    if (const auto* p = access(address, sizeof(T), Read)) std::memcpy(&value, p, sizeof(T));
+    access<Read>(address, value);
     return value;
   }
 
   template <class T> void store(uint64_t address, T value) {
-    if (auto* p = access(address, sizeof(T), Write)) std::memcpy(p, &value, sizeof(T));
+    access<Write>(address, value);
   }
 
   template <class T> bool exclusive(uint64_t address, T value, T expected) {
