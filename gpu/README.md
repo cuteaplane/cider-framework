@@ -28,6 +28,21 @@ iOS process                          ikernel                    gpu-host (Androi
 The app carries all of it and uses it by itself (below); `scripts/boot-gpu.sh` is the
 same thing as adb's shell user, for development.
 
+## Linux direct window input
+
+On slow translated desktops, try `CIDER_GPU_DRAG_HZ=6` in the environment of a
+rebuilt Linux `gpu-host`. For example, run
+`CIDER_GPU_DRAG_HZ=6 scripts/run-macos27-arm64e-desktop.sh --gpu-direct --timeout 0`.
+The setting accepts 1 through 240 Hz. Leaving it unset, setting it to zero or
+supplying an invalid value keeps the default unfiltered path.
+
+The direct window sends the left press and first motion immediately, then
+keeps the latest position during each interval. A pause delivers the pending
+position at the deadline. A button change, scroll or key flushes it first.
+Hover and multi-button motion pass through. Leave this off for drawing or
+any other task that needs the complete path. It does not change display
+refresh or input from independent panel clients.
+
 ## What is where
 
 | Path | What |

@@ -248,6 +248,77 @@ void input_bridge(const char* path) {
   unlink(path);
 }
 
+void drag_motion(const char* path, const char* setting, bool paced) {
+  if (setting) setenv("CIDER_GPU_DRAG_HZ", setting, 1);
+  else unsetenv("CIDER_GPU_DRAG_HZ");
+  int srv = listen_at(path);
+  check(srv >= 0, "listen for drag test");
+  DisplayOut out(say);
+  check(out.start(256, 256, std::string("direct:") + path), "start drag bridge");
+  int c = accept_timeout(srv, 2000);
+  uint8_t rec[20];
+  auto expect = [&](uint32_t magic) {
+    check(c >= 0 && read_full(c, rec, sizeof rec, 2000) && le32(rec) == magic, "drag record type");
+  };
+  expect(DisplayOut::kMagicNoPictures);
+  const auto* cb = out.callbacks();
+  auto move = [&](int x, int buttons) { cb->pointer(cb->ctx, x, 0, 256, 256, buttons); };
+  auto point = [&](int x, uint32_t buttons) {
+    expect(DisplayOut::kMagicPointer);
+    if (le32(rec + 4) != buttons || lef32(rec + 12) != x / 256.f) {
+      std::fprintf(stderr, "expected %d mask %u, got %g mask %u\n", x, buttons,
+                   256 * lef32(rec + 12), le32(rec + 4));
+      check(false, "drag position and buttons");
+    }
+  };
+  for (int i = 0; i < 5; ++i) move(i, 1);
+  point(0, 1);  // Press and first displacement are immediate.
+  point(1, 1);
+  if (paced) check(no_data(c, 40), "motion waits for deadline");
+  else { point(2, 1); point(3, 1); }
+  point(4, 1);  // Last sample arrives even while stationary.
+  if (paced) {
+    move(5, 1);
+    move(6, 1);
+    move(7, 0);
+    point(6, 1);
+    point(7, 0);
+    move(8, 0);
+    move(9, 0);
+    point(8, 0);
+    point(9, 0);
+    for (int i = 10; i <= 13; ++i) move(i, 1);
+    cb->key(cb->ctx, 0x29, true);
+    point(10, 1);
+    point(11, 1);
+    point(13, 1);
+    expect(DisplayOut::kMagicKey);
+    for (int i = 14; i <= 16; ++i) move(i, 1);
+    cb->wheel(cb->ctx, 1, 0);
+    point(14, 1);
+    point(16, 1);
+    expect(DisplayOut::kMagicWheel);
+    for (int i = 17; i <= 19; ++i) move(i, 1);
+    move(20, 3);
+    move(21, 3);
+    point(17, 1);
+    point(19, 1);
+    point(20, 3);
+    point(21, 3);
+    for (int i = 22; i <= 24; ++i) move(i, 1);
+    point(22, 1);
+    point(23, 1);
+    check(no_data(c, 30), "pending motion before disconnect");
+    close(c);
+    c = accept_timeout(srv, 3000);
+    expect(DisplayOut::kMagicNoPictures);
+    check(no_data(c, 550), "old drag does not leak into new connection");
+  }
+  close(c);
+  close(srv);
+  unlink(path);
+}
+
 void overflow_and_shutdown(const char* path) {
   DisplayOut out(say);
   check(out.start(640, 360, std::string("direct:") + path), "start overflow direct");
@@ -329,6 +400,11 @@ int main(int argc, char** argv) {
   if (argc != 3) return 2;
   shown_and_spec();
   input_bridge(argv[1]);
+  drag_motion(argv[1], "2", true);
+  drag_motion(argv[1], "6x", false);
+  drag_motion(argv[1], "0", false);
+  drag_motion(argv[1], "241", false);
+  drag_motion(argv[1], nullptr, false);
   overflow_and_shutdown(argv[2]);
   close_requests_sigterm();
   std::printf("display direct: ok\n");

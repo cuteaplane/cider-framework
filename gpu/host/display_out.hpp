@@ -678,7 +678,9 @@ class DisplayOut {
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -873,14 +875,69 @@ class DisplayOut {
     }
   }
 
-  void drain_input_ring(std::vector<uint8_t>& out) {
-    std::lock_guard<std::mutex> hold(input_mu_);
-    while (input_count_ > 0 && out.size() < kMaxOutBytes) {
-      const auto& rec = input_ring_[input_begin_];
+  // Optional for slow translated desktops. Only the input thread owns this
+  // state. A paused pointer must deliver its last position even if the next
+  // button or keyboard event never arrives.
+  struct DragPacer {
+    using Record = std::array<uint8_t, kInputRecordBytes>;
+
+    static int64_t interval() {
+      const char* text = std::getenv("CIDER_GPU_DRAG_HZ");
+      if (!text) return 0;
+      unsigned hz = 0;
+      const char* end = text + std::strlen(text);
+      const auto parsed = std::from_chars(text, end, hz);
+      return parsed.ec == std::errc{} && parsed.ptr == end && hz && hz <= 240
+                 ? 1'000'000'000LL / hz : 0;
+    }
+
+    int64_t period = interval();
+    int64_t next = 0;
+    bool left = false;
+    bool pending = false;
+    Record latest{};
+
+    void flush(std::vector<uint8_t>& out) {
+      if (!pending) return;
+      out.insert(out.end(), latest.begin(), latest.end());
+      pending = false;
+      next = mono_ns() + period;
+    }
+
+    void push(const Record& rec, std::vector<uint8_t>& out) {
+      if (period) {
+        // The bridge generates only absolute pointers. Compare the exact
+        // IDPT header for a single left button, preserving chord changes.
+        static const auto held = make_pointer_record(1, 0, 0);
+        const bool drag = std::memcmp(rec.data(), held.data(), 12) == 0;
+        if (drag && left) {
+          latest = rec;
+          pending = true;
+          if (mono_ns() >= next) flush(out);
+          return;
+        }
+        // Deliver motion before a release, wheel, key or button transition.
+        flush(out);
+        if (std::memcmp(rec.data(), held.data(), 4) == 0) left = drag;
+        next = 0;
+      }
       out.insert(out.end(), rec.begin(), rec.end());
+    }
+
+    int wait_ms() const {
+      if (!pending) return -1;
+      return static_cast<int>(std::max<int64_t>(0, next - mono_ns() + 999999) / 1000000);
+    }
+  };
+
+  void drain_input_ring(std::vector<uint8_t>& out, DragPacer& drag) {
+    std::lock_guard<std::mutex> hold(input_mu_);
+    while (input_count_ > 0 && out.size() + 2 * kInputRecordBytes <= kMaxOutBytes) {
+      drag.push(input_ring_[input_begin_], out);
       input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
       --input_count_;
     }
+    if (!input_count_ && drag.wait_ms() == 0) drag.flush(out);
   }
 
   static void linux_pointer_cb(void* ctx, uint16_t x, uint16_t y, uint16_t width, uint16_t height,
@@ -1028,6 +1085,7 @@ class DisplayOut {
     std::vector<uint8_t> discard(64 * 1024);
     auto next_retry = std::chrono::steady_clock::now();
     bool warned_wait = false;
+    DragPacer drag;
 
     auto disconnect = [&](const char* why) {
       if (fd >= 0) {
@@ -1037,6 +1095,7 @@ class DisplayOut {
       }
       out.clear();
       out_off = 0;
+      drag = {};
       next_retry = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     };
 
@@ -1057,7 +1116,7 @@ class DisplayOut {
       out_off = 0;
       const auto np = make_no_pictures_opt_in();
       out.insert(out.end(), np.begin(), np.end());
-      drain_input_ring(out);
+      drain_input_ring(out, drag);
       if (say_) say_("the display: connected to panel input socket %s", panel_sock_.c_str());
     };
 
@@ -1080,14 +1139,16 @@ class DisplayOut {
         }
       }
 
-      drain_input_ring(out);
+      drain_input_ring(out, drag);
       short events = POLLIN;
       if (out_off < out.size()) events |= POLLOUT;
       pollfd pfds[2] = {
           {wake_fd_.load(std::memory_order_acquire), POLLIN, 0},
           {fd, events, 0},
       };
-      const int pr = poll(pfds, 2, -1);
+      // A full outbound buffer already waits on POLLOUT. Avoid spinning on
+      // an expired motion deadline while the socket is backpressured.
+      const int pr = poll(pfds, 2, out_off < out.size() ? -1 : drag.wait_ms());
       if (pr < 0) {
         if (errno == EINTR) continue;
         disconnect(strerror(errno));
@@ -1096,7 +1157,7 @@ class DisplayOut {
       if (pfds[0].revents & POLLIN) {
         uint64_t drained = 0;
         (void)!read(pfds[0].fd, &drained, sizeof(drained));
-        drain_input_ring(out);
+        drain_input_ring(out, drag);
         if (out_off < out.size() && !flush_out(fd, out, out_off)) {
           disconnect("send failed");
           continue;
