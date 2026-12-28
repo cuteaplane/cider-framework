@@ -91,6 +91,45 @@ def build_fp16_compare() -> bytes:
     return guest.build_padded_arm64(a.assemble())
 
 
+def build_fp16_integer() -> bytes:
+    a = guest.Arm64()
+    # Integer conversion uses FPCR.RMode, preserves sticky FPSR flags and
+    # zeroes every destination bit above H0. Source 31 means ZR, never SP.
+    cases = (
+        (0x9EE302C0, 3, 0, 0x4200, 0),  # ucvtf h0,x22
+        (0x1EE302C0, 0x100000001, 0, 0x3C00, 0),  # ucvtf h0,w22
+        (0x1EE202C0, 0xFFFFFFFD, 0, 0xC200, 0),  # scvtf h0,w22
+        (0x9EE203E0, 0, 0, 0, 0),  # scvtf h0,xzr
+        (0x9EE302C0, 2049, 0, 0x6800, 0x10),  # halfway, ties to even
+        (0x9EE302C0, 2049, 1, 0x6801, 0x10),
+        (0x9EE202C0, (1 << 64) - 2049, 2, 0xE801, 0x10),
+        (0x9EE302C0, 65504, 0, 0x7BFF, 0),
+        (0x9EE302C0, 65520, 0, 0x7C00, 0x14),
+        (0x9EE202C0, 1 << 63, 0, 0xFC00, 0x14),
+        (0x9EE302C0, (1 << 64) - 1, 3, 0x7BFF, 0x14),
+    )
+    for i, (op, value, rounding, half, flags) in enumerate(cases):
+        a.mov_const(22, value)
+        a.mov_const(9, rounding << 22)
+        a.emit(0xD51B4409)  # msr fpcr,x9
+        a.movz(9, 1)
+        a.emit(0xD51B4429)  # msr fpsr,x9
+        a.emit(0x4E181D20)  # mov v0.d[1],x9
+        a.emit(op)
+        a.emit(0x4E083C09)  # mov x9,v0.d[0]
+        a.emit(0x4E183C0A)  # mov x10,v0.d[1]
+        a.emit(0xD53B442B)  # mrs x11,fpsr
+        for reg, expected in ((9, half), (10, 0), (11, flags | 1)):
+            a.mov_const(8, expected)
+            a.cmp_reg(reg, 8)
+            a.b_cond(COND_NE, f"fail{i}")
+    guest.emit_exit(a, 0)
+    for i in range(len(cases)):
+        a.label(f"fail{i}")
+        fail_exit(a, 40 + i)
+    return guest.build_padded_arm64(a.assemble())
+
+
 def build_mach_timebase() -> bytes:
     a = guest.Arm64()
     a.emit(0xD10043FF)  # sub sp, sp, #16
@@ -692,7 +731,10 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="unrosetta2-services-") as tmp:
         root = Path(tmp)
         failed = 0
-        cases = (("fp16_compare", build_fp16_compare, "ordered FP16 masks and IOC"),) if args.fp16_compare else CASES
+        cases = (
+            ("fp16_compare", build_fp16_compare, "ordered FP16 masks and IOC"),
+            ("fp16_integer", build_fp16_integer, "integer to FP16 rounding and FPSR"),
+        ) if args.fp16_compare else CASES
         for name, builder, description in cases:
             problem = run_case(args.runner, root, name, builder(), args.timeout)
             if problem is None:

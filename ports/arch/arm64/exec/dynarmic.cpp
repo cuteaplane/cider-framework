@@ -9,6 +9,7 @@
 #include <dynarmic/common/fp/fpcr.h>
 #include <dynarmic/common/fp/fpsr.h>
 #include <dynarmic/common/fp/op/FPMulAdd.h>
+#include <dynarmic/common/fp/unpacked.h>
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 
@@ -37,6 +38,35 @@ constexpr auto kInterpreted = HaltReason::UserDefined3;
 constexpr uint64_t kTopByteMask = 0x00ffffffffffffffULL;
 
 using Halves = std::array<uint16_t, 8>;
+
+// Dynarmic reports scalar SCVTF/UCVTF Hd,Wn|Xn as unallocated rather
+// than using InterpreterFallback. Its exception exit already advances
+// the guest PC and accounts for the instruction.
+bool integer_to_half(a64::Jit& jit, uint32_t insn) {
+  if ((insn & 0x7ffefc00u) != 0x1ee20000u) return false;
+  const unsigned rn = (insn >> 5) & 31;
+  const bool wide = insn & (1u << 31);
+  const bool is_signed = !(insn & (1u << 16));
+  uint64_t raw = rn == 31 ? 0 : jit.GetRegister(rn);
+  if (!wide) raw = static_cast<uint32_t>(raw);
+  const bool negative = is_signed && (raw >> (wide ? 63 : 31));
+  if (negative) raw = wide ? -raw : static_cast<uint32_t>(-raw);
+
+  const uint32_t control = jit.GetFpcr();
+  Dynarmic::FP::FPCR fpcr(control & ~0x9f00u);
+  Dynarmic::FP::FPSR raised(0);
+  uint16_t result = 0;
+  if (raw) {
+    // Every magnitude >= 2^16 overflows binary16 in all rounding modes.
+    // Bound the input before normalization (its binary point is bit 62).
+    const auto exact = Dynarmic::FP::ToNormalized(negative, 0, std::min<uint64_t>(raw, 65536));
+    result = Dynarmic::FP::FPRound<uint16_t>(exact, fpcr, raised);
+  }
+  if (raised.Value() & (control >> 8) & 0x9f) return false;
+  if (raised.Value()) jit.SetFpsr(jit.GetFpsr() | raised.Value());
+  jit.SetVector(insn & 31, Vector{result, 0});
+  return true;
+}
 
 // Use Dynarmic's software binary16 rounding and exception handling for
 // scalar forms absent from the decoder. Do not widen and round twice.
@@ -172,9 +202,13 @@ class Callbacks final : public a64::UserCallbacks {
   }
 
   void ExceptionRaised(uint64_t address, a64::Exception exception) override {
-    fault_pc = address;
     switch (exception) {
       case a64::Exception::UnallocatedEncoding:
+        if (const auto insn = MemoryReadCode(address);
+            !fault && insn && integer_to_half(*jit, *insn)) {
+          jit->HaltExecution(kInterpreted);
+          return;
+        }
         fault = "ARM64 unallocated instruction";
         break;
       case a64::Exception::ReservedValue:
@@ -193,6 +227,7 @@ class Callbacks final : public a64::UserCallbacks {
         fault = "ARM64 exception/hint";
         break;
     }
+    fault_pc = address;
     jit->HaltExecution(HaltReason::UserDefined2);
   }
 
