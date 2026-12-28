@@ -118,8 +118,30 @@ void exercise(uint64_t boundary) {
   assert(guest.protect(boundary, page, Read) == 0);
   read_pair(boundary, false, marker);
   read_pair(boundary | (uint64_t{0xab} << 56), false, marker);
+  // Warm the direct load path at each 4 KiB offset. The same page must
+  // still reject all store widths, including a store within a cached block.
+  for (size_t off = 0; off < page; off += 4096) {
+    read_pair(boundary + off + 13, false, marker + off);
+    for (size_t i = 0; i < widths.size(); ++i) {
+      const auto address = boundary + off + 16;
+      std::array<uint8_t, 16> before{};
+      const auto* bytes = guest.translate(address, before.size(), Read);
+      assert(bytes);
+      std::memcpy(before.data(), bytes, before.size());
+      thread::CpuContext cpu{};
+      cpu.pc = code + 16 * i + 8;
+      cpu.sp = guest.sp;
+      cpu.x[0] = address;
+      cpu.x[1] = pattern[0];
+      cpu.q[1] = pattern;
+      const auto result = engine->run(guest, cpu, 32);
+      assert(result.stop == api::ExecutionStop::Fault);
+      assert(result.error && std::strstr(result.error, "write fault"));
+      assert(!std::memcmp(before.data(), bytes, before.size()));
+    }
+  }
   assert(guest.protect(boundary, page, 0) == 0);
-  read_pair(boundary, true);
+  for (size_t off = 0; off < page; off += 4096) read_pair(boundary + off, true);
   assert(guest.protect(boundary, page, Read) == 0);
   read_pair(boundary, false, marker);
   uint64_t out = 0;

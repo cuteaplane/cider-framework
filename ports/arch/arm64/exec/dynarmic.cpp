@@ -43,6 +43,13 @@ constexpr unsigned kFastAddressBits = 35;
 constexpr bool kUsePageBias = false;
 #endif
 constexpr size_t kFastEntries = size_t{1} << (kFastAddressBits - kFastPageShift);
+#ifdef CIDER_DYNARMIC_SPLIT_TABLES
+constexpr size_t kWriteOffset = kFastEntries;
+static_assert(kWriteOffset * sizeof(void*) <= INT32_MAX && kUsePageBias);
+#else
+constexpr size_t kWriteOffset = 0;
+#endif
+constexpr size_t kTableBytes = (kFastEntries + kWriteOffset) * sizeof(void*);
 constexpr auto kSvc = HaltReason::UserDefined1;
 constexpr auto kInterpreted = HaltReason::UserDefined3;
 constexpr uint64_t kTopByteMask = 0x00ffffffffffffffULL;
@@ -160,7 +167,7 @@ bool compare_half(a64::Jit& jit, uint32_t insn) {
 
 class Callbacks final : public a64::UserCallbacks {
  public:
-  explicit Callbacks(Guest& guest) : guest_(guest) {}
+  Callbacks(Guest& guest, void** table) : guest_(guest), table_(table) {}
 
   // No guest mapping changes while a quantum executes. A fresh tag
   // invalidates every previous host pointer at the next entry.
@@ -282,6 +289,7 @@ class Callbacks final : public a64::UserCallbacks {
 
  private:
   Guest& guest_;
+  void** table_;
 
   struct ReadPage {
     uint64_t tag;
@@ -319,6 +327,18 @@ class Callbacks final : public a64::UserCallbacks {
         }
         if (auto* base = guest_.translate(va - offset, kPageSize, Read)) {
           slot = {page | read_generation_, base};
+          // Fault in read translations lazily. Each process touches only a
+          // fraction of the shared cache. The observer clears all four x64
+          // slots on replacement, unmap and protection changes.
+          if constexpr (kWriteOffset != 0) {
+            const uint64_t first = (va - offset) >> kFastPageShift;
+            constexpr size_t count = kPageSize >> kFastPageShift;
+            static_assert(count && kPageSize == (count << kFastPageShift));
+            if (table_ && first <= kFastEntries - count) {
+              const uintptr_t bias = reinterpret_cast<uintptr_t>(base) - (va - offset);
+              std::fill_n(table_ + first, count, reinterpret_cast<void*>(bias));
+            }
+          }
           transfer(base + offset, data, size);
           return;
         }
@@ -361,13 +381,13 @@ class Callbacks final : public a64::UserCallbacks {
   }
 };
 
-// Only fully writable pages enter Dynarmic's unchecked 4 KiB translation table.
-// Read-only/execute pages and permission faults fall back to checked callbacks.
+// Only fully readable and writable pages enter the store table. Without
+// separate tables, this same restriction applies to loads.
 class FastTable final : public MemoryObserver {
  public:
   FastTable(Guest& guest, void** table) : guest_(guest), table_(table) {}
   ~FastTable() override {
-    if (table_) munmap(table_, kFastEntries * sizeof(void*));
+    if (table_) munmap(table_, kTableBytes);
   }
 
   void set_jit(a64::Jit* jit) { jit_ = jit; }
@@ -419,8 +439,10 @@ class FastTable final : public MemoryObserver {
     for (uint64_t address = begin; address < end; address += size_t{1} << kFastPageShift) {
       const uint64_t index = address >> kFastPageShift;
       if (index >= kFastEntries) break;
-      table_[index] = direct ? reinterpret_cast<void*>(kUsePageBias ? bias : bias + address)
-                             : nullptr;
+      auto* entry = direct ? reinterpret_cast<void*>(kUsePageBias ? bias : bias + address)
+                           : nullptr;
+      table_[index] = entry;
+      if constexpr (kWriteOffset != 0) table_[kWriteOffset + index] = entry;
     }
   }
 
@@ -428,7 +450,10 @@ class FastTable final : public MemoryObserver {
     if (!table_ || begin >= end) return;
     const uint64_t first = begin >> kFastPageShift;
     const uint64_t last = (end + ((uint64_t{1} << kFastPageShift) - 1)) >> kFastPageShift;
-    for (uint64_t i = first; i < std::min<uint64_t>(last, kFastEntries); ++i) table_[i] = nullptr;
+    for (uint64_t i = first; i < std::min<uint64_t>(last, kFastEntries); ++i) {
+      table_[i] = nullptr;
+      if constexpr (kWriteOffset != 0) table_[kWriteOffset + i] = nullptr;
+    }
   }
 
   void invalidate(uint64_t address, uint64_t size) {
@@ -439,7 +464,7 @@ class FastTable final : public MemoryObserver {
 }  // namespace
 
 void* allocate_page_table() {
-  void* table = mmap(nullptr, kFastEntries * sizeof(void*), PROT_READ | PROT_WRITE,
+  void* table = mmap(nullptr, kTableBytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   return table == MAP_FAILED ? nullptr : table;
 }
@@ -449,7 +474,7 @@ class DynarmicEngine final : public Engine {
   explicit DynarmicEngine(Guest& guest)
       : guest_(guest),
         page_table_(static_cast<void**>(allocate_page_table())),
-        callbacks_(guest),
+        callbacks_(guest, page_table_),
         fast_table_(guest, page_table_),
         monitor_(1) {
     a64::UserConfig config{};
@@ -482,6 +507,9 @@ class DynarmicEngine final : public Engine {
 #endif
     if (page_table_) {
       config.page_table = page_table_;
+#ifdef CIDER_DYNARMIC_SPLIT_TABLES
+      config.writable_page_table_offset = kWriteOffset * sizeof(void*);
+#endif
       config.absolute_offset_page_table = kUsePageBias;
       config.page_table_address_space_bits = kFastAddressBits;
       config.silently_mirror_page_table = false;

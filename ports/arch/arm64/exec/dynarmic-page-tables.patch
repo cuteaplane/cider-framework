@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2018, 2022 MerryMage
+# Keep writes and ordered 128-bit reads (cmpxchg16b) on the writable table.
+# Default displacement zero preserves the original one-table configuration.
+
+--- a/dynarmic/interface/A64/config.h
++++ b/dynarmic/interface/A64/config.h
+@@ -242,4 +242,6 @@
+     /// If page_table is nullptr, all memory accesses hit the memory callbacks.
+     void** page_table = nullptr;
++    /// A64/x64 byte displacement from page_table for writes and read-modify-write operations.
++    std::int32_t writable_page_table_offset = 0;
+     /// Declares how many valid address bits are there in virtual addresses.
+     /// Determines the size of page_table. Valid values are between 12 and 64 inclusive.
+--- a/dynarmic/backend/x64/emit_x64_memory.h
++++ b/dynarmic/backend/x64/emit_x64_memory.h
+@@ -71,8 +71,8 @@
+
+ template<typename EmitContext>
+-Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr);
++Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load = false);
+
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool) {
+     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
+     const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
+@@ -101,5 +101,5 @@
+
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load) {
+     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
+     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
+@@ -138,5 +138,6 @@
+         code.jnz(abort, code.T_NEAR);
+     }
+-    code.mov(page, qword[r14 + tmp * sizeof(void*)]);
++    const auto displacement = plain_load ? 0 : ctx.conf.writable_page_table_offset;
++    code.mov(page, qword[r14 + tmp * sizeof(void*) + displacement]);
+     if (ctx.conf.page_table_pointer_mask_bits == 0) {
+         code.test(page, page);
+--- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -166,4 +166,5 @@
+         // Use page table
+         ASSERT(conf.page_table);
+-        const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
++        // Ordered 128-bit loads use a locked compare-exchange, which needs write access.
++        const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, !(ordered && bitsize == 128));
+         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);

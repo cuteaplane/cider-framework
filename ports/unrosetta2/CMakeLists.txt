@@ -62,6 +62,29 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
   set(DYNARMIC_USE_BUNDLED_EXTERNALS ON)
   set(DYNARMIC_USE_LLVM OFF)
   FetchContent_MakeAvailable(dynarmic)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    # Never edit a caller's FETCHCONTENT_SOURCE_DIR_DYNARMIC checkout. Keep
+    # the config header identical for Dynarmic and every consumer of its ABI.
+    find_package(Git REQUIRED)
+    set(_patch "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-page-tables.patch")
+    set(_headers interface/A64/config.h backend/x64/emit_x64_memory.h
+                 backend/x64/emit_x64_memory.cpp.inc)
+    set(_stage "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-stage")
+    set(_include "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-include")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_patch}")
+    foreach(_header IN LISTS _headers)
+      configure_file("${dynarmic_SOURCE_DIR}/src/dynarmic/${_header}"
+                     "${_stage}/dynarmic/${_header}" COPYONLY)
+    endforeach()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+                    "${GIT_EXECUTABLE}" apply --no-index "${_patch}"
+                    WORKING_DIRECTORY "${_stage}" COMMAND_ERROR_IS_FATAL ANY)
+    foreach(_header IN LISTS _headers)
+      configure_file("${_stage}/dynarmic/${_header}" "${_include}/dynarmic/${_header}" COPYONLY)
+    endforeach()
+    target_include_directories(dynarmic BEFORE PUBLIC "$<BUILD_INTERFACE:${_include}>")
+    target_compile_definitions(dynarmic INTERFACE CIDER_DYNARMIC_SPLIT_TABLES=1)
+  endif()
   target_sources(cider_unrosetta2_core PRIVATE ../arch/arm64/exec/dynarmic.cpp)
   target_link_libraries(cider_unrosetta2_core PRIVATE dynarmic merry::mcl)
 elseif(CIDER_UNROSETTA2_BACKEND STREQUAL "unicorn")
