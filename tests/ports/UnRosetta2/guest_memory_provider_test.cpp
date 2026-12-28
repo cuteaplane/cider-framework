@@ -253,7 +253,49 @@ void translated_remap() {
          S::ok && rollback_bytes == sentinel);
 }
 
+void export_aliases() {
+  Observer observer;
+  r::Guest guest;
+  guest.observer = &observer;
+  Provider provider(guest);
+  a::VmError error{};
+  a::GuestAllocation writer{};
+  assert(provider.allocate_anonymous(Base, 4 * Page, RW, true, writer, error) == S::ok);
+  uint64_t view = Base + 6 * Page;
+  int cur = 0, maximum = 0;
+  assert(provider.remap(&view, 4 * Page, 0, 0, Base, false, &cur, &maximum, false) == 0);
+  const auto start = view + Page;
+  assert(provider.protect({start, start + 2 * Page}, P::read, error) == S::ok);
+  uint64_t tail = Base + 12 * Page;
+  assert(provider.remap(&tail, Page, 0, 0, Base + 2 * Page, false, &cur, &maximum, false) == 0);
+  std::unique_ptr<a::HostOwnedSharedBuffer> file;
+  assert(a::HostOwnedSharedBuffer::create(2 * Page, file, error) == S::ok);
+  const auto prior = observer.entries;
+  std::vector<a::SharedAlias> aliases;
+  observer.fail_unmap_after = 2;
+  assert(provider.promote_local_aliases(*file, start, aliases, error) == S::host_error);
+  assert(aliases.empty() && observer.entries == prior && guest.memory_consistent());
+  observer.fail_map = true;
+  assert(provider.promote_local_aliases(*file, start, aliases, error) == S::host_error);
+  assert(aliases.empty() && observer.entries == prior && guest.memory_consistent());
+  assert(provider.promote_local_aliases(*file, start, aliases, error) == S::ok);
+  assert(aliases.size() == 3 && aliases.back().offset == Page);
+  assert(provider.release(writer, error) != S::ok);
+  assert(observer.entries.at(Base) == prior.at(Base));
+  assert(observer.entries.at(view + 3 * Page) == prior.at(view + 3 * Page));
+  uint8_t value = 71, read = 0;
+  assert(provider.copy_out(tail, &value, 1, error) == S::ok);
+  assert(file->host_bytes()[Page] == value);
+  assert(provider.copy_out(start + Page, &value, 1, error) == S::permission_denied);
+  assert(provider.copy_in(&read, start + Page, 1, error) == S::ok && read == value);
+  file.reset();
+  assert(provider.copy_in(&read, Base + 2 * Page, 1, error) == S::ok && read == value);
+  assert(provider.copy_out(Base, &value, 1, error) == S::ok);
+  assert(provider.copy_in(&read, view, 1, error) == S::ok && read == value);
+}
+
 int main() {
+  export_aliases();
   anonymous_copy();
   separate_guests();
   synthetic_file_snapshot();

@@ -14,7 +14,7 @@
 #include <vector>
 
 namespace idroid { struct ThreadHost; }
-namespace cider::api { class HostOwnedSharedBuffer; }
+namespace cider::api { class HostOwnedSharedBuffer; struct SharedAlias; }
 
 namespace cider::unrosetta2 {
 namespace thread { struct CpuContext; }
@@ -37,8 +37,8 @@ struct Mapping {
   uint64_t object_id = epoch;  // aliases share identity but not allocation receipts
   bool shared = false;
   bool external = false;
-  // Private no-copy views share host bytes within this Guest. The host
-  // VMA remains MAP_PRIVATE, so fork still isolates parent and child.
+  // No-copy views share one host VMA with per-VA guest protection.
+  // Private until exported to an external memory-entry backing.
   std::shared_ptr<uint8_t> local_alias{};
 };
 
@@ -90,6 +90,8 @@ struct Guest {
   api::VmStatus map_host_shared(const api::HostOwnedSharedBuffer& backing, uint64_t hint,
                                 api::MemoryProtection protection, bool fixed_no_replace,
                                 uint64_t& address, api::VmError& error);
+  api::VmStatus promote_local_aliases(const api::HostOwnedSharedBuffer& backing, uint64_t address,
+                                      std::vector<api::SharedAlias>& aliases, api::VmError& error);
   bool memory_consistent() const noexcept { return vm_consistent_; }
   // Private file snapshot. host_fd is a borrowed read-only regular-file
   // descriptor obtained through the VFS; it is never retained. Returns

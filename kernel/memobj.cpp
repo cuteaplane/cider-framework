@@ -2550,15 +2550,44 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
       MemoryProtection guest_prot = MemoryProtection::read;
       if (can_write) guest_prot |= MemoryProtection::write;
+      if (permission & 0x40 /*VM_PROT_IS_MASK*/) prot &= static_cast<int>(guest_prot);
+      if (prot & ~static_cast<int>(guest_prot)) {
+        discard_new_entry(idx);
+        return 2;
+      }
+      auto* shared = api::guest_host_shared_mapping_provider(provider);
+      std::vector<api::SharedAlias> aliases;
+      if (!shared || shared->promote_local_aliases(*buffer, paddr, aliases, verr) != api::VmStatus::ok) {
+        discard_new_entry(idx);
+        return 1;
+      }
+      // Exporting the read-only view of a private remap must also move
+      // the writable producer. Record each full-file view for re-export.
+      if (!aliases.empty()) {
+        {
+          LocalGuard lg;
+          for (const auto& alias : aliases) {
+            const auto range = alias.allocation.range;
+            remove_overlap_locked(range.start, range.end);
+            if (!alias.offset && range.size() == len)
+              (void)insert_slot_locked({range.start, range.end, idx, 0,
+                                        static_cast<int>(alias.protection), false, true, false,
+                                        alias.allocation.lifetime.epoch});
+          }
+        }
+        for (const auto& alias : aliases)
+          bump_maps_gen(alias.allocation.range.start, alias.allocation.range.end);
+        *size = len;
+        *name = port_for(idx, prot);
+        return 0;
+      }
       if (provider->deallocate({paddr, paddr + len}, verr) != api::VmStatus::ok) {
         discard_new_entry(idx);
         return 1;
       }
-      auto* shared = api::guest_host_shared_mapping_provider(provider);
       api::GuestAllocation allocation{};
       const api::VmStatus mapped =
-          shared ? shared->map_host_shared(*buffer, paddr, guest_prot, true, allocation, verr)
-                 : api::VmStatus::host_error;
+          shared->map_host_shared(*buffer, paddr, guest_prot, true, allocation, verr);
       if (mapped != api::VmStatus::ok) {
         // Best effort: put the original anonymous mapping and bytes back.
         api::GuestAllocation restored{};

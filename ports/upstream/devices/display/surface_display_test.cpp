@@ -1444,6 +1444,45 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
     } else {
       check(false, "control block exports a memory entry send right");
     }
+    // A publisher can keep its private writer, remap a read-only view, then
+    // send that view to several clients. The first export must keep both.
+    {
+      GuestAllocation writer{};
+      size = 4 * memory.page_size();
+      check(memory.allocate_anonymous(0, size, MemoryProtection::read | MemoryProtection::write,
+                                      false, writer, error) == VmStatus::ok, "allocate private writer");
+      uint64_t view = 0;
+      int cur = 0, maximum = 0;
+      check(memory.remap(&view, size, 0, 1, writer.range.start, false, &cur, &maximum, false) == 0 &&
+                memory.protect({view, view + size}, MemoryProtection::read, error) == VmStatus::ok,
+            "make a read-only local alias before export");
+      uint32_t readonly = 0, writable = 0;
+      check(idroid::memobj::make_entry(&size, view, 3, 0, &readonly) == 2 && !readonly,
+            "initial export cannot elevate a read-only alias");
+      check(idroid::memobj::make_entry(&size, view, 0x400043, 0, &readonly) == 0 &&
+                idroid::ipc::kobject_of(readonly, &data) == idroid::mig::Kobj::kMemEntry &&
+                idroid::memobj::entry_prot(data) == 1, "masked export only grants read");
+      const auto index = idroid::memobj::entry_index(data);
+      uint64_t client = 0;
+      check(idroid::memobj::map_entry(index, &client, size, 0, 1, 0, false, 1) == 0,
+            "map a read-only client of the alias");
+      check(idroid::memobj::make_entry(&size, writer.range.start, 3, 0, &writable) == 0 &&
+                idroid::ipc::kobject_of(writable, &data) == idroid::mig::Kobj::kMemEntry &&
+                idroid::memobj::entry_index(data) == index && idroid::memobj::entry_prot(data) == 3,
+            "the writable producer re-exports the same file with its own rights");
+      uint32_t value = 17, observed = 0;
+      check(memory.copy_out(writer.range.end - 4, &value, 4, error) == VmStatus::ok &&
+                memory.copy_in(&observed, view + size - 4, 4, error) == VmStatus::ok && observed == value &&
+                memory.copy_out(view, &value, 4, error) == VmStatus::permission_denied &&
+                memory.deallocate({view, view + size}, error) == VmStatus::ok,
+            "the original read-only view sees the producer update");
+      ++value;
+      check(memory.copy_out(writer.range.end - 4, &value, 4, error) == VmStatus::ok &&
+                memory.copy_in(&observed, client + size - 4, 4, error) == VmStatus::ok &&
+                observed == value, "client stays attached after local view removal");
+      if (readonly) idroid::ipc::port_deallocate(readonly);
+      if (writable) idroid::ipc::port_deallocate(writable);
+    }
     const int node = find_node_by_class("IOSurfaceRoot");
     MigWire m;
     m.u32(0);

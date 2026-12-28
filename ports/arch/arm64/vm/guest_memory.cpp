@@ -643,6 +643,72 @@ api::VmStatus Guest::map_host_shared(const api::HostOwnedSharedBuffer& backing, 
   return S::ok;
 }
 
+api::VmStatus Guest::promote_local_aliases(const api::HostOwnedSharedBuffer& backing,
+                                           uint64_t address, std::vector<api::SharedAlias>& aliases,
+                                           api::VmError& error) {
+  using S = api::VmStatus;
+  using P = api::MemoryProtection;
+  const uint64_t size = backing.size();
+  auto fail = [&](S status) {
+    error = {};
+    error.status = status;
+    error.failing_start = address;
+    error.failing_size = size;
+    return status;
+  };
+  if (!memory_consistent()) return fail(S::host_error);
+  if (!size || backing.device_range() || (address & (kGuestPage - 1)))
+    return fail(S::invalid_argument);
+  const auto* source = find_mapping(mappings, address, Read);
+  if (!source || !source->host || size > source->end - address) return fail(S::unmapped);
+  if (!(source->protection & Read)) return fail(S::permission_denied);
+  if (!source->local_alias) {
+    aliases.clear();
+    error = {};
+    return S::ok;
+  }
+  // An already exported view must reuse its file. Replacing it here would
+  // disconnect existing clients outside this Guest.
+  if (source->external) return fail(S::address_conflict);
+
+  api::HostSharedView view;
+  if (auto status = backing.map_guest_view(P::read | P::write, view, error); status != S::ok)
+    return status;
+  const auto object = new_mapping_epoch();
+  if (!object) return fail(S::out_of_memory);
+  std::vector<Mapping> candidates;
+  std::vector<api::SharedAlias> receipts;
+  try {
+    std::shared_ptr<uint8_t> owner(view.release(), [size](uint8_t* p) { munmap(p, size); });
+    // Match the live local owner, then intersect offsets within that owner.
+    // A protection split or partial remap can cover only part of the file.
+    const uint64_t start = (source->host - source->local_alias.get()) + (address - source->begin);
+    for (const auto& m : mappings) {
+      if (m.local_alias != source->local_alias) continue;
+      const uint64_t offset = m.host - m.local_alias.get();
+      const uint64_t lo = std::max(start, offset);
+      const uint64_t hi = std::min(start + size, offset + (m.end - m.begin));
+      if (lo >= hi) continue;
+      if (m.protection & Execute) return fail(S::permission_denied);
+      const uint64_t epoch = new_mapping_epoch();
+      if (!epoch) return fail(S::out_of_memory);
+      const uint64_t begin = m.begin + (lo - offset);
+      const uint64_t end = begin + (hi - lo);
+      candidates.push_back({begin, end, m.protection, m.maximum & (Read | Write),
+                            owner.get() + (lo - start), epoch, lo - start, object,
+                            true, true, owner});
+      receipts.push_back({{{begin, end}, {epoch}}, lo - start, static_cast<P>(m.protection)});
+    }
+  } catch (const std::bad_alloc&) {
+    return fail(S::out_of_memory);
+  }
+  if (publish_mappings(candidates, true) != 0)
+    return fail(memory_consistent() ? S::host_error : S::rollback_failed);
+  aliases.swap(receipts);
+  error = {};
+  return S::ok;
+}
+
 int Guest::map_file(uint64_t address, uint64_t size, uint32_t protection, bool fixed,
                     int host_fd, uint64_t file_size, uint64_t offset, uint64_t* out) {
   namespace d = idroid::darwin;

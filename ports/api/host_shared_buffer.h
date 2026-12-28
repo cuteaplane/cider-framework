@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace cider::api {
 
@@ -110,6 +111,13 @@ class HostOwnedSharedBuffer {
   bool device_ = false;
 };
 
+// An existing no-copy view moved onto a memory-entry file during export.
+struct SharedAlias {
+  GuestAllocation allocation;
+  uint64_t offset;
+  MemoryProtection protection;
+};
+
 // Optional capability: no change to GuestMemoryProvider's ordinary private
 // mapping interface. Explicit acquisition by a trusted host owner only.
 // Implementations map all bytes into the current Guest ledger with a new
@@ -123,6 +131,14 @@ class GuestHostSharedMappingProvider {
   virtual VmStatus map_host_shared(const HostOwnedSharedBuffer& backing, uint64_t hint,
                                    MemoryProtection protection, bool fixed_no_replace,
                                    GuestAllocation& allocation, VmError& error) = 0;
+  // The caller has copied the source bytes to backing at a stopped boundary.
+  // Move all intersecting local aliases together, or publish none. An empty
+  // result means the ordinary single-mapping export path still applies.
+  virtual VmStatus promote_local_aliases(const HostOwnedSharedBuffer&, uint64_t,
+                                         std::vector<SharedAlias>& aliases, VmError&) {
+    aliases.clear();
+    return VmStatus::ok;
+  }
 };
 
 }  // namespace cider::api

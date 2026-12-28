@@ -31,6 +31,10 @@ class ArmGuestMemoryProvider final : public api::GuestMemoryProvider,
   api::VmStatus map_host_shared(const api::HostOwnedSharedBuffer& backing, uint64_t hint,
                                  api::MemoryProtection protection, bool fixed_no_replace,
                                  api::GuestAllocation& allocation, api::VmError& error) override;
+  api::VmStatus promote_local_aliases(const api::HostOwnedSharedBuffer& backing, uint64_t address,
+                                      std::vector<api::SharedAlias>& aliases, api::VmError& error) override {
+    return guest_.promote_local_aliases(backing, address, aliases, error);
+  }
   api::VmStatus protect(api::GuestRange range, api::MemoryProtection protection,
                        api::VmError& error) override;
   api::VmStatus deallocate(api::GuestRange range, api::VmError& error) override;
