@@ -152,6 +152,16 @@ class Callbacks final : public a64::UserCallbacks {
  public:
   explicit Callbacks(Guest& guest) : guest_(guest) {}
 
+  // No guest mapping changes while a quantum executes. A fresh tag
+  // invalidates every previous host pointer at the next entry.
+  void begin_quantum() {
+    read_generation_ += kGenerationStep;
+    if (!read_generation_) {
+      reads_.fill({});
+      read_generation_ = kGenerationStep;
+    }
+  }
+
   a64::Jit* jit = nullptr;
   const char* fault = nullptr;
   char fault_storage[128]{};
@@ -263,6 +273,16 @@ class Callbacks final : public a64::UserCallbacks {
  private:
   Guest& guest_;
 
+  struct ReadPage {
+    uint64_t tag;
+    uint8_t* host;
+  };
+  // The low tag bits hold the whole untagged page number. The remaining
+  // high bits distinguish quanta. Clear all entries before reusing a tag.
+  static constexpr uint64_t kGenerationStep = kTopByteMask / kPageSize + 1;
+  uint64_t read_generation_ = 0;
+  std::array<ReadPage, 256> reads_{};
+
   // A normal A64 load/store may straddle two separately backed guest
   // mappings. All mappings are guest-page aligned, and an access is at
   // most 16 bytes. Resolve both pieces before changing either one.
@@ -276,6 +296,24 @@ class Callbacks final : public a64::UserCallbacks {
       if constexpr (Mode == Read) std::memcpy(bytes, host, count);
       else std::memcpy(host, bytes, count);
     };
+    // Cache only whole readable pages. Never feed a read hint into the
+    // writable JIT table, the instruction fetcher or an exclusive access.
+    if constexpr (Mode == Read) {
+      const uint64_t page = va / kPageSize;
+      const size_t offset = va % kPageSize;
+      if (offset <= kPageSize - size) {
+        auto& slot = reads_[(page ^ (page >> 8)) & (reads_.size() - 1)];
+        if (slot.tag == (page | read_generation_)) {
+          transfer(slot.host + offset, data, size);
+          return;
+        }
+        if (auto* base = guest_.translate(va - offset, kPageSize, Read)) {
+          slot = {page | read_generation_, base};
+          transfer(base + offset, data, size);
+          return;
+        }
+      }
+    }
     if (auto* p = guest_.translate(va, size, Mode)) {
       transfer(p, data, size);
       return;
@@ -463,6 +501,7 @@ class DynarmicEngine final : public Engine {
     callbacks_.fault = nullptr;
     callbacks_.fault_pc = 0;
     callbacks_.fault_storage[0] = '\0';
+    callbacks_.begin_quantum();
     callbacks_.ticks = budget;
     while (callbacks_.ticks > 0) {
       const auto reason = jit_->Run();

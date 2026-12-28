@@ -18,9 +18,10 @@ constexpr uint32_t svc = 0xd4001001;
 
 void exercise(uint64_t boundary) {
   // LDR/STR W1, X1 and Q1, then LDRH/STRH W1 at [X0], each followed by SVC.
-  constexpr std::array<uint32_t, 16> ops{
+  constexpr std::array<uint32_t, 19> ops{
       0xb9400001, svc, 0xb9000001, svc, 0xf9400001, svc, 0xf9000001, svc,
-      0x3dc00001, svc, 0x3d800001, svc, 0x79400001, svc, 0x79000001, svc};
+      0x3dc00001, svc, 0x3d800001, svc, 0x79400001, svc, 0x79000001, svc,
+      0xb9400001, 0xb9400002, svc};  // ldr w1,[x0]; ldr w2,[x0]; svc
   Guest guest;
   std::vector<Segment> segments{
       {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
@@ -79,6 +80,37 @@ void exercise(uint64_t boundary) {
       assert(guest.protect(boundary, page, rw) == 0);
     }
   }
+
+  // Consecutive reads in one block may share the translation. Between
+  // quanta the same guest address may lose access or point to a new page.
+  auto read_pair = [&](uint64_t address, bool fault, uint32_t expected = 0) {
+    thread::CpuContext cpu{};
+    cpu.pc = code + sizeof(ops) - 12;
+    cpu.sp = guest.sp;
+    cpu.x[0] = address;
+    const auto result = engine->run(guest, cpu, 32);
+    if (fault) {
+      assert(result.stop == api::ExecutionStop::Fault);
+      assert(result.error && std::strstr(result.error, "read fault"));
+    } else {
+      assert(result.stop == api::ExecutionStop::Syscall);
+      assert(cpu.x[1] == expected && cpu.x[2] == expected);
+    }
+  };
+  const uint32_t marker = 0x12345678;
+  std::memcpy(right, &marker, sizeof marker);
+  assert(guest.protect(boundary, page, Read) == 0);
+  read_pair(boundary, false, marker);
+  read_pair(boundary | (uint64_t{0xab} << 56), false, marker);
+  assert(guest.protect(boundary, page, 0) == 0);
+  read_pair(boundary, true);
+  assert(guest.protect(boundary, page, Read) == 0);
+  read_pair(boundary, false, marker);
+  uint64_t out = 0;
+  assert(!guest.map_anonymous_fixed_replace(boundary, page, Read, &out) && out == boundary);
+  read_pair(boundary, false);
+  assert(guest.deallocate(boundary, page) == 0);
+  read_pair(boundary, true);
 }
 }  // namespace
 
