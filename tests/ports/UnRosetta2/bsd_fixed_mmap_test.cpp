@@ -316,10 +316,32 @@ void protection_contract() {
   errno_is(protect(guest, Low+2*P, 2*P, r::Read|r::Write), 0);
   preserved();
 }
+void sync_ranges() {
+  r::Guest guest;
+  const auto sync = [&](uint64_t addr, uint64_t size, uint32_t flags) {
+    const uint64_t args[] = {addr, size, flags};
+    return s::dispatch(guest, idroid::gen::B_msync, args);
+  };
+  assert(mmap(guest, Base, 2*P, r::Read | r::Write).v0 == Base);
+  assert(mmap(guest, Base+2*P, P, r::Read).v0 == Base+2*P);
+  errno_is(sync(Base+P, P+1, 0x10), 0);
+  errno_is(sync(Base, P, 1), 0);
+  errno_is(sync(Base, P, 0x11), d::EINVAL_);
+  errno_is(sync(Base, 0, 0), d::EINVAL_);
+  errno_is(sync(Base+1, 1, 0), d::EINVAL_);
+  errno_is(sync(Base, UINT64_MAX, 0), d::EINVAL_);
+  errno_is(sync(UINT64_MAX-(P-1), P, 0), d::EINVAL_);
+  errno_is(sync(Base, 3*P+1, 0), d::ENOMEM_);
+  assert(!guest.deallocate(Base+P, P));
+  errno_is(sync(Base, 3*P, 0x10), d::ENOMEM_);
+  errno_is(sync(Base+2*P, 1, 0x10), 0);
+}
+
 int main() {
   run();
   shared_anonymous();
   fail_stop();
   protection_contract();
+  sync_ranges();
   std::puts("PASS BSD anonymous mmap: tags, shared aliases, private copies, fixed replacement, observer rollback, fail-stop; mprotect lowVA/coverage/max/errno/rollback");
 }

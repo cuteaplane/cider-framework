@@ -2650,7 +2650,8 @@ void dispatch(Guest& guest, Trap& trap) {
              !(static_cast<uint32_t>(args[3]) & idroid::darwin::MAP_ANON_) &&
              (static_cast<uint32_t>(args[3]) & idroid::darwin::MAP_SHARED_)) {
     result = shared_file_mmap(guest, args);
-  } else if (number == gen::B_mmap || number == gen::B_mprotect ||
+  } else if (number == gen::B_msync || number == gen::B_msync_nocancel ||
+             number == gen::B_mmap || number == gen::B_mprotect ||
              number == gen::B_munmap || number == gen::B_madvise) {
     const auto r = bsd_memory::dispatch(
         guest, number, args,

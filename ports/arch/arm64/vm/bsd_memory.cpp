@@ -6,8 +6,10 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "upstream/bsd/guest_vfs.h"
+#include <algorithm>
 #include <cstring>
 #include <limits>
+#include <sys/mman.h>
 
 namespace cider::unrosetta2::bsd_memory {
 namespace {
@@ -124,6 +126,38 @@ Result munmap_call(Guest& guest, const uint64_t* a) {
   return Result{0, 0};
 }
 
+Result msync_call(Guest& guest, const uint64_t* a) {
+  // Match ikernel's BSD flags and validation, using translated backing
+  // addresses. A guest interval can cross unrelated host mappings.
+  constexpr uint32_t kAsync = 1, kKillPages = 4, kDeactivate = 8, kSync = 0x10;
+  const uint64_t start = a[0];
+  const auto flags = static_cast<uint32_t>(a[2]);
+  uint64_t length;
+  if (!guest.memory_consistent() || !a[1] || (start & kPageMask) ||
+      !align_up_checked(a[1], length) || length > UINT64_MAX - start ||
+      ((flags & kAsync) && (flags & kSync)))
+    return fail(d::EINVAL_);
+  const uint64_t end = start + length;
+  if (end > arch::arm64::kGuestAddressLimit) return fail(d::ENOMEM_);
+
+  // Validate the entire range before flushing even its first segment.
+  const auto& maps = guest.mappings;
+  auto first = std::lower_bound(maps.begin(), maps.end(), start,
+      [](const Mapping& m, uint64_t va) { return m.end <= va; });
+  auto last = first;
+  for (uint64_t pos = start; pos < end; ++last) {
+    if (last == maps.end() || last->begin > pos || !last->host) return fail(d::ENOMEM_);
+    pos = last->end;
+  }
+  const int how = flags & (kAsync | kKillPages | kDeactivate) ? MS_ASYNC : MS_SYNC;
+  for (auto it = first; it != last; ++it) {
+    const uint64_t lo = std::max(start, it->begin);
+    const uint64_t hi = std::min(end, it->end);
+    if (::msync(it->host + (lo - it->begin), hi - lo, how) != 0) return fail(d::err(errno));
+  }
+  return {};
+}
+
 Result madvise_call(Guest& guest, const uint64_t* a) {
   const uint64_t address = a[0];
   const uint64_t len = a[1];
@@ -173,6 +207,8 @@ Result dispatch(Guest& guest, uint64_t number, const uint64_t* args,
     case gen::B_mmap: return mmap_call(guest, args, backing_fd, context);
     case gen::B_mprotect: return mprotect_call(guest, args);
     case gen::B_munmap: return munmap_call(guest, args);
+    case gen::B_msync:
+    case gen::B_msync_nocancel: return msync_call(guest, args);
     case gen::B_madvise: return madvise_call(guest, args);
     default: return fail(d::ENOSYS_);
   }

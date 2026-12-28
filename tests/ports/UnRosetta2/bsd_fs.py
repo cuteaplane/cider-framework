@@ -31,6 +31,7 @@ SYS_READLINK = 58
 SYS_EXECVE = 59
 SYS_DUP2 = 90
 SYS_FCNTL = 92
+SYS_MSYNC = 65
 SYS_LSEEK = 199
 SYS_FTRUNCATE = 201
 SYS_POSIX_SPAWN = 244
@@ -334,7 +335,20 @@ def mapping_app() -> bytes:
     vm.vm_range(a, vm.SYS_MPROTECT, 22, vm.PAGE, vm.READ | vm.WRITE)
     vm.success(a, "isolation")
     vm.store(a, 22, 0xABC)
+    vm.vm_range(a, SYS_MSYNC, 22, 8, 0x10)
+    vm.success(a, "isolation")
     vm.check_word(a, 23, 0, int.from_bytes(vm.SECOND, "little"), "isolation")
+    vm.open_path(a, "scratch", 2)  # O_RDWR
+    vm.success(a, "isolation", None)
+    a.mov_reg(19, 0)
+    vm.mmap(a, size=8, flags=vm.SHARED, prot=vm.READ | vm.WRITE)
+    vm.success(a, "isolation", None)
+    a.mov_reg(24, 0)
+    vm.store(a, 24, 0xDEF)
+    vm.vm_range(a, SYS_MSYNC, 24, 8, 0x10)
+    vm.success(a, "isolation")
+    vm.check_word(a, 23, 0, 0xDEF, "isolation")
+    vm.check_word(a, 22, 0, 0xABC, "isolation")
 
     # Neither invalid handles nor executable files become shared buffers.
     vm.mmap(a, flags=vm.SHARED, invalid_fd=511)
@@ -709,8 +723,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"stderr={proc.stderr[-400:]!r}"
                 )
                 return 1
-        if (root / "scratch").read_bytes() != vm.SECOND:
-            print("FAIL bsd_fs: private mapping changed the backing file")
+        if (root / "scratch").read_bytes() != (0xDEF).to_bytes(8, "little"):
+            print("FAIL bsd_fs: shared mapping writeback did not reach the backing file")
             return 1
         print("PASS bsd_fs: proc_info_extended_id/open locks/fcntl/read/fstat64/lseek/close/EROFS/"
               "stat64/readlink/O_SEARCH/faccessat/getentropy/shm/sem/mmap/guarded fd/kqueue/fork/wait4/"

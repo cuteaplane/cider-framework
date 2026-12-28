@@ -27,6 +27,8 @@ MACH_TIME_BASE_INFO = 89
 MACH_VM_ALLOCATE = 10
 MACH_VM_DEALLOCATE = 12
 
+BSD_MSYNC = 65
+BSD_MSYNC_NOCANCEL = 405
 BSD_MUNMAP = 73
 BSD_MPROTECT = 74
 BSD_MADVISE = 75
@@ -255,6 +257,15 @@ def build_mmap_roundtrip() -> bytes:
     a.b_cond(COND_NE, "fail")
     a.movz(5, 0x1234)
     store64(a, 5, 19, 0)
+    for syscall in (BSD_MSYNC, BSD_MSYNC_NOCANCEL):
+        a.mov_reg(0, 19)
+        a.movz(1, 8)
+        a.movz(2, 0x10)  # Darwin MS_SYNC
+        call(a, syscall)
+        a.b_cond(COND_CS, "fail")
+        a.cmp_imm(0, 0)
+        a.b_cond(COND_NE, "fail")
+    a.movz(5, 0x1234)
     a.ldr64(6, 19, 0)
     a.cmp_reg(5, 6)
     a.b_cond(COND_NE, "fail")
@@ -677,7 +688,7 @@ CASES = (
     ("mach_timebase", build_mach_timebase, "Mach timebase writes 125/3"),
     ("mach_timers", build_mach_timers, "Mach arm/leeway expire and cancel in guest ticks"),
     ("mach_vm_allocate", build_mach_vm_allocate, "Mach VM allocate/write/deallocate"),
-    ("mmap_roundtrip", build_mmap_roundtrip, "BSD anonymous mmap/mprotect/madvise/munmap"),
+    ("mmap_roundtrip", build_mmap_roundtrip, "BSD anonymous mmap/mprotect/msync/madvise/munmap"),
     ("sysctl_pagesize", build_sysctl, "sysctlbyname hw.pagesize returns 16384"),
     ("audit_sessions", build_audit_sessions, "audit ports, membership and session flags agree"),
     ("sandbox", build_sandbox, "Sandbox audit targets, container registration, extensions and queries"),
