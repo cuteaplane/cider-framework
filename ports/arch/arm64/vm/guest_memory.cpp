@@ -108,6 +108,12 @@ Mapping clipped(const Mapping& m, uint64_t begin, uint64_t end) noexcept {
   return result;
 }
 
+void release_mapping(const Mapping& m) noexcept {
+  // Aliased ranges, including fragments created by protect or unmap, are
+  // released as a unit by the last view's shared owner.
+  if (m.host && !m.local_alias) munmap(m.host, m.end - m.begin);
+}
+
 // Readers may share a stopped Guest. Keep hints local to the host thread,
 // never cache a backing pointer or epoch, and validate even a matching page:
 // a split, exec or another Guest can put a different record at the same index.
@@ -193,7 +199,7 @@ int insert_mapping(std::vector<Mapping>& mappings, MemoryObserver* observer, uin
 }  // namespace
 
 Guest::~Guest() {
-  for (const auto& m : mappings) munmap(m.host, m.end - m.begin);
+  for (const auto& m : mappings) release_mapping(m);
 }
 
 bool Guest::install(std::vector<Segment>& segments, std::string& error) {
@@ -375,12 +381,16 @@ int Guest::protect(uint64_t address, uint64_t size, uint32_t protection, bool ma
   }
   for (size_t i = 0; i < changes.size(); ++i) {
     const auto& m = changes[i].after;
+    // Local aliases share a non-executable host buffer. Access is checked
+    // per guest VA by the ledger and the backend registrations above.
+    if (m.local_alias) continue;
     if (mprotect(m.host, m.end - m.begin, host_protection(m.protection)) != 0) {
       bool restored = true;
       // Re-establish even the failing interval, in case a host error
       // resulted in a partial change. An uncertain backend cannot resume.
       for (size_t j = 0; j <= i; ++j) {
         const auto& prior = changes[j].before;
+        if (prior.local_alias) continue;
         if (mprotect(prior.host, prior.end - prior.begin, host_protection(prior.protection)) != 0)
           restored = false;
       }
@@ -407,7 +417,7 @@ int Guest::deallocate(uint64_t address, uint64_t size) {
   while (it != mappings.end() && it->begin < end) {
     const auto m = *it;
     if (observer && !observer->unmap(m.begin, m.end - m.begin)) return -1;
-    munmap(m.host, m.end - m.begin);
+    release_mapping(m);
     it = mappings.erase(it);
   }
   return 0;
@@ -468,7 +478,7 @@ api::VmStatus Guest::deallocate_checked(api::GuestRange range, api::VmError& err
   }
 
   mappings.swap(future);
-  for (const auto& m : removed) munmap(m.host, m.end - m.begin);
+  for (const auto& m : removed) release_mapping(m);
   error = {};
   return S::ok;
 }
@@ -508,27 +518,30 @@ int Guest::publish_mappings(std::span<const Mapping> candidates, bool replace) {
   namespace d = idroid::darwin;
   if (!memory_consistent()) return d::EIO_;
   if (candidates.empty()) return 0;
+  // A private no-copy remap can also replace source backing. Stage both
+  // ranges in one observer transaction, preserving every intervening page.
   for (size_t i = 1; i < candidates.size(); ++i)
-    if (candidates[i].begin != candidates[i - 1].end) return d::ENOMEM_;
-  const uint64_t lo = candidates.front().begin;
-  const uint64_t hi = candidates.back().end;
+    if (candidates[i].begin < candidates[i - 1].end) return d::ENOMEM_;
   std::vector<Mapping> future, removed;
   try {
     future.reserve(mappings.size() + candidates.size() + 2);
     removed.reserve(mappings.size());
+    auto next = candidates.begin();
     for (const auto& m : mappings) {
-      if (m.end <= lo || m.begin >= hi) {
-        future.push_back(m);
-        continue;
+      while (next != candidates.end() && next->end <= m.begin) ++next;
+      uint64_t cursor = m.begin;
+      for (auto it = next; it != candidates.end() && it->begin < m.end; ++it) {
+        if (!replace) return d::ENOMEM_;
+        if (cursor < it->begin) future.push_back(clipped(m, cursor, it->begin));
+        cursor = std::min(m.end, it->end);
+        removed.push_back(clipped(m, std::max(m.begin, it->begin), cursor));
       }
-      if (!replace) return d::ENOMEM_;
-      if (m.begin < lo) future.push_back(clipped(m, m.begin, lo));
-      removed.push_back(clipped(m, std::max(m.begin, lo), std::min(m.end, hi)));
-      if (m.end > hi) future.push_back(clipped(m, hi, m.end));
+      if (cursor < m.end) future.push_back(clipped(m, cursor, m.end));
     }
-    const auto where = std::lower_bound(future.begin(), future.end(), lo,
-        [](const Mapping& m, uint64_t address) { return m.begin < address; });
-    future.insert(where, candidates.begin(), candidates.end());
+    const auto kept = future.size();
+    future.insert(future.end(), candidates.begin(), candidates.end());
+    std::inplace_merge(future.begin(), future.begin() + kept, future.end(),
+                       [](const Mapping& a, const Mapping& b) { return a.begin < b.begin; });
   } catch (const std::bad_alloc&) {
     return d::ENOMEM_;
   }
@@ -540,7 +553,7 @@ int Guest::publish_mappings(std::span<const Mapping> candidates, bool replace) {
     case ObserverChange::ok: break;
   }
   mappings.swap(future);
-  for (const auto& m : removed) munmap(m.host, m.end - m.begin);
+  for (const auto& m : removed) release_mapping(m);
   return 0;
 }
 
@@ -703,8 +716,8 @@ int Guest::map_file(uint64_t address, uint64_t size, uint32_t protection, bool f
   return 0;
 }
 
-// Remap shared views in place. Private mappings use the native path's
-// snapshot fallback, and copy=true always isolates later writes.
+// Private no-copy views share one process-private host buffer. Device
+// mappings retain their existing shared VMA. Only copy=true takes a snapshot.
 int Guest::remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src,
                  bool copy, int* cur, int* max, bool prot_inout) {
   constexpr int kKernInvalidAddress = 1;
@@ -778,13 +791,12 @@ int Guest::remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags
 
   std::vector<Mapping> candidates;
   try {
-    candidates.reserve(pieces.size());
+    candidates.reserve(2 * pieces.size() + 1);
   } catch (const std::bad_alloc&) {
     return kKernNoSpace;
   }
   auto discard = [&]() {
-    for (const auto& c : candidates)
-      if (c.host) munmap(c.host, static_cast<size_t>(c.end - c.begin));
+    for (const auto& c : candidates) release_mapping(c);
     candidates.clear();
   };
   for (const auto& m : pieces) {
@@ -792,6 +804,46 @@ int Guest::remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags
     const uint64_t dbegin = base + (piece.begin - start);
     const uint64_t dend = base + (piece.end - start);
     const uint64_t plen = dend - dbegin;
+    const uint64_t epoch = new_mapping_epoch();
+    if (!epoch) {
+      discard();
+      return kKernNoSpace;
+    }
+    if (!copy && (!piece.shared || piece.local_alias)) {
+      Mapping view = piece;
+      if (!view.local_alias) {
+        if (!(piece.protection & Read)) {
+          discard();
+          return kKernProtectionFailure;
+        }
+        auto* bytes = static_cast<uint8_t*>(anonymous_backing(plen, Read | Write, false));
+        if (bytes == MAP_FAILED) {
+          discard();
+          return kKernNoSpace;
+        }
+        try {
+          view.local_alias.reset(bytes, [plen](uint8_t* p) { munmap(p, plen); });
+        } catch (const std::bad_alloc&) {
+          // shared_ptr invokes the supplied deleter on allocation failure.
+          discard();
+          return kKernNoSpace;
+        }
+        std::memcpy(bytes, piece.host, plen);
+        view.host = bytes;
+        view.shared = true;
+        // Keep the source's receipt and object offset. A fixed overlapping
+        // destination supersedes only the intersecting source pages.
+        if (view.begin < base)
+          candidates.push_back(clipped(view, view.begin, std::min(view.end, base)));
+        if (view.end > base + len)
+          candidates.push_back(clipped(view, std::max(view.begin, base + len), view.end));
+      }
+      view.begin = dbegin;
+      view.end = dend;
+      view.epoch = epoch;
+      candidates.push_back(view);
+      continue;
+    }
     // Linux clones a shareable mapping at a new VA when old_size is zero.
     // In particular an IOSurface alias must keep the same device pages.
     const bool alias = !copy && piece.shared;
@@ -819,24 +871,26 @@ int Guest::remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags
       }
     }
     auto* dst = static_cast<uint8_t*>(raw);
-    const uint64_t epoch = new_mapping_epoch();
-    if (!epoch) {
-      munmap(raw, static_cast<size_t>(plen));
-      discard();
-      return kKernNoSpace;
-    }
     uint32_t maximum = (piece.maximum ? piece.maximum : piece.protection) & 7u;
     if ((piece.protection & ~maximum) != 0) maximum = piece.protection & 7u;
     candidates.push_back({dbegin, dend, piece.protection & 7u, maximum, dst, epoch,
                           alias ? piece.object_offset : 0, alias ? piece.object_id : epoch,
                           alias, alias && piece.external});
   }
-  if (publish_mappings(candidates, overwrite) != 0) {
+  // Destination conflicts were rejected above unless overwrite was set.
+  // Extra candidates replace the old private source ranges atomically.
+  const bool promoted = candidates.size() > pieces.size();
+  if (promoted)
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Mapping& a, const Mapping& b) { return a.begin < b.begin; });
+  const auto first_view = std::lower_bound(candidates.begin(), candidates.end(), base,
+      [](const Mapping& m, uint64_t address) { return m.begin < address; });
+  if (publish_mappings(candidates, overwrite || promoted) != 0) {
     discard();
     return kKernNoSpace;
   }
-  *cur = static_cast<int>(candidates.front().protection);
-  *max = static_cast<int>(candidates.front().maximum);
+  *cur = static_cast<int>(first_view->protection);
+  *max = static_cast<int>(first_view->maximum);
   *addr_io = base + off;
   return 0;
 }

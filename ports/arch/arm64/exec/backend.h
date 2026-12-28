@@ -37,6 +37,9 @@ struct Mapping {
   uint64_t object_id = epoch;  // aliases share identity but not allocation receipts
   bool shared = false;
   bool external = false;
+  // Private no-copy views share host bytes within this Guest. The host
+  // VMA remains MAP_PRIVATE, so fork still isolates parent and child.
+  std::shared_ptr<uint8_t> local_alias{};
 };
 
 // Dynarmic updates its inline translation table, Unicorn updates its memory API.
@@ -68,9 +71,9 @@ struct Guest {
   int allocate(uint64_t slot, uint64_t size, uint64_t mask, uint32_t flags, uint32_t protection);
   int map_anonymous(uint64_t address, uint64_t size, uint32_t protection, bool fixed,
                     uint64_t* out, bool shared = false);
-  // mach_vm_remap within this translated address space. Copies (or, where a
-  // shared alias is unavailable, snapshots) the source range and optionally
-  // replaces the fixed destination. Returns a Darwin kern_return_t and emits
+  // mach_vm_remap within this translated address space. Alias the source
+  // unless copy requests a private snapshot. Optionally replace a fixed
+  // destination. Returns a Darwin kern_return_t and emits
   // the source's actual protections through cur/max.
   int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src,
             bool copy, int* cur, int* max, bool prot_inout = false);

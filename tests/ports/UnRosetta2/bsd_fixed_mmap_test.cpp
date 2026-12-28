@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 namespace r = cider::unrosetta2;
@@ -219,15 +221,81 @@ void shared_anonymous() {
   fresh[0] = 6;
   assert(*guest.translate(new_mirror, 1, r::Read) == 6);
   assert(alias[0] == 5 && *guest.translate(source.v0 + len - 1, 1, r::Read) == 2);
-  // Private anonymous replacements retain the VM's snapshot fallback.
+  // A no-copy remap of a private page must propagate writes in both
+  // directions, including writes through an old pointer after relocation.
   const auto priv = mmap(guest, middle, P, rw, Fixed);
   assert(!priv.err && priv.v0 == middle);
-  const uint64_t private_copy = remap_page(false);
+  const uint64_t private_alias = remap_page(false);
   *guest.translate(middle, 1, rw) = 7;
-  assert(!*guest.translate(private_copy, 1, r::Read));
+  assert(*guest.translate(private_alias, 1, r::Read) == 7);
+  *guest.translate(private_alias, 1, rw) = 8;
+  assert(*guest.translate(middle, 1, r::Read) == 8);
   assert(*guest.translate(new_mirror, 1, r::Read) == 6);
   assert(!guest.deallocate(source.v0, len));
   assert(*guest.translate(mirror, 1, rw) == 5 && snapshot[0] == 3);
+}
+
+void private_views() {
+  constexpr uint32_t rw = r::Read | r::Write;
+  constexpr uint64_t dst = Base + 7 * P, middle = Base + P;
+  Observer observer;
+  r::Guest guest;
+  guest.observer = &observer;
+  assert(!mmap(guest, Base, 3 * P, rw).err);
+  assert(!mmap(guest, Base + 5 * P, P, rw).err);
+  for (unsigned i = 0; i < 3; ++i)
+    std::memset(guest.translate(Base + i*P, P, rw), 0x31 + i, P);
+  const auto prior = guest.mappings;
+  const auto before = observer.pages;
+  const auto epoch = prior.front().epoch;
+  auto addr = dst;
+  int cur = 0, max = 0;
+  observer.fail_maps = 1;
+  assert(guest.remap(&addr, P - 7, 0, 0, middle + 7, false, &cur, &max));
+  unchanged(guest, prior, observer, before, epoch);
+  assert(addr == dst && !cur && !max && guest.memory_consistent());
+  assert(!guest.remap(&addr, P - 7, 0, 0, middle + 7, false, &cur, &max));
+  assert(addr == dst + 7 && cur == rw && observer.pages.at(Base + 5*P) == before.at(Base + 5*P));
+  assert(guest.wait_identity(middle, 1, rw) == epoch && guest.wait_identity(dst, 1, rw) != epoch);
+  assert(guest.translate(middle, 1, rw) == observer.pages.at(middle).host);
+  auto third = dst + 2 * P;
+  assert(!guest.remap(&third, P, 0, 0, dst, false, &cur, &max));
+  assert(!guest.protect(middle, P, r::Read));
+  assert(!guest.translate(middle, 1, r::Write));
+  *guest.translate(addr, 1, rw) = 42;
+  assert(*guest.translate(middle + 7, 1, r::Read) == 42);
+  assert(*guest.translate(third + 7, 1, r::Read) == 42);
+  const auto child = fork();
+  assert(child >= 0);
+  if (!child) {
+    *guest.translate(addr, 1, rw) = 99;
+    _exit(*guest.translate(third + 7, 1, r::Read) == 99 ? 0 : 1);
+  }
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  assert(!guest.deallocate(middle, P) && !guest.deallocate(dst, P));
+  assert(*guest.translate(third + 7, 1, rw) == 42);
+  assert(*guest.translate(Base, 1, rw) == 0x31 && *guest.translate(Base + 2*P, 1, rw) == 0x33);
+}
+
+void overlapping_views() {
+  constexpr uint32_t rw = r::Read | r::Write;
+  Observer observer;
+  r::Guest guest;
+  guest.observer = &observer;
+  assert(!mmap(guest, Base, 4 * P, rw).err);
+  for (unsigned i = 0; i < 4; ++i) *guest.translate(Base + i*P, 1, rw) = 10 + i;
+  assert(!guest.protect(Base + P, P, r::Read));
+  uint64_t dst = Base + P;
+  int cur = 0, max = 0;
+  assert(!guest.remap(&dst, 3 * P, 0, 0x4000, Base, false, &cur, &max));
+  assert(cur == rw && *guest.translate(dst, 1, rw) == 10);
+  assert(!guest.translate(dst + P, 1, r::Write));
+  assert(*guest.translate(dst + P, 1, r::Read) == 11);
+  assert(*guest.translate(dst + 2 * P, 1, rw) == 12);
+  *guest.translate(dst, 1, rw) = 9;
+  assert(*guest.translate(Base, 1, rw) == 9);
+  assert(!guest.deallocate(Base, 4 * P) && observer.pages.empty());
 }
 
 void fail_stop() {
@@ -340,6 +408,8 @@ void sync_ranges() {
 int main() {
   run();
   shared_anonymous();
+  private_views();
+  overlapping_views();
   fail_stop();
   protection_contract();
   sync_ranges();
