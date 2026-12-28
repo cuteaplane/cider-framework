@@ -405,7 +405,55 @@ void sync_ranges() {
   errno_is(sync(Base+2*P, 1, 0x10), 0);
 }
 
+// Check first-fit placement against a page-by-page reference. A candidate
+// can cross the cache reservation, then collide again after mask alignment.
+static void anywhere_placement() {
+  r::Guest guest;
+  constexpr uint32_t rw = r::Read | r::Write;
+  constexpr uint64_t limit = cider::arch::arm64::kGuestAddressLimit;
+  constexpr uint64_t start = 0x2'0000'0000ULL;
+  constexpr uint64_t slot = Base;
+  uint64_t addr = 0;
+  assert(!guest.map_anonymous(slot, P, rw, true, &addr));
+  guest.cache_base = start + 33 * P;
+  guest.cache_size = 12 * P;
+  std::array<bool, 96> occupied{};
+  for (size_t i = 0; i < occupied.size(); ++i) {
+    const bool in_cache = i >= 33 && i < 45;
+    const bool mapped = i < 31 || i == 36 || i == 44 || i == 45 || i == 48 || i % 7 == 1;
+    occupied[i] = in_cache || mapped;
+    if (mapped) assert(!guest.map_anonymous(start + i * P, P, rw, true, &addr));
+  }
+  auto* ptr = guest.translate(slot, sizeof(addr), rw);
+  assert(ptr);
+  for (uint64_t align : {1, 2, 4, 8}) {
+    for (uint64_t pages : {1, 2, 3, 6}) {
+      for (uint64_t first : {0, 7, 30, 31, 32, 35, 44, 47, 60, 95}) {
+        uint64_t wanted = first;
+        for (;; ++wanted) {
+          if (wanted % align) continue;
+          bool free = true;
+          for (uint64_t i = wanted; i < wanted + pages && i < occupied.size(); ++i)
+            if (occupied[i]) free = false;
+          if (free) break;
+        }
+        const uint64_t hint = first ? start + first * P - 1 : 0;
+        std::memcpy(ptr, &hint, sizeof(hint));
+        assert(!guest.allocate(slot, pages * P, align * P - 1, 1, rw));
+        std::memcpy(&addr, ptr, sizeof(addr));
+        assert(addr == start + wanted * P);
+        assert(!guest.deallocate(addr, pages * P));
+      }
+    }
+  }
+  assert(!guest.map_anonymous(limit - P, P, rw, true, &addr));
+  assert(guest.map_anonymous(limit - 2 * P, 2 * P, rw, false, &addr) == -1);
+  assert(!guest.map_anonymous(limit - 2 * P, P, rw, false, &addr));
+  assert(addr == limit - 2 * P);
+}
+
 int main() {
+  anywhere_placement();
   run();
   shared_anonymous();
   private_views();

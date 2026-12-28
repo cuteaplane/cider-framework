@@ -66,29 +66,24 @@ bool find_gap(const std::vector<Mapping>& mappings, uint64_t hint, uint64_t size
   base = align_up(base, kGuestPage);
   base = align_candidate(base, mask);
   if (!base || base < kMinimumAddress || base > kGuestAddressLimit - size) return false;
-  while (true) {
-    bool moved = false;
-    for (const auto& m : mappings) {
-      if (m.end <= base) continue;
-      if (m.begin >= base + size) break;
-      base = align_candidate(m.end, mask);
-      if (!base || base > kGuestAddressLimit - size) return false;
-      moved = true;
-      break;
-    }
-    // The dyld shared cache owns its entire declared region, including
-    // unmapped holes/subcache gaps. objc::inSharedCache() uses this range to
-    // choose relative-selector decoding, so no anonymous allocation may land
-    // inside it.
-    if (!moved && reserved_end > reserved_start &&
-        base < reserved_end && reserved_start < base + size) {
+  // The ledger is sorted and disjoint. Alignment and the cache exclusion
+  // can only move base forward, so no earlier interval can block it again.
+  auto next = std::partition_point(mappings.begin(), mappings.end(),
+                                   [base](const Mapping& m) { return m.end <= base; });
+  for (;;) {
+    if (next != mappings.end() && next->begin < base + size) {
+      base = align_candidate(next->end, mask);
+      ++next;
+    } else if (reserved_end > reserved_start && base < reserved_end &&
+               reserved_start < base + size) {
+      // objc::inSharedCache() also treats unmapped subcache holes as reserved.
       base = align_candidate(reserved_end, mask);
-      if (!base || base > kGuestAddressLimit - size) return false;
-      moved = true;
+    } else {
+      return true;
     }
-    if (!moved) break;
+    if (!base || base > kGuestAddressLimit - size) return false;
+    while (next != mappings.end() && next->end <= base) ++next;
   }
-  return true;
 }
 
 // Own uncommitted backing independently of the current address-space ledger.
