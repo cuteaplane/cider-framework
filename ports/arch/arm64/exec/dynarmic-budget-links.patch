@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -243,4 +243,5 @@
+     // x86Sim: the return location of the call the block being emitted ends in (its PushRSB)
+     std::optional<IR::LocationDescriptor> pending_call;
++    std::optional<size_t> link_cycles;
+     // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
+     std::vector<std::function<void()>> terminal_links, terminal_cold;
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -354,6 +354,19 @@
+     IR::Inst* prev_inst = nullptr;
+     IR::Inst* prev_prev_inst = nullptr;
++    // Keep the host flags live until the branch. Only defer cycle accounting
++    // if every path ends in exactly one budget-checked direct link.
++    const auto both_direct = [](const auto* term) {
++        return term && boost::get<IR::Term::LinkBlock>(&term->then_) && boost::get<IR::Term::LinkBlock>(&term->else_);
++    };
++    link_cycles.reset();
++    if (conf.enable_cycle_counting && conf.HasOptimization(OptimizationFlag::BlockLinking) &&
++        !ctx.IsSingleStep() && !code.HostCallStack() &&
++        (boost::get<IR::Term::LinkBlock>(&block.TerminalRef()) ||
++         both_direct(boost::get<IR::Term::If>(&block.TerminalRef())) ||
++         both_direct(boost::get<IR::Term::CheckBit>(&block.TerminalRef())))) {
++        link_cycles = block.CycleCount();
++    }
+     // x86Sim: the block ends in a CheckBit terminal right after its last instruction (nothing emitted in between)
+-    const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && !conf.enable_cycle_counting &&
++    const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && (!conf.enable_cycle_counting || link_cycles) &&
+                                    !conf.very_verbose_debugging_output;
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+@@ -449,5 +462,5 @@
+     reg_alloc.AssertNoMoreUses();
+
+-    if (conf.enable_cycle_counting) {
++    if (conf.enable_cycle_counting && !link_cycles) {
+         EmitAddCycles(block.CycleCount());
+         host_flags_hold_nzcv = false;  // its sub changed the host flags
+@@ -3576,5 +3589,9 @@
+
+     if (conf.enable_cycle_counting) {
+-        code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++        if (link_cycles) {
++            EmitAddCycles(*link_cycles);
++        } else {
++            code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++        }
+
+         patch_information.Add(terminal.next, PatchInformation::JG, code.getCurr());
+@@ -3605,5 +3622,10 @@
+     code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
+     code.mov(qword[r15 + JSO(pc)], rax);
+-    code.ForceReturnFromRunCode();
++    if (conf.enable_cycle_counting) {
++        // ReturnFromRunCode checks the remaining budget before looking up the next block.
++        code.ReturnFromRunCode();
++    } else {
++        code.ForceReturnFromRunCode();
++    }
+ }
+
+@@ -3785,16 +3807,10 @@
+ }
+
+-void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+-    if (target_code_ptr && !BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr)) {
+-        target_code_ptr = nullptr;  // x86Sim: beyond rel32 (overflow region)
+-    }
++void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor&, CodePtr target_code_ptr) {
++    // Unlinked edges and exhausted slices share the fallthrough dispatcher.
+     const CodePtr patch_location = code.getCurr();
+-    if (target_code_ptr) {
++    if (target_code_ptr && BlockOfCode::InRel32Reach(patch_location, target_code_ptr)) {
+         code.jg(target_code_ptr);
+-    } else {
+-        code.mov(rax, A64::LocationDescriptor{target_desc}.PC());
+-        code.mov(qword[r15 + JSO(pc)], rax);
+-        code.jg(code.GetReturnFromRunCodeAddress());
+-    }
+-    code.EnsurePatchLocationSize(patch_location, 23);
++    }
++    code.EnsurePatchLocationSize(patch_location, 6);
+ }

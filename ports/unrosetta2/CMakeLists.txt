@@ -66,22 +66,29 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     # Never edit a caller's FETCHCONTENT_SOURCE_DIR_DYNARMIC checkout. Keep
     # the config header identical for Dynarmic and every consumer of its ABI.
     find_package(Git REQUIRED)
-    set(_patch "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-page-tables.patch")
-    set(_headers interface/A64/config.h backend/x64/emit_x64_memory.h
-                 backend/x64/emit_x64_memory.cpp.inc)
+    set(_patches
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-page-tables.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch")
+    set(_emitter backend/x64/a64_emit_x64.cpp)
+    set(_files ${_emitter} backend/x64/a64_emit_x64.h interface/A64/config.h
+               backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
     set(_stage "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-stage")
     set(_include "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-include")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_patch}")
-    foreach(_header IN LISTS _headers)
-      configure_file("${dynarmic_SOURCE_DIR}/src/dynarmic/${_header}"
-                     "${_stage}/dynarmic/${_header}" COPYONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
+    foreach(_file IN LISTS _files)
+      configure_file("${dynarmic_SOURCE_DIR}/src/dynarmic/${_file}"
+                     "${_stage}/dynarmic/${_file}" COPYONLY)
     endforeach()
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-                    "${GIT_EXECUTABLE}" apply --no-index "${_patch}"
+                    "${GIT_EXECUTABLE}" apply --no-index ${_patches}
                     WORKING_DIRECTORY "${_stage}" COMMAND_ERROR_IS_FATAL ANY)
-    foreach(_header IN LISTS _headers)
-      configure_file("${_stage}/dynarmic/${_header}" "${_include}/dynarmic/${_header}" COPYONLY)
+    foreach(_file IN LISTS _files)
+      configure_file("${_stage}/dynarmic/${_file}" "${_include}/dynarmic/${_file}" COPYONLY)
     endforeach()
+    # Compile the private emitter in place of the upstream translation unit.
+    set_source_files_properties("${dynarmic_SOURCE_DIR}/src/dynarmic/${_emitter}"
+      TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY TRUE)
+    target_sources(dynarmic PRIVATE "${_include}/dynarmic/${_emitter}")
     target_include_directories(dynarmic BEFORE PUBLIC "$<BUILD_INTERFACE:${_include}>")
     target_compile_definitions(dynarmic INTERFACE CIDER_DYNARMIC_SPLIT_TABLES=1)
   endif()
@@ -217,6 +224,8 @@ if(CIDER_BUILD_TESTS)
   if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     cider_add_arm_synthetic_test(unrosetta2_cross_mapping
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/cross_mapping_test.cpp")
+    cider_add_arm_synthetic_test(unrosetta2_branch_budget
+      "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/branch_budget_test.cpp")
   endif()
   cider_add_arm_synthetic_test(cider_arm_shared_backend
     "${CIDER_PORTS_DIR}/upstream/tests/arm_shared_backend_test.cpp")

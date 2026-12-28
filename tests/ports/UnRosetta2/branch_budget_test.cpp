@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "arch/arm64/exec/backend.h"
+#include "arch/arm64/threads/thread_scheduler.h"
+
+#include <array>
+#include <cassert>
+#include <cstring>
+#include <span>
+#include <vector>
+
+using namespace cider;
+using namespace cider::unrosetta2;
+
+namespace {
+constexpr uint64_t code = 0x100000000;
+constexpr uint64_t page = arch::arm64::kPageSize;
+constexpr uint32_t rw = Read | Write;
+constexpr uint32_t svc = 0xd4001001;
+
+// A cold, linked or invalidated direct branch must finish at the same PC
+// when the slice ends. Only the next slice may execute the destination.
+void relink_after_write() {
+  constexpr uint64_t target = code + page;
+  constexpr uint32_t rx = Read | Execute;
+  constexpr uint32_t cbz = 0xb4000000u | ((page / 4) << 5);
+  const std::array<uint32_t, 2> source{cbz, svc};  // cbz x0, target
+  const std::array<uint32_t, 2> dest{0xd28000e1, svc};  // mov x1,#7
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, rx, std::as_bytes(std::span(source)), -1, 0, rx},
+      {target, page, rx, std::as_bytes(std::span(dest)), -1, 0, rx | Write}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  auto branch = [&](bool taken, uint64_t value, size_t budget) {
+    thread::CpuContext cpu{};
+    cpu.pc = code;
+    cpu.x[0] = !taken;
+    cpu.nzcv = 0xa0000000;
+    const auto run = engine->run(guest, cpu, budget);
+    const uint64_t next = taken ? target : code + 4;
+    assert(run.stop == (budget == 1 ? api::ExecutionStop::Budget : api::ExecutionStop::Syscall));
+    assert(run.pc == cpu.pc && cpu.pc == (budget == 1 ? next : next + (taken ? 8 : 4)));
+    assert(cpu.x[1] == (budget == 1 || !taken ? 0 : value));
+    assert(cpu.nzcv == 0xa0000000);
+  };
+  auto check = [&](uint64_t value) {
+    for (bool taken : {true, false})
+      for (size_t budget : {1, 3, 1, 3}) branch(taken, value, budget);
+  };
+  check(7);
+  assert(guest.protect(target, page, rw) == 0);
+  auto* bytes = guest.translate(target, 4, Write);
+  assert(bytes);
+  const uint32_t replacement = 0xd2800121;  // mov x1,#9
+  std::memcpy(bytes, &replacement, sizeof(replacement));
+  assert(guest.protect(target, page, rx) == 0);
+  check(9);
+}
+
+// A direct forward jump, then a loop ending in TBNZ. Its first three
+// iterations take the back edge. Neither branch writes the guest flags.
+void bit_loop() {
+  constexpr uint32_t rx = Read | Execute;
+  const std::array<uint32_t, 6> ops{
+      0x14000002, svc,        // b +8
+      0x91000400,             // add x0,x0,#1
+      0xd1000421,             // sub x1,x1,#1
+      0x3717ffc1, svc};       // tbnz w1,#2,-8
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, rx, std::as_bytes(std::span(ops)), -1, 0, rx}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (size_t i = 0; i <= 4; ++i) {
+    thread::CpuContext cpu{};
+    cpu.pc = code;
+    cpu.x[1] = 7;
+    cpu.nzcv = 0xf0000000;
+    const auto run = engine->run(guest, cpu, 1 + 3 * i);
+    assert(run.stop == api::ExecutionStop::Budget);
+    assert(cpu.pc == code + (i == 4 ? 20 : 8) && run.pc == cpu.pc);
+    assert(cpu.x[0] == i && cpu.x[1] == 7 - i && cpu.nzcv == 0xf0000000);
+  }
+}
+
+// CMP followed by B.cond. Exercise the host flags when the conditional
+// branch precedes the budget subtraction, including unsigned and signed
+// overflow. Each outcome must still publish NZCV at the boundary.
+void compare_and_branch() {
+  constexpr uint32_t rx = Read | Execute;
+  std::vector<uint32_t> ops;
+  for (unsigned cond = 0; cond < 14; ++cond) {
+    ops.insert(ops.end(), {0xeb01001fu, 0x54000040u | cond, svc, svc});
+  }
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, rx, std::as_bytes(std::span(ops)), -1, 0, rx}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  constexpr std::array<uint64_t, 5> inputs{0, 1, INT64_MAX, uint64_t{1} << 63, UINT64_MAX};
+  for (auto x : inputs) {
+    for (auto y : inputs) {
+      const auto diff = x - y;
+      const bool n = diff >> 63, z = diff == 0, c = x >= y, v = ((x ^ y) & (x ^ diff)) >> 63;
+      const uint32_t nzcv = (unsigned(n) << 31) | (z << 30) | (c << 29) | (v << 28);
+      const bool even[] = {z, c, n, v, c && !z, n == v, !z && n == v};
+      for (unsigned cond = 0; cond < 14; ++cond) {
+        const bool taken = even[cond / 2] != bool(cond & 1);
+        const uint64_t start = code + cond * 16;
+        for (size_t budget : {2, 3}) {
+          thread::CpuContext cpu{};
+          cpu.pc = start;
+          cpu.x[0] = x;
+          cpu.x[1] = y;
+          const auto run = engine->run(guest, cpu, budget);
+          assert(run.stop == (budget == 2 ? api::ExecutionStop::Budget : api::ExecutionStop::Syscall));
+          assert(cpu.pc == start + (taken ? 12 : 8) + (budget == 3 ? 4 : 0));
+          assert(cpu.pc == run.pc && cpu.nzcv == nzcv);
+          assert(cpu.x[0] == x && cpu.x[1] == y);
+        }
+      }
+    }
+  }
+}
+}  // namespace
+
+int main() {
+  relink_after_write();
+  bit_loop();
+  compare_and_branch();
+}
