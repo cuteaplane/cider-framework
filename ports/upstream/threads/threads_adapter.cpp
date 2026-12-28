@@ -354,21 +354,27 @@ std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 // Set by the ARM64 runtime: the guest runs its own thread service, so Cider's
 // x86 host workqueue workers must not be spawned.
 std::atomic<bool> g_host_workqueue_suspended{false};
-// Low bit arms the single sleeper. The remaining bits count publications
-// even when nobody is sleeping. The kevent lock still protects queue data.
-constexpr uint32_t kArmed = 1;
+// Use the current task's shared notification word once IPC is initialized.
+// Never cache a parent's word across become_task() in a forked child.
 std::atomic<uint32_t> g_workqueue_seq{0};
 static_assert(std::atomic<uint32_t>::is_always_lock_free &&
               sizeof(g_workqueue_seq) == sizeof(uint32_t));
 thread_local bool t_collecting = false;
 
+std::atomic<uint32_t>* wake_word() noexcept {
+  auto* task = ipc::translated_wake();
+  return task ? &task->word : &g_workqueue_seq;
+}
+
 void notify_workqueue() {
   // Collection may itself re-request service. Never wake ourselves in a
   // tight loop. A producer on another thread still advances the sequence.
   if (t_collecting) return;
-  if (g_workqueue_seq.fetch_add(2, std::memory_order_release) & kArmed) {
+  auto* word = wake_word();
+  if (word->fetch_add(ipc::TranslatedWake::work, std::memory_order_release) &
+      ipc::TranslatedWake::armed) {
     const int saved = errno;
-    futex(&g_workqueue_seq, FUTEX_WAKE_PRIVATE, 1);
+    futex(word, word == &g_workqueue_seq ? FUTEX_WAKE_PRIVATE : FUTEX_WAKE, 1);
     errno = saved;
   }
 }
@@ -1364,7 +1370,8 @@ void set_host_workqueue_suspended(bool suspended) noexcept {
 }
 
 WorkqueueWait::WorkqueueWait() noexcept
-    : snapshot_(idroid::threads::g_workqueue_seq.load(std::memory_order_acquire)),
+    : word_(idroid::threads::wake_word()),
+      snapshot_(word_->load(std::memory_order_acquire)),
       collecting_(idroid::threads::t_collecting) {
   idroid::threads::t_collecting = true;
 }
@@ -1375,20 +1382,28 @@ WorkqueueWait::~WorkqueueWait() {
 
 int WorkqueueWait::wait_until(const timespec& absolute) const noexcept {
   using namespace idroid::threads;
+  using Wake = idroid::ipc::TranslatedWake;
   uint32_t expected = snapshot_;
-  const uint32_t armed = snapshot_ | kArmed;
-  if ((expected & kArmed) || !g_workqueue_seq.compare_exchange_strong(
-          expected, armed, std::memory_order_acq_rel)) return 0;
+  const uint32_t armed = snapshot_ | Wake::armed;
+  if ((expected & (Wake::armed | Wake::receive)) || !word_->compare_exchange_strong(
+          expected, armed, std::memory_order_acq_rel)) {
+    // A failed arm returns the new value in expected. Consume a reply
+    // posted during collection too, before the scheduler rechecks ports.
+    if (expected & Wake::receive)
+      word_->fetch_and(~Wake::receive, std::memory_order_acquire);
+    return 0;
+  }
 
   // FUTEX_WAIT_BITSET compares again in the kernel, closing the window
   // between arming and sleeping. Signals do not restart a relative delay.
   const int saved = errno;
+  const int op = word_ == &g_workqueue_seq ? FUTEX_WAIT_BITSET_PRIVATE : FUTEX_WAIT_BITSET;
   int result;
   do {
-    result = syscall(SYS_futex, &g_workqueue_seq, FUTEX_WAIT_BITSET_PRIVATE, armed,
+    result = syscall(SYS_futex, word_, op, armed,
                      &absolute, nullptr, FUTEX_BITSET_MATCH_ANY) == 0 ? 0 : errno;
   } while (result == EINTR);
-  g_workqueue_seq.fetch_and(~kArmed, std::memory_order_acquire);
+  word_->fetch_and(~(Wake::armed | Wake::receive), std::memory_order_acquire);
   errno = saved;
   return result == EAGAIN ? 0 : result;
 }

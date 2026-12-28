@@ -162,6 +162,7 @@ struct Port {
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   uint32_t recv_moves;  // bumped each time the receive right leaves its holder (or dies)
+  uint32_t deferred_receiver;  // task index + 1, until the next receive sequence change
   uint32_t in_queue_of;  // the port whose queue holds the message carrying the receive right (0: none)
   uint32_t nsets;       // number of port sets containing this port
   Msg* head;
@@ -266,6 +267,7 @@ struct Task {
   uint16_t name_free_head, name_free_tail;
   std::atomic<uint32_t> events; // kevent notifications for this task (shared futex)
   std::atomic<uint32_t> waiters; // watch_main threads currently sleeping on &events
+  TranslatedWake translated;
   uint32_t ring[kRing];         // ports whose watcher must be told (by port id), each once
   uint16_t name_free_q[kNameFreeQ];  // bounded FIFO ring for O(1) L1-hot name reuse
   uint32_t ring_head, ring_tail;
@@ -852,6 +854,18 @@ void wake_receivers(uint32_t id, bool all = true) {
   const uint32_t old_seq = p.seq.load(std::memory_order_relaxed);
   const uint32_t old_waiters = p.waiters.load(std::memory_order_relaxed);
   p.seq.fetch_add(1, std::memory_order_release);
+  // A deferred receiver owns no host thread. Signal its cooperative
+  // scheduler once, even if the right has just moved to a different task.
+  // The next locked empty check will register again if still necessary.
+  if (p.deferred_receiver) {
+    auto& word = g->tasks[p.deferred_receiver - 1].translated.word;
+    p.deferred_receiver = 0;
+    const auto old = word.fetch_or(TranslatedWake::receive, std::memory_order_release);
+    if ((old & (TranslatedWake::armed | TranslatedWake::receive)) == TranslatedWake::armed) {
+      if (g_wakes) g_wakes->push(&word, false);
+      else shm::futex_wake_one(&word);
+    }
+  }
   const int32_t recv_pid = p.recv_task >= 0 && p.recv_task < kMaxTasks && g->tasks[p.recv_task].used
                                ? g->tasks[p.recv_task].pid : -1;
   if (xpc_trace_endpoint(-1, recv_pid, 0, 0, id))
@@ -2669,9 +2683,11 @@ uint64_t receive(uint32_t name, uint64_t options, uint64_t buf_addr, uint32_t ca
         if (provider) {
           // Sample under the same lock as the empty check. A port set uses
           // its own sequence, bumped also when a ready member joins.
-          if (deferred)
+          if (deferred) {
             *deferred = {e->port, waitp.gen, waitp.recv_moves,
                          waitp.seq.load(std::memory_order_relaxed), g_task, name};
+            waitp.deferred_receiver = static_cast<uint32_t>(g_task + 1);
+          }
           return MACH_RCV_INTERRUPTED;
         }
         waitp_ptr = &waitp;
@@ -2989,6 +3005,10 @@ void init(int32_t pid) {
 }
 
 int current_task() { return g_task; }
+
+TranslatedWake* translated_wake() noexcept {
+  return g && g_task >= 0 ? &g->tasks[g_task].translated : nullptr;
+}
 
 int watch_fileports() { return start_watch() ? g_task : -1; }
 

@@ -4,6 +4,7 @@
 // queues, mk_timer ports. One task for now (P1); everything is reachable through ids
 // rather than pointers so the tables can move to memory shared between processes (P2).
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <optional>
 
@@ -296,6 +297,14 @@ struct DeferredReceive {
   uint32_t name = 0;
   bool unchanged() const;
 };
+// One cooperative vCPU sleeps on this task's shared word. The upper bits
+// count process-local workqueue notifications. A sticky receive bit also
+// covers replies posted between the scheduler poll and its idle snapshot.
+struct TranslatedWake {
+  static constexpr uint32_t armed = 1, receive = 2, work = 4;
+  std::atomic<uint32_t> word{0};
+};
+TranslatedWake* translated_wake() noexcept;
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m, DeferredReceive* deferred = nullptr);
 
 // Sends a message the kernel built (a MIG reply, a notification, a timer expiry) to

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -58,6 +59,7 @@ class WorkqueueWait {
   int wait_until(const timespec& absolute) const noexcept;
 
  private:
+  std::atomic<uint32_t>* word_;
   uint32_t snapshot_;
   bool collecting_;
 };

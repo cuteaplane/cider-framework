@@ -4,6 +4,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "threads.h"
+#include "arch/arm64/contract/guest_memory_provider.h"
 #include "upstream/threads/threads_adapter.h"
 
 #include <cassert>
@@ -49,9 +50,12 @@ void notifications() {
   }
   {
     WorkqueueWait wake;
+    const int task = idroid::ipc::task_create_for_spawn(101, idroid::ipc::current_task());
+    assert(task >= 0);
     const pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
+      idroid::ipc::become_task(task);
       reset_after_fork();
       kevent_request(true);
       WorkqueueWait fresh;
@@ -61,6 +65,7 @@ void notifications() {
     int status;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(wake.wait_until({}) == ETIMEDOUT);
+    idroid::ipc::task_destroy(task, 101);
   }
   {
     WorkqueueWait wake;
@@ -86,6 +91,80 @@ void notifications() {
   const auto after = cider::upstream::threads::workq_stats();
   assert(after.workers_started == before.workers_started && !after.pending &&
          !after.kevent_requested_normal && !after.kevent_requested_manager);
+}
+
+void translated_replies() {
+  namespace ipc = idroid::ipc;
+  cider::unrosetta2::Guest guest;
+  cider::unrosetta2::contract::ArmGuestMemoryProvider memory(guest);
+  idroid::trap::Ctx ctx{};
+  ipc::MsgArgs args{};
+  args.options = 2;
+  const auto port = ipc::port_allocate(1);
+  const auto key = ipc::ready_hook_key(port);
+  const auto set = ipc::port_allocate(3);
+  assert(key && set && ipc::port_insert_member(port, set) == 0);
+  ipc::DeferredReceive pending{};
+  auto park = [&](uint32_t name) {
+    const cider::api::ScopedGuestMemoryProvider scope(memory);
+    args.rcv_name = name;
+    pending = {};
+    assert(ipc::mach_msg(ctx, args, &pending) == ipc::MACH_RCV_INTERRUPTED);
+    assert(pending.unchanged());
+  };
+  auto drain = [&] {
+    uint32_t msg[16]{}, size = 0;
+    assert(ipc::receive_into(port, 2, reinterpret_cast<uint64_t>(msg),
+                             sizeof msg, &size) == 0 && msg[5] == 201);
+  };
+  // A reply can beat the first idle snapshot. Preserve the notification
+  // until the scheduler can recheck the saved continuation.
+  park(port);
+  assert(ipc::kernel_reply_once(key, 201, nullptr, 0));
+  assert(WorkqueueWait{}.wait_until({}) == 0 && !pending.unchanged());
+  drain();
+  assert(WorkqueueWait{}.wait_until({}) == ETIMEDOUT);
+
+  park(port);
+  {
+    WorkqueueWait wake;
+    assert(ipc::kernel_reply_once(key, 201, nullptr, 0));
+    assert(wake.wait_until({}) == 0 && !pending.unchanged());
+  }
+  drain();
+  assert(WorkqueueWait{}.wait_until({}) == ETIMEDOUT);
+
+  // A different process delivers a reply to a member while the parent is
+  // asleep on the set. There must be no need for a kevent hook.
+  park(set);
+  auto* parent = ipc::translated_wake();
+  const int task = ipc::task_create_for_spawn(102, ipc::current_task());
+  assert(task >= 0 && parent);
+  const pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    idroid::shm::clear_tid_cache();
+    ipc::become_task(task);
+    assert(ipc::translated_wake() != parent);
+    for (int i = 0; i < 2000; ++i) {
+      if (parent->word.load(std::memory_order_acquire) & ipc::TranslatedWake::armed) {
+        usleep(2000);
+        _exit(ipc::kernel_reply_once(key, 201, nullptr, 0) ? 0 : 1);
+      }
+      usleep(100);
+    }
+    _exit(2);
+  }
+  assert(WorkqueueWait{}.wait_until(after_ms(1000)) == 0 && !pending.unchanged());
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  ipc::task_destroy(task, 102);
+  drain();
+  assert(WorkqueueWait{}.wait_until({}) == ETIMEDOUT);
+  park(set);
+  assert(ipc::port_destroy(ipc::current_task(), set) == 0);
+  assert(WorkqueueWait{}.wait_until({}) == 0 && !pending.unchanged());
+  assert(ipc::port_destroy(ipc::current_task(), port) == 0);
 }
 
 struct Event {
@@ -125,6 +204,7 @@ int main() {
   idroid::proc::init_first(100);
   cider::upstream::threads::set_host_workqueue_suspended(true);
   notifications();
+  translated_replies();
   Batch batch{};
   assert(!idle_workloops_pending());
   for (uint64_t id = 1; id <= 256; ++id) assert(collect(id, batch) == 0);

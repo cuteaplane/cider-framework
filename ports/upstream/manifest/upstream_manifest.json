@@ -257,8 +257,8 @@
       "path": "kernel/ipc.cpp",
       "classification": "patched",
       "owner": "cider",
-      "patch_reason": "通过 GuestMemoryProvider 快照 inline 与 OOL 输入，按客体页释放发送方指定的范围，接收时按映射凭据回滚并写入辅助头。异步 GPU 完成通知按端口代际投递一次性回复；保留内核自产 payload 和 native 路径。翻译线程延迟接收时在锁内记录空队列序号及接收权身份。",
-      "verification_focus": "唯一端口和消息队列，保留 MIG 转发、权利转移和超时；合成普通 inline/OOL 数据、端口数组、guarded 描述符，验证发送预验、接收映射及权利回滚、即时/零超时行为和 native 路径。验证端口代际、接收权转移、端口集合变化和竞争接收后的重新等待。",
+      "patch_reason": "通过 GuestMemoryProvider 快照 inline 与 OOL 输入，按客体页释放发送方指定的范围，接收时按映射凭据回滚并写入辅助头。异步 GPU 完成通知按端口代际投递一次性回复；保留内核自产 payload 和 native 路径。翻译线程延迟接收时在锁内记录空队列序号及接收权身份，状态变化时通过共享通知字唤醒原接收任务。",
+      "verification_focus": "唯一端口和消息队列，保留 MIG 转发、权利转移和超时；合成普通 inline/OOL 数据、端口数组、guarded 描述符，验证发送预验、接收映射及权利回滚、即时/零超时行为和 native 路径。验证端口代际、接收权转移、端口集合变化和竞争接收后的重新等待，以及跨进程回复在空闲调度器上的唤醒。",
       "upstream_blob_sha1": "6a1ee5589efe4e63d13b9e97fe01bfc0493f3925"
     },
     {

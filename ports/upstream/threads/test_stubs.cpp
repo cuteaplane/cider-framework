@@ -91,6 +91,8 @@ int deallocate(uint64_t /*addr*/, uint64_t /*size*/) {
 
 namespace ipc {
 
+TranslatedWake* translated_wake() noexcept { return nullptr; }
+
 uint32_t kobject_port(mig::Kobj /*kind*/, uint64_t /*data*/) {
   using cider::k6_test::stubs;
   stubs().kobject_port_calls.fetch_add(1);
