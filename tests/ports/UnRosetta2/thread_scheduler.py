@@ -667,6 +667,24 @@ void suspend_resume() {
   CHECK(f.boundary(true).switched && f.state.thread_port==kChildPort && f.cpu.x[0]==0);
 }
 
+void mach_absolute_wait() {
+  fake_counter = 100;
+  Fixture f;
+  f.enable(true);
+  const auto before = f.cpu;
+  t::Result wait{.deferred = t::DeferredWait{{kMainPort, 1, t::kMachWaitUntilDomain}, 101, {}}};
+  CHECK(f.park(wait).kind == t::BoundaryKind::Idle);
+  CHECK(f.state.scheduler.next_deadline() == 101);
+  CHECK(!f.state.scheduler.wake_semaphore(kMainPort, true));
+  CHECK(f.resume_idle().kind == t::BoundaryKind::Idle);
+  fake_counter = 101;
+  CHECK(f.resume_idle().kind == t::BoundaryKind::Resume);
+  CHECK(!f.state.scheduler.next_deadline() && !f.cpu.x[0]);
+  CHECK(f.cpu.x[1] == before.x[1] && f.cpu.nzcv == before.nzcv && f.cpu.pc == before.pc);
+  wait.deferred->deadline = 0;
+  CHECK(f.park(wait).kind == t::BoundaryKind::Error);
+}
+
 void semaphore_waits() {
   fake_counter = 100;
   Fixture f;
@@ -703,6 +721,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   unfair_waits();
+  mach_absolute_wait(); std::cout<<"PASS absolute Mach deadline and status\n";
   semaphore_waits(); std::cout<<"PASS Mach semaphore wait, wake and timeout\n";
   suspend_resume(); std::cout<<"PASS Mach thread self-suspend, nested holds and deferred wake\n";
   if (argc > 1) return 0;

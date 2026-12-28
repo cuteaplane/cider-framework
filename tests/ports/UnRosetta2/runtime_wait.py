@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Private ulock and workloop waits through the real runtime on synthetic ARM64 code.
+"""Private ulock, workloop and Mach waits through the real runtime on synthetic ARM64 code.
 
 No firmware, Apple libraries, external processes or host synchronization
 objects are used by the fixtures. Run against each translated backend:
@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import guest
@@ -262,11 +263,37 @@ def replacement_case() -> bytes:
     return finish(a)
 
 
-def signal_case() -> bytes:
+def mach_wait(a: guest.Arm64, deadline_ns: int) -> None:
+    # Absolute ARM timebase 125/3 on the same monotonic epoch.
+    a.mov_const(0, (deadline_ns * 3 + 124) // 125)
+    a.mov_reg(1, 22)
+    a.cmp_reg(1, 1)  # Z and C set
+    call(a, -90)
+    a.b_cond(guest.COND_NE, "fail")
+    a.b_cond(guest.COND_CC, "fail")
+    same(a, 1, 22)
+
+
+def mach_deadline_case(deadline_ns: int) -> bytes:
+    a = guest.Arm64()
+    a.mov_const(22, WORD)
+    mach_wait(a, 0)
+    equal(a, 0, 0)
+    mach_wait(a, deadline_ns)
+    equal(a, 0, 0)
+    main_child_finish(a, "main_msg")
+    return finish(a)
+
+
+def signal_case(*, mach: bool = False) -> bytes:
     a = guest.Arm64()
     prepare_threads(a, signals=True)
-    wait(a, 22, WORD, 500_000)
-    result(a, EINTR, error=True)
+    if mach:
+        mach_wait(a, time.monotonic_ns() + 5_000_000_000)
+        equal(a, 0, 14)  # KERN_ABORTED
+    else:
+        wait(a, 22, WORD, 500_000)
+        result(a, EINTR, error=True)
     same(a, 1, 22)
     main_child_finish(a, "main_msg")
     child_entry(a)
@@ -279,11 +306,11 @@ def signal_case() -> bytes:
     a.emit(0xD65F03C0)  # ret; synthetic trampoline checks args itself
     a.label("trampoline")
     # ARM64 signal frame must already carry the completed wait return
-    # (interrupted with EINTR and original unmodified x1).
+    # (interrupted with the appropriate ABI status and original x1).
     a.mov_reg(24, 4)  # ucontext
     a.ldr64(6, 4, 48)  # mcontext
     a.ldr64(7, 6, 16)  # ARM threadstate x0
-    equal(a, 7, EINTR)
+    equal(a, 7, 14 if mach else EINTR)
     a.ldr64(7, 6, 24)  # x1: original waiting address
     same(a, 7, 22)
     a.mov_reg(0, 24)
@@ -319,25 +346,30 @@ def main() -> int:
                         help="run only ordinary private-word waits, without signals or workloops")
     args = parser.parse_args()
     env = dict(os.environ)
-    env["UNROSETTA2_ENABLE_SCHEDULER"] = "1"
     cases = [
         ("wake", wake_case, (b"MC", b"CM")),
         ("workloop_wake_delete", workloop_case, (b"MC",)),
         ("all_idle_deadlines", timeouts_case, (b"MC", b"CM")),
         ("mapping_replacement", replacement_case, (b"MC", b"CM")),
         ("signal_before_resume", signal_case, (b"MC", b"CM")),
+        ("mach_interrupt", lambda: signal_case(mach=True), (b"MC", b"CM")),
+        ("mach_deadline", mach_deadline_case, (b"M",)),
+        ("mach_single", mach_deadline_case, (b"M",)),
         ("sole_idle", sole_idle_case, (b"M",)),
     ]
     failures = 0
     for name, make, outputs in cases:
-        if args.ordinary_only and name in ("signal_before_resume", "workloop_wake_delete"):
+        if args.ordinary_only and (name.startswith("mach_") or
+                                   name in ("signal_before_resume", "workloop_wake_delete")):
             print(f"SKIP runtime_wait/{name}")
             continue
         with tempfile.TemporaryDirectory(prefix="cider-runtime-wait-") as tmp:
             root = Path(tmp) / "root"
             root.mkdir(mode=0o700)
             path = root / (name + ".macho")
-            path.write_bytes(make())
+            deadline_ns = time.monotonic_ns() + 200_000_000 if make is mach_deadline_case else 0
+            path.write_bytes(make(deadline_ns) if deadline_ns else make())
+            env["UNROSETTA2_ENABLE_SCHEDULER"] = "0" if name == "mach_single" else "1"
             try:
                 proc = subprocess.run(
                     [str(args.runner.resolve()), "--session-dir", tmp, "--", "/" + path.name], env=env,
@@ -348,7 +380,10 @@ def main() -> int:
                 print(f"FAIL runtime_wait/{name}: host test deadline expired")
                 failures += 1
                 continue
-            if proc.returncode != 0 or proc.stdout not in outputs or proc.stderr:
+            if time.monotonic_ns() < deadline_ns:
+                print(f"FAIL runtime_wait/{name}: returned before absolute guest deadline")
+                failures += 1
+            elif proc.returncode != 0 or proc.stdout not in outputs or proc.stderr:
                 failures += 1
                 print(f"FAIL runtime_wait/{name}: rc={proc.returncode} out={proc.stdout!r} "
                       f"err={proc.stderr[-800:]!r}")

@@ -61,6 +61,8 @@ inline constexpr size_t kMaxPendingWorkloopWakes = 16384;
 inline constexpr uint32_t kSleepDomain = 6;
 inline constexpr uint32_t kMutexDomain = 7;
 inline constexpr uint32_t kCondDomain = 8;
+// mach_wait_until uses absolute guest ticks and a Mach status, unlike BSD sleep.
+inline constexpr uint32_t kMachWaitUntilDomain = 9;
 constexpr bool private_word_domain(uint32_t domain) {
   return domain == 1 || domain == 2 || domain == kMutexDomain || domain == kCondDomain;
 }

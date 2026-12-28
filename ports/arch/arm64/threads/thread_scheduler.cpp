@@ -604,7 +604,8 @@ void Scheduler::poll_waits(Guest& guest) {
   if (!deferred_waits_enabled()) return;
   directory_.cancel_invalidated([&](const threads::WaitAddress& address) {
     if (address.domain == kSemaphoreDomain || address.domain == kWorkloopSyncDomain ||
-        address.domain == kOrdinaryQueueDomain || address.domain == kSleepDomain) return true;
+        address.domain == kOrdinaryQueueDomain || address.domain == kSleepDomain ||
+        address.domain == kMachWaitUntilDomain) return true;
     return private_word_domain(address.domain) &&
         guest.wait_identity(address.address, sizeof(uint32_t), Read) == address.mapping_epoch;
   });
@@ -667,15 +668,21 @@ Boundary Scheduler::park_boundary(Guest& guest, LocalState& local, SignalActions
   }
 
   // Semaphore, workloop and sleep waits use process-local keys, never guest
-  // pointers. A zero deadline means indefinite for the first two. Completion
-  // writes a Mach status in x0 (sleep uses the BSD errno completion path).
+  // pointers. A zero deadline means indefinite for the first two. Absolute
+  // Mach waits and relative BSD sleeps have different return conventions.
+  const bool mach_sleep = wait.address.domain == kMachWaitUntilDomain;
+  const bool sleep = mach_sleep || wait.address.domain == kSleepDomain;
   if (wait.address.domain == kSemaphoreDomain || wait.address.domain == kWorkloopSyncDomain ||
-      wait.address.domain == kSleepDomain) {
+      sleep) {
     if (!wait.address.address || !wait.address.mapping_epoch ||
-        ((wait.address.domain == kSemaphoreDomain || wait.address.domain == kSleepDomain) &&
+        ((wait.address.domain == kSemaphoreDomain || sleep) &&
          wait.address.mapping_epoch != 1) ||
-        (wait.address.domain == kSleepDomain && !wait.deadline))
+        (sleep && !wait.deadline) || (mach_sleep && wait.address.address != previous))
       return {BoundaryKind::Error, d::EINVAL_};
+    if (mach_sleep && ss::deliverable(local.pending_signals, process_pending_, local.signal_mask)) {
+      cpu.x[0] = 14;  // KERN_ABORTED before parking
+      return boundary(guest, local, actions, cpu, guest_pid, true);
+    }
     // A SYNC_WAKE already received for this (workloop, thread) is retained
     // in the knote's sticky woken bit upstream. Consume it and keep the
     // caller runnable rather than parking until a wake that cannot be replayed.
@@ -780,6 +787,9 @@ Boundary Scheduler::resume_selected(Guest& guest, LocalState& local, SignalActio
     } else if (address.domain == kSemaphoreDomain) {
       cpu.x[0] = *completion == threads::WaitCompletion::woken ? 0 :
                  *completion == threads::WaitCompletion::timed_out ? 49 : 14;
+    } else if (address.domain == kMachWaitUntilDomain) {
+      // No BSD carry or x1 writeback. A cancelled wait is KERN_ABORTED.
+      cpu.x[0] = *completion == threads::WaitCompletion::timed_out ? 0 : 14;
     } else if (address.domain == kSleepDomain) {
       const int err = *completion == threads::WaitCompletion::timed_out ? d::ETIMEDOUT_ :
                       *completion == threads::WaitCompletion::cancelled ? d::EINTR_ :

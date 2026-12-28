@@ -2232,6 +2232,25 @@ void dispatch(Guest& guest, Trap& trap) {
           // macx_triggers / backing_store_suspend / backing_store_recovery:
           // there is no host swap or kernel backing-store daemon to drive.
           result = 0;
+        } else if (magnitude == gen::M_mach_wait_until_trap) {
+          // ARM absolute deadlines are in the guest timebase, not the
+          // nanoseconds expected by the host commpage implementation.
+          const uint64_t deadline = args[0];
+          auto* state = g_services->thread_state;
+          result = 0;
+          if (deadline > counter_ticks()) {
+            if (state && state->scheduler.deferred_waits_enabled()) {
+              g_services->deferred_wait = thread::DeferredWait{
+                  {state->thread_port, 1, thread::kMachWaitUntilDomain}, deadline, {}};
+            } else {
+              namespace pc = upstream::platform_clock;
+              const uint64_t ns = pc::guest_deadline_ns(deadline, pc::arm64_provider);
+              const timespec ts{static_cast<time_t>(ns / 1000000000),
+                                static_cast<long>(ns % 1000000000)};
+              const int err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+              if (err) result = err == EINTR ? 14 : 4;  // KERN_ABORTED / KERN_INVALID_ARGUMENT
+            }
+          }
         } else if (magnitude >= 91 && magnitude <= 95) {
           // mk_timer_create/destroy/arm/cancel/arm_leeway.
           if (magnitude == 91) {
