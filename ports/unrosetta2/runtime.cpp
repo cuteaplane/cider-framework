@@ -1097,7 +1097,7 @@ bsd::Result exec_call(Guest& guest, const uint64_t* args);
 bsd::Result posix_spawn_call(Guest& guest, const uint64_t* args);
 bool scheduler_requested();
 bool poll_idle_workloops(Guest& guest, thread::State& state) {
-  idroid::kevent::prune_idle_workloops();
+  const bool named_pending = idroid::kevent::idle_workloops_pending();
   // Process-wide events are independent of named workloops. At idle no
   // runnable worker can be draining the manager queue.
   for (bool manager : {true, false}) {
@@ -1123,6 +1123,7 @@ bool poll_idle_workloops(Guest& guest, thread::State& state) {
   }
   if (g_workloop_ids.empty()) return false;
   thread::sync_workloop_mirrors(guest);
+  if (!named_pending) return false;
   constexpr size_t kWqEventListLen = 16;
   constexpr size_t kWqEventSize = 72;
   constexpr size_t kWqDataSize = 32 * 1024;

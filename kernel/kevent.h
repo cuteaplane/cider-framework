@@ -86,7 +86,9 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
 // Updates a workloop's tracked servicer/owner port when the serving thread's Mach port
 // name changes (for example after the guest drops its TSD send right and calls thread_self).
 void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread);
-void prune_idle_workloops();
+// Prune stale owners and sample regular files under the event lock. This
+// snapshot is a hint for the idle poller and never claims a servicer.
+bool idle_workloops_pending();
 void debug_workloop_state(uint64_t id, uint32_t* owner, uint32_t* servicer,
                           int* servicing, int* requested, uint16_t* active_head);
 

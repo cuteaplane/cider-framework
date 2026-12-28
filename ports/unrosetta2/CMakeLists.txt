@@ -277,6 +277,8 @@ if(CIDER_BUILD_TESTS)
   cider_add_arm_model_test(unrosetta2_event_readiness_scan
     "${_unrosetta2_test_src}/event_readiness_scan_test.cpp"
     "${_unrosetta2_arm_src}/threads/event_readiness_scan.cpp")
+  cider_add_arm_kernel_test(unrosetta2_idle_workloops cider_arm64_vm
+    "${_unrosetta2_test_src}/idle_workloops_test.cpp")
   cider_add_arm_kernel_test(unrosetta2_guest_memory_bounds_regression cider_arm64_vm
     "${_unrosetta2_test_src}/guest_memory_bounds_regression_test.cpp")
   # Keep the fixture's fail-fast nonordinary callbacks. Link the real kevent

@@ -2228,9 +2228,7 @@ void try_reclaim_closed_kq(int kq) {
   }
 }
 
-int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t* data_bottom, bool stack_data,
-            int manager = -1, bool skip_wl = false) {
-  if (max <= 0) return 0;
+void refresh_regular_reads() {
   // Regular files are level-triggered vnode reads, not epoll descriptors. Sample
   // them on every collection so a file that became non-empty after registration
   // is activated without changing pipe/socket/device handling.
@@ -2241,6 +2239,12 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t* data_bottom
     if (regular_file_available(static_cast<int>(k.kev.ident), &available) && available > 0)
       activate(i);
   }
+}
+
+int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t* data_bottom, bool stack_data,
+            int manager = -1, bool skip_wl = false) {
+  if (max <= 0) return 0;
+  refresh_regular_reads();
   int cands[128];
   int nc = 0;
   int n = 0;
@@ -2770,13 +2774,20 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   return n;
 }
 
-void prune_idle_workloops() {
+bool idle_workloops_pending() {
   KevHold h;
+  // Regular files have no epoll wakeup. Sample once before treating empty
+  // active lists as idle, even when no thread request has been posted.
+  refresh_regular_reads();
+  bool pending = false;
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used || !q.wl_id) continue;
     prune_workloop_owner(q);
+    // Collect also consumes outstanding requests after the event went away.
+    if (q.active_head || q.requested) pending = true;
   }
+  return pending;
 }
 
 void debug_workloop_state(uint64_t id, uint32_t* owner, uint32_t* servicer,
