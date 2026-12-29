@@ -12,6 +12,10 @@ Only the runtime validates eligibility against the installed guest mappings.
 Samples measure CPU residency. The report sums the first observed compile
 cost per process for sampled entries, and excludes ambiguous FPCRs and
 inherited entries without a matching local compilation.
+
+For cold interactions, use --first-compile-pid HOST_PID on one complete log.
+This mode ranks first observed block translations by elapsed time, including
+blocks with no JIT samples. Window bounds apply to completion timestamps.
 """
 
 import argparse
@@ -132,6 +136,37 @@ def collect(paths, names, cache, legacy_fpcr=None):
     return hot
 
 
+def first_compiles(path, names, cache, pid, start, end):
+    # Keep earlier translations in view even when ranking a late gesture.
+    # A recompile after eviction is not new work for a cold-start list.
+    first = {}
+    for (owner, _, _, pc), time, fpcr, size, ns in records(path, names, True, False, cache.uuid):
+        if owner != pid or not 0 <= time < end or pc % 4 or not cache.base <= pc < cache.end:
+            continue
+        key = pc, fpcr
+        if key not in first or time < first[key][0]:
+            first[key] = time, ns, size
+
+    def priority(key):
+        time, ns, _ = first[key]
+        return -ns, time, key
+
+    eligible = (key for key, row in first.items() if row[0] >= start)
+    for key in sorted(eligible, key=priority):
+        yield key, first[key]
+
+
+def sampled(stats, rank):
+    def priority(key):
+        h = stats[key]
+        score = {"samples": h.samples, "processes": len(h.processes), "compile": h.first_ns}
+        return -score[rank], -h.samples, key
+
+    for key in sorted(stats, key=priority):
+        h = stats[key]
+        yield key, (h.samples, len(h.processes), len(h.logs), h.first_ns, h.hot_size)
+
+
 def read_at(path, offset, n):
     with path.open("rb") as f:
         f.seek(offset)
@@ -139,6 +174,18 @@ def read_at(path, offset, n):
     if len(data) != n:
         raise ValueError(f"short DSC read in {path.name}")
     return data
+
+
+def bounded(code):
+    """Mirror pretranslate.cpp's conservative stop set. The JIT checks again."""
+    for i in range(0, min(len(code), 64 * 4) - 3, 4):
+        op, = struct.unpack_from("<I", code, i)
+        if ((op & 0x7c000000) in (0x14000000, 0x34000000) or
+                (op & 0xff000010) == 0x54000000 or
+                (op & 0xfffffc1f) in (0xd61f0000, 0xd63f0000, 0xd65f0000) or
+                (op & 0xffe0001f) == 0xd4000001):
+            return True
+    return False
 
 
 class Cache:
@@ -208,7 +255,7 @@ class Cache:
             return uid, start, end
         return None
 
-    def entry(self, pc, fpcr):
+    def entry(self, pc, fpcr, *, require_bound=False):
         j = bisect.bisect_right(self.files, pc, key=itemgetter(0)) - 1
         i = bisect.bisect_right(self.images, pc, key=itemgetter(0)) - 1
         if min(i, j) < 0 or not (span := self.mapping(j)):
@@ -221,7 +268,10 @@ class Cache:
         image = self.image(path, addr - base)
         if not image or not image[1] <= pc < image[2]:
             return None
-        digest = hashlib.sha256(read_at(path, page - base, PAGE)).hexdigest()
+        data = read_at(path, page - base, PAGE)
+        if require_bound and not bounded(memoryview(data)[pc - page:image[2] - page]):
+            return None
+        digest = hashlib.sha256(data).hexdigest()
         return f"{pc:x} {fpcr:x} {ordinal} {pc - addr:x} {image[0]} {digest}"
 
 
@@ -230,7 +280,12 @@ def main():
     ap.add_argument("--dsc", type=Path, required=True, help="main dyld_shared_cache_arm64e")
     ap.add_argument("--name", action="append", help="exact process name, repeatable")
     ap.add_argument("--limit", type=int, default=64)
-    ap.add_argument("--rank", choices=("samples", "compile", "processes"), default="samples")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--rank", choices=("samples", "compile", "processes"), default="samples")
+    mode.add_argument("--first-compile-pid", type=int,
+                      help="rank first translations in one host PID, including unsampled blocks")
+    ap.add_argument("--start-us", type=int, help="inclusive monotonic start for first compilations")
+    ap.add_argument("--end-us", type=int, help="exclusive monotonic end for first compilations")
     ap.add_argument("--legacy-fpcr", type=lambda s: int(s, 0),
                     help="historical hotpc27 only, explicitly assume this FPCR")
     ap.add_argument("--report", action="store_true", help="write selected statistics to stderr")
@@ -238,33 +293,41 @@ def main():
     args = ap.parse_args()
     if not 1 <= args.limit <= 256 or (args.legacy_fpcr or 0) & ~FPCR_MASK:
         ap.error("limit must be 1..256 and FPCR must be a Dynarmic descriptor FPCR")
+    cold = args.first_compile_pid is not None
+    start = 0 if args.start_us is None else args.start_us
+    end = 1 << 64 if args.end_us is None else args.end_us
+    if cold:
+        if len(args.logs) != 1 or args.first_compile_pid <= 0 or args.legacy_fpcr is not None:
+            ap.error("--first-compile-pid requires a positive host PID and one ur2p1 log")
+        if not 0 <= start < end:
+            ap.error("expected 0 <= start-us < end-us")
+    elif args.start_us is not None or args.end_us is not None:
+        ap.error("time bounds require --first-compile-pid")
     if args.legacy_fpcr is not None:
         print(f"hotpc27 has no FPCR or compile records. Assuming FPCR={args.legacy_fpcr:#x}",
               file=sys.stderr)
     cache = Cache(args.dsc)
-    stats = collect(args.logs, args.name, cache, args.legacy_fpcr)
-
-    def priority(key):
-        h = stats[key]
-        score = {"samples": h.samples, "processes": len(h.processes), "compile": h.first_ns}
-        return -score[args.rank], -h.samples, key
+    if cold:
+        candidates = first_compiles(args.logs[0], args.name, cache, args.first_compile_pid, start, end)
+    else:
+        candidates = sampled(collect(args.logs, args.name, cache, args.legacy_fpcr), args.rank)
 
     entries = []
     if args.report:
-        print("pc fpcr samples processes logs first_compile_ns_sum max_hot_bytes", file=sys.stderr)
-    for key in sorted(stats, key=priority):
-        line = cache.entry(*key)
+        print("pc fpcr end_us first_compile_ns hot_bytes" if cold else
+              "pc fpcr samples processes logs first_compile_ns_sum max_hot_bytes", file=sys.stderr)
+    for key, fields in candidates:
+        line = cache.entry(*key, require_bound=cold)
         if not line:
             continue
         entries.append(line)
         if args.report:
-            h = stats[key]
-            print(f"{key[0]:x} {key[1]:x}", h.samples, len(h.processes), len(h.logs),
-                  h.first_ns, h.hot_size, file=sys.stderr)
+            print(f"{key[0]:x} {key[1]:x}", *fields, file=sys.stderr)
         if len(entries) == args.limit:
             break
     if not entries:
-        ap.error("no eligible samples with matching block records and DSC __text")
+        ap.error("no eligible first compilations in DSC __text" if cold else
+                 "no eligible samples with matching block records and DSC __text")
     print("ur2-aot-v1", cache.uuid, f"{cache.base:x}", len(entries))
     print(*entries, sep="\n")
 

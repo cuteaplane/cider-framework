@@ -5,7 +5,8 @@
 import gzip
 import hashlib
 from pathlib import Path
-from struct import pack_into
+import runpy
+from struct import pack, pack_into
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,16 @@ def cache(root):
 
 
 def main():
+    bounded = runpy.run_path(str(BUILDER))["bounded"]
+    ret = pack("<I", 0xd65f03c0)
+    assert bounded(bytes(63 * 4) + ret)
+    assert not bounded(bytes(64 * 4) + ret)
+    assert not bounded(ret[:3])
+    for op in (0x14000001, 0x94000001, 0x54000021, 0xb5000000, 0x37000000,
+               0xd61f0020, 0xd63f0020, 0xd4000021):
+        assert bounded(pack("<I", op))
+    assert not bounded(pack("<III", 0x54000010, 0xd4000022, 0xd503201f))
+
     with tempfile.TemporaryDirectory(prefix="ur2-aot-") as tmp:
         d = Path(tmp)
         root = d / "root"
@@ -95,15 +106,53 @@ ur2p1 sample 7 Finder 4 4 jit 18400 0
         assert build("--name", "Finder", "--limit", "1", "--rank", "compile",
                      trace).stdout.splitlines() == [header + "1", rows[1]]
         assert "18400 0 2 1 1 10 16" in build("--name", "Finder", trace).stderr
+        # No JIT samples. The two FPCRs are independent. Blocks seen before
+        # the window remain ineligible after an eviction or reordered log.
+        cold = d / "cold"
+        cold.write_text("""ur2p1 block 1 Finder 8 18400 0 aa00 16 220
+ur2p1 block 1 Finder 3 18400 0 ab00 16 15
+ur2p1 block 1 Finder 4 18404 400000 ab10 32 5
+ur2p1 block 1 Finder 5 18404 0 ab20 32 10
+ur2p1 reset 1 Finder 6
+ur2p1 block 1 Finder 7 18404 400000 ab30 32 700
+ur2p1 block 1 Finder 9 18400 400000 ab40 32 800
+ur2p1 block 2 Finder 5 18400 0 ab50 16 999
+ur2p1 block 1 Finder 4 18408 0 ab60 16 999
+ur2p1 block 1 Finder 4 18402 0 ab70 16 999
+""")
+        window = ("--first-compile-pid", "1", "--start-us", "4", "--end-us", "9")
+        p = build(*window, cold)
+        assert p.stdout.splitlines() == [header + "2", rows[1].replace("400000", "0", 1), rows[1]]
+        assert p.stderr.splitlines()[1:] == ["18404 0 5 10 32", "18404 400000 4 5 32"]
+        assert build(*window, "--limit", "1", cold).stdout.splitlines()[0] == header + "1"
+        build(*window, trace, ok=False)
+        build("--start-us", "4", trace, ok=False)
+        build("--first-compile-pid", "0", trace, ok=False)
+        build(*window, "--name", "Dock", cold, ok=False)
+        build(*window, "--rank", "samples", cold, ok=False)
+        build(*window, "--legacy-fpcr", "0", cold, ok=False)
+        build(*window, "--end-us", "4", cold, ok=False)
+        build(*window, cold, trace, ok=False)
+        build(cold, ok=False)
         build("--name", "Find", trace, ok=False)
         build("--limit", "257", trace, ok=False)
         bad = d / "mismatch"
         bad.write_text("ur2p1 cache 1 Finder 1 22222222-2222-2222-2222-222222222222\n")
         assert "UUID" in build(trace, bad, ok=False).stderr
+        assert "UUID" in build(*window, bad, ok=False).stderr
         old = d / "old"
         old.write_text("hotpc27 finder 1 1 3 18400 0\n")
         build(old, ok=False)
         assert build("--legacy-fpcr", "0", old).stdout.splitlines() == [header + "1", rows[0]]
+        # A stop after __text must not make a candidate eligible.
+        with path.with_suffix(".01").open("r+b") as stream:
+            stream.seek(PAGE + 1028)
+            stream.write(pack("<I", 0xd503201f) + ret)
+        build(*window, cold, ok=False)
+        updated = hashlib.sha256(path.with_suffix(".01").read_bytes()[PAGE:]).hexdigest()
+        assert updated != digest
+        assert build("--first-compile-pid", "1", trace).stdout.splitlines() == [
+            header + "1", rows[0].replace(digest, updated)]
         with path.with_suffix(".01").open("r+b") as stream:
             stream.seek(88)
             stream.write(b"x")
