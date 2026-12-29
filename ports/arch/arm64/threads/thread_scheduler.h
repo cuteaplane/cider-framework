@@ -142,6 +142,17 @@ class Scheduler {
   bool enabled() const { return enabled_; }
   bool deferred_waits_enabled() const { return enabled_ && complete_wait_; }
   size_t live_count() const { return directory_.size(); }
+  // Executor only, during a trap. Snapshot without polling, waking or rotating.
+  int trace_runnable_peers() const noexcept {
+    const uint32_t current = directory_.current();
+    if (!deferred_waits_enabled() || !directory_.runnable(current)) return -1;
+    int peers = 0;
+    for (const auto& [port, record] : directory_)
+      if (port != current && !record.suspend_count &&
+          record.state == upstream::threads::ThreadState::runnable)
+        ++peers;
+    return peers;
+  }
   std::optional<uint64_t> next_deadline() const { return directory_.next_deadline(); }
   // Validate the exact current mapping epoch again before claiming a wake.
   size_t wake_semaphore(uint32_t name, bool all) {

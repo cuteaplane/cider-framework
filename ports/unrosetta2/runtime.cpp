@@ -6,6 +6,7 @@
 #include "upstream/machine/platform_clock.h"
 #include "upstream/boot/desktop_services.h"
 #include "upstream/devices/display/translated_gpu_wait.h"
+#include "upstream/devices/display/display_trace.h"
 #include "iosurface.h"
 #include "arch/arm64/exec/backend.h"
 #ifdef CIDER_UNROSETTA2_PROFILE
@@ -3615,6 +3616,13 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
 int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
                 ProcessContext& process, idroid::ThreadHost* main_host,
                 bool enable_scheduler) {
+  if (devices::display::trace::enabled) {
+    // No retained Guest or scheduler pointer across exec, fork or teardown.
+    devices::display::trace::runnable_peers = []() noexcept -> int {
+      const auto* state = g_services ? g_services->thread_state : nullptr;
+      return state ? state->scheduler.trace_runnable_peers() : -1;
+    };
+  }
   ThreadHosts hosts;
   hosts.main = main_host;
   if (main_host) {

@@ -116,6 +116,13 @@ def parse_event(kind, fields):
                    host=uint(fields["host"], 1), waits=uint(fields["waits"], 32), wait_ns=uint(fields["wait_ns"]))
         if row["wait_ns"] > row["call_ns"] - row["entry_ns"] or (not row["waits"] and row["wait_ns"]):
             raise ValueError("invalid producer waits")
+        if "peers" in fields:
+            for name in ("peers", "rpc_cpu_ns"):
+                row[name] = -1 if fields[name] == "-1" else uint(fields[name])
+            row.update(raw_waits=uint(fields["raw_waits"]), raw_signals=uint(fields["raw_signals"]),
+                       copied=uint(fields["copied"], 1))
+            if row["peers"] > 63 or not row["waits"] <= row["raw_waits"] <= 5 or row["raw_signals"] > 5:
+                raise ValueError("invalid SwapEnd snapshot")
     elif kind == "frame-pointer":
         row.update(merged=uint(fields["merged"], 1), depth=uint(fields["depth"], 32))
     else:
@@ -325,6 +332,16 @@ def summarize(frames, records, start, end, inputs=()):
             entry = call["entry_ns"]
             entries.append(entry)
             adapter["entry_to_call"].append(call["call_ns"] - entry)
+            if "peers" in call:
+                counts["swap_snapshots"] += 1
+                counts["rpc_copied"] += call["copied"]
+                if call["rpc_cpu_ns"] >= 0:
+                    adapter["rpc_thread_cpu"].append(call["rpc_cpu_ns"])
+                if call["peers"] >= 0:
+                    rpc = call["return_ns"] - call["call_ns"]
+                    adapter["rpc_with_peer" if call["peers"] else "rpc_without_peer"].append(rpc)
+                    if call["peers"] and not (call["raw_waits"] or call["raw_signals"]):
+                        adapter["rpc_peer_no_events"].append(rpc)
             if call["waits"]:
                 adapter["event_wait_sum"].append(call["wait_ns"])
             adapter["call_to_start"].append(begin - call["call_ns"])
@@ -389,6 +406,12 @@ def summarize(frames, records, start, end, inputs=()):
         notes.append("Adapter intervals use confirmed submissions only. Event waits are summed per waiting call.")
     elif records["adapter_calls"]:
         notes.append("No confirmed adapter match. Need swap_id, surface and a unique enclosing present RPC.")
+    if counts["swap_snapshots"]:
+        notes.extend([
+            "Peers are other runnable guest threads immediately before present. No new work is polled.",
+            "RPC thread CPU brackets the call, including clock costs. Wall time can include descheduling.",
+            "No-events excludes all decoded wait and signal ports. Neither peers nor waits establish safe overlap.",
+        ])
     if inputs:
         notes.extend([
             "Pointer and HID records are selected by entry time and have no common ID with each other or frames.",

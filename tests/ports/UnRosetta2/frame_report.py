@@ -67,6 +67,25 @@ class FrameReport(unittest.TestCase):
         both = self.combined(lines, boot)
         self.assertEqual(both["adapter_ms"]["entry_interval"]["p50"], 50)
 
+    def test_swap_snapshots(self):
+        lines = [frame(1) + " swap_id=7", frame(2, offset=50*MS) + " swap_id=8"]
+        suffix = " raw_waits=2 raw_signals=1 copied=1"
+        a = adapter(7) + " peers=0 rpc_cpu_ns=12345" + suffix
+        b = (adapter(8, offset=50*MS).replace("waits=2 wait_ns=4000000", "waits=0 wait_ns=0")
+             + " peers=3 rpc_cpu_ns=0 raw_waits=0 raw_signals=0 copied=1")
+        report = self.combined(lines, [a, b])
+        self.assertEqual(report["counts"]["rpc_copied"], 2)
+        self.assertEqual(report["adapter_ms"]["rpc_thread_cpu"]["max"], 0.012345)
+        self.assertEqual(report["adapter_ms"]["rpc_with_peer"]["n"], 1)
+        self.assertEqual(report["adapter_ms"]["rpc_without_peer"]["n"], 1)
+        self.assertEqual(report["adapter_ms"]["rpc_peer_no_events"]["mean"], 36)
+        unknown = self.combined(lines, [adapter(7) + " peers=-1 rpc_cpu_ns=-1" + suffix])
+        self.assertNotIn("rpc_thread_cpu", unknown["adapter_ms"])
+        self.assertNotIn("rpc_without_peer", unknown["adapter_ms"])
+        self.assertEqual(self.combined(lines, [a.replace("peers=0", "peers=64"), a[:-1],
+                                             a.replace("raw_waits=2", "raw_waits=0")])
+                         ["log"]["malformed_boot"], 3)
+
     def test_adapter_rejects_missing_ambiguous_or_outside_rpc(self):
         lines = [frame(1) + " swap_id=4", frame(2) + " swap_id=5", frame(3) + " swap_id=5",
                  frame(4) + " swap_id=6", frame(5), frame(6, op="swap", result="0x5") + " swap_id=7"]

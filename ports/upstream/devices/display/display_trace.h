@@ -13,11 +13,14 @@ inline const bool enabled = [] {
   return value && std::strcmp(value, "1") == 0;
 }();
 
+// Optional executor-side snapshot. Never access a scheduler from a worker.
+inline thread_local int (*runnable_peers)() noexcept = nullptr;
+
 // The GPU ledger uses this host clock. Guest Mach ticks and SwapEnd's
 // requested presentation time are different domains.
-inline uint64_t now_ns() {
+inline uint64_t now_ns(clockid_t clock = CLOCK_MONOTONIC) {
   timespec ts{};
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  if (clock_gettime(clock, &ts) != 0) return 0;
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 

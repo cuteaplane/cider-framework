@@ -227,15 +227,22 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
       // Keep since_ns zero. A nonzero value changes GPU placement and
       // frame hints. Join the receiver's ledger offline by swap, surface
       // and containment in this synchronous RPC instead.
+      const int peers = timing_.entry_ns && dd::trace::runnable_peers
+                            ? dd::trace::runnable_peers() : -1;
+      const uint64_t cpu = timing_.entry_ns ? dd::trace::now_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
       const uint64_t call = timing_.entry_ns ? dd::trace::now_ns() : 0;
       on_host = idroid::gpu::present_surface(surface, &copied, 0, period_ns, swap.id, 0);
       if (call) {
         const uint64_t returned = dd::trace::now_ns();
+        const uint64_t cpu_end = dd::trace::now_ns(CLOCK_THREAD_CPUTIME_ID);
+        const long long cpu_ns = cpu && cpu_end >= cpu ? static_cast<long long>(cpu_end - cpu) : -1;
         std::fprintf(stderr, "frame-swap: swap_id=%u surface=%u host=%d waits=%u wait_ns=%llu "
-                             "entry_ns=%llu call_ns=%llu return_ns=%llu\n",
+                             "entry_ns=%llu call_ns=%llu return_ns=%llu peers=%d rpc_cpu_ns=%lld "
+                             "raw_waits=%zu raw_signals=%zu copied=%d\n",
                      swap.id, surface, on_host, timing_.waits, static_cast<unsigned long long>(timing_.wait_ns),
                      static_cast<unsigned long long>(timing_.entry_ns), static_cast<unsigned long long>(call),
-                     static_cast<unsigned long long>(returned));
+                     static_cast<unsigned long long>(returned), peers, cpu_ns,
+                     swap.waits.size(), swap.signals.size(), copied);
       }
     }
     if (g_trace_mobile)

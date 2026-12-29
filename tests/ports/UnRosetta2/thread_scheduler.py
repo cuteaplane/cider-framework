@@ -714,12 +714,42 @@ void semaphore_waits() {
   CHECK(f.boundary(true).switched && f.cpu.x[0] == 0);
 }
 
+void snapshot_peers() {
+  Fixture f;
+  auto& s = f.state.scheduler;
+  CHECK(s.trace_runnable_peers() == -1);
+  f.enable(true);
+  f.register_pthread();
+  CHECK(s.trace_runnable_peers() == 0);
+  CHECK(f.call(B_bsdthread_create,{kFunc,42,kChildStack,kPthread,0x01000000}).v0 == kPthread);
+  CHECK(s.trace_runnable_peers() == 1);
+  CHECK(!s.change_suspend_count(kChildPort,true) && s.trace_runnable_peers() == 0);
+  CHECK(!s.change_suspend_count(kChildPort,false) && s.trace_runnable_peers() == 1);
+  auto poll = std::make_shared<t::OrdinaryQueuePoll>();
+  bool done = false;
+  int polls = 0;
+  poll->poll = [&](Guest&) -> std::optional<cider::upstream::threads::UlockResult> {
+    ++polls;
+    if (!done) return std::nullopt;
+    return cider::upstream::threads::UlockResult{0,42};
+  };
+  t::Result wait{.deferred=t::DeferredWait{{kMainPort,f.state.tid,t::kOrdinaryQueueDomain},0,{},poll}};
+  CHECK(f.park(wait).switched && f.state.thread_port==kChildPort);
+  done = true;
+  const int before = polls;
+  CHECK(s.trace_runnable_peers() == 0 && before == polls);
+  CHECK(f.boundary(true).switched && f.state.thread_port==kMainPort && f.cpu.x[0]==42);
+  CHECK(s.trace_runnable_peers() == 1);
+  std::cout<<"PASS peer snapshot ignores suspended and parked threads without polling or rotating\n";
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && !std::strcmp(argv[1],"--ulock-only")) {
     unfair_waits(); virtual_waits(); invalidated_wait_and_signal(); woken_then_remapped();
     std::cout<<"PASS private ulock, unfair contention, timeout, NO_ERRNO and invalidation\n";
     return 0;
   }
+  snapshot_peers();
   unfair_waits();
   mach_absolute_wait(); std::cout<<"PASS absolute Mach deadline and status\n";
   semaphore_waits(); std::cout<<"PASS Mach semaphore wait, wake and timeout\n";
