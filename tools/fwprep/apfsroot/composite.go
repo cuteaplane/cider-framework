@@ -278,28 +278,19 @@ type cnode struct {
 
 func (n *cnode) v() *fsvol { return n.c.vols[n.vol] }
 
-func (n *cnode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+func (n *cnode) fillAttr(out *fuse.Attr) {
 	if n.link != "" {
 		out.Mode = syscall.S_IFLNK | 0o777
 		out.Size = uint64(len(n.link))
 		out.Nlink = 1
 		out.Uid, out.Gid = mapOwner(0, 0)
-		return 0
+		return
 	}
-	size, mode, uid, gid, err := n.v().stat(n.id)
-	if err != nil {
-		out.Mode = dtToSysMode(n.typ)
-		out.Uid, out.Gid = mapOwner(0, 0)
-		return 0
-	}
-	out.Mode = toSysMode(mode)
-	out.Size = uint64(size)
-	out.Uid, out.Gid = mapOwner(uid, gid)
-	if mode.IsDir() {
-		out.Nlink = 2
-	} else {
-		out.Nlink = 1
-	}
+	fillInodeAttr(out, n.v(), n.id, n.typ)
+}
+
+func (n *cnode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	n.fillAttr(&out.Attr)
 	return 0
 }
 
@@ -311,9 +302,7 @@ func (n *cnode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*f
 	cvol, csub, isSym, tgt := n.c.route(childLogical)
 	if isSym {
 		child := &cnode{c: n.c, logical: childLogical, link: tgt, typ: uint16(types.DT_LNK)}
-		out.Mode = syscall.S_IFLNK | 0o777
-		out.Size = uint64(len(tgt))
-		out.Uid, out.Gid = mapOwner(0, 0)
+		child.fillAttr(&out.Attr)
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFLNK, Ino: n.c.symIno(childLogical)}), 0
 	}
 	// Fast path: the child stays on the parent's volume, so a single cached
@@ -342,14 +331,7 @@ func (n *cnode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*f
 	}
 	child := &cnode{c: n.c, logical: childLogical, vol: cvol, id: ent.ID, typ: ent.Type}
 	modeType := dtToSysMode(ent.Type)
-	if size, mode, uid, gid, e := n.c.vols[cvol].stat(ent.ID); e == nil {
-		out.Mode = toSysMode(mode)
-		out.Size = uint64(size)
-		out.Uid, out.Gid = mapOwner(uid, gid)
-	} else {
-		out.Mode = modeType
-		out.Uid, out.Gid = mapOwner(0, 0)
-	}
+	child.fillAttr(&out.Attr)
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: modeType, Ino: n.c.ino(cvol, ent.ID)}), 0
 }
 

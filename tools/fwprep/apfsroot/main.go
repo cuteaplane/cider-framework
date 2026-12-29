@@ -266,21 +266,30 @@ func mapOwner(uid, gid uint32) (uint32, uint32) {
 	return uid, gid
 }
 
-func (n *node) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	size, mode, uid, gid, err := n.vol.stat(n.id)
+// LOOKUP populates the kernel's attribute cache just like GETATTR. A live
+// entry with zero links would look unlinked to an EVFILT_VNODE watcher.
+type inodeStatSource interface {
+	stat(id uint64) (int64, iofs.FileMode, uint32, uint32, error)
+}
+
+func fillInodeAttr(out *fuse.Attr, v inodeStatSource, id uint64, typ uint16) {
+	size, mode, uid, gid, err := v.stat(id)
 	if err != nil {
-		out.Mode = dtToSysMode(n.typ)
+		out.Mode = dtToSysMode(typ)
 		out.Uid, out.Gid = mapOwner(0, 0)
-		return 0
-	}
-	out.Mode = toSysMode(mode)
-	out.Size = uint64(size)
-	out.Uid, out.Gid = mapOwner(uid, gid)
-	if mode.IsDir() {
-		out.Nlink = 2
 	} else {
-		out.Nlink = 1
+		out.Mode = toSysMode(mode)
+		out.Size = uint64(size)
+		out.Uid, out.Gid = mapOwner(uid, gid)
 	}
+	out.Nlink = 1
+	if out.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+		out.Nlink = 2
+	}
+}
+
+func (n *node) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	fillInodeAttr(&out.Attr, n.vol, n.id, n.typ)
 	return 0
 }
 
@@ -303,14 +312,7 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	}
 	child := &node{vol: n.vol, id: found.ID, typ: found.Type}
 	modeType := dtToSysMode(found.Type)
-	if size, mode, uid, gid, e := n.vol.stat(found.ID); e == nil {
-		out.Mode = toSysMode(mode)
-		out.Size = uint64(size)
-		out.Uid, out.Gid = mapOwner(uid, gid)
-	} else {
-		out.Mode = modeType
-		out.Uid, out.Gid = mapOwner(0, 0)
-	}
+	fillInodeAttr(&out.Attr, child.vol, child.id, child.typ)
 	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: modeType, Ino: found.ID})
 	return inode, 0
 }
