@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2022 MerryMage
+
+--- a/dynarmic/backend/x64/emit_x64_memory.h
++++ b/dynarmic/backend/x64/emit_x64_memory.h
+@@ -3,4 +3,6 @@
+  * SPDX-License-Identifier: 0BSD
+  */
++
++#include "arch/arm64/fastmem/window.h"
+
+ #include <mcl/bit_cast.hpp>
+@@ -82,8 +84,8 @@
+
+ template<typename EmitContext>
+-Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load = false);
++Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load = false, bool probe = false);
+
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool, bool) {
+     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
+     const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
+@@ -112,5 +114,5 @@
+
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load, bool probe) {
+     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
+     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
+@@ -118,4 +120,21 @@
+     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
+     const Xbyak::Reg64 tmp = ctx.conf.absolute_offset_page_table ? page : ctx.reg_alloc.ScratchGpr();
++
++    // Allocate scratch (and any spills) before either path. Pairs, P6
++    // groups and ordered operations never provide a plain scalar load.
++    using Window = cider::unrosetta2::fastmem::Window;
++    Xbyak::Label ready;
++    if (probe) {
++        // Unsigned underflow, high/tagged bits, a straddling read and a
++        // revoked (zero count) window all take the unmodified lookup.
++        Xbyak::Label lookup;
++        code.mov(page, vaddr);
++        code.sub(page, qword[r14 + Window::begin_disp]);
++        code.cmp(page, qword[r14 + Window::starts_disp]);
++        code.jae(lookup);
++        code.mov(page, qword[r14 + Window::bias_disp]);
++        code.jmp(ready);
++        code.L(lookup);
++    }
+
+     EmitDetectMisalignedVAddr(code, ctx, bitsize, abort, vaddr, tmp);
+@@ -158,4 +177,5 @@
+     code.jz(abort, code.T_NEAR);
+     if (ctx.conf.absolute_offset_page_table) {
++        if (probe) code.L(ready);
+         return page + vaddr;
+     }
+--- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -43,2 +43,22 @@
+     if constexpr (std::is_same_v<Context, A64EmitContext>) {
++        // Select the experimental lookup before the scalar shortcut.
++        // Unselected PCs keep the same scalar code and fallback.
++        using Window = cider::unrosetta2::fastmem::Window;
++        if (!store && !ordered && bitsize == 64 && !inst->GetArg(1).IsImmediate() &&
++            code.PrivateBlockIndex() && !ctx.conf.shared_translations &&
++            ctx.conf.absolute_offset_page_table && !ctx.conf.silently_mirror_page_table &&
++            ctx.conf.page_table_address_space_bits == 39 && !ctx.conf.page_table_pointer_mask_bits &&
++            ctx.conf.writable_page_table_offset == Window::write_offset &&
++            ctx.conf.check_halt_on_memory_access && !ctx.conf.fastmem_pointer &&
++            (ctx.conf.detect_misaligned_access_via_page_table & 64) &&
++            ctx.conf.only_detect_misalignment_via_page_table_on_page_boundary &&
++            !ctx.IsSingleStep() && !ctx.conf.very_verbose_debugging_output && !code.HostCallStack() &&
++            std::none_of(ctx.conf.pinned_regs.begin(), ctx.conf.pinned_regs.end(), [](int reg) { return reg >= 0; }) &&
++            inst->GetArg(2).GetAccType() == IR::AccType::NORMAL) {
++            const auto* owner = dynamic_cast<const Window*>(ctx.conf.callbacks);
++            const A64::LocationDescriptor site{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
++            if (owner && owner->selected(ctx.conf.page_table, site.PC())) {
++                return EmitVAddrLookup(code, ctx, bitsize, abort, vaddr, plain_load, true);
++            }
++        }
+         const auto& conf = ctx.conf;
