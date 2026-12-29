@@ -5,6 +5,9 @@
 
 #include "backend.h"
 #include "arch/arm64/threads/thread_scheduler.h"
+#ifdef CIDER_UNROSETTA2_AOT
+#include "arch/arm64/aot/pretranslate.h"
+#endif
 #ifdef CIDER_UNROSETTA2_PROFILE
 #include "arch/arm64/profile/execution_profile.h"
 #endif
@@ -563,6 +566,10 @@ class DynarmicEngine final : public Engine {
     }
 #endif
     jit_ = std::make_unique<a64::Jit>(config);
+#ifdef CIDER_UNROSETTA2_AOT
+    // A compiler failure can replace this JIT. Publish only the final one.
+    aot::pretranslate_from_env(guest_, jit_, config);
+#endif
     callbacks_.jit = jit_.get();
     fast_table_.set_jit(jit_.get());
     fast_table_.populate();

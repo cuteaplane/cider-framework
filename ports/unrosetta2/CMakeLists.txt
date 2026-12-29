@@ -9,11 +9,13 @@ set_property(CACHE CIDER_UNROSETTA2_BACKEND PROPERTY STRINGS unicorn dynarmic)
 option(CIDER_UNROSETTA2_NATIVE_BRIDGE "Build verified ARM64 bulk loop acceleration and probes" OFF)
 option(CIDER_UNROSETTA2_PROFILE "Build Linux x64 Dynarmic block mapping and CPU sampling" OFF)
 option(CIDER_UNROSETTA2_GROUP_MEMORY "Group checked A64 accesses in the private x64 JIT" OFF)
-if((CIDER_UNROSETTA2_PROFILE OR CIDER_UNROSETTA2_GROUP_MEMORY) AND
-   NOT (CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic" AND
-   CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
-  message(FATAL_ERROR "CIDER_UNROSETTA2_PROFILE and CIDER_UNROSETTA2_GROUP_MEMORY require Dynarmic on Linux x86_64")
-endif()
+option(CIDER_UNROSETTA2_AOT "Pretranslate a verified DSC hotlist into each private JIT" OFF)
+foreach(_feature PROFILE GROUP_MEMORY AOT)
+  if(CIDER_UNROSETTA2_${_feature} AND NOT (CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic" AND
+     CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
+    message(FATAL_ERROR "CIDER_UNROSETTA2_${_feature} requires Dynarmic on Linux x86_64")
+  endif()
+endforeach()
 set(CIDER_UNROSETTA2_COMPARE_RUNNER "" CACHE FILEPATH
     "Optional runner of the other backend for cross-backend platform probes")
 
@@ -109,6 +111,10 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     list(APPEND _files ${_x64_sources} backend/x64/block_of_code.h)
     set(_stage "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-stage")
     set(_include "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-include")
+    if(CIDER_UNROSETTA2_AOT)
+      target_sources(cider_unrosetta2_core PRIVATE ../arch/arm64/aot/pretranslate.cpp)
+      target_compile_definitions(cider_unrosetta2_core PRIVATE CIDER_UNROSETTA2_AOT=1)
+    endif()
     if(CIDER_UNROSETTA2_PROFILE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-profile.patch")
       configure_file("../arch/arm64/profile/execution_profile.h"
@@ -288,6 +294,14 @@ if(CIDER_BUILD_TESTS)
     cider_add_arm_synthetic_test(unrosetta2_branch_budget
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/branch_budget_test.cpp")
     if(_x64_sources)
+      if(CIDER_UNROSETTA2_AOT)
+        cider_add_arm_synthetic_test(unrosetta2_aot_pretranslate
+          "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/aot_pretranslate_test.cpp")
+        target_link_libraries(unrosetta2_aot_pretranslate PRIVATE dynarmic merry::mcl OpenSSL::Crypto)
+        add_test(NAME unrosetta2_aot_hotlist
+          COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/aot_hotlist_test.py"
+                  "$<TARGET_FILE:unrosetta2_aot_pretranslate>")
+      endif()
       if(CIDER_UNROSETTA2_GROUP_MEMORY)
         add_executable(unrosetta2_group_memory
           "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/group_memory.cpp")
