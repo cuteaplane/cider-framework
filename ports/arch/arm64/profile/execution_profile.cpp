@@ -2,6 +2,7 @@
 #include "execution_profile.h"
 
 #include <signal.h>
+#include <limits.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -10,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -18,6 +20,28 @@
 
 namespace cider::unrosetta2::profile {
 namespace {
+
+// Desktop children share stderr. Unbuffered fprintf can split even a
+// 190-byte total into multiple writes, with another process in between.
+// Frame each counter row on both sides in a single pipe-sized write so a
+// preceding fragment from an unrelated logger cannot hide its marker.
+[[gnu::format(printf, 1, 2)]] void count_line(const char* format, ...) {
+  const int saved = errno;
+  char line[768];
+  static_assert(sizeof(line) <= PIPE_BUF);
+  line[0] = '\n';
+  va_list args;
+  va_start(args, format);
+  const int n = std::vsnprintf(line + 1, sizeof(line) - 1, format, args);
+  va_end(args);
+  if (n > 0 && static_cast<size_t>(n) < sizeof(line) - 1) {
+    ssize_t written;
+    do {
+      written = write(STDERR_FILENO, line, static_cast<size_t>(n) + 1);
+    } while (written < 0 && errno == EINTR);
+  }
+  errno = saved;
+}
 
 uint64_t monotonic_us() {
   timespec ts{};
@@ -146,8 +170,7 @@ void Recorder::start_counts() {
   // A full cache clear starts a new table in the same recording.
   const auto now = monotonic_us();
   if (!next_report)
-    std::fprintf(stderr, "ur2c1 begin %d %s %lu %s\n", pid, name.c_str(), now,
-                 blocks ? "all" : "top128");
+    count_line("ur2c1 begin %d %s %lu %s\n", pid, name.c_str(), now, blocks ? "all" : "top128");
   next_report = now + 5'000'000;
 }
 
@@ -186,10 +209,10 @@ void Recorder::report(const char* reason) {
   const auto emit = [&](const BlockCounts& b) {
     const auto* t0 = b.target[0];
     const auto* t1 = b.target[1];
-    std::fprintf(stderr, "ur2c1 block %d %s %lu %lx %x %lu %lx %x %lu %lx %x %lu %lu\n",
-                 pid, name.c_str(), now, b.pc, b.fpcr, b.entries,
-                 t0 ? t0->pc : 0, t0 ? t0->fpcr : 0, b.edges[0],
-                 t1 ? t1->pc : 0, t1 ? t1->fpcr : 0, b.edges[1], b.other);
+    count_line("ur2c1 block %d %s %lu %lx %x %lu %lx %x %lu %lx %x %lu %lu\n",
+               pid, name.c_str(), now, b.pc, b.fpcr, b.entries,
+               t0 ? t0->pc : 0, t0 ? t0->fpcr : 0, b.edges[0],
+               t1 ? t1->pc : 0, t1 ? t1->fpcr : 0, b.edges[1], b.other);
   };
   for (const auto& b : c.blocks) {
     if (!b.entries) continue;
@@ -221,10 +244,10 @@ void Recorder::report(const char* reason) {
                   o.cold, o.collision, o.selector, o.cls, o.changed, o.same,
                   s.cold, s.collision, s.selector, s.cls, s.changed, s.same);
   }
-  std::fprintf(stderr, "ur2c1 total %d %s %lu %s %zu %zu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu%s\n",
-               pid, name.c_str(), now, reason, active_blocks, blocks ? active_blocks : used,
-               entries, first, second, other, c.reads, c.slow_reads, c.writes, c.slow_writes,
-               c.probes, c.hits, sites);
+  count_line("ur2c1 total %d %s %lu %s %zu %zu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu%s\n",
+             pid, name.c_str(), now, reason, active_blocks, blocks ? active_blocks : used,
+             entries, first, second, other, c.reads, c.slow_reads, c.writes, c.slow_writes,
+             c.probes, c.hits, sites);
   clear_counts(c, false);
 }
 

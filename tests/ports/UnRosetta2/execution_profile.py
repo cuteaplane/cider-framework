@@ -4,6 +4,7 @@
 
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -192,6 +193,30 @@ def report(session, rows, valid=True):
     return p.stdout if valid else p.stderr
 
 
+def check_counter_writes(runner, session):
+    # Preserve write boundaries. A short executable name hides the split
+    # that occurred with long lines on the shared desktop stderr stream.
+    name = "m" * 127
+    (session / "root" / name).write_bytes(branch_fixture())
+    env = dict(os.environ, UNROSETTA2_PROFILE=name, UNROSETTA2_PROFILE_BLOCKS="0",
+               UNROSETTA2_PROFILE_COUNTS="1")
+    reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    rows = []
+    with reader:
+        with writer:
+            p = subprocess.run([runner, "--session-dir", session, "--", "/" + name],
+                               env=env, stdout=subprocess.PIPE, stderr=writer, timeout=15)
+        assert p.returncode == 17 and not p.stdout
+        reader.settimeout(2)
+        while packet := reader.recv(4096):
+            if b"ur2c1 " in packet:
+                assert packet.startswith(b"\nur2c1 ") and packet.endswith(b"\n"), packet
+                assert packet.count(b"\n") == 2 and 128 < len(packet) <= 4096
+                rows.append(packet.decode().split())
+    assert len(counted(rows, "begin")) == len(counted(rows, "total")) == 1
+    assert "identified=28/29" in report(session, rows)
+
+
 def check_counts(runner, session):
     path = session / "root/loop.macho"
     rows = check(runner, session, "loop.macho", 0, 1)
@@ -305,6 +330,7 @@ def main():
             assert bool(ranges) == bool(detail)
             assert hits, rows[:5]
         check_counts(sys.argv[1], session)
+        check_counter_writes(sys.argv[1], session)
         check_fork_exec(sys.argv[1], session)
 
 
