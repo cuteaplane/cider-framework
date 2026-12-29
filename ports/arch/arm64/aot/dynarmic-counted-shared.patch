@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Experimental Cider adaptation of x86sim/dynarmic, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/a64_interface.cpp
++++ b/dynarmic/backend/x64/a64_interface.cpp
+@@ -81,7 +81,8 @@
+                 }
+             }
+         },
+-        conf.shared_translations,
++        // A host CALL changes rsp. Counted blocks require a fixed StackLayout.
++        conf.shared_translations && !conf.enable_cycle_counting,
+         // Private split-table engines can keep the budget in a SysV
+         // callee-saved register. Never displace a pinned guest register.
+         conf.enable_cycle_counting && conf.page_table && conf.writable_page_table_offset &&
+@@ -125,8 +126,18 @@
+ // UserConfig::shared_translations several Jits (threads) share one. The dispatcher's block lookup finds the running
+ // Jit through a thread_local (t_running), so the emitted code does not depend on which Jit runs it.
+ struct Jit::SharedCode final {
++    static UserConfig ForDispatcher(UserConfig c) {
++        if (c.shared_translations && c.enable_cycle_counting) {
++            // Do not publish private JG/JMP/MOV_RCX patches to other Jits.
++            // Route indirect exits through the same halt and budget checks.
++            c.optimizations &= ~(OptimizationFlag::BlockLinking | OptimizationFlag::ReturnStackBuffer |
++                                 OptimizationFlag::FastDispatch);
++        }
++        return c;
++    }
++
+     explicit SharedCode(UserConfig conf_)
+-            : conf(conf_)
++            : conf(ForDispatcher(conf_))
+             , block_of_code(GenRunCodeCallbacks(conf.callbacks, &LookupBlockThunk, nullptr, conf), JitStateInfo{A64JitState{}, static_cast<size_t>(A64JitState::kR15Bias)}, conf.code_cache_size, GenRCP(conf))
+             , emitter(block_of_code, conf, nullptr)
+             , polyfill_options(GenPolyfillOptions(block_of_code)) {
