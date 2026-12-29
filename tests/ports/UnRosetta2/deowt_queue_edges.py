@@ -187,6 +187,106 @@ def build_case(mode, *, dynamic=False):
     a.label("ok"); a.raw(b"OK\n"); a.label("bad"); a.raw(b"FAIL\n")
     return (bsd_fs.image if dynamic else g.build_padded_arm64)(a.assemble())
 
+def pipe_case(mode):
+    # The only writer is another virtual thread on the same executor.
+    reader, writer, dest, source = 0x80, 0x88, 0x90, 0x98
+    a = g.Arm64()
+    setup(a)
+    call(a, 42)
+    a.b_cond(g.COND_CS, "fail")
+    str64(a, 0, 19, reader)
+    str64(a, 1, 19, writer)
+    a.movz(6, 0x53)
+    str64(a, 6, 19, source)
+
+    def read_one(expected, err=False, remapped=False):
+        a.ldr64(0, 19, reader)
+        if remapped:
+            a.mov_reg(1, 25)
+        else:
+            addr(a, 1, 19, dest)
+        a.movz(2, 1)
+        call(a, 396 if mode == "pipe_eof" else 3)
+        a.b_cond(g.COND_CC if err else g.COND_CS, "fail")
+        check_reg(a, 0, expected)
+
+    # EAGAIN must still be reported immediately for O_NONBLOCK. Undo the
+    # flag through the alias before the actual cooperative blocking read.
+    a.ldr64(0, 19, reader)
+    call(a, 41)
+    a.b_cond(g.COND_CS, "fail")
+    a.mov_reg(23, 0)
+    for flags in (4, 0):
+        a.mov_reg(0, 23)
+        a.movz(1, 4)
+        a.movz(2, flags)
+        call(a, 92)
+        success(a)
+        if flags:
+            read_one(35, err=True)
+    if mode == "pipe_remap":
+        new_mapping(a, 0x4000)
+        a.mov_reg(25, 0)
+        str64(a, 25, 19, 0xa8)
+    create_child(a)
+    if mode == "pipe_reuse":
+        read_one(9, err=True)
+    elif mode == "pipe_eof":
+        read_one(0)
+    else:
+        if mode == "pipe_remap":
+            read_one(14, err=True, remapped=True)
+            a.ldr64(6, 25)
+            check_reg(a, 6, 0xdad)
+            # The failed copy must leave the byte available.
+        read_one(1)
+    a.ldr64(6, 19, dest)
+    check_reg(a, 6, 0x53 if mode in ("pipe_read", "pipe_remap") else 0)
+    a.mov_reg(0, 23)
+    a.movz(1, 3)
+    call(a, 92)
+    success(a, 0)
+    g.emit_write_imm(a, 1, "ok", 3)
+    g.emit_exit(a, 0)
+    a.label("worker")
+    a.mov_reg(19, 3)
+    addr(a, 22, 19, TIMER)
+    timed_wait(a, 22, 0, 20_000)
+    a.b_cond(g.COND_CC, "fail")
+    check_reg(a, 0, 60)
+    if mode == "pipe_reuse":
+        # Replace the read descriptor atomically with another pipe.
+        call(a, 42)
+        a.b_cond(g.COND_CS, "fail")
+        a.ldr64(1, 19, reader)
+        call(a, 90)
+        a.b_cond(g.COND_CS, "fail")
+    elif mode == "pipe_eof":
+        a.ldr64(0, 19, writer)
+        call(a, 6)
+        success(a)
+    else:
+        if mode == "pipe_remap":
+            a.ldr64(25, 19, 0xa8)
+            new_mapping(a, 0x4000, 25)
+            a.cmp_reg(0, 25)
+            a.b_cond(g.COND_NE, "fail")
+            a.mov_const(6, 0xdad)
+            str64(a, 6, 25)
+        a.ldr64(0, 19, writer)
+        addr(a, 1, 19, source)
+        a.movz(2, 1)
+        call(a, 4)
+        success(a, 1)
+    for i in range(4):
+        a.movz(i, 0)
+    call(a, 361)
+    a.label("fail")
+    g.emit_exit(a, 93)
+    a.label("ok")
+    a.raw(b"OK\n")
+    return bsd_fs.image(a.assemble())
+
 def exec_queue():
     # Start with an ordinary queue, then replace the image. The replacement
     # must be able to park on a fresh queue even if it reuses the same fd.
@@ -219,8 +319,11 @@ def check_dynamic(runner, entry, env):
         for start, mode in (("queue", "abi64"), ("launch", "indefinite"),
                             ("launch", "close"), ("launch", "remap"),
                             ("launch", "filesystem"), ("launch", "timer_edge"),
-                            ("launch", "mixed")):
-            app.write_bytes(build_case(mode, dynamic=True))
+                            ("launch", "mixed"), ("launch", "pipe_read"),
+                            ("launch", "pipe_eof"), ("launch", "pipe_reuse"),
+                            ("launch", "pipe_remap")):
+            app.write_bytes(pipe_case(mode) if mode.startswith("pipe_") else
+                            build_case(mode, dynamic=True))
             app.chmod(0o755)
             try:
                 r = subprocess.run([*cmd, "--root", tmp, "--", "/bin/" + start], env=env,

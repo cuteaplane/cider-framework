@@ -63,7 +63,8 @@ void Service::set_main_executable(const std::string& path) {
   core_.set_main_executable(path);
 }
 
-Result Service::dispatch(Guest& guest, uint64_t number, const uint64_t* args, uint32_t parent) {
+Result Service::dispatch(Guest& guest, uint64_t number, const uint64_t* args,
+                         uint32_t parent, bool try_pipe_read) {
   // The runner stops/serializes the guest for the whole trap, including I/O.
   // The common service receives only checked memory and guest-specific clock
   // and thread callbacks. It never sees the ARM register file or host TID.
@@ -90,7 +91,8 @@ Result Service::dispatch(Guest& guest, uint64_t number, const uint64_t* args, ui
         tid = g.thread->guest_tid;
         return true;
       },
-      [](const void*) { return counter_ticks(); }, parent, nullptr, lookup_guest_process};
+      [](const void*) { return counter_ticks(); }, parent, nullptr, lookup_guest_process,
+      try_pipe_read};
   return core_.dispatch(context, number, args);
 }
 

@@ -104,6 +104,7 @@ class Vfs {
   Result install_socket(int host_fd, uint32_t flags);
   bool has_fd(int fd) const;
   bool is_socket(int fd) const;
+  bool is_pipe(int fd) const;
   bool is_fsevents_device(int fd) const;
   bool is_fsevents_watcher(int fd) const;
   Result fsevents_clone(int device_fd);
@@ -163,7 +164,8 @@ class Vfs {
   // Returns an owned read-only CLOEXEC handle pinned to the readable file.
   // The caller must close it, including after an unsuccessful mapping.
   int backing_fd(int guest_fd, int* host_fd_out, uint64_t* file_size_out) const;
-  Result read(int fd, void* buf, size_t n, const int64_t* offset);
+  Result read(int fd, void* buf, size_t n, const int64_t* offset,
+              bool try_pipe = false);
   Result write(int fd, const void* buf, size_t n, const int64_t* offset = nullptr,
                const uint64_t* guard_id = nullptr);
   Result direntries(int fd, uint8_t* out, size_t n, int64_t* base);

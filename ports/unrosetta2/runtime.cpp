@@ -339,13 +339,14 @@ bsd::Result work_interval_call(Guest& guest, const uint64_t* a) {
   return {.err = r.err, .v0 = r.v0};
 }
 
-// A watcher may be silent for the entire boot. Retry a blocking read only
+// A pipe's writer may need the same executor. Retry a blocking read only
 // when the host pipe is ready. No borrowed guest pointers survive a yield.
-bool defer_watcher_read(Guest& guest, bsd::Vfs& vfs, uint64_t number, const uint64_t* args) {
+bool defer_pipe_read(Guest& guest, bsd::Vfs& vfs, uint64_t number, const uint64_t* args) {
   const int fd = static_cast<int>(args[0]);
   auto* state = g_services->thread_state;
   if (!state || !state->scheduler.deferred_waits_enabled() ||
-      !vfs.is_fsevents_watcher(fd) || (vfs.control(fd, 3, 0).v0 & d::O_NONBLOCK_))
+      (!vfs.is_fsevents_watcher(fd) && !vfs.is_pipe(fd)) ||
+      (vfs.control(fd, 3, 0).v0 & d::O_NONBLOCK_))
     return false;
   const auto file = vfs.file_identity(fd);
   const int host = vfs.host_fd_of_guest(fd);
@@ -375,7 +376,7 @@ bool defer_watcher_read(Guest& guest, bsd::Vfs& vfs, uint64_t number, const uint
     for (const auto& page : pages)
       if (g.wait_identity(page.start, page.length, Write) != page.epoch)
         return Completion{d::EFAULT_, 0};
-    const auto r = service->dispatch(g, number, saved.data());
+    const auto r = service->dispatch(g, number, saved.data(), 0, true);
     if (r.err == d::EAGAIN_) return std::nullopt;
     return Completion{r.err, r.v0};
   };
@@ -2828,10 +2829,11 @@ void dispatch(Guest& guest, Trap& trap) {
                                number == gen::B_proc_info_extended_id) &&
                               g_services->process && g_services->process->pid > 1
           ? static_cast<uint32_t>(idroid::proc::getppid().v0) : 0;
-      result = g_services->bsd_service->dispatch(guest, number, args, parent);
-      if (result.err == d::EAGAIN_ && vfs &&
-          (number == gen::B_read || number == gen::B_read_nocancel) &&
-          defer_watcher_read(guest, *vfs, number, args)) return;
+      const bool try_read = (number == gen::B_read || number == gen::B_read_nocancel) &&
+                            g_services->ordinary_queue_waits();
+      result = g_services->bsd_service->dispatch(guest, number, args, parent, try_read);
+      if (try_read && result.err == d::EAGAIN_ && vfs &&
+          defer_pipe_read(guest, *vfs, number, args)) return;
     }
     if (!result.err && g_services->ordinary_queue_waits()) {
       const bool fcntl_dup = (number == gen::B_fcntl || number == gen::B_fcntl_nocancel) &&

@@ -1265,6 +1265,11 @@ bool Vfs::is_kqueue(int fd) const {
   return s && s->kind == Kind::Kqueue;
 }
 
+bool Vfs::is_pipe(int fd) const {
+  const auto* s = lookup(fd);
+  return s && s->kind == Kind::Pipe;
+}
+
 bool Vfs::is_fsevents_device(int fd) const {
   const auto* s = lookup(fd);
   return s && s->kind == Kind::Fsevents;
@@ -1999,9 +2004,17 @@ int Vfs::backing_fd(int guest_fd, int* host_fd_out, uint64_t* file_size_out) con
   return 0;
 }
 
-Result Vfs::read(int fd, void* buf, size_t n, const int64_t* offset) {
+Result Vfs::read(int fd, void* buf, size_t n, const int64_t* offset, bool try_pipe) {
   if (int e = check_io(fd, false)) return {.err = e};
   int h = slots_[fd].fd.get();
+  if (try_pipe && !offset && n && slots_[fd].kind == Kind::Pipe) {
+    // Another reader can drain a pipe between poll and read. A separate
+    // open file description makes the read itself nonblocking without
+    // changing flags inherited by dup, fork, or a native consumer.
+    OwnedFd reader(::open(procfd(h).c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (reader.get() < 0) return {.err = host_error()};
+    return host_result(::read(reader.get(), buf, n));
+  }
   return host_result(offset ? ::pread(h, buf, n, *offset) : ::read(h, buf, n));
 }
 Result Vfs::write(int fd, const void* buf, size_t n, const int64_t* offset,

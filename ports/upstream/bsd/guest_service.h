@@ -52,6 +52,9 @@ struct GuestBsdContext {
   // means ESRCH. Never consulted for single-process self queries.
   const void* process_context = nullptr;
   GuestProcessLookup lookup_process = nullptr;
+  // Only callers that can park a guest thread may opt in. Blocking scalar
+  // pipe reads then return EAGAIN internally until the read can complete.
+  bool try_pipe_read = false;
 };
 
 // Ordinary BSD service for the isolated, single-process guest profile.

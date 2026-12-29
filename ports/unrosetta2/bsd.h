@@ -28,7 +28,8 @@ class Service {
   bool enable_writable_root(std::string& error);
   bool enable_launchd_profile(std::string& error);
   bool enable_sandbox_profile(std::string& error);
-  Result dispatch(Guest& guest, uint64_t number, const uint64_t* args, uint32_t parent = 0);
+  Result dispatch(Guest& guest, uint64_t number, const uint64_t* args,
+                  uint32_t parent = 0, bool try_pipe_read = false);
   int backing_fd(int guest_fd, int* host_fd_out, uint64_t* file_size_out) const;
   // Host-side exec preparation only. No guest syscall exposes this pointer.
   Vfs* vfs_for_exec();

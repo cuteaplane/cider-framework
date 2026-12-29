@@ -270,7 +270,7 @@ Result copy_stat(const api::GuestMemoryView& g, uint64_t dst, const struct stat&
 }
 
 Result io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a, bool writing,
-          bool positional, const uint64_t* guard_id = nullptr) {
+          bool positional, const uint64_t* guard_id = nullptr, bool try_pipe = false) {
   const int fd = static_cast<int>(a[0]);
   if (int e = fs.check_io(fd, writing, guard_id)) return {.err = e};
   if (a[2] == 0) return {};
@@ -283,7 +283,7 @@ Result io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a, bool writin
     range.copy_in(buf.data(), buf.size());
     return fs.write(fd, buf.data(), buf.size(), positional ? &off : nullptr, guard_id);
   }
-  auto r = fs.read(fd, buf.data(), buf.size(), positional ? &off : nullptr);
+  auto r = fs.read(fd, buf.data(), buf.size(), positional ? &off : nullptr, try_pipe);
   if (!r.err) range.copy_out(buf.data(), r.v0);
   return r;
 }
@@ -838,7 +838,8 @@ struct GuestService::Impl {
     const auto& g = context.memory;
     std::string path;
     switch (n) {
-       case B_read: case B_read_nocancel: return io(fs, g, a, false, false);
+       case B_read: case B_read_nocancel:
+         return io(fs, g, a, false, false, nullptr, context.try_pipe_read);
        case B_readv: case B_readv_nocancel: return vectored_io(fs, g, a, false);
        case B_pread: case B_pread_nocancel: return io(fs, g, a, false, true);
        case B_write: case B_write_nocancel: return io(fs, g, a, true, false);
