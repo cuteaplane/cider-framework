@@ -217,6 +217,66 @@ void private_dispatch_growth() {
   for (size_t i = count; i-- > 0;) check(i, i == changed ? 7 : i);
 }
 
+// Reuse the same nested callee from two sites in distinct mappings.
+// Interrupt the call and return paths, then rewrite one continuation.
+void nested_returns() {
+  constexpr uint32_t rx = Read | Execute;
+  constexpr uint64_t other = code + (1u << 20);
+  constexpr uint64_t callee = code + page;
+  constexpr uint32_t blr = 0xd63f0040;  // blr x2
+  constexpr std::array<uint32_t, 4> a{0, blr, 0xd28000e1, svc};     // mov x1,#7
+  constexpr std::array<uint32_t, 5> b{0, 0, blr, 0xd2800121, svc};  // mov x1,#9
+  constexpr std::array<uint32_t, 5> nested{
+      0xaa1e03e6, 0x94000003,  // mov x6,x30; bl +12
+      0xaa0603fe, 0xd65f03c0,  // mov x30,x6; ret
+      0xd65f03c0};             // ret
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, rx, std::as_bytes(std::span(a)), -1, 0, rx | Write},
+      {callee, page, rx, std::as_bytes(std::span(nested)), -1, 0, rx},
+      {other, page, rx, std::as_bytes(std::span(b)), -1, 0, rx}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code + 4;
+  auto engine = create_engine(guest);
+  assert(engine);
+  const auto check = [&](uint64_t target, uint64_t value) {
+    struct Stop {
+      unsigned budget;
+      uint64_t pc;
+      uint64_t lr;
+    };
+    for (auto [budget, next, lr] : std::array<Stop, 6>{{
+             {8, target + 8, target}, {6, target, target}, {8, target + 8, target},
+             {4, callee + 8, callee + 8}, {3, callee + 16, callee + 8}, {1, callee, target}}}) {
+      thread::CpuContext cpu{};
+      cpu.pc = target - 4;
+      cpu.x[2] = callee;
+      cpu.nzcv = 0x60000000;
+      auto run = engine->run(guest, cpu, budget);
+      assert(cpu.pc == next && run.pc == next && cpu.x[30] == lr);
+      if (budget < 8) {
+        assert(run.stop == api::ExecutionStop::Budget && cpu.x[1] == 0);
+        run = engine->run(guest, cpu, 8 - budget);
+      }
+      assert(run.stop == api::ExecutionStop::Syscall && cpu.pc == target + 8 && run.pc == cpu.pc);
+      assert(cpu.x[1] == value && cpu.x[6] == target && cpu.x[30] == target);
+      assert(cpu.x[2] == callee && cpu.nzcv == 0x60000000);
+    }
+  };
+  check(code + 8, 7);
+  check(other + 12, 9);
+  check(code + 8, 7);
+  assert(guest.protect(code, page, rw) == 0);
+  constexpr uint32_t replacement = 0xd2800161;  // mov x1,#11
+  auto* bytes = guest.translate(code + 8, sizeof replacement, Write);
+  assert(bytes);
+  std::memcpy(bytes, &replacement, sizeof replacement);
+  assert(guest.protect(code, page, rx) == 0);
+  check(code + 8, 11);
+  check(other + 12, 9);
+}
+
 // Reuse one target across all source registers and FPCR rounding modes.
 // FRINTI makes it observable if dispatch selected a block for a different mode.
 void indirect_rounding() {
@@ -224,6 +284,7 @@ void indirect_rounding() {
   for (unsigned reg = 0; reg < 31; ++reg) {
     ops.push_back(0xd61f0000 | (reg << 5));  // br xn
     ops.push_back(0xd63f0000 | (reg << 5));  // blr xn
+    ops.push_back(0xd65f0000 | (reg << 5));  // ret xn
   }
   Guest guest;
   std::string error;
@@ -234,14 +295,14 @@ void indirect_rounding() {
   auto engine = create_engine(guest);
   assert(engine);
   for (unsigned reg = 0; reg < 31; ++reg) {
-    for (unsigned link : {0, 1}) {
+    for (unsigned op : {0, 1, 2}) {
       for (unsigned mode : {0, 1, 1, 2, 3, 0}) {
         thread::CpuContext cpu{};
-        cpu.pc = code + 8 + 8 * reg + 4 * link;
+        cpu.pc = code + 8 + 12 * reg + 4 * op;
         for (unsigned i = 0; i < cpu.x.size(); ++i) cpu.x[i] = 0x1000 + i;
         cpu.x[reg] = code;
         auto expected = cpu.x;
-        if (link) expected[30] = cpu.pc + 4;
+        if (op == 1) expected[30] = cpu.pc + 4;
         cpu.q[1][0] = 0x3ff4000000000000ULL;  // 1.25
         cpu.fpcr = mode << 22;
         cpu.nzcv = 0x90000000;
@@ -311,6 +372,7 @@ int main() {
   lookup_fpsr();
   indirect_rounding();
   indirect_budget();
+  nested_returns();
   private_dispatch_growth();
   relink_after_write(code);
   // Cross a 4 GiB boundary on the taken path. The two exits have
