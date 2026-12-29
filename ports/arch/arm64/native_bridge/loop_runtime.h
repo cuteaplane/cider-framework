@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "bulk_loop.h"
+#include "compare_loop.h"
 
 #include <memory>
+#include <span>
 
 namespace cider::unrosetta2::native {
 
@@ -19,7 +20,14 @@ class LoopRuntime {
     uint64_t pc, bypass;
     uint32_t minimum;
   };
-  std::array<Guard, kRules.size()> guards{};
+
+ private:
+  // The private Dynarmic config reserves one final slot for comparison.
+  std::array<Guard, kRules.size() + 1> storage_{};
+  CompareLoop compare_;
+
+ public:
+  std::span<Guard> guards{storage_.data(), kRules.size()};
   LoopResult run(Guest&, thread::CpuContext&, uint64_t budget);
   bool tracing() const { return stats_ != nullptr; }
   static uint64_t thread_ns();

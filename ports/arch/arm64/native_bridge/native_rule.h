@@ -65,7 +65,7 @@ inline constexpr std::array kRules{
     NativeRule{"move_stnp", 0x1db8, kMove}, NativeRule{"move_stp", 0x1e14, kMove},
     NativeRule{"fill_stnp", 0x1ad8, kFill}, NativeRule{"fill_stp", 0x1b1c, kFill},
 };
-static_assert(kRules.size() == 4);  // Dynarmic::A64::UserConfig::bulk_loops
+static_assert(kRules.size() == 4);  // First four Dynarmic bulk_loops slots.
 static_assert([] {
   for (auto shape : {kMove, kFill})
     if (!shape.ticks || shape.libc_minimum % shape.stride || shape.intel_minimum % shape.stride)

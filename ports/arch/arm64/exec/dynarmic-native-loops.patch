@@ -3,7 +3,7 @@
 # Copyright (c) 2016, 2018 MerryMage
 --- a/dynarmic/interface/A64/config.h
 +++ b/dynarmic/interface/A64/config.h
-@@ -382,4 +382,13 @@
+@@ -382,4 +382,15 @@
      std::uint64_t* inline_objc_miss_counter = nullptr;
 -
 +
@@ -14,24 +14,28 @@
 +        std::uint64_t* bypass{};
 +        std::uint32_t minimum{};
 +    };
-+    std::array<BulkLoop, 4> bulk_loops{};
++    // Slots 0..3 guard bulk entries. The last slot names the source
++    // of the first equal-vector edge, never the comparison back edge.
++    std::array<BulkLoop, 5> bulk_loops{};
 +
      /// Internal use only
      bool very_verbose_debugging_output = false;
 --- a/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/dynarmic/backend/x64/a64_emit_x64.h
-@@ -244,4 +244,5 @@
+@@ -244,4 +244,6 @@
      std::optional<IR::LocationDescriptor> pending_call;
      std::optional<size_t> link_cycles;
 +    const u8* bulk_loop_body = nullptr;
++    bool compare_entry = false;
      // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
      std::vector<std::function<void()>> terminal_links, terminal_cold;
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -336,4 +336,34 @@
+@@ -336,4 +336,39 @@
      code.align(4);
      const u8* const entrypoint = code.getCurr();
 +    bulk_loop_body = nullptr;
++    compare_entry = false;
 +    // Guard the compiled entry itself so patched direct links, the
 +    // dispatcher and indirect branches all see the same boundary. The
 +    // original block remains intact for tails and rejected operations.
@@ -41,6 +45,10 @@
 +            if (!site.bypass || site.pc != ctx.Location().PC())
 +                continue;
 +            ctx.has_host_call = true;  // Engine-local pointer; never persist.
++            if (&site == &conf.bulk_loops.back()) {
++                compare_entry = true;
++                break;
++            }
 +            Xbyak::Label original, request;
 +            code.mov(rcx, qword[r15 + JSO(reg) + 2 * sizeof(u64)]);
 +            code.cmp(rcx, site.minimum);
@@ -63,13 +71,36 @@
 +    }
      if (g_bc_on && !ctx.IsSingleStep()) {
          if (!g_bc_counts) {
-@@ -3615,9 +3645,17 @@
+@@ -3615,9 +3650,40 @@
          }
 -
 +
 -        patch_information.Add(terminal.next, PatchInformation::JG, code.getCurr());
 -        if (const auto next_bb = GetBasicBlock(terminal.next)) {
 -            EmitPatchJg(terminal.next, next_bb->entrypoint);
++        // 26B131 memcmp: the prologue's 11-instruction block falls
++        // through to SUBS only after the first equal vector. The loop
++        // takes a different edge to that same SUBS. Guard neither its
++        // entry nor the back edge, even when a data view is declined.
++        const auto& compare = conf.bulk_loops.back();
++        if (compare_entry && link_cycles == 11 &&
++            A64::LocationDescriptor{terminal.next}.PC() == compare.pc + 44) {
++            Xbyak::Label original;
++            code.WithRemainingCycles([&](const auto& remaining) {
++                // Signed like JG. Eight guest ticks per 16 bytes.
++                code.cmp(remaining, compare.minimum / 2);
++            });
++            code.jl(original);
++            code.cmp(qword[r15 + JSO(reg) + 2 * sizeof(u64)], compare.minimum);
++            code.jb(original);
++            code.mov(rax, compare.pc + 44);
++            code.mov(qword[r15 + JSO(pc)], rax);
++            code.lock();
++            code.or_(dword[r15 + JSO(halt_reason)], static_cast<u32>(HaltReason::UserDefined4));
++            code.ForceReturnFromRunCode();
++            code.L(original);
++            code.WithRemainingCycles([&](const auto& remaining) { code.cmp(remaining, 0); });
++        }
 +        // Only this block's direct self-edge may skip its entry guard.
 +        // X2 decreases on each taken iteration. A decline stays on ARM
 +        // until the tail or the next dispatch. Use the very same signed

@@ -25,7 +25,7 @@ struct LoopRuntime::Stats {
   };
   int host = 0;
   uint64_t pid = 0, requests = 0, jit_calls = 0, jit_ns = 0;
-  std::array<Rule, kRules.size()> rules{};
+  std::array<Rule, kRules.size() + 1> rules{};
 };
 
 std::unique_ptr<LoopRuntime> LoopRuntime::create(const Guest& guest) {
@@ -62,7 +62,19 @@ std::unique_ptr<LoopRuntime> LoopRuntime::create(const Guest& guest) {
     }
   }
   identify(mode);
-  return std::unique_ptr<LoopRuntime>(new LoopRuntime(registry, std::move(image), path, trace));
+  auto runtime = std::unique_ptr<LoopRuntime>(new LoopRuntime(registry, std::move(image), path, trace));
+  // bind_cache already verified the main header UUID and the mapped range
+  // through the following bulk page. Missing comparison code leaves bulk
+  // acceleration enabled.
+  static_assert(CompareRule::page_offset + kPageSize == NativeRule::page_offset);
+  const auto page = guest.cache_base + CompareRule::page_offset;
+  const char* compare = std::getenv("CIDER_NATIVE_COMPARE");
+  if (compare && !std::strcmp(compare, "1") &&
+      runtime->compare_.bind(guest, page, NativeRule::uuid)) {
+    runtime->storage_.back() = {page + CompareRule::prologue, 0, CompareRule::minimum};
+    runtime->guards = runtime->storage_;
+  }
+  return runtime;
 }
 
 LoopRuntime::LoopRuntime(ArmLoopRegistry registry, std::shared_ptr<const IntelImage> image,
@@ -105,11 +117,16 @@ LoopResult LoopRuntime::run(Guest& guest, thread::CpuContext& cpu, uint64_t budg
   const auto size = cpu.x[BulkRegisters::count];
   const auto start = stats_ ? thread_ns() : 0;
   const auto match = registry_.match(guest, cpu.pc);
-  if (match.slot == kRules.size()) return {Status::invalid_return, Skip::site};
-  const auto result = execute_match(bridge_, match, guest, cpu, budget, policy_);
-  // The guard consumes this hint once on resume. Only a direct self-link
-  // may return to the original loop body without another entry check.
-  guards[match.slot].bypass = cpu.x[BulkRegisters::count];
+  LoopResult result;
+  if (match.slot < kRules.size()) {
+    result = execute_match(bridge_, match, guest, cpu, budget, policy_);
+    // Only a bulk entry needs a one-shot bypass on resumption.
+    guards[match.slot].bypass = cpu.x[BulkRegisters::count];
+  } else if (compare_.at_first_equal(cpu.pc)) {
+    result = compare_.after_first_equal(guest, cpu, budget);
+  } else {
+    return {Status::invalid_return, Skip::site};
+  }
   if (stats_) {
     const auto elapsed = thread_ns() - start;
     check_process(guest);
@@ -144,12 +161,12 @@ void LoopRuntime::report() const {
   const auto& s = *stats_;
   const char* path = policy_.path == LoopPath::intel ? "intel" : "libc";
   Stats::Rule total;
-  uint64_t moves = 0, bridge_ns = 0;
+  uint64_t moves = 0, fills = 0, bridge_ns = 0;
   std::array<uint64_t, 4> move_sizes{}, fill_sizes{};
-  for (size_t i = 0; i < kRules.size(); ++i) {
+  for (size_t i = 0; i < guards.size(); ++i) {
     const auto& r = s.rules[i];
     if (!r.requests) continue;
-    const auto& rule = kRules[i];
+    const char* name = i == kRules.size() ? "memcmp" : kRules[i].name;
     std::fprintf(stderr, "[native-rule] host=%d pid=%" PRIu64 " path=%s rule=%s"
                  " requests=%" PRIu64 " hits=%" PRIu64 " bytes=%" PRIu64 " ticks=%" PRIu64
                  " hit_ns=%" PRIu64 " decline_ns=%" PRIu64 " invalid_ns=%" PRIu64
@@ -157,19 +174,20 @@ void LoopRuntime::report() const {
                  " mapping=%" PRIu64 " overlap=%" PRIu64 " threshold=%" PRIu64 " backend=%" PRIu64
                  " n0=%" PRIu64 " n1=%" PRIu64 " n2=%" PRIu64 " n3=%" PRIu64
                  " shared_moves=%" PRIu64 " shared_bytes=%" PRIu64 " snapshot=%" PRIu64 "\n",
-                 s.host, s.pid, path, rule.name, r.requests, r.count(Skip::none), r.bytes, r.ticks,
+                 s.host, s.pid, path, name, r.requests, r.count(Skip::none), r.bytes, r.ticks,
                  r.hit_ns, r.decline_ns, r.invalid_ns, r.invalid, r.count(Skip::site),
                  r.count(Skip::budget_or_tail), r.count(Skip::pattern), r.count(Skip::mapping),
                  r.count(Skip::overlap), r.count(Skip::threshold), r.count(Skip::backend),
                  r.sizes[0], r.sizes[1], r.sizes[2], r.sizes[3],
                  r.shared_moves, r.shared_bytes, s.requests);
 
-    // Keep the original desktop counters as a projection of these same
-    // snapshots. A rule's position in the array has no semantic meaning.
-    const bool move = rule.kind == LoopKind::move;
-    if (move) moves += r.count(Skip::none);
-    auto& sizes = move ? move_sizes : fill_sizes;
-    for (size_t j = 0; j < sizes.size(); ++j) sizes[j] += r.sizes[j];
+    // Keep the original move/fill histograms specific to bulk operations.
+    if (i < kRules.size()) {
+      const bool move = kRules[i].kind == LoopKind::move;
+      (move ? moves : fills) += r.count(Skip::none);
+      auto& sizes = move ? move_sizes : fill_sizes;
+      for (size_t j = 0; j < sizes.size(); ++j) sizes[j] += r.sizes[j];
+    }
     for (size_t j = 0; j < r.outcomes.size(); ++j) total.outcomes[j] += r.outcomes[j];
     total.bytes += r.bytes;
     total.ticks += r.ticks;
@@ -187,7 +205,7 @@ void LoopRuntime::report() const {
                " f0=%" PRIu64 " f1=%" PRIu64 " f2=%" PRIu64 " f3=%" PRIu64
                " shared_moves=%" PRIu64 " shared_bytes=%" PRIu64 "\n",
                s.host, s.pid, path, s.requests, total.count(Skip::none), total.bytes, total.ticks,
-               moves, total.count(Skip::none) - moves, total.count(Skip::site),
+               moves, fills, total.count(Skip::site),
                total.count(Skip::budget_or_tail), total.count(Skip::pattern), total.count(Skip::mapping),
                total.count(Skip::overlap), total.count(Skip::threshold), total.count(Skip::backend),
                s.jit_ns, bridge_ns,

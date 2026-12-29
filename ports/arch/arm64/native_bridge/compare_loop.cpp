@@ -38,6 +38,28 @@ bool CompareLoop::bind(const Guest& g, uint64_t page, std::string_view cache_uui
   return true;
 }
 
+LoopResult CompareLoop::after_first_equal(const Guest& g, thread::CpuContext& c,
+                                         uint64_t budget) const {
+  if (!at_first_equal(c.pc)) return LoopResult::decline(Skip::site);
+  if (c.x[2] < Rule::minimum || budget < Rule::minimum_ticks)
+    return LoopResult::decline(Skip::threshold);
+
+  // The first CBZ already retired in Dynarmic. Stage the taken SUBS/B.HI
+  // until run() has revalidated the entire loop (including this branch)
+  // and both data spans. A decline resumes ARM at the unmodified SUBS.
+  constexpr auto branch_ticks = Rule::iteration_ticks - Rule::compare_ticks;
+  auto next = c;
+  next.pc = pc();
+  next.x[2] -= Rule::stride;
+  next.nzcv = 0x20000000;
+  auto result = run(g, next, budget - branch_ticks);
+  if (result.status == Status::completed) {
+    result.ticks += branch_ticks;
+    c = next;
+  }
+  return result;
+}
+
 LoopResult CompareLoop::run(const Guest& g, thread::CpuContext& c, uint64_t budget) const {
   if (!epoch_ || c.pc != pc() || rx_epoch(g, page_) != epoch_)
     return LoopResult::decline(Skip::site);

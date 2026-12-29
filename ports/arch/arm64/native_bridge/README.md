@@ -1,7 +1,8 @@
 # UnRosetta2 NativeBridge
 
 This optional Linux x86-64 path accelerates four forward copy and fill loops
-in the ARM64e 26B131 platform library. Guest code and the original basic
+in the ARM64e 26B131 platform library. A separate opt-in covers long
+comparisons in the same library. Guest code and the original basic
 blocks stay intact. It does not implement callbacks or translate a whole
 function into a host call.
 
@@ -26,6 +27,7 @@ selects the path at engine creation, including each exec.
 | `CIDER_NATIVE_LOOPS=libc` | Checked host memmove / memset |
 | `CIDER_NATIVE_SHARED_MOVES=1` | Also replay aligned host-shared forward moves in libc mode |
 | `CIDER_NATIVE_LOOPS=intel` | A1 calls to the verified Intel 24H241 SSE leaves |
+| `CIDER_NATIVE_COMPARE=1` | Also enable checked SSE2 comparison in either active loop mode |
 | `CIDER_NATIVE_INTEL_DSC` | Main x86_64 cache path, with its sibling .01 file |
 | `CIDER_NATIVE_LOOP_STATS=identity` | Emit host PID, guest PID and selected path at engine creation, including off and fallback |
 | `CIDER_NATIVE_LOOP_STATS=1` | Collect CPU time and cumulative counters for active engines |
@@ -40,12 +42,12 @@ The desktop launcher inherits the host variables. It needs no new flags.
 * The loader supplies the mapped cache range to the engine. The registry
   checks its UUID and hashes the platform page once. Each hit rechecks
   RX permissions, mapping lifetime and the current loop instructions.
-* The staged Dynarmic patch emits a guarded exit only at those four PCs.
-  The patch is applied to a private build copy. A guard contains an
-  engine-local pointer, so its block is excluded from persistence. The
-  private JIT is destroyed before the counters. No shared translation or
-  single-step mode uses these guards.
-* A UserDefined4 exit returns to the same quantum. The host charges only
+* The staged Dynarmic patch guards four bulk entries and optionally one
+  comparison edge. The patch is applied to a private build copy. Guarded
+  blocks are excluded from persistence. Bulk guards contain engine-local
+  pointers, so the private JIT is destroyed before the counters. No shared
+  translation or single-step mode uses these guards.
+* A UserDefined4 exit returns to the same quantum. For bulk operations the host charges only
   completed, taken iterations and reloads the resulting CPU state. Any
   residual budget and the final iteration go to Dynarmic. A decline records
   X2 for one resumption. A direct link back to the same block descriptor
@@ -176,7 +178,7 @@ the same engine, never sum repeated snapshots.
   **paired** off minus path CPU ns per quantum. Negative values mean a
   slowdown. These isolated deltas do not estimate desktop savings.
 
-### Stopped-context comparison experiment
+### Comparison experiment
 
 WindowServer drag samples on 26B131 point to `__platform_memcmp` at
 `0x185553170`. In the earlier four drag windows, 225 of 18454 samples
@@ -200,7 +202,7 @@ The separate `CompareLoop` requires an already stopped Guest and a verified
 code page. It compares exactly one 16-byte vector pair at a time, stops at
 the first mismatch and preserves the vector mask for the ARM continuation.
 A caller charges the returned ticks once. On a decline it resumes the
-untouched context. Automatic comparison interception remains disabled.
+untouched context.
 
 Run `unrosetta2_native_compare_differential_test` with the same
 `CIDER_NATIVE_ARM_DSC_01` as the bulk differential tests. Pass `--bench`
@@ -208,6 +210,48 @@ to measure early mismatches as well as long equal prefixes. On 26B131
 the median of five independent runs of the 16 KiB equal case dropped
 from 8306 to 707 ns including an extra engine stop. A mismatch at byte
 17 took 334 ns instead of 132 ns. Length alone cannot predict the saving.
+
+### Automatic comparison, disabled by default
+
+Set `CIDER_NATIVE_COMPARE=1` together with `CIDER_NATIVE_LOOPS=libc` or
+`intel`. The main cache UUID and bulk page must already match. Failure to
+bind the separate comparison page leaves the four bulk entries intact.
+Comparison uses Cider's SSE2 implementation in both modes. Rebuild the
+private Dynarmic stage and its consumers together for the fifth config slot.
+
+* The first 16-byte comparison runs in ARM. Only the equal fallthrough
+  from the block at page offset `0x317c` to `0x31a8` has a guard. The
+  JIT requires residual X2 ≥ 1024 (input ≥ 1040 bytes) and ≥ 512 ticks
+  remaining after this block. The first-vector mismatch, shorter lengths
+  and shorter budgets never call the bridge.
+* The bridge stages the two instructions SUBS/B.HI, then validates and
+  executes the vector loop. A decline resumes at SUBS with no charge.
+  The recurring `0x3190` → `0x31a8` edge has no probe. A quantum that
+  resumes inside the loop continues on ARM, even for a very large input.
+* With statistics enabled, `rule=memcmp` counts only native bytes and
+  includes the two staged ticks on a hit. Totals include comparisons.
+  The move and fill counts and histograms still cover only bulk operations.
+
+With the ARM .01 input set, run `unrosetta2_native_engine` for automatic
+entry, budget, fault and invalidation differentials. Run
+`taskset -c 4 unrosetta2_native_engine --compare-bench` to compare libc
+mode with and without automatic comparison. The following are medians of
+three runs on CPU 4 using the 71a9fe9a private stage plus this patch and
+a targeted Clang 21 link. Each run uses nine alternating pairs of batches
+of 32 guest calls per SVC. Values are thread CPU ns/call.
+
+| Bytes | First mismatch, zero-based | libc | libc + compare |
+| ---: | ---: | ---: | ---: |
+| 512 | equal | 227.7 | 232.3 |
+| 1040 | equal | 450.0 | 166.6 |
+| 16384 | 0 | 18.5 | 19.0 |
+| 16384 | 17 | 25.0 | 129.6 |
+| 16384 | 8192 | 3528.7 | 328.8 |
+| 16384 | equal | 7056.9 | 563.9 |
+
+This experiment favors long equal prefixes. A mismatch in the second
+vector still pays for an engine exit. The drag samples do not establish
+the prefix distribution or a desktop speedup.
 
 ## First desktop comparison
 

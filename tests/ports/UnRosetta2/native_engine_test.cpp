@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "native_arm_loop_fixture.h"
+#include "arch/arm64/native_bridge/compare_loop.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +18,14 @@ constexpr uint64_t base = 0x180000000, entry = text + kPageSize;
 constexpr uint64_t stop = entry + 128;
 constexpr uint32_t svc = 0xd4001001;
 constexpr uint32_t br19 = 0xd61f0260;
+constexpr uint64_t compare_page = base + CompareRule::page_offset;
+
+void install_compare(Guest& guest) {
+  std::ifstream file(input("CIDER_NATIVE_ARM_DSC_01"), std::ios::binary);
+  auto* page = allocate(guest, compare_page, kPageSize);
+  assert(file.seekg(0x5150000).read(reinterpret_cast<char*>(page), kPageSize));
+  assert(!guest.protect(compare_page, kPageSize, Read | Execute));
+}
 
 struct Machine {
   Guest guest;
@@ -24,11 +33,12 @@ struct Machine {
   uint8_t* out;
   std::unique_ptr<Engine> engine;
 
-  explicit Machine(const char* mode) {
+  explicit Machine(const char* mode, bool with_compare = false) {
     guest.cache_base = base;
     guest.cache_size = text + kPageSize - base;
     ArmLoopRegistry registry;
     install(guest, registry);
+    if (with_compare) install_compare(guest);
     auto* h = allocate(guest, base, kPageSize);
     // Public main cache header fields, no additional OS input needed.
     std::memcpy(h, "dyld_v1  arm64e", 16);
@@ -83,19 +93,25 @@ class Capture {
   }
 };
 
-void compare(Machine& ref, Machine& fast, thread::CpuContext initial, uint64_t budget) {
-  auto a = initial, b = initial;
-  std::memset(ref.out, 0xa5, capacity);
-  std::memset(fast.out, 0xa5, capacity);
+RunResult run_pair(Machine& ref, Machine& fast, thread::CpuContext& b, uint64_t budget) {
+  auto a = b;
+  const auto pc = a.pc;
   const auto r = ref.engine->run(ref.guest, a, budget);
   const auto f = fast.engine->run(fast.guest, b, budget);
   assert(r.stop == f.stop && r.pc == f.pc);
   if (r.stop == Stop::Fault) assert(r.error && f.error && !std::strcmp(r.error, f.error));
   if (!same(a, b)) {
     std::fprintf(stderr, "pc=%lx ticks=%lu stop=%lx/%lx fpsr=%x/%x\n",
-                 initial.pc, budget, a.pc, b.pc, a.fpsr, b.fpsr);
+                 pc, budget, a.pc, b.pc, a.fpsr, b.fpsr);
     std::abort();
   }
+  return r;
+}
+
+void compare(Machine& ref, Machine& fast, thread::CpuContext initial, uint64_t budget) {
+  std::memset(ref.out, 0xa5, capacity);
+  std::memset(fast.out, 0xa5, capacity);
+  run_pair(ref, fast, initial, budget);
   assert(!std::memcmp(ref.out, fast.out, capacity));
 }
 
@@ -214,9 +230,227 @@ uint64_t field(std::string_view line, const char* key) {
   return value;
 }
 
+thread::CpuContext memcmp_call(Machine& m, unsigned n) {
+  auto c = context(sites[0], m.in, n);
+  c.pc = compare_page + 0x3170;
+  c.x[0] = src + 3;
+  c.x[1] = dst + 7;
+  c.x[30] = stop;
+  return c;
+}
+
+void memcmp_data(Machine& m, unsigned n, unsigned pos) {
+  std::memcpy(m.out + 7, m.in + 3, n);
+  if (pos < n) m.out[7 + pos] ^= 0xff;
+}
+
+void bench_compare() {
+  assert(!unsetenv("CIDER_NATIVE_LOOP_STATS"));
+  assert(!unsetenv("CIDER_NATIVE_COMPARE"));
+  Machine bulk("libc", true);
+  assert(!setenv("CIDER_NATIVE_COMPARE", "1", 1));
+  Machine fast("libc", true);
+  Machine* machines[]{&bulk, &fast};
+  std::puts("Thread CPU ns/call, 32 calls per SVC, median of 9 alternating pairs, pos == n means equal");
+  std::puts("     n    pos      libc   +compare     saved");
+  for (unsigned n : {64, 512, 1039, 1040, 4096, 16384, 32768}) {
+    for (unsigned pos : {0u, 17u, n / 2, n}) {
+      auto start = memcmp_call(bulk, n);
+      start.x[19] = start.pc;
+      start.pc = entry + 64;
+      start.x[20] = 32;
+      start.x[21] = start.x[0];
+      start.x[22] = start.x[1];
+      start.x[23] = n;
+      auto call = [&](Machine& m) {
+        auto c = start;
+        const auto r = m.engine->run(m.guest, c, kInstructionLimit);
+        assert(r.stop == Stop::Syscall && c.pc == entry + 92 && !c.x[20]);
+        return c;
+      };
+      for (auto* m : machines) {
+        memcmp_data(*m, n, pos);
+        call(*m);
+      }
+      const auto reference = call(bulk);
+      const unsigned repeats = std::clamp(65536u / (pos + 1), 8u, 256u);
+      double times[3][9]{};
+      for (int round = 0; round < 9; ++round) {
+        for (int i = 0; i < 2; ++i) {
+          const int index = (round + i) % 2;
+          auto& m = *machines[index];
+          const auto begin = now();
+          for (unsigned j = 0; j < repeats; ++j) call(m);
+          times[index][round] = double(now() - begin) / (32 * repeats);
+          assert(same(reference, call(m)));
+        }
+        times[2][round] = times[0][round] - times[1][round];
+      }
+      for (auto& row : times) std::sort(row, row + 9);
+      std::printf("%6u %6u %9.1f %9.1f %+9.1f\n", n, pos, times[0][4], times[1][4], times[2][4]);
+    }
+  }
+}
+
+std::string final_stats(Machine& m) {
+  Capture capture;
+  m.engine.reset();
+  return capture.finish();
+}
+
+void check_compare_entry(const char* mode) {
+  assert(!unsetenv("CIDER_NATIVE_COMPARE"));
+  Machine ref("off", true), bulk(mode, true);
+  assert(!setenv("CIDER_NATIVE_COMPARE", "1", 1));
+  Machine fast(mode, true);
+  constexpr unsigned n = 32768;
+  auto data = [&](unsigned pos) {
+    for (auto* m : {&ref, &fast}) memcmp_data(*m, n, pos);
+  };
+  data(n);
+  memcmp_data(bulk, n, n);
+  auto c = memcmp_call(ref, n);
+  assert(run_pair(ref, bulk, c, kInstructionLimit).stop == Stop::Syscall);
+  assert(final_stats(bulk).find("rule=memcmp") == std::string::npos);
+
+  // The ABI entry spends 14 ticks through the first CBZ. Only a long
+  // residual with at least 512 ticks left may leave the JIT.
+  for (unsigned size : {0, 1, 15, 16, 17, 32, 128, 512, 1024, 1039}) {
+    c = memcmp_call(ref, size);
+    assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall);
+  }
+  for (unsigned pos : {0, 15}) {
+    data(pos);
+    c = memcmp_call(ref, n);
+    assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall);
+  }
+  data(n);
+  for (unsigned t = 0; t < 526; ++t) {
+    c = memcmp_call(ref, n);
+    assert(run_pair(ref, fast, c, t).stop == Stop::Budget);
+  }
+  // Starting a new quantum on the actual back edge must not probe.
+  c = memcmp_call(ref, n);
+  assert(run_pair(ref, fast, c, 16).stop == Stop::Budget);
+  assert(c.pc == compare_page + CompareRule::offset);
+  assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall);
+  // A second-vector mismatch takes two ticks for the preceding SUBS/B.HI
+  // and six for the comparison. No other case above may have requested it.
+  data(17);
+  c = memcmp_call(ref, n);
+  assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall);
+  const auto log = final_stats(fast);
+  const auto rule = last_line(log, " rule=memcmp ");
+  assert(field(rule, "requests") == 1 && field(rule, "hits") == 1);
+  assert(field(rule, "ticks") == 8 && field(rule, "bytes") == 16);
+  const auto total = last_line(log, "[native-loop]");
+  assert(!field(total, "move") && !field(total, "fill"));
+  assert(!unsetenv("CIDER_NATIVE_COMPARE"));
+}
+
+void check_compare_resume(const char* mode) {
+  assert(!setenv("CIDER_NATIVE_COMPARE", "1", 1));
+  Machine ref("off", true), fast(mode, true);
+  constexpr unsigned n = 32768;
+  constexpr auto loop = compare_page + CompareRule::offset;
+  auto data = [&](unsigned size, unsigned pos) {
+    for (auto* m : {&ref, &fast}) memcmp_data(*m, size, pos);
+  };
+  unsigned hits = 0;
+  // Both sides of CBZ, SUBS and B.HI, including each partial budget
+  // around the first eligible batch and around a late mismatch.
+  for (unsigned size : {1040, 1041, 4095, 16384, 32768}) {
+    for (unsigned pos : {16u, 31u, 1023u, 1024u, size - 1, size}) {
+      data(size, pos);
+      for (unsigned t = 526; t <= 545; ++t) {
+        auto c = memcmp_call(ref, size);
+        if (t & 1) c.x[0] |= 0xa100000000000000ULL;
+        run_pair(ref, fast, c, t);
+        ++hits;
+      }
+      auto c = memcmp_call(ref, size);
+      assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall);
+      ++hits;
+      assert(!std::memcmp(ref.in, fast.in, capacity));
+      assert(!std::memcmp(ref.out, fast.out, capacity));
+    }
+  }
+
+  // A native mismatch retires the CBZ only. The ARM epilogue must still
+  // perform its byte reads against the current mappings in the next slice.
+  for (unsigned side : {0, 1}) {
+    data(n, 1041);
+    auto c = memcmp_call(ref, n);
+    assert(run_pair(ref, fast, c, 534).stop == Stop::Budget);
+    assert(c.pc == compare_page + CompareRule::mismatch_offset);
+    ++hits;
+    for (auto* m : {&ref, &fast}) assert(!m->guest.protect(side ? dst : src, capacity, 0));
+    const auto r = run_pair(ref, fast, c, kInstructionLimit);
+    assert(r.stop == Stop::Fault && r.pc == compare_page + 0x31ec + 4 * side);
+    for (auto* m : {&ref, &fast})
+      assert(!m->guest.protect(side ? dst : src, capacity, side ? Read | Write : Read));
+  }
+
+  // Change permissions after a partial native batch. Starting again at
+  // the loop body must stay on ARM. A fresh entry with a protected page
+  // must decline once, including when a mismatch avoids the fault.
+  data(n, n);
+  auto c = memcmp_call(ref, n);
+  assert(run_pair(ref, fast, c, 528).stop == Stop::Budget && c.pc == loop);
+  ++hits;
+  for (auto* m : {&ref, &fast}) assert(!m->guest.protect(dst + kPageSize, kPageSize, 0));
+  for (unsigned i = 0; i < 2; ++i) {
+    const auto r = run_pair(ref, fast, c, kInstructionLimit);
+    assert(r.stop == Stop::Fault && r.pc == loop + 4);
+    c = memcmp_call(ref, n);
+  }
+  for (auto* m : {&ref, &fast}) m->out[7 + 80] ^= 1;
+  assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall && c.x[0]);
+
+  // Replacing data at the same VA must recheck the backing. A shared
+  // mapping declines once even if all subsequent vectors compare equal.
+  for (bool shared : {true, false}) {
+    for (auto* m : {&ref, &fast}) {
+      uint64_t addr;
+      assert(!m->guest.map_anonymous_fixed_replace(dst, capacity, Read | Write, &addr, shared));
+      m->out = m->guest.translate(dst, capacity, Write);
+      assert(m->out);
+    }
+    data(n, n);
+    c = memcmp_call(ref, n);
+    assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall && !c.x[0]);
+    if (!shared) ++hits;
+  }
+
+  // Modify SUBS under restored RX, then reload the original firmware
+  // bytes at a different epoch.
+  for (auto* m : {&ref, &fast}) {
+    assert(!m->guest.protect(compare_page, kPageSize, Read | Write));
+    constexpr uint32_t sub32 = 0xf1008042;  // SUBS X2, X2, #32
+    std::memcpy(m->guest.translate(compare_page + CompareRule::subtract, 4, Write), &sub32, 4);
+    assert(!m->guest.protect(compare_page, kPageSize, Read | Execute));
+  }
+  c = memcmp_call(ref, n);
+  assert(run_pair(ref, fast, c, 528).stop == Stop::Budget && c.x[2] == n - 16 - 65 * 32);
+  for (auto* m : {&ref, &fast}) {
+    assert(!m->guest.deallocate(compare_page, kPageSize));
+    install_compare(m->guest);
+  }
+  c = memcmp_call(ref, n);
+  assert(run_pair(ref, fast, c, kInstructionLimit).stop == Stop::Syscall);
+  const auto log = final_stats(fast);
+  const auto rule = last_line(log, " rule=memcmp ");
+  assert(field(rule, "requests") == hits + 5 && field(rule, "hits") == hits);
+  assert(field(rule, "mapping") == 3 && field(rule, "pattern") == 1 && field(rule, "site") == 1);
+  assert(!unsetenv("CIDER_NATIVE_COMPARE"));
+}
+
 void check_rule_stats(const char* mode) {
   Capture capture;
+  // An unavailable comparison page must leave all four bulk guards intact.
+  assert(!setenv("CIDER_NATIVE_COMPARE", "1", 1));
   Machine m(mode);
+  assert(!unsetenv("CIDER_NATIVE_COMPARE"));
   for (auto site : sites) {
     const auto stride = site.kind == LoopKind::move ? 32 : 64;
     for (unsigned bytes : {1024, 16384}) {
@@ -253,6 +487,10 @@ void check_rule_stats(const char* mode) {
 
 int main(int argc, char** argv) {
   input("CIDER_NATIVE_ARM_DSC_01");
+  if (argc == 2 && !std::strcmp(argv[1], "--compare-bench")) {
+    bench_compare();
+    return 0;
+  }
   if (argc > 1) input("CIDER_NATIVE_INTEL_DSC");
   if (argc > 1 && !std::strcmp(argv[1], "--bench")) {
     bench();
@@ -277,6 +515,8 @@ int main(int argc, char** argv) {
     assert(log.find("[native-rule]") == std::string::npos);
   }
   assert(!setenv("CIDER_NATIVE_LOOP_STATS", "1", 1));
+  check_compare_entry(mode);
+  check_compare_resume(mode);
   check_rule_stats(mode);
   Machine ref("off"), fast(mode);
   for (unsigned i = 0; i < std::size(sites); ++i) {
