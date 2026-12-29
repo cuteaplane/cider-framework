@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -237,4 +237,5 @@
+     std::array<const void*, 1u << (39 - 32)> private_link_exits{};
+     bool compact_link_exits = false;
++    bool private_pc_in_rbx = false;
+     FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
+     void GenTerminalHandlers();
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -392,4 +392,5 @@
+         return term && boost::get<IR::Term::LinkBlock>(&term->then_) && boost::get<IR::Term::LinkBlock>(&term->else_);
+     };
++    private_pc_in_rbx = false;
+     link_cycles.reset();
+     if (conf.enable_cycle_counting && conf.HasOptimization(OptimizationFlag::BlockLinking) &&
+@@ -3022,4 +3023,15 @@
+         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[0]);
+         code.mov(addr, to_store);
++        // Keep the store for slice exits and misses. A final SetPC can also
++        // pass its register to the probe across EmitAddCycles (r12 or memory).
++        if (code.PrivateBlockIndex() && !code.HostCallStack() && !ctx.IsSingleStep() &&
++            !conf.very_verbose_debugging_output && inst == &ctx.block.back() &&
++            boost::get<IR::Term::FastDispatchHint>(&ctx.block.TerminalRef()) &&
++            conf.HasOptimization(OptimizationFlag::FastDispatch) && code.HasHostFeature(HostFeature::SSE42)) {
++            if (to_store != rbx) {
++                code.mov(rbx, to_store);
++            }
++            private_pc_in_rbx = true;
++        }
+     }
+ }
+@@ -3764,4 +3776,19 @@
+         code.jb(terminal_handler_br_check);
+     }
++    if (private_pc_in_rbx && !block_sets_fpcr) {
++        // Give each indirect branch its own predicted jump. Probe the same
++        // private entry as the shared handler, including the FPCR bits.
++        // Invalidation still clears that entry. Only the handler fills it.
++        EmitStaticLocationDescriptor(initial_location, rbx);
++        EmitMovAbs64(rsi, reinterpret_cast<u64>(fast_dispatch_table.data()), RelocKind::FastDispatchTable);
++        code.mov(rdx, rbx);
++        code.crc32(rdx, rsi);
++        code.and_(edx, fast_dispatch_table_mask);
++        code.not_(rbx);
++        code.cmp(rbx, qword[rsi + rdx + offsetof(FastDispatchEntry, location_descriptor)]);
++        code.jne(terminal_handler_fast_dispatch_hint);
++        code.jmp(ptr[rsi + rdx + offsetof(FastDispatchEntry, code_ptr)]);
++        return;
++    }
+     if (InlineFastDispatch()) {
+         EmitInlineFastDispatch(initial_location, false);

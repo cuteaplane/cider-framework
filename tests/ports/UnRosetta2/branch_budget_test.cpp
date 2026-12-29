@@ -217,6 +217,44 @@ void private_dispatch_growth() {
   for (size_t i = count; i-- > 0;) check(i, i == changed ? 7 : i);
 }
 
+// Reuse one target across all source registers and FPCR rounding modes.
+// FRINTI makes it observable if dispatch selected a block for a different mode.
+void indirect_rounding() {
+  std::vector<uint32_t> ops{0x1e67c020, svc};  // frinti d0,d1
+  for (unsigned reg = 0; reg < 31; ++reg) {
+    ops.push_back(0xd61f0000 | (reg << 5));  // br xn
+    ops.push_back(0xd63f0000 | (reg << 5));  // blr xn
+  }
+  Guest guest;
+  std::string error;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute}};
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (unsigned reg = 0; reg < 31; ++reg) {
+    for (unsigned link : {0, 1}) {
+      for (unsigned mode : {0, 1, 1, 2, 3, 0}) {
+        thread::CpuContext cpu{};
+        cpu.pc = code + 8 + 8 * reg + 4 * link;
+        for (unsigned i = 0; i < cpu.x.size(); ++i) cpu.x[i] = 0x1000 + i;
+        cpu.x[reg] = code;
+        auto expected = cpu.x;
+        if (link) expected[30] = cpu.pc + 4;
+        cpu.q[1][0] = 0x3ff4000000000000ULL;  // 1.25
+        cpu.fpcr = mode << 22;
+        cpu.nzcv = 0x90000000;
+        const auto run = engine->run(guest, cpu, 3);
+        assert(run.stop == api::ExecutionStop::Syscall && run.pc == code + 8);
+        assert(cpu.pc == run.pc && cpu.x == expected && cpu.nzcv == 0x90000000);
+        assert(cpu.fpcr == (mode << 22) && cpu.fpsr == 0);
+        assert(cpu.q[0][0] == (mode == 1 ? 0x4000000000000000ULL : 0x3ff0000000000000ULL));
+      }
+    }
+  }
+}
+
 // BR, BLR and RET publish their destination before the dispatcher probes
 // its cache. Even a hit must return to the scheduler at the slice boundary.
 void indirect_budget() {
@@ -271,6 +309,7 @@ void indirect_budget() {
 
 int main() {
   lookup_fpsr();
+  indirect_rounding();
   indirect_budget();
   private_dispatch_growth();
   relink_after_write(code);
