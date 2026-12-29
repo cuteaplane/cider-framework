@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2022 MerryMage
+
+--- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -13,4 +13,24 @@
+ namespace {
+ using Vector = std::array<u64, 2>;
++
++// Keep the optional misalignment check and its fallthrough callback together.
++// Shared translations need contiguous stubs for relocation. Cider uses a
++// private cache with a separate write table on Linux x64. With abort checks
++// enabled, EmitCheckMemoryAbort jumps back on success and exits on fault,
++// so neither path falls through the end of the cold fragment.
++template<class Context>
++bool BeginTableFallback(BlockOfCode& code, Context& ctx) {
++    if constexpr (std::is_same_v<Context, A64EmitContext>) {
++        if (ctx.conf.writable_page_table_offset && !ctx.conf.shared_translations &&
++            ctx.conf.check_halt_on_memory_access) {
++            // Reserve space for one boundary test, callback call, halt check
++            // and PC restoration. EndCold verifies the bound in debug builds.
++            ctx.deferred_emits.emplace_back([&code] { code.BeginCold(96); });
++            return true;
++        }
++    }
++    return false;
++}
++
+ }
+
+@@ -166,4 +186,5 @@
+         // Use page table
+         ASSERT(conf.page_table);
++        const bool cold = BeginTableFallback(code, ctx);
+         // Ordered 128-bit loads use a locked compare-exchange, which needs write access.
+         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, !(ordered && bitsize == 128));
+@@ -174,5 +195,9 @@
+             code.call(wrapped_fn);
+             EmitCheckMemoryAbort(ctx, inst, end.get());
+-            code.jmp(*end, code.T_NEAR);
++            if (cold) {
++                code.EndCold();
++            } else {
++                code.jmp(*end, code.T_NEAR);
++            }
+         });
+     }
+@@ -278,4 +303,5 @@
+         // Use page table
+         ASSERT(conf.page_table);
++        const bool cold = BeginTableFallback(code, ctx);
+         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+@@ -285,5 +311,9 @@
+             code.call(wrapped_fn);
+             EmitCheckMemoryAbort(ctx, inst, end.get());
+-            code.jmp(*end, code.T_NEAR);
++            if (cold) {
++                code.EndCold();
++            } else {
++                code.jmp(*end, code.T_NEAR);
++            }
+         });
+     }

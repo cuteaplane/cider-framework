@@ -69,6 +69,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     find_package(Git REQUIRED)
     set(_patches
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-page-tables.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-cold-memory.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-fault-registers.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-atomics.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch")

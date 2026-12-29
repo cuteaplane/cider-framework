@@ -321,9 +321,57 @@ void exercise(uint64_t boundary) {
   assert(guest.deallocate(boundary, page) == 0);
   read_pair(boundary, true);
 }
+// Fill several cold pages, then revisit each translated block with a different
+// path through its misalignment test, callback, abort and return branches.
+void many_table_fallbacks() {
+  constexpr size_t blocks = 256;
+  constexpr uint64_t data = code + page;
+  constexpr uint64_t boundary = data + page;
+  std::array<uint32_t, 4 * blocks> ops{};
+  for (size_t i = 0; i < blocks; ++i) {
+    ops[4 * i] = 0xf9400001;      // ldr x1,[x0]
+    ops[4 * i + 1] = 0x91000421;  // add x1,x1,#1
+    ops[4 * i + 2] = 0xf9000001;  // str x1,[x0]
+    ops[4 * i + 3] = svc;
+  }
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw},
+      {boundary, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  auto visit = [&](uint64_t address, uint32_t protection, uint64_t initial) {
+    assert(guest.protect(boundary, page, protection) == 0);
+    uint64_t value = initial;
+    for (size_t i = 0; i < blocks; ++i) {
+      const uint64_t pc = code + 16 * ((i * 113) % blocks);
+      thread::CpuContext cpu{};
+      cpu.pc = pc;
+      cpu.x[0] = address;
+      cpu.x[1] = UINT64_MAX;
+      const auto run = engine->run(guest, cpu, 4);
+      const bool fault = protection != rw;
+      assert(run.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+      assert(run.pc == cpu.pc && cpu.pc == pc + (!protection ? 0 : fault ? 8 : 16));
+      assert(cpu.x[1] == (protection ? value + 1 : UINT64_MAX));
+      if (!fault) ++value;
+    }
+    return value;
+  };
+  visit(data + 1, rw, 0);
+  const auto value = visit(boundary - 3, rw, 0);
+  visit(boundary - 3, Read, value);
+  visit(boundary - 3, 0, value);
+  visit(boundary - 3, rw, value);
+}
 }  // namespace
 
 int main() {
+  many_table_fallbacks();
   mixed_width_registers();
   table_atomics();
   for (bool tagged : {false, true})
