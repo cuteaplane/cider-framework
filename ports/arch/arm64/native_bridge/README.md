@@ -176,7 +176,7 @@ the same engine, never sum repeated snapshots.
   **paired** off minus path CPU ns per quantum. Negative values mean a
   slowdown. These isolated deltas do not estimate desktop savings.
 
-### Next candidate
+### Stopped-context comparison experiment
 
 WindowServer drag samples on 26B131 point to `__platform_memcmp` at
 `0x185553170`. In the earlier four drag windows, 225 of 18454 samples
@@ -194,7 +194,20 @@ readable span eligibility and early mismatches. For N > 16 each equal
 main vector costs eight guest instructions in two blocks. The first
 unequal vector takes the mismatch branch after six. The overlapping final
 vector stays on the ARM path. The existing copy and fill model cannot
-represent that early exit. No comparison rule is enabled.
+represent that early exit.
+
+The separate `CompareLoop` requires an already stopped Guest and a verified
+code page. It compares exactly one 16-byte vector pair at a time, stops at
+the first mismatch and preserves the vector mask for the ARM continuation.
+A caller charges the returned ticks once. On a decline it resumes the
+untouched context. Automatic comparison interception remains disabled.
+
+Run `unrosetta2_native_compare_differential_test` with the same
+`CIDER_NATIVE_ARM_DSC_01` as the bulk differential tests. Pass `--bench`
+to measure early mismatches as well as long equal prefixes. On 26B131
+the median of five independent runs of the 16 KiB equal case dropped
+from 8306 to 707 ns including an extra engine stop. A mismatch at byte
+17 took 334 ns instead of 132 ns. Length alone cannot predict the saving.
 
 ## First desktop comparison
 
