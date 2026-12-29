@@ -25,15 +25,17 @@ class FrameTrace {
   void finish(uint64_t result) {
     mark(End);
     say_("frame: op=%s surface=%u swap_ns=%llu wait=%llu:%llu release=%llu:%llu "
-         "seq=%llu state=%s result=%#llx ns=%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+         "seq=%llu state=%s result=%#llx ns=%llu,%llu,%llu,%llu,%llu,%llu,%llu swap_id=%u",
          op_, surface_, number(swap_ns_), number(wait_name_), number(wait_value_),
          number(release_name_), number(release_value_), number(seqno), state, number(result),
          number(stamps_[Start]), number(stamps_[Ready]), number(stamps_[Locked]),
-         number(stamps_[Posted]), number(stamps_[Notified]), number(stamps_[Returned]), number(stamps_[End]));
+         number(stamps_[Posted]), number(stamps_[Notified]), number(stamps_[Returned]), number(stamps_[End]),
+         swap_id);
   }
 
   uint64_t seqno = 0;  // control-ring present sequence; surface IDs can be reused
-  const char* state = "none";  // none, pending (timed out), drawn, refused
+  uint32_t swap_id = 0;  // guest swap when known, even if it supplied no SwapEnd time
+  const char* state = "none";  // none, pending (timed out), drawn, shown (COMPLETE only), refused
 
  private:
   static unsigned long long number(uint64_t n) { return static_cast<unsigned long long>(n); }
@@ -43,6 +45,32 @@ class FrameTrace {
   uint32_t surface_;
   uint64_t swap_ns_, wait_name_, wait_value_, release_name_, release_value_;
   uint64_t stamps_[Count]{};
+};
+
+// Service-thread side of --trace-frames. The request may be gone by the
+// time IDCP or COMPLETE arrives. Keep no pointer into the waiting thread.
+// Match the two logs by control-ring sequence, independent of write order.
+class FrameReplyTrace {
+ public:
+  FrameReplyTrace(FrameTrace::Say say, FrameTrace::Now now) : say_(say), now_(now) {}
+
+  void seen() {  // under present_lock_, before changing the wait predicate
+    seen_ns_ = now_();
+    notify_ns_ = 0;
+  }
+
+  void notifying() { notify_ns_ = now_(); }  // just before notify_all, if a waiter was found
+
+  void finish(uint64_t seqno, const char* kind) const {
+    say_("frame-reply: seq=%llu kind=%s seen_ns=%llu notify_ns=%llu",
+         static_cast<unsigned long long>(seqno), kind, static_cast<unsigned long long>(seen_ns_),
+         static_cast<unsigned long long>(notify_ns_));
+  }
+
+ private:
+  FrameTrace::Say say_;
+  FrameTrace::Now now_;
+  uint64_t seen_ns_ = 0, notify_ns_ = 0;
 };
 
 // The two stages a present request shares with the display's clear (surface 0):

@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline checks for the gpu-host monotonic frame report."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[3] / "scripts/unrosetta2-frame-report.py"
+MS = 1_000_000
+CXX = os.environ.get("CXX", "c++")
+
+
+def frame(seq, state="drawn", op="present", result="0", surface=4, swap=0, offset=0,
+          stamps=(10, 11, 13, 16, 30, 35, 41)):
+    ns = ",".join(str(offset + ms * MS if ms else 0) for ms in stamps)
+    return (f"gpu-host: frame: op={op} surface={surface} swap_ns={swap} wait=0:0 release=0:0 "
+            f"seq={seq} state={state} result={result} ns={ns}")
+
+
+def reply(seq, kind, seen, notify=0):
+    return (f"gpu-host: frame-reply: seq={seq} kind={kind} seen_ns={seen * MS} "
+            f"notify_ns={notify * MS}")
+
+
+def adapter(swap_id, surface=4, offset=0):
+    return (f"frame-swap: swap_id={swap_id} surface={surface} host=1 waits=2 wait_ns={4*MS} "
+            f"entry_ns={offset+MS} call_ns={offset+9*MS} return_ns={offset+45*MS}")
+
+
+def invoke(lines, *args):
+    return subprocess.run([sys.executable, "-B", str(SCRIPT), "-", *args], text=True,
+                          input="\n".join(lines), capture_output=True, timeout=10)
+
+
+class FrameReport(unittest.TestCase):
+    def report(self, lines, *args):
+        result = invoke(lines, "--json", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def combined(self, lines, boot, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "boot.log"
+            path.write_text("\n".join(boot))
+            return self.report(lines, "--boot-log", str(path), "--timeline", *args)
+
+    def test_adapter_entry_respects_rpc_scope_and_wire_timestamp(self):
+        lines = [frame(4) + " swap_id=13", reply(4, "idcp", 22, 25),
+                 frame(5, offset=50*MS) + " swap_id=13"]
+        boot = [adapter(13, offset=50*MS), adapter(13), adapter(13, surface=9)]
+        data = self.combined(lines, boot, "--start", "0.040", "--end", "0.042")
+        self.assertEqual(data["counts"]["adapter_confirmed"], 1)
+        self.assertEqual(data["timeline"][0]["adapter"]["boot_line"], 2)
+        self.assertEqual(data["timeline"][0]["swap_ns"], 0)
+        self.assertEqual(data["confirmed_ms"]["swap_to_start"]["n"], 0)
+        for name, ms in dict(entry_to_call=8, event_wait_sum=4, call_to_start=1, end_to_rpc_return=4,
+                             entry_to_end=40, entry_to_rpc_return=44, entry_to_observed=29,
+                             entry_to_idcp=21, entry_to_notify=24).items():
+            self.assertEqual(data["adapter_ms"][name]["p50"], ms, name)
+        both = self.combined(lines, boot)
+        self.assertEqual(both["adapter_ms"]["entry_interval"]["p50"], 50)
+
+    def test_adapter_rejects_missing_ambiguous_or_outside_rpc(self):
+        lines = [frame(1) + " swap_id=4", frame(2) + " swap_id=5", frame(3) + " swap_id=5",
+                 frame(4) + " swap_id=6", frame(5), frame(6, op="swap", result="0x5") + " swap_id=7"]
+        boot = [adapter(4), adapter(4), adapter(5), adapter(6, offset=3*MS), adapter(0), adapter(7),
+                "frame-swap: truncated", adapter(8).replace("wait_ns=4000000", "wait_ns=99999999")]
+        data = self.combined(lines, boot)
+        self.assertEqual(data["log"]["malformed_boot"], 2)
+        self.assertEqual(data["log"]["ambiguous_links"], 3)
+        self.assertEqual(data["adapter_ms"], {})
+        self.assertTrue(all("adapter" not in f for f in data["timeline"]))
+
+    def test_input_stages_are_independent(self):
+        lines = [frame(1), "frame-pointer-loss: count=4",
+                 "frame-pointer: enter_ns=10000000 queued_ns=11000000 taken_ns=12000000 "
+                 "done_ns=15000000 depth=2 merged=1",
+                 "frame-pointer: enter_ns=15000000 queued_ns=16000000 taken_ns=18000000 "
+                 "done_ns=47000000 depth=3 merged=0"]
+        boot = ["frame-hid: sample_ns=12000000 enter_ns=15000000 locked_ns=16000000 "
+                "done_ns=20000000 nonempty=1 queued=1",
+                "frame-hid: sample_ns=0 enter_ns=21000000 locked_ns=22000000 "
+                "done_ns=23000000 nonempty=-1 queued=0",
+                "frame-hid: sample_ns=0 enter_ns=42000000 locked_ns=43000000 "
+                "done_ns=44000000 nonempty=0 queued=1"]
+        data = self.combined(lines, boot, "--end-ns", "42000000")
+        self.assertEqual(data["log"]["pointer_overflow"], 4)
+        self.assertEqual(data["input_counts"], dict(pointer=2, merged=1, ready_for_socket=1,
+                                                      max_ring_depth=3, hid=2, queued=1,
+                                                      nonempty=1, unknown_queue=1))
+        self.assertEqual(data["input_ms"]["callback_to_output"]["p50"], 32)
+        self.assertEqual(data["input_ms"]["drain_to_output"]["p50"], 29)
+        self.assertEqual(data["input_ms"]["sample_to_hid"]["n"], 1)
+        self.assertEqual(data["input_ms"]["hid_enqueue"]["p50"], 4)
+        self.assertEqual(len(data["input_timeline"]), 4)
+        self.assertNotIn("input", data["timeline"][0])
+
+    def test_legacy_and_reused_surface_do_not_imply_motion(self):
+        data = self.report(["gpu-host: unrelated", frame(8, "shown", offset=50*MS), frame(7)])
+        self.assertEqual(data["log"]["replies"], 0)
+        self.assertEqual(data["counts"]["missing_swap_ns"], 2)
+        self.assertEqual(data["counts"]["missing_idcp_stamp"], 1)
+        self.assertEqual(data["counts"]["missing_complete_stamp"], 1)
+        self.assertEqual(data["host_completion_hz"], 20)
+        self.assertEqual(data["confirmed_ms"]["completion_interval"]["n"], 1)
+        self.assertEqual(data["confirmed_ms"]["post_to_observed"]["p50"], 14)
+        for key in ("swap_to_start", "post_to_idcp", "notify_to_observed", "swap_to_end"):
+            self.assertEqual(data["confirmed_ms"][key], {"n": 0})
+        self.assertTrue(any("pixel changes" in note for note in data["notes"]))
+
+    def test_swap_and_out_of_order_replies_join_by_sequence(self):
+        first = frame(81, op="swap", result="0x5", swap=MS) + " swap_id=72"
+        data = self.report([reply(81, "complete", 50), reply(82, "idcp", 70), first,
+                            frame(82, offset=50*MS), reply(81, "idcp", 22, 25)],
+                           "--start", "0.041", "--end-ns", str(91*MS), "--timeline")
+        self.assertEqual(data["log"]["requests"], 2)
+        self.assertEqual(data["counts"]["requests"], 1)
+        self.assertEqual(data["timeline"][0]["swap_id"], 72)
+        self.assertEqual(data["host_completion_hz"], 20)
+        for key, ms in dict(swap_to_start=9, start_to_ready=1, ready_to_lock=2, lock_to_post=3,
+                            post_to_idcp=6, idcp_to_notify=3, notify_to_observed=5,
+                            observed_to_return=5, notify_to_return=10, return_to_end=6,
+                            host_request=31, swap_to_idcp=21, swap_to_end=40).items():
+            self.assertEqual(data["confirmed_ms"][key]["p50"], ms, key)
+        self.assertEqual(data["async_ms"]["idcp_notify_to_complete"]["p50"], 25)
+        self.assertEqual(data["async_ms"]["idcp_to_complete"]["p50"], 28)
+
+    def test_held_source_and_late_idcp(self):
+        data = self.report([frame(1, "shown", "swap", "0x3"), reply(1, "complete", 20, 22),
+                            reply(1, "idcp", 57), frame(2, op="swap", result="0x4", offset=100*MS)])
+        self.assertEqual(data["counts"]["confirmed"], 2)
+        self.assertEqual(data["confirmed_ms"]["post_to_idcp"]["n"], 0)
+        self.assertEqual(data["confirmed_ms"]["complete_to_notify"]["p50"], 2)
+        self.assertEqual(data["confirmed_ms"]["notify_to_observed"]["p50"], 8)
+        self.assertEqual(data["async_ms"]["complete_to_idcp"]["p50"], 37)
+
+    def test_waits_clears_refusals_and_timeouts(self):
+        data = self.report([frame(0, "none", "swap", "0x1", stamps=(10, 11, 0, 0, 0, 0, 41)),
+                            frame(9, "none", surface=0, stamps=(10, 11, 13, 16, 0, 35, 41)),
+                            frame(10, "pending"), reply(10, "idcp", 65),
+                            frame(11, "refused", result="0xe00002c7"), reply(11, "refused", 22, 23),
+                            frame(12, "pending", "swap", "0x3")])
+        self.assertEqual(data["counts"]["clear"], 1)
+        self.assertEqual(data["counts"]["timeout"], 2)
+        self.assertEqual(data["counts"]["unconfirmed"], 4)
+        self.assertEqual(data["counts"]["confirmed"], 0)
+        self.assertIsNone(data["host_completion_hz"])
+        self.assertEqual(data["confirmed_ms"]["host_request"]["n"], 0)
+        self.assertEqual(data["wait_by_state_ms"]["pending"]["n"], 2)
+        self.assertEqual(data["wait_by_state_ms"]["refused"]["p50"], 14)
+        self.assertEqual(data["outcomes"]["swap/none/0x1"], 1)
+
+    def test_malformed_and_ambiguous_records(self):
+        data = self.report([frame(3), frame(3), reply(3, "idcp", 20, 22),
+                            frame(4), reply(4, "idcp", 21, 24), reply(4, "idcp", 22, 25),
+                            "frame: op=swap", frame(6, stamps=(10, 9, 13, 16, 30, 35, 41)),
+                            frame(7, stamps=(10, 11, 13)), reply(17, "idcp", 20, 17),
+                            reply(18, "complete", 30), frame(8, swap=99*MS)])
+        self.assertEqual(data["log"]["first_malformed_lines"], [7, 8, 9, 10])
+        self.assertEqual(data["log"]["unmatched_reply_sequences"], 1)
+        self.assertEqual(data["log"]["reused_sequences"], 1)
+        self.assertEqual(data["log"]["duplicate_reply_kinds"], 1)
+        self.assertEqual(data["counts"]["swap_after_start"], 1)
+        self.assertEqual(data["confirmed_ms"]["post_to_idcp"]["n"], 0)
+
+    def test_wake_races_do_not_create_negative_durations(self):
+        data = self.report([frame(1), reply(1, "idcp", 25, 31),
+                            frame(2), reply(2, "idcp", 28), frame(3), reply(3, "idcp", 35)])
+        self.assertEqual(data["counts"]["notify_after_observed"], 1)
+        self.assertEqual(data["counts"]["missing_notify"], 1)
+        self.assertEqual(data["counts"]["reply_outside_wait"], 1)
+        self.assertEqual(data["confirmed_ms"]["notify_to_observed"]["n"], 0)
+        self.assertEqual(data["confirmed_ms"]["post_to_idcp"]["n"], 2)
+
+    def test_drag_window_preserves_integer_ns(self):
+        base = 10**16
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "drag.txt"
+            path.write_text("edge 9999999.99 100 1800\ndown 10000000.041000001\nup 10000000.041000002\n")
+            data = self.report([frame(1, offset=base), frame(2, offset=base+1), frame(3, offset=base+2)],
+                               "--drag", str(path), "--timeline")
+            self.assertEqual([row["seq"] for row in data["timeline"]], [2])
+            self.assertEqual(data["start_ns"], base + 41*MS + 1)
+            self.assertEqual(invoke([], "--drag", str(path), "--start", "0").returncode, 2)
+            path.write_text("down 7\n")
+            self.assertEqual(invoke([], "--drag", str(path)).returncode, 2)
+
+    def test_empty_window_and_errors(self):
+        data = self.report([frame(1)], "--start-ns", "1", "--end", "0.001")
+        self.assertEqual(data["counts"]["requests"], 0)
+        self.assertIsNone(data["host_completion_hz"])
+        self.assertEqual(invoke([], "--end", "3", "--start", "4").returncode, 2)
+        self.assertEqual(invoke([], "--end", "1.0000000001").returncode, 2)
+        self.assertIn("--trace-frames", invoke(["no ledger"]).stderr)
+        self.assertIn("unavailable", invoke([frame(1)]).stdout)
+
+    @unittest.skipUnless(shutil.which(CXX), "requires a C++17 compiler")
+    def test_production_trace_format_and_notify_reset(self):
+        source = r"""
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "gpu/host/frame_trace.hpp"
+#include <cstdarg>
+#include <cstdio>
+static uint64_t now() {
+  static uint64_t tick = 0;
+  return tick += 1000000;
+}
+static void say(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vprintf(fmt, ap);
+  va_end(ap);
+  puts("");
+}
+int main() {
+  FrameTrace frame(say, now, "swap", 7, now(), 11, 12, 13, 14);
+  frame.swap_id = 42;
+  frame.mark(FrameTrace::Ready);
+  PresentStage stage(&frame);
+  stage.locked();
+  const auto seq = stage.posted(UINT64_MAX);
+  FrameReplyTrace reply(say, now);
+  reply.seen();
+  reply.notifying();
+  reply.finish(seq, "idcp");
+  frame.mark(FrameTrace::Notified);
+  frame.state = "drawn";
+  frame.mark(FrameTrace::Returned);
+  frame.finish(5);
+  reply.seen();
+  reply.finish(seq, "complete");
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "frame-writer"
+            subprocess.run([CXX, "-std=c++17", "-I", str(SCRIPT.parents[1]), "-x", "c++",
+                            "-", "-o", str(binary)], text=True, input=source, check=True, timeout=30)
+            lines = subprocess.check_output([binary], text=True, timeout=5).splitlines()
+        data = self.report(lines, "--timeline")
+        row = data["timeline"][0]
+        self.assertEqual(row["seq"], 2**64 - 1)
+        self.assertEqual(row["swap_id"], 42)
+        self.assertEqual(row["wait"], [11, 12])
+        self.assertEqual(row["release"], [13, 14])
+        self.assertEqual(row["replies"]["complete"]["notify_ns"], 0)
+        self.assertEqual(data["confirmed_ms"]["notify_to_observed"]["p50"], 1)
+        self.assertEqual(data["async_ms"]["idcp_notify_to_complete"]["p50"], 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -685,6 +685,7 @@ class DisplayOut {
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -707,7 +708,11 @@ class DisplayOut {
   static constexpr uint16_t kHidPageKeyboard = 0x07u;
   static constexpr size_t kInputRecordBytes = 20;
 
-  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {
+    const char* value = std::getenv("UNROSETTA2_TRACE_TIMELINE");
+    if (say_ && value && std::strcmp(value, "1") == 0)
+      pointer_trace_ = std::make_unique<PointerTrace>();
+  }
   ~DisplayOut() { stop_input_thread(); }
 
   DisplayOut(const DisplayOut&) = delete;
@@ -856,17 +861,45 @@ class DisplayOut {
     return rec;
   }
 
+  // Sidecar for Linux pointer callbacks only. Never prepend IDTM to the
+  // wire records: it would change the time delivered to the guest. Record
+  // when a pointer becomes ready for socket output, not a successful send.
+  struct PointerTrace {
+    struct Point {
+      int64_t enter = 0, queued = 0, taken = 0, done = 0;
+      size_t depth = 0;
+      bool merged = false;
+    };
+    std::array<Point, kMaxQueuedInputs> ring{};  // under input_mu_
+    size_t lost = 0;
+    // Only the input thread touches the rest. One drain can also flush a
+    // previously pending sample. No allocation or logging under input_mu_.
+    Point current{}, pending{};
+    std::vector<Point> finished;
+    PointerTrace() { finished.reserve(kMaxQueuedInputs + 1); }
+    void finish(Point point, bool merged = false) {
+      if (!point.enter) return;
+      point.done = mono_ns();
+      point.merged = merged;
+      finished.push_back(point);
+    }
+  };
+
   // 非阻塞入队 20 字节记录，并通过 eventfd 唤醒输入桥接线程；绝不阻塞 UI 线程。
-  void enqueue_input(const std::array<uint8_t, kInputRecordBytes>& rec) {
+  void enqueue_input(const std::array<uint8_t, kInputRecordBytes>& rec, int64_t enter = 0) {
     if (panel_sock_.empty() || stopping_.load(std::memory_order_acquire)) return;
     {
       std::lock_guard<std::mutex> hold(input_mu_);
       if (input_count_ == kMaxQueuedInputs) {
+        if (pointer_trace_ && pointer_trace_->ring[input_begin_].enter) ++pointer_trace_->lost;
         input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
         --input_count_;
       }
-      input_ring_[(input_begin_ + input_count_) % kMaxQueuedInputs] = rec;
+      const size_t slot = (input_begin_ + input_count_) % kMaxQueuedInputs;
+      input_ring_[slot] = rec;
       ++input_count_;
+      if (pointer_trace_)
+        pointer_trace_->ring[slot] = {enter, enter ? mono_ns() : 0, 0, 0, input_count_, false};
     }
     const int fd = wake_fd_.load(std::memory_order_acquire);
     if (fd >= 0) {
@@ -897,31 +930,37 @@ class DisplayOut {
     bool pending = false;
     Record latest{};
 
-    void flush(std::vector<uint8_t>& out) {
+    void flush(std::vector<uint8_t>& out, PointerTrace* trace) {
       if (!pending) return;
       out.insert(out.end(), latest.begin(), latest.end());
+      if (trace) trace->finish(trace->pending);
       pending = false;
       next = mono_ns() + period;
     }
 
-    void push(const Record& rec, std::vector<uint8_t>& out) {
+    void push(const Record& rec, std::vector<uint8_t>& out, PointerTrace* trace) {
       if (period) {
         // The bridge generates only absolute pointers. Compare the exact
         // IDPT header for a single left button, preserving chord changes.
         static const auto held = make_pointer_record(1, 0, 0);
         const bool drag = std::memcmp(rec.data(), held.data(), 12) == 0;
         if (drag && left) {
+          if (trace) {
+            if (pending) trace->finish(trace->pending, true);
+            trace->pending = trace->current;
+          }
           latest = rec;
           pending = true;
-          if (mono_ns() >= next) flush(out);
+          if (mono_ns() >= next) flush(out, trace);
           return;
         }
         // Deliver motion before a release, wheel, key or button transition.
-        flush(out);
+        flush(out, trace);
         if (std::memcmp(rec.data(), held.data(), 4) == 0) left = drag;
         next = 0;
       }
       out.insert(out.end(), rec.begin(), rec.end());
+      if (trace) trace->finish(trace->current);
     }
 
     int wait_ms() const {
@@ -931,22 +970,43 @@ class DisplayOut {
   };
 
   void drain_input_ring(std::vector<uint8_t>& out, DragPacer& drag) {
-    std::lock_guard<std::mutex> hold(input_mu_);
-    while (input_count_ > 0 && out.size() + 2 * kInputRecordBytes <= kMaxOutBytes) {
-      drag.push(input_ring_[input_begin_], out);
-      input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
-      --input_count_;
+    auto* trace = pointer_trace_.get();
+    size_t lost = 0;
+    {
+      std::lock_guard<std::mutex> hold(input_mu_);
+      if (trace) {
+        lost = trace->lost;
+        trace->lost = 0;
+      }
+      while (input_count_ > 0 && out.size() + 2 * kInputRecordBytes <= kMaxOutBytes) {
+        if (trace) {
+          trace->current = trace->ring[input_begin_];
+          if (trace->current.enter) trace->current.taken = mono_ns();
+        }
+        drag.push(input_ring_[input_begin_], out, trace);
+        input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
+        --input_count_;
+      }
+      if (!input_count_ && drag.wait_ms() == 0) drag.flush(out, trace);
     }
-    if (!input_count_ && drag.wait_ms() == 0) drag.flush(out);
+    if (trace) {
+      if (lost) say_("frame-pointer-loss: count=%zu", lost);
+      for (const auto& p : trace->finished)
+        say_("frame-pointer: enter_ns=%lld queued_ns=%lld taken_ns=%lld done_ns=%lld depth=%zu merged=%d",
+             static_cast<long long>(p.enter), static_cast<long long>(p.queued),
+             static_cast<long long>(p.taken), static_cast<long long>(p.done), p.depth, p.merged);
+      trace->finished.clear();
+    }
   }
 
   static void linux_pointer_cb(void* ctx, uint16_t x, uint16_t y, uint16_t width, uint16_t height,
                                uint32_t buttons) {
     auto* self = static_cast<DisplayOut*>(ctx);
     if (!self || self->panel_sock_.empty() || width == 0 || height == 0) return;
+    const int64_t enter = self->pointer_trace_ ? mono_ns() : 0;
     const float fx = std::clamp(static_cast<float>(x) / static_cast<float>(width), 0.0f, 1.0f);
     const float fy = std::clamp(static_cast<float>(y) / static_cast<float>(height), 0.0f, 1.0f);
-    self->enqueue_input(make_pointer_record(buttons, fx, fy));
+    self->enqueue_input(make_pointer_record(buttons, fx, fy), enter);
   }
 
   static void linux_wheel_cb(void* ctx, int32_t dy, int32_t dx) {
@@ -1207,6 +1267,7 @@ class DisplayOut {
   std::atomic<bool> stopping_{false};
   std::atomic<int> wake_fd_{-1};
   std::thread input_thread_;
+  std::unique_ptr<PointerTrace> pointer_trace_;
   std::mutex input_mu_;
   std::array<std::array<uint8_t, kInputRecordBytes>, kMaxQueuedInputs> input_ring_{};
   size_t input_begin_ = 0;

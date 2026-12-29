@@ -310,12 +310,14 @@ void test_mapping_and_notification() {
   TestGuest guest;
   EventQueue q;
   check(!q.open(), "a queue is not open before create()");
+  check(q.nonempty_snapshot() == -1, "no queue sample before create");
   check(!q.enqueue_key(0x200, 0x07, 0x04, true, 1), "no entries without backing or port");
   check(!q.mapped_for_guest(guest, nullptr, nullptr, error), "mapping needs outputs");
 
   uint64_t addr = 0, size = 0;
   check(!q.mapped_for_guest(guest, &addr, &size, error), "mapping before create fails");
   check(q.create(), "host-owned queue creation succeeds");
+  check(q.nonempty_snapshot() == 0, "fresh queue samples empty");
   check(q.open() && q.size() == kHidQueueBytes, "queue is open at kHidQueueBytes");
   {
     ScopedGuestMemoryProvider scope(guest);
@@ -359,6 +361,7 @@ void test_mapping_and_notification() {
         "events are not queued before a notification port");
   q.set_wake_port(0x1234);
   check(q.enqueue_key(0x200, 0x07, 0x04, true, 10), "first key event enqueues");
+  check(q.nonempty_snapshot() == 1, "queued event visible to sampler");
   check(log.count == 1 && log.last == 0x1234,
         "empty-to-nonempty queues the registered notification port");
   uint32_t head = 0, tail = 0;
@@ -398,6 +401,7 @@ void test_mapping_and_notification() {
   check(log.count == 1, "one remaining entry suppresses notification");
   check(guest_u32(guest, addr + 8, &tail), "read tail");
   check(guest_write_u32(guest, addr + 4, tail), "guest drains queue to empty");
+  check(q.nonempty_snapshot() == 0, "sample follows guest drain");
   check(q.enqueue_key(0x200, 0x07, 0x05, false, 13), "event enqueues after drain");
   check(log.count == 2, "empty-to-nonempty notifies after a drain");
 

@@ -704,9 +704,11 @@ class Host {
           const double start = g_verbose ? trace_now_ms() : 0;
           double ready = 0, copied_at = 0;
           std::optional<FrameTrace> frame;
-          if (g_trace_frames)
+          if (g_trace_frames) {
             frame.emplace(say, record_now_ns, "swap", static_cast<uint32_t>(rq.in[0]), rq.in[1],
                           rq.in[3], rq.in[4], rq.in[6], rq.in[7]);
+            if (rq.scalars_in == 10) frame->swap_id = static_cast<uint32_t>(rq.in[8]);
+          }
           rp.scalars_out = 1;
           bool unwaited = false;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
@@ -764,6 +766,7 @@ class Host {
           if (g_trace_frames) {
             frame.emplace(say, record_now_ns, "present", static_cast<uint32_t>(rq.in[0]),
                           rq.scalars_in > 1 ? rq.in[1] : 0);
+            if (rq.scalars_in > 3) frame->swap_id = static_cast<uint32_t>(rq.in[3]);
             frame->mark(FrameTrace::Ready);  // no producer wait in this request
           }
           rp.scalars_out = 1;
@@ -1141,6 +1144,9 @@ class Host {
     perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), "gpu-service");
     apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
+    std::optional<FrameReplyTrace> reply;
+    if (g_trace_frames) reply.emplace(say, record_now_ns);
+    FrameReplyTrace* const trace = reply ? &*reply : nullptr;
     uint64_t serviced = 0;
     for (;;) {
       {
@@ -1157,6 +1163,7 @@ class Host {
       bool copied = false;
       auto flush_control = [&]() {
         if (copied) {
+          if (trace) trace->notifying();
           copy_changed_.notify_all();
           copied = false;
         }
@@ -1230,12 +1237,13 @@ class Host {
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           if (h.type == kPresentCopied) {
-            if (present_copied(h.seqno)) copied = true;
+            if (present_copied(h.seqno, trace)) copied = true;
             if (copied) flush_control();
+            if (trace) trace->finish(h.seqno, "idcp");
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE) {
-            if (present_answered(h.seqno, plain ? complete.status : status_of(bytes))) continue;
+            if (present_answered(h.seqno, plain ? complete.status : status_of(bytes), trace)) continue;
             if (plain) {
               bytes.resize(sizeof complete);
               memcpy(bytes.data(), &complete, sizeof complete);
@@ -4045,8 +4053,9 @@ class Host {
   // The device scheduled or finished the copy of the present `seqno` (its kPresentCopied
   // notice): the source may be released. A caller still waiting wakes; one that already
   // timed out has its swap told of as shown now only if its COMPLETE has not come yet.
-  bool present_copied(uint64_t seqno) {
+  bool present_copied(uint64_t seqno, FrameReplyTrace* trace = nullptr) {
     std::lock_guard<std::mutex> hold(present_lock_);
+    if (trace) trace->seen();
     if (auto pending = copies_.find(seqno); pending != copies_.end()) {
       if (pending->second != CopyState::kRefused) {
         pending->second = CopyState::kDrawn;
@@ -4130,12 +4139,13 @@ class Host {
 #endif
 
   // The control ring's answer `seqno`, where it is a present's (the service thread).
-  bool present_answered(uint64_t seqno, uint32_t status) {
+  bool present_answered(uint64_t seqno, uint32_t status, FrameReplyTrace* trace = nullptr) {
     bool wake = false;
     {
       std::lock_guard<std::mutex> hold(present_lock_);
       auto it = presents_.find(seqno);
       if (it == presents_.end()) return false;
+      if (trace) trace->seen();
       const uint32_t surface = it->second.surface;
       if (status == RGFX_STATUS_OK) {
         refused_surface_ = 0;
@@ -4165,7 +4175,11 @@ class Host {
       }
       presents_.erase(it);
     }
-    if (wake) copy_changed_.notify_all();
+    if (wake) {
+      if (trace) trace->notifying();
+      copy_changed_.notify_all();
+    }
+    if (trace) trace->finish(seqno, status == RGFX_STATUS_OK ? "complete" : "refused");
     return true;
   }
 

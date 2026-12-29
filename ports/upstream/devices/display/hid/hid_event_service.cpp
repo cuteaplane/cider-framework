@@ -2,6 +2,7 @@
 
 #include "hid_event_service.h"
 #include "hid_event_queue.h"
+#include "../display_trace.h"
 
 #include <atomic>
 #include <cerrno>
@@ -176,19 +177,12 @@ bool connection_node(uint64_t connection, int* node) {
   return true;
 }
 
-uint64_t now_ns_host() {
-  struct timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
-         static_cast<uint64_t>(ts.tv_nsec);
-}
-
 // The translated ARM guest reads 24 MHz Mach ticks, not ikernel's internal
 // nanoseconds. Keep recent panel sample times in that same domain.
 uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
   uint64_t at = idroid::commpage::absolute_time();
   if (host_ns) {
-    const uint64_t host_now = now_ns_host();
+    const uint64_t host_now = trace::now_ns();
     if (host_ns <= host_now && host_now - host_ns < 250000000ull)
       at -= host_now - host_ns;
   }
@@ -270,16 +264,42 @@ uint32_t pointer_mask_locked() {
   return mask & ch::kPointerButtonMask;
 }
 
-void pointer_from_host_locked(Service& p, double x, double y, uint64_t host_ns, bool absolute) {
+bool pointer_from_host_locked(Service& p, double x, double y, uint64_t host_ns, bool absolute) {
   const uint32_t buttons = pointer_mask_locked();
   const uint64_t timestamp = mach_time_of(p.input_time, host_ns);
-  (void)p.queue.enqueue_pointer(p.sender, p.pointer_buttons, buttons, x, y, absolute, timestamp);
+  const bool queued = p.queue.enqueue_pointer(p.sender, p.pointer_buttons, buttons, x, y, absolute, timestamp);
   p.pointer_buttons = buttons;
+  return queued;
 }
 
 // Hostlink input sink.  Installed after the iokit 2862 open for a translated
 // IOHIDEventService; hostlink calls it on its panel reader thread.
 void input_sink(const idroid::hostlink::Input& in) {
+  if (in.kind == idroid::hostlink::Input::kPointer) {
+    const uint64_t enter = trace::enabled ? trace::now_ns() : 0;
+    uint64_t locked = 0, done = 0;
+    int nonempty = -1;
+    bool queued = false;
+    {
+      std::lock_guard<std::mutex> hold(g_mu);
+      if (enter) locked = trace::now_ns();
+      if (Service* p = find_service_locked(kUsagePageGenericDesktop, kUsagePointer)) {
+        set_pointer_mask_locked(in.source, in.a & ch::kPointerButtonMask);
+        if (enter) nonempty = p->queue.nonempty_snapshot();
+        queued = pointer_from_host_locked(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
+      }
+      if (enter) done = trace::now_ns();
+    }
+    // The panel may omit its timestamp. Hostlink also supplies one for
+    // deferred motion. Neither is an ID linking this input to a frame.
+    if (enter)
+      std::fprintf(stderr, "frame-hid: sample_ns=%llu enter_ns=%llu locked_ns=%llu done_ns=%llu "
+                           "nonempty=%d queued=%d\n",
+                   static_cast<unsigned long long>(in.time_ns), static_cast<unsigned long long>(enter),
+                   static_cast<unsigned long long>(locked), static_cast<unsigned long long>(done),
+                   nonempty, queued);
+    return;
+  }
   std::lock_guard<std::mutex> hold(g_mu);
   if (in.kind == idroid::hostlink::Input::kDisconnected) {
     for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
@@ -315,13 +335,6 @@ void input_sink(const idroid::hostlink::Input& in) {
       }
     }
     panel_key_locked(in.a, in.b != 0);
-    return;
-  }
-  if (in.kind == idroid::hostlink::Input::kPointer) {
-    if (Service* p = find_service_locked(kUsagePageGenericDesktop, kUsagePointer)) {
-      set_pointer_mask_locked(in.source, in.a & ch::kPointerButtonMask);
-      pointer_from_host_locked(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
-    }
     return;
   }
   if (in.kind == idroid::hostlink::Input::kWheel) {

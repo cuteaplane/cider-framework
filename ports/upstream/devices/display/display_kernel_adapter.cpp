@@ -19,6 +19,7 @@
 #include "api/host_shared_buffer.h"
 #include "upstream/machine/platform_clock.h"
 #include "device_shared_buffer.h"
+#include "display_trace.h"
 #include "hid/hid_event_service.h"
 #include "mobile_display.h"
 #include "translated_surface.h"
@@ -135,6 +136,18 @@ bool g_mobile_on_host = false;
 // pinned until MobileDisplay replaces/clears the front.
 class HostLinkMobileSink final : public dd::mobile::MobileSink {
  public:
+  // g_mu serializes the synchronous IOMobileFramebufferShim method through
+  // present(). Stamp its arrival after connection lookup, before decoding
+  // the state or waiting on GPU events. Only a validated picture reaching
+  // the GPU RPC below produces a record. Cursor-only swaps do not qualify.
+  void begin_call(const Request& rq) {
+    timing_ = {};
+    if (rq.id != 2865 || !rq.data || rq.data_size < sizeof(uint32_t)) return;
+    uint32_t selector;
+    std::memcpy(&selector, rq.data, sizeof selector);
+    if (selector == dd::mobile::kSelSwapEnd) timing_.entry_ns = dd::trace::now_ns();
+  }
+
   struct PendingSignal {
     uint64_t name = 0;
     uint64_t value = 0;
@@ -177,9 +190,18 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
     signals_.clear();
     for (const auto& wait : swap.waits) {
       const uint64_t name = event_name(wait.port);
-      if (name && !idroid::gpu::event_wait(name, wait.value, 1000)) {
+      if (!name) continue;
+      const uint64_t start = timing_.entry_ns ? dd::trace::now_ns() : 0;
+      if (!idroid::gpu::event_wait(name, wait.value, 1000)) {
         signals_.clear();
         return false;
+      }
+      if (start) {
+        const uint64_t end = dd::trace::now_ns();
+        if (end >= start) {
+          timing_.wait_ns += end - start;
+          ++timing_.waits;
+        }
       }
     }
     for (const auto& signal : swap.signals) {
@@ -202,7 +224,19 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
                                      ? 1000000000ull / idroid::hostlink::g_refresh_hz
                                      : 0;
       bool copied = false;
+      // Keep since_ns zero. A nonzero value changes GPU placement and
+      // frame hints. Join the receiver's ledger offline by swap, surface
+      // and containment in this synchronous RPC instead.
+      const uint64_t call = timing_.entry_ns ? dd::trace::now_ns() : 0;
       on_host = idroid::gpu::present_surface(surface, &copied, 0, period_ns, swap.id, 0);
+      if (call) {
+        const uint64_t returned = dd::trace::now_ns();
+        std::fprintf(stderr, "frame-swap: swap_id=%u surface=%u host=%d waits=%u wait_ns=%llu "
+                             "entry_ns=%llu call_ns=%llu return_ns=%llu\n",
+                     swap.id, surface, on_host, timing_.waits, static_cast<unsigned long long>(timing_.wait_ns),
+                     static_cast<unsigned long long>(timing_.entry_ns), static_cast<unsigned long long>(call),
+                     static_cast<unsigned long long>(returned));
+      }
     }
     if (g_trace_mobile)
       std::fprintf(stderr, "mobile present: swap=%u surface=%u %ux%u format=%#x host=%d\n",
@@ -313,6 +347,10 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
   }
   std::vector<uint8_t> cursor_rgba_;
   std::vector<PendingSignal> signals_;
+  struct {
+    uint64_t entry_ns = 0, wait_ns = 0;
+    unsigned waits = 0;
+  } timing_;
 };
 
 HostLinkMobileSink g_mobile_sink;
@@ -885,6 +923,7 @@ void sync_mobile_config_locked() {
 
 bool serve_mobile_locked(const Request& rq, ReplySpec& out) {
   if (!dm::translated()) return false;
+  if (dd::trace::enabled) g_mobile_sink.begin_call(rq);
   sync_mobile_config_locked();
   dd::mobile::MobileCall call;
   call.id = rq.id;

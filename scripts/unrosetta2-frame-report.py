@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Report one gpu-host --trace-frames session on CLOCK_MONOTONIC.
+
+    python3 scripts/unrosetta2-frame-report.py logs/gpu-host.log --drag boost-00-0-20.txt
+    python3 scripts/unrosetta2-frame-report.py logs/gpu-host.log --boot-log logs/boot.log --timeline
+    python3 scripts/unrosetta2-frame-report.py logs/gpu-host.log --start 75900.16780436 --end 75904.16787478
+    python3 scripts/unrosetta2-frame-report.py - --start-ns 75900167804360 --end-ns 75904167874780 --timeline
+
+Pass --trace-frames to gpu-host and retain both frame: and frame-reply: lines.
+Set UNROSETTA2_TRACE_TIMELINE=1 on the launcher for Linux direct pointer
+and translated HID/SwapEnd diagnostics. Use both logs from the same session.
+Use time.monotonic_ns() on the same host to delimit an interaction.
+Select requests by End in [start, end). Keep all stages of each selected
+request, including late replies. Only the reply corresponding to the state
+observed by the waiter contributes to the wait breakdown. Zero stamps mean
+absent. One file must cover a single host run since seq numbers can restart.
+"""
+
+import argparse
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+STAMPS = ("start_ns", "ready_ns", "locked_ns", "posted_ns", "observed_ns", "returned_ns", "end_ns")
+REPLY_KIND = {"drawn": "idcp", "shown": "complete", "refused": "refused"}
+STATES = (*REPLY_KIND, "pending", "none")
+MARKER = re.compile(r"(?:^|\s)(frame(?:-reply|-pointer|-pointer-loss)?):\s*")
+BOOT_MARKER = re.compile(r"(?:^|\s)(frame-(?:swap|hid)):\s*")
+NOTES = [
+    "Host completions count non-clear drawn (IDCP) or shown (COMPLETE) requests only.",
+    "No pixel changes, physical display timestamps or input-to-motion latency are measured.",
+    "Swap intervals use wire swap_ns only. Adapter entry is after mobile connection lookup.",
+    "Ready can be immediate. Post to observed includes scheduling and mutex reacquisition.",
+    "IDCP permits source reuse. Its service timestamp measures neither GPU time nor scanout.",
+    "Reply times are sampled under the present lock, then immediately before notify_all.",
+    "Notify to observed is an interval. A concurrent wake can satisfy the predicate too.",
+    "Wait splits use the observed state. Async intervals include subsequent COMPLETE or IDCP replies.",
+    "Durations in ms use the median and nearest-rank upper percentiles. Missing stages have n=0.",
+]
+
+
+def uint(value, bits=64):
+    if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 1 << bits:
+        raise ValueError("invalid unsigned integer")
+    return int(value)
+
+
+def seconds(value):
+    whole, _, fraction = value.partition(".")
+    if not whole or not re.fullmatch(r"[0-9]{0,9}", fraction):
+        raise ValueError("expected monotonic seconds with at most nine decimal places")
+    return uint(whole + fraction.ljust(9, "0"))
+
+
+def drag_bounds(path):
+    marks = defaultdict(list)
+    with path.open() as stream:
+        for line in stream:
+            words = line.split()
+            if words and words[0] in ("down", "up"):
+                if len(words) < 2:
+                    raise ValueError("missing drag timestamp")
+                marks[words[0]].append(seconds(words[1]))
+    if len(marks["down"]) != 1 or len(marks["up"]) != 1:
+        raise ValueError("expected exactly one down and one up in drag file")
+    return marks["down"][0], marks["up"][0]
+
+
+def parse_frame(fields):
+    stamps = [uint(x) for x in fields["ns"].split(",")]
+    visited = [t for t in stamps if t]
+    if (len(stamps) != len(STAMPS) or not stamps[0] or not stamps[-1]
+            or visited != sorted(visited)):
+        raise ValueError("invalid stage timestamps")
+    op, state = fields["op"], fields["state"]
+    if op not in ("present", "swap") or state not in STATES:
+        raise ValueError("unknown request or state")
+    result = fields["result"]
+    if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}|[0-9]{1,20}", result):
+        raise ValueError("invalid result")
+    frame = dict(zip(STAMPS, stamps))
+    frame.update(op=op, state=state, result=int(result, 16) if result.startswith("0x") else uint(result),
+                 seq=uint(fields["seq"]), surface=uint(fields["surface"], 32),
+                 swap_ns=uint(fields["swap_ns"]), swap_id=uint(fields.get("swap_id", "0"), 32))
+    for event in ("wait", "release"):
+        name, value = fields[event].split(":")
+        frame[event] = [uint(name), uint(value)]
+    return frame
+
+
+def fields_of(line, marker):
+    parts = line[marker.end():].split()
+    fields = dict(item.split("=", 1) for item in parts)
+    if len(fields) != len(parts):
+        raise ValueError("duplicate key")
+    return fields
+
+
+def parse_event(kind, fields):
+    stages = {
+        "frame-swap": ("entry_ns", "call_ns", "return_ns"),
+        "frame-pointer": ("enter_ns", "queued_ns", "taken_ns", "done_ns"),
+        "frame-hid": ("enter_ns", "locked_ns", "done_ns"),
+    }[kind]
+    stamps = [uint(fields[name]) for name in stages]
+    if not stamps[0] or stamps != sorted(stamps):
+        raise ValueError("invalid event times")
+    row = dict(zip(stages, stamps), kind=kind)
+    if kind == "frame-swap":
+        row.update(surface=uint(fields["surface"], 32), swap_id=uint(fields["swap_id"], 32),
+                   host=uint(fields["host"], 1), waits=uint(fields["waits"], 32), wait_ns=uint(fields["wait_ns"]))
+        if row["wait_ns"] > row["call_ns"] - row["entry_ns"] or (not row["waits"] and row["wait_ns"]):
+            raise ValueError("invalid producer waits")
+    elif kind == "frame-pointer":
+        row.update(merged=uint(fields["merged"], 1), depth=uint(fields["depth"], 32))
+    else:
+        nonempty = -1 if fields["nonempty"] == "-1" else uint(fields["nonempty"], 1)
+        row.update(sample_ns=uint(fields["sample_ns"]), queued=uint(fields["queued"], 1), nonempty=nonempty)
+    return row
+
+
+def read_log(lines, start, end, boot=()):
+    frames, replies = [], defaultdict(dict)
+    inputs, calls = [], defaultdict(list)
+    sequences = Counter()
+    records = dict(requests=0, replies=0, malformed=0, first_malformed_lines=[], pointer_overflow=0,
+                   adapter_calls=0, malformed_boot=0, ambiguous_links=0)
+
+    def selected(stamp):
+        return (start is None or stamp >= start) and (end is None or stamp < end)
+
+    for number, line in enumerate(boot, 1):
+        if "frame-" not in line:
+            continue
+        marker = BOOT_MARKER.search(line)
+        if not marker:
+            continue
+        try:
+            event = parse_event(marker[1], fields_of(line, marker))
+        except (ValueError, KeyError):
+            records["malformed_boot"] += 1
+            continue
+        if marker[1] == "frame-swap":
+            records["adapter_calls"] += 1
+            event["boot_line"] = number
+            if event["swap_id"] and event["surface"]:
+                calls[event["swap_id"], event["surface"]].append(event)
+        elif selected(event["enter_ns"]):
+            inputs.append(event)
+
+    # Check uniqueness against the full session, even across a window edge.
+    matches = Counter()
+    for line_no, line in enumerate(lines, 1):
+        marker = MARKER.search(line)
+        if not marker:
+            continue
+        try:
+            fields = fields_of(line, marker)
+            if marker[1] == "frame-pointer":
+                event = parse_event(marker[1], fields)
+                if selected(event["enter_ns"]):
+                    inputs.append(event)
+            elif marker[1] == "frame-pointer-loss":
+                records["pointer_overflow"] += uint(fields["count"])
+            elif marker[1] == "frame":
+                frame = parse_frame(fields)
+                finish = frame["end_ns"]
+                records["first_end_ns"] = min(records.get("first_end_ns", finish), finish)
+                records["last_end_ns"] = max(records.get("last_end_ns", finish), finish)
+                records["requests"] += 1
+                if frame["seq"]:
+                    sequences[frame["seq"]] += 1
+                if frame["op"] == "present" and frame["swap_id"]:
+                    candidates = [c for c in calls.get((frame["swap_id"], frame["surface"]), ())
+                                  if c["call_ns"] <= frame["start_ns"] and finish <= c["return_ns"]]
+                    for call in candidates:
+                        matches[call["boot_line"]] += 1
+                    if len(candidates) == 1:
+                        frame["adapter"] = candidates[0]
+                    elif candidates:
+                        records["ambiguous_links"] += 1
+                if selected(finish):
+                    frames.append(frame)
+            else:
+                seq, kind = uint(fields["seq"]), fields["kind"]
+                seen, notify = uint(fields["seen_ns"]), uint(fields["notify_ns"])
+                if not seq or kind not in REPLY_KIND.values() or not seen or (notify and notify < seen):
+                    raise ValueError("invalid reply")
+                # A duplicate reply makes this pair ambiguous even when identical.
+                replies[seq][kind] = None if kind in replies[seq] else dict(seen_ns=seen, notify_ns=notify)
+                records["replies"] += 1
+        except (ValueError, KeyError):
+            records["malformed"] += 1
+            if records["malformed"] <= 5:
+                records["first_malformed_lines"].append(line_no)
+    records["reused_sequences"] = sum(n > 1 for n in sequences.values())
+    records["unmatched_reply_sequences"] = len(replies.keys() - sequences.keys())
+    records["duplicate_reply_kinds"] = sum(r is None for kinds in replies.values() for r in kinds.values())
+    for frame in frames:
+        seq = frame["seq"]
+        frame["replies"] = replies.get(seq, {}) if sequences[seq] == 1 else {}
+        if "adapter" in frame and matches[frame["adapter"]["boot_line"]] != 1:
+            del frame["adapter"]
+            records["ambiguous_links"] += 1
+    inputs.sort(key=lambda event: event["enter_ns"])
+    return sorted(frames, key=lambda f: f["end_ns"]), records, inputs
+
+
+def distribution(samples):
+    values = sorted(samples)
+    n = len(values)
+    if not n:
+        return {"n": 0}
+
+    def ms(t):
+        return round(t / 1_000_000, 6)
+
+    return dict(n=n, mean=ms(sum(values) / n), p50=ms(median(values)),
+                p90=ms(values[(90 * n - 1) // 100]), p99=ms(values[(99 * n - 1) // 100]),
+                max=ms(values[-1]))
+
+
+def confirmed(frame):
+    if frame["state"] not in ("drawn", "shown"):
+        return False
+    if frame["op"] == "present":
+        return frame["result"] == 0
+    # gpulink::SwapResult. Held can mean COMPLETE without IDCP or a timeout.
+    if frame["state"] == "drawn":
+        return frame["result"] in (4, 5)
+    return frame["result"] == 3
+
+
+def input_stats(inputs):
+    counts = Counter(pointer=0, merged=0, ready_for_socket=0, hid=0, queued=0, nonempty=0)
+    times = defaultdict(list)
+    previous = {}
+    for event in inputs:
+        enter, done = event["enter_ns"], event["done_ns"]
+        is_pointer = event["kind"] == "frame-pointer"
+        kind = "pointer" if is_pointer else "hid"
+        counts[kind] += 1
+        if kind in previous:
+            times[kind + "_interval"].append(enter - previous[kind])
+        previous[kind] = enter
+        if is_pointer:
+            counts["max_ring_depth"] = max(counts["max_ring_depth"], event["depth"])
+            times["callback_to_queue"].append(event["queued_ns"] - enter)
+            times["ring_wait"].append(event["taken_ns"] - event["queued_ns"])
+            if event["merged"]:
+                counts["merged"] += 1
+            else:
+                counts["ready_for_socket"] += 1
+                times["drain_to_output"].append(done - event["taken_ns"])
+                times["callback_to_output"].append(done - enter)
+        else:
+            counts["queued"] += event["queued"]
+            counts["nonempty"] += event["nonempty"] == 1
+            counts["unknown_queue"] += event["nonempty"] == -1
+            times["hid_lock"].append(event["locked_ns"] - enter)
+            if event["queued"]:
+                times["hid_enqueue"].append(done - event["locked_ns"])
+            if 0 < event["sample_ns"] <= enter:
+                times["sample_to_hid"].append(enter - event["sample_ns"])
+    return dict(counts), {key: distribution(values) for key, values in sorted(times.items())}
+
+
+def summarize(frames, records, start, end, inputs=()):
+    counts = Counter(requests=len(frames), confirmed=0, unconfirmed=0, clear=0, timeout=0)
+    outcomes = Counter()
+    waits = defaultdict(list)
+    times = {key: [] for key in (
+        "swap_to_start", "start_to_ready", "ready_to_lock", "lock_to_post", "post_to_observed",
+        "post_to_idcp", "idcp_to_notify", "post_to_complete", "complete_to_notify",
+        "notify_to_observed", "observed_to_return", "notify_to_return", "return_to_end",
+        "host_request", "swap_to_idcp", "swap_to_end", "start_interval", "completion_interval",
+    )}
+    asynchronous = {key: [] for key in ("all_post_to_complete", "idcp_to_complete", "complete_to_idcp",
+                                        "idcp_notify_to_complete")}
+    adapter = defaultdict(list)
+
+    def interval(key, a, b):
+        if a and b and a <= b:
+            times[key].append(b - a)
+
+    starts, ends, entries = [], [], []
+    for frame in frames:
+        op, state = frame["op"], frame["state"]
+        outcomes[f"{op}/{state}/{frame['result']:#x}"] += 1
+        begin, ready, locked, post, observed, returned, finish = (frame[key] for key in STAMPS)
+        if not frame["surface"]:
+            counts["clear"] += 1
+            continue
+        if post and observed:
+            waits[state].append(observed - post)
+        if state == "pending":
+            counts["timeout"] += 1
+        if not confirmed(frame):
+            counts["unconfirmed"] += 1
+            continue
+        starts.append(begin)
+        ends.append(finish)
+        swap = frame["swap_ns"]
+        if not swap or swap > begin:
+            counts["missing_swap_ns" if not swap else "swap_after_start"] += 1
+            swap = 0
+        interval("swap_to_start", swap, begin)
+        interval("start_to_ready", begin, ready)
+        interval("ready_to_lock", ready, locked)
+        interval("lock_to_post", locked, post)
+        interval("post_to_observed", post, observed)
+        interval("observed_to_return", observed, returned)
+        interval("return_to_end", returned, finish)
+        interval("host_request", begin, finish)
+        interval("swap_to_end", swap, finish)
+
+        call = frame.get("adapter")
+        if call and call["host"]:
+            counts["adapter_confirmed"] += 1
+            entry = call["entry_ns"]
+            entries.append(entry)
+            adapter["entry_to_call"].append(call["call_ns"] - entry)
+            if call["waits"]:
+                adapter["event_wait_sum"].append(call["wait_ns"])
+            adapter["call_to_start"].append(begin - call["call_ns"])
+            adapter["end_to_rpc_return"].append(call["return_ns"] - finish)
+            adapter["entry_to_end"].append(finish - entry)
+            adapter["entry_to_rpc_return"].append(call["return_ns"] - entry)
+            if observed:
+                adapter["entry_to_observed"].append(observed - entry)
+
+        # A Linux direct plane can deliver COMPLETE first and return its
+        # source much later. These additional replies are outside the wait.
+        complete = frame["replies"].get("complete")
+        idcp = frame["replies"].get("idcp")
+        if complete and post and complete["seen_ns"] >= post:
+            done = complete["seen_ns"]
+            asynchronous["all_post_to_complete"].append(done - post)
+            if idcp and idcp["seen_ns"] >= post:
+                delta = done - idcp["seen_ns"]
+                key = "idcp_to_complete" if delta >= 0 else "complete_to_idcp"
+                asynchronous[key].append(abs(delta))
+                if 0 < idcp["notify_ns"] <= done:
+                    asynchronous["idcp_notify_to_complete"].append(done - idcp["notify_ns"])
+
+        kind = REPLY_KIND[state]
+        reply = frame["replies"].get(kind)
+        if not reply:
+            counts["missing_" + kind + "_stamp"] += 1
+            continue
+        seen, notify = reply["seen_ns"], reply["notify_ns"]
+        if not post or not observed or not post <= seen <= observed:
+            counts["reply_outside_wait"] += 1
+            continue
+        interval("post_to_" + kind, post, seen)
+        if call and call["host"]:
+            adapter["entry_to_" + kind].append(seen - call["entry_ns"])
+        if kind == "idcp":
+            interval("swap_to_idcp", swap, seen)
+        if not notify:
+            counts["missing_notify"] += 1
+        elif notify > observed:
+            # The predicate can be observed before notify_all (e.g. a timeout
+            # or another seq's wake). Do not attribute this return to that wake.
+            counts["notify_after_observed"] += 1
+        else:
+            interval(kind + "_to_notify", seen, notify)
+            interval("notify_to_observed", notify, observed)
+            interval("notify_to_return", notify, returned)
+            if call and call["host"]:
+                adapter["entry_to_notify"].append(notify - call["entry_ns"])
+
+    starts.sort()
+    if entries:
+        entries.sort()
+        adapter["entry_interval"] = [b - a for a, b in zip(entries, entries[1:])]
+    for key, stamps in (("start_interval", starts), ("completion_interval", ends)):
+        times[key] = [b - a for a, b in zip(stamps, stamps[1:])]
+    bounded = start is not None and end is not None
+    span = end - start if bounded else (ends[-1] - ends[0] if ends else 0)
+    hz = (len(ends) if bounded else len(ends) - 1) * 1e9 / span if span else None
+    notes = NOTES.copy()
+    if counts["adapter_confirmed"]:
+        notes.append("Adapter intervals use confirmed submissions only. Event waits are summed per waiting call.")
+    elif records["adapter_calls"]:
+        notes.append("No confirmed adapter match. Need swap_id, surface and a unique enclosing present RPC.")
+    if inputs:
+        notes.extend([
+            "Pointer and HID records are selected by entry time and have no common ID with each other or frames.",
+            "Pointer output precedes socket send. Unflushed samples at disconnect or shutdown can be absent.",
+            "Ring depth includes all input types. Pointer overflow covers the whole log.",
+            "Sample time may come from panel or hostlink pacing. HID enqueue includes any wake.",
+            "Nonempty is a snapshot before enqueue. Guest consumption time is unknown.",
+        ])
+    else:
+        notes.append("No input records in the selection. Enable UNROSETTA2_TRACE_TIMELINE=1 and pass --boot-log.")
+    if not frames:
+        hz = None
+        notes.insert(0, "No request End in this window. Check the time bounds and clock origin.")
+    elif bounded and (start < records["first_end_ns"] or end > records["last_end_ns"]):
+        notes.insert(0, "Window extends beyond the recorded Ends. Rate uses the entire requested window.")
+    counts["confirmed"] = len(ends)
+    input_counts, input_ms = input_stats(inputs)
+    return dict(clock="CLOCK_MONOTONIC", start_ns=start, end_ns=end, selection="start <= End < end",
+                log=records, counts=dict(counts), outcomes=dict(sorted(outcomes.items())),
+                host_completion_hz=round(hz, 6) if hz is not None else None,
+                rate_basis="count / window" if bounded else "intervals / first-to-last completion span",
+                confirmed_ms={key: distribution(values) for key, values in times.items()},
+                wait_by_state_ms={key: distribution(values) for key, values in sorted(waits.items())},
+                async_ms={key: distribution(values) for key, values in asynchronous.items()},
+                adapter_ms={key: distribution(values) for key, values in adapter.items()},
+                input_counts=input_counts, input_ms=input_ms,
+                notes=notes)
+
+
+def print_summary(report):
+    start = report["start_ns"] if report["start_ns"] is not None else "-inf"
+    end = report["end_ns"] if report["end_ns"] is not None else "+inf"
+    print(f"CLOCK_MONOTONIC ns  [{start}, {end}) by request End")
+    for key in ("log", "counts", "outcomes", "input_counts"):
+        print(key, " ".join(f"{k}={v}" for k, v in report[key].items()))
+    hz = report["host_completion_hz"]
+    print("Host completions/s", hz if hz is not None else "unavailable", f"({report['rate_basis']})")
+    for key in ("confirmed_ms", "wait_by_state_ms", "async_ms", "adapter_ms", "input_ms"):
+        if not report[key]:
+            continue
+        print(f"\n{key:<23} {'n':>7} {'mean':>11} {'p50':>11} {'p90':>11} {'p99':>11} {'max':>11}")
+        for label, stats in report[key].items():
+            values = "  unavailable"
+            if stats["n"]:
+                values = " ".join(f"{stats[k]:11.6f}" for k in ("mean", "p50", "p90", "p99", "max"))
+            print(f"{label:<23} {stats['n']:7} {values}")
+    print()
+    print(*report["notes"], sep="\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("log", type=Path, help="gpu-host.log or - for stdin")
+    parser.add_argument("--boot-log", type=Path, help="same-session boot.log with SwapEnd and HID diagnostics")
+    for name in ("start", "end"):
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument("--" + name, type=seconds, dest=name, help="absolute monotonic seconds")
+        group.add_argument("--" + name + "-ns", type=uint, dest=name, help="absolute monotonic nanoseconds")
+    parser.add_argument("--drag", type=Path, help="use down/up seconds from one drag log as the window")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable summary")
+    parser.add_argument("--timeline", action="store_true", help="include ordered requests and replies in JSON")
+    args = parser.parse_args()
+    start, end = args.start, args.end
+    try:
+        if args.drag:
+            if start is not None or end is not None:
+                parser.error("--drag cannot be combined with explicit bounds")
+            start, end = drag_bounds(args.drag)
+        if start is not None and end is not None and end <= start:
+            parser.error("end must be greater than start")
+        with ExitStack() as stack:
+            def opened(path):
+                return stack.enter_context(path.open(encoding="utf-8", errors="replace"))
+            stream = sys.stdin if str(args.log) == "-" else opened(args.log)
+            boot = opened(args.boot_log) if args.boot_log else ()
+            frames, records, inputs = read_log(stream, start, end, boot)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if not records["requests"] and not inputs:
+        parser.error(f"no valid frame records ({records['malformed']} malformed), enable gpu-host --trace-frames")
+    report = summarize(frames, records, start, end, inputs)
+    if args.timeline:
+        report["timeline"] = frames
+        report["input_timeline"] = inputs
+    if args.json or args.timeline:
+        json.dump(report, sys.stdout, indent=2)
+        print()
+    else:
+        print_summary(report)
+
+
+if __name__ == "__main__":
+    main()

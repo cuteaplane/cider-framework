@@ -218,6 +218,19 @@ class EventQueue {
   void set_wake_port(uint32_t port) { wake_port_ = port; }
   uint32_t wake_port() const noexcept { return wake_port_; }
 
+  // Diagnostic snapshot only. The guest can advance the head concurrently.
+  // Never use these guest-shared values to index the buffer or drive a wake.
+  int nonempty_snapshot() const {
+    if (!backing_) return -1;
+    const auto bytes = backing_->host_bytes();
+    if (bytes.size() < kHidQueueBytes) return -1;
+    const auto* q = reinterpret_cast<const uint32_t*>(bytes.data());
+    const uint32_t head = __atomic_load_n(&q[1], __ATOMIC_ACQUIRE);
+    const uint32_t tail = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+    if (head > kHidQueueSize || tail > kHidQueueSize) return -1;
+    return head != tail;
+  }
+
   // Returns the guest address of the shared queue for the scoped provider.
   // Reuses a live mapping with the same lifetime; otherwise asks the provider
   // for a fresh host-shared mapping.  Never returns the host byte pointer.

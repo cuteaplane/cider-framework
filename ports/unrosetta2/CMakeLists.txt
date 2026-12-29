@@ -171,6 +171,8 @@ if(CIDER_BUILD_TESTS)
   endif()
   add_test(NAME unrosetta2_profile_report
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/profile_report.py")
+  add_test(NAME unrosetta2_frame_report
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/frame_report.py")
   add_test(NAME unrosetta2_static_guest
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/guest.py"
             --runner $<TARGET_FILE:unrosetta2>)
