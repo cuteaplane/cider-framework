@@ -329,13 +329,19 @@ void indirect_rounding() {
   guest.pc = code;
   auto engine = create_engine(guest);
   assert(engine);
+  // Vary the ignored top byte on consecutive probes of the same entry.
+  // Changing FPCR must still select the correct translation.
+  constexpr struct {
+    unsigned mode;
+    uint64_t tag;
+  } probes[]{{0, 0}, {0, 0x80}, {1, 0x80}, {1, 0xff}, {2, 0}, {3, 0x55}, {0, 0xff}};
   for (unsigned reg = 0; reg < 31; ++reg) {
     for (unsigned op : {0, 1, 2}) {
-      for (unsigned mode : {0, 1, 1, 2, 3, 0}) {
+      for (const auto [mode, tag] : probes) {
         thread::CpuContext cpu{};
         cpu.pc = code + 8 + 12 * reg + 4 * op;
         for (unsigned i = 0; i < cpu.x.size(); ++i) cpu.x[i] = 0x1000 + i;
-        cpu.x[reg] = code;
+        cpu.x[reg] = code | (tag << 56);
         auto expected = cpu.x;
         if (op == 1) expected[30] = cpu.pc + 4;
         cpu.q[1][0] = 0x3ff4000000000000ULL;  // 1.25

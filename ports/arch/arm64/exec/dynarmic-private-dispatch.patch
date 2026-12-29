@@ -38,13 +38,13 @@
          code.jb(terminal_handler_br_check);
      }
 +    if (private_pc_in_rbx && !block_sets_fpcr) {
-+        // Give each indirect branch its own predicted jump. Probe the same
-+        // private entry as the shared handler, including the FPCR bits.
-+        // Invalidation still clears that entry. Only the handler fills it.
-+        EmitStaticLocationDescriptor(initial_location, rbx);
++        // CRC32 uses only the low 32 bits of the PC seed. Start the slot
++        // lookup before packing FPCR in the top byte. The full descriptor
++        // must still match before this private jump can use the entry.
 +        EmitMovAbs64(rsi, reinterpret_cast<u64>(fast_dispatch_table.data()), RelocKind::FastDispatchTable);
 +        code.mov(rdx, rbx);
 +        code.crc32(rdx, rsi);
++        EmitStaticLocationDescriptor(initial_location, rbx);
 +        code.and_(edx, fast_dispatch_table_mask);
 +        code.not_(rbx);
 +        code.cmp(rbx, qword[rsi + rdx + offsetof(FastDispatchEntry, location_descriptor)]);
