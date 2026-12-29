@@ -259,6 +259,99 @@ This experiment favors long equal prefixes. A mismatch in the second
 vector still pays for an engine exit. The drag samples do not establish
 the prefix distribution or a desktop speedup.
 
+### P7 screening beyond memcmp
+
+[candidates.py](candidates.py) reads existing P5 logs offline. It uses the
+[P5 reader](../../../../scripts/unrosetta2-profile.py) for the slide-zero DSC,
+checks the 26B131 UUID, both 16 KiB page digests and six function starts,
+and reports each input and PID separately. Pass the main cache file. Only
+use `--assume-26b131` for independently identified recordings without UUIDs.
+A recorded mismatch always fails. The optional counter log needs that flag
+unless it also contains a sampler identity record. Keep reports local.
+
+```sh
+python3 -B tests/ports/UnRosetta2/native_candidates_test.py
+python3 -B ports/arch/arm64/native_bridge/candidates.py --dsc "$dsc" \
+  --assume-26b131 --counts "$counts" "$profile/logs/boot.log" \
+  "$profile/first.log.prof" "$profile/warm.log.prof" \
+  "$profile/drag.log.prof" "$profile/cc.log.prof" > candidates.json
+CIDER_NATIVE_ARM_DSC_01="$dsc.01" \
+  "$build/unrosetta2/native_bridge/unrosetta2_native_engine" --string-bench
+```
+
+The early profDesk1 recording predates cache identity logging and the
+cold-code attribution fix. Its full log contains 244,156 execution-thread
+CPU samples, including 176,952 JIT samples, with another 18,848 lost. The
+five string functions together account for 698 samples (0.286% of all).
+The separate memcmp row provides a check against the earlier experiment.
+
+| 26B131 function | Entry PC | Samples | At entry | Later vector only | First or later vector | Loop check |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| strlen | `185552b40` | 407 | 147 | 74 | 0 | 0 |
+| strnlen | `185552aa0` | 15 | 2 | 0 | 0 | 1 |
+| strcmp Base | `1855570f0` | 244 | 12 | 0 | 22 | 2 |
+| strncmp Base | `185557370` | 18 | 2 | 0 | 2 | 0 |
+| memchr | `185553060` | 14 | 2 | 4 | 0 | 1 |
+| memcmp | `185553170` | 1048 | 30 | 725 | 0 | 45 |
+
+Columns show selected block roles. The JSON also records setup, alignment,
+first-vector, short and tail blocks and all observed offsets. Each PC
+identifies a JIT block. An entry sample gives no call count. In particular,
+`strcmp+0x08` can branch back to the entry while aligning the first pointer.
+`strlen+0x34` tests the initial masked vector. Only `+0x30` loads a later
+vector, possibly after just one byte at the end of the first aligned span.
+`strcmp+0x90` and `strncmp+0xb0` serve both first and subsequent iterations.
+The host offset gives no scan length, match position or branch outcome.
+
+| Process / window | CPU samples | Five functions | Later only | Mixed | Check | Math | Vector |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Finder, full | 41234 | 249 | 8 | 7 | 1 | 4 | 14 |
+| WindowServer, full | 123543 | 318 | 62 | 7 | 1 | 74 | 4 |
+| Dock, full | 5503 | 9 | 0 | 0 | 0 | 0 | 17 |
+| ControlCenter, full | 73876 | 122 | 8 | 10 | 2 | 2 | 0 |
+| Finder, first open | 7325 | 38 | 2 | 1 | 0 | 2 | 5 |
+| Finder, reopen | 12595 | 96 | 0 | 1 | 1 | 1 | 4 |
+| WindowServer, eight drags | 18810 | 37 | 6 | 0 | 0 | 27 | 0 |
+| ControlCenter, first menu | 4133 | 20 | 0 | 0 | 1 | 1 | 0 |
+
+The four windows are subsets of the full log. On Finder reopen, 39 of 63
+strcmp samples hit the scalar alignment block at `+0x08`. The independent
+count5 capture records the matching UUID for all four processes. It shows
+2,139,726 Finder transitions from that block to entry and 268,337 aligned
+vector self-links. The top-128 reports cover only
+604,464,396 of 1,922,196,213 Finder block entries. Edges are lower bounds.
+They cannot supply the missing length distribution for profDesk1.
+
+All of libsystem_m contributed 80 samples, led by powf (21), log (17)
+and log2f (16). The vector screen includes vImage, Accelerate, vecLib,
+selected numerical libraries and platform pattern fills. Only vImage (31)
+and memset_pattern16 (4) appeared. Ten samples hit Dock's
+`_vTransformTRCParametric_PlanarF_vec`. Module totals include setup work
+and exclude inlined arithmetic elsewhere.
+
+The string benchmark runs the five original ARM functions with hooks off.
+It checks the return value after each batch of 32 calls per SVC. The first
+NUL, first differing byte and memchr target share a zero-based position.
+Bounds stay at 16385 including cases at and beyond the limit. Values below
+are thread CPU ns/call on CPU 7, medians of three runs of seven rounds
+using a targeted Clang 21 link against the existing all-options build.
+
+| Pointer offsets | Position | strlen | strnlen | strcmp | strncmp | memchr |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3, 7 | 0 | 85.0 | 89.9 | 16.4 | 17.9 | 66.7 |
+| 3, 7 | 64 | 175.9 | 183.9 | 249.8 | 261.2 | 160.1 |
+| 3, 7 | 1024 | 1486.5 | 1571.2 | 1851.8 | 1870.7 | 1608.3 |
+| 3, 7 | 16384 | 22522.8 | 23520.0 | 28235.5 | 28150.2 | 24145.3 |
+| 0, 0 | 16384 | 22488.4 | 23529.1 | 25888.6 | 27188.5 | 24224.1 |
+
+Keep these functions on ARM. Even counting every mixed block and loop
+check alongside all 78 later-vector samples gives only 106 of 244,156
+samples (0.043%) for the five scans. That is a generous measure of
+observed loop coverage. Sampling loss, block boundaries, short scans and
+bridge overhead prevent a desktop speedup estimate. If a future workload
+changes this ranking, check `strlen+0x30` first and measure consecutive
+readable vectors before considering a guard.
+
 ## First desktop comparison
 
 The initial 26B131 measurements used the same Clang 21 Release runner

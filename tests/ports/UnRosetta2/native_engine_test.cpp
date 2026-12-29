@@ -244,6 +244,71 @@ void memcmp_data(Machine& m, unsigned n, unsigned pos) {
   if (pos < n) m.out[7 + pos] ^= 0xff;
 }
 
+// Time the unmodified 26B131 leaves. Keep the bound large even when the
+// first byte ends the scan. No argument length can be inferred from a PC.
+void bench_strings() {
+  assert(!unsetenv("CIDER_NATIVE_LOOP_STATS"));
+  Machine m("off", true);  // Verifies the bulk page including both Base variants.
+  CompareLoop verify;
+  assert(verify.bind(m.guest, compare_page, uuid));
+  constexpr unsigned limit = 16385, calls = 32;
+  static_assert(limit + 32 < capacity / 2);
+  std::puts("Original ARM, thread CPU ns/call, median of 7, 32 calls/SVC");
+  std::puts("left right    pos  bound   strlen  strnlen   strcmp  strncmp   memchr");
+  for (unsigned left : {0u, 3u}) {
+    const unsigned right = left ? 7 : 0;
+    const uint64_t a = dst + left, b = dst + capacity / 2 + right;
+    for (unsigned pos : {0u, 15u, 16u, 64u, 1024u, 16384u, limit, limit + 16}) {
+      // First string ends at pos. The second differs there, including
+      // cases where the bounded functions must stop before reaching it.
+      std::memset(m.out, 0xf1, capacity);
+      m.out[a - dst + pos] = 0;
+      m.out[b - dst + pos] = 0xe1;
+      m.out[b - dst + pos + 1] = 0;
+      std::printf("%4u %5u %6u %6u", left, right, pos, limit);
+      struct Call {
+        uint64_t pc, x1, expected;
+      };
+      // strcmp returns the difference of the unsigned bytes in X0.
+      constexpr uint64_t diff = uint64_t(-0xe1);
+      const Call cases[]{
+          {compare_page + 0x2b40, 0, pos},
+          {compare_page + 0x2aa0, limit, std::min(pos, limit)},
+          {text + 0x30f0, b, diff},
+          {text + 0x3370, b, pos < limit ? diff : 0},
+          {compare_page + 0x3060, 0, pos < limit ? a + pos : 0},
+      };
+      for (auto [pc, x1, expected] : cases) {
+        thread::CpuContext start{};
+        start.pc = entry + 64;
+        start.sp = dst + capacity;
+        start.x[19] = pc;
+        start.x[20] = calls;
+        start.x[21] = a;
+        start.x[22] = x1;
+        start.x[23] = limit;
+        auto batch = [&] {
+          auto c = start;
+          const auto r = m.engine->run(m.guest, c, kInstructionLimit);
+          assert(r.stop == Stop::Syscall && c.pc == entry + 92 && !c.x[20]);
+          assert(c.x[0] == expected);
+        };
+        batch();
+        const auto repeats = std::clamp(65536u / (pos + 1), 8u, 256u);
+        std::array<double, 7> times;
+        for (auto& t : times) {
+          const auto begin = now();
+          for (unsigned j = 0; j < repeats; ++j) batch();
+          t = double(now() - begin) / (calls * repeats);
+        }
+        std::sort(times.begin(), times.end());
+        std::printf(" %8.1f", times[times.size() / 2]);
+      }
+      std::puts("");
+    }
+  }
+}
+
 void bench_compare() {
   assert(!unsetenv("CIDER_NATIVE_LOOP_STATS"));
   assert(!unsetenv("CIDER_NATIVE_COMPARE"));
@@ -487,6 +552,10 @@ void check_rule_stats(const char* mode) {
 
 int main(int argc, char** argv) {
   input("CIDER_NATIVE_ARM_DSC_01");
+  if (argc == 2 && !std::strcmp(argv[1], "--string-bench")) {
+    bench_strings();
+    return 0;
+  }
   if (argc == 2 && !std::strcmp(argv[1], "--compare-bench")) {
     bench_compare();
     return 0;
