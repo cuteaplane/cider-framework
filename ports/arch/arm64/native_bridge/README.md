@@ -93,6 +93,12 @@ The optional desktop probe requires the external macOS 27 root, GPU bundle,
 Wayland and the normal launcher prerequisites. It waits on the common boot
 lock and uses a fresh tmpfs overlay for each mode. It leaves logs and the
 overlay in the printed directory. It does not submit credentials.
+For repeated measurements, pass `--reports-only` to keep just the JSON
+reports. The probe creates a disposable child of each new result directory,
+then releases its logs and overlay on normal exit or a handled error. A forced
+kill may leave that child behind. The option never sweeps earlier runs.
+Use a short tmpfs output path to fit the panel socket. When using a memory
+limited scope, check for reclaim pressure before comparing timing results.
 
 ```sh
 python3 tests/ports/UnRosetta2/native_desktop.py \
@@ -100,7 +106,7 @@ python3 tests/ports/UnRosetta2/native_desktop.py \
   --stats --memory-at 90 --seconds 110 intel libc
 python3 tests/ports/UnRosetta2/native_desktop.py \
   --cider build/native-loops/upstream/cider --gpu build/gpu-linux/bin/gpu-host \
-  --memory-at 78 --seconds 85 off libc intel intel libc off
+  --reports-only --memory-at 78 --seconds 85 off libc intel intel libc off
 CIDER_NATIVE_SHARED_MOVES=1 python3 tests/ports/UnRosetta2/native_desktop.py \
   --cider build/native-loops/upstream/cider --gpu build/gpu-linux/bin/gpu-host \
   --apfs-media /path/to/fwprep --memory-at 78 --seconds 84 off libc libc off

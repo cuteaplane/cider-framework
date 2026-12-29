@@ -17,6 +17,9 @@ if(NOT CIDER_BUILD_TESTS)
 endif()
 
 set(_src "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2")
+add_test(NAME unrosetta2_native_desktop_reports
+  COMMAND "${Python3_EXECUTABLE}" -B "${_src}/native_desktop_test.py")
+set_tests_properties(unrosetta2_native_desktop_reports PROPERTIES LABELS "native" TIMEOUT 15)
 foreach(_part IN ITEMS image abi memory bulk_memory bridge arm_loop_registry arm_loop_state bulk_loop)
   set(_name unrosetta2_native_${_part})
   set(_file "${_src}/native_${_part}_test.cpp")

@@ -135,9 +135,42 @@ def loop_snapshots(lines):
     return latest, rules
 
 
+def log_summary(state):
+    """Stream the traces. A long boot can produce gigabytes of unrelated lines."""
+    shown, first, execs = 0, None, 0
+    with (state / "logs/gpu-host.log").open("rb") as log:
+        for line in log:
+            for match in SHOWN.finditer(line):
+                if first is None:
+                    first = int(match[1].split(b",")[-1])
+                shown += 1
+
+    def records(log):
+        nonlocal execs
+        for line in log:
+            if b"spawn setexec ok" in line:
+                execs += 1
+            if b"[native-" in line:
+                yield line
+
+    with (state / "logs/boot.log").open("rb") as log:
+        latest, rules = loop_snapshots(records(log))
+    return shown, first, execs, latest, rules
+
+
 def boot(args, mode):
-    state = Path(tempfile.mkdtemp(prefix=f"cider-{mode}-", dir=args.output))
-    print(state, flush=True)
+    report = Path(tempfile.mkdtemp(prefix=f"cider-{mode}-", dir=args.output))
+    print(report, flush=True)
+    if args.reports_only:
+        # Only the newly created child is disposable. The output directory and
+        # all sibling runs stay outside both the overlay and cleanup scope.
+        with tempfile.TemporaryDirectory(dir=report, prefix="cider-") as tmp:
+            run_probe(args, mode, Path(tmp), report)
+    else:
+        run_probe(args, mode, report, report)
+
+
+def run_probe(args, mode, state, report):
     wrapper = state / "gpu-trace"
     wrapper.write_text('#!/bin/sh\n# SPDX-License-Identifier: GPL-3.0-or-later\n'
                        'exec "$CIDER_GPU_HOST" --trace-frames "$@"\n')
@@ -197,40 +230,40 @@ def boot(args, mode):
                     memory = dict(at_s=round(elapsed, 3), **memory_snapshot(proc.pid, args.stats))
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     if proc.returncode not in (0, 124):
-        raise SystemExit(f"boot failed ({proc.returncode}), see {state}/launcher.log")
-    gpu = (state / "logs/gpu-host.log").read_bytes()
-    frames = [int(m[1].split(b",")[-1]) for m in SHOWN.finditer(gpu)]
-    if frames:
-        marks["first_present"] = round((frames[0] - start) / 1e9, 3)
-    lines = log.read_bytes().splitlines()
-    latest, rules = loop_snapshots(lines)
+        detail = (f"see {state}/launcher.log" if state == report else
+                  "rerun without --reports-only to retain launcher.log")
+        raise SystemExit(f"boot failed ({proc.returncode}), {detail}")
+    shown, first, execs, latest, rules = log_summary(state)
+    if first is not None:
+        marks["first_present"] = round((first - start) / 1e9, 3)
     if rules:
-        (state / "rules.json").write_text(json.dumps(rules, indent=2) + "\n")
+        (report / "rules.json").write_text(json.dumps(rules, indent=2) + "\n")
     # Sparse snapshots are lower bounds. A killed process may have no final report.
     counters = {key: sum(x.get(key, 0) for x in latest.values()) for key in
                 ("requests", "hits", "bytes", "ticks", "move", "fill", "threshold",
                  "budget", "mapping", "overlap", "site", "pattern", "backend", "jit_ns", "bridge_ns",
                  "m0", "m1", "m2", "m3", "f0", "f1", "f2", "f3", "shared_moves", "shared_bytes")}
     if latest:
-        (state / "hosts.json").write_text(json.dumps(latest, indent=2) + "\n")
-    (state / "cpu.json").write_text(json.dumps(samples, indent=2) + "\n")
-    (state / "services.json").write_text(json.dumps(service_samples, indent=2) + "\n")
-    (state / "processes.json").write_text(json.dumps(process_samples, indent=2) + "\n")
+        (report / "hosts.json").write_text(json.dumps(latest, indent=2) + "\n")
+    (report / "cpu.json").write_text(json.dumps(samples, indent=2) + "\n")
+    (report / "services.json").write_text(json.dumps(service_samples, indent=2) + "\n")
+    (report / "processes.json").write_text(json.dumps(process_samples, indent=2) + "\n")
     result = dict(mode=mode, shared_moves_enabled=mode == "libc" and env.get("CIDER_NATIVE_SHARED_MOVES") == "1",
                   stats=args.stats, seconds=args.seconds, status=proc.returncode,
                   apfs_media=bool(args.apfs_media),
                   engines=sum(path == mode for _, path in engines.values()),
-                  stages_s=marks, shown=len(frames), reporting_hosts=len(latest), counters=counters,
+                  stages_s=marks, shown=shown, reporting_hosts=len(latest), counters=counters,
                   memory=memory, sampled_cpu_s=list(samples.values())[-1] if samples else None,
-                  execs=sum(b"spawn setexec ok" in line for line in lines),
+                  execs=execs,
                   waited_user_s=round(after.ru_utime - before.ru_utime, 3),
                   waited_system_s=round(after.ru_stime - before.ru_stime, 3))
     print(json.dumps(result), flush=True)
-    (state / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    (report / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    detail = f"see {log}" if state == report else f"see {report}/summary.json"
     if mode != "off" and not result["engines"] and not counters["hits"]:
-        raise SystemExit(f"no {mode} engine enabled, see {log}")
+        raise SystemExit(f"no {mode} engine enabled, {detail}")
     if args.stats and mode != "off" and not counters["hits"]:
-        raise SystemExit(f"no confirmed {mode} replacement, see {log}")
+        raise SystemExit(f"no confirmed {mode} replacement, {detail}")
 
 
 def main():
@@ -239,6 +272,8 @@ def main():
     parser.add_argument("--gpu", required=True, type=Path)
     parser.add_argument("--apfs-media", type=Path, help="fwprep binary for a private APFS registry layer")
     parser.add_argument("--output", type=Path, default=Path("/tmp"))
+    parser.add_argument("--reports-only", action="store_true",
+                        help="keep JSON reports only, discard this run's temporary state and logs")
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--stats", action="store_true")
     parser.add_argument("--memory-at", type=int, help="sample Cider process PSS once at this second")
