@@ -48,6 +48,8 @@ struct Cases : Machine {
         0xd63f0260, svc,         // blr x19; svc
         0xd65f03c0};             // ret
     std::memcpy(target + 0x100, probes, sizeof(probes));
+    constexpr uint32_t round[]{0x1e67c020, svc};  // frinti d0,d1
+    std::memcpy(target + 0x180, round, sizeof(round));
     protect(imp, rx);
     start();
   }
@@ -251,6 +253,72 @@ struct Cases : Machine {
     assert(!guest.deallocate(boundary, kPageSize));
   }
 
+  void hot_dispatch() {
+    // Keep LR, SEL, receiver and class fixed. FPCR affects the actual IMP
+    // result, even when the same address has already been translated.
+    constexpr auto method = imp + 0x180;
+    auto cpu = prepare(selector, method);
+    cpu.q[1][0] = 0x3ff4000000000000ULL;  // 1.25
+    cpu.fpsr = 0;
+    for (unsigned mode : {0, 1, 2, 3, 1, 0}) {
+      cpu.fpcr = mode << 22;
+      for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        const auto hit = run(cpu, 22);
+        assert(hit.stop == RunStop::Syscall && hit.pc == method + 8);
+        assert(hit.cpu.q[0][0] == (mode == 1 ? 0x4000000000000000ULL : 0x3ff0000000000000ULL));
+        assert(hit.cpu.fpcr == cpu.fpcr && hit.cpu.fpsr == 0);
+      }
+      // No mapping change or code invalidation when swapping methods.
+      store(slot, imp);
+      assert(run(cpu, 21).pc == imp + 4);
+      store(slot, method);
+      const auto paused = run(cpu, 20);
+      assert(paused.stop == RunStop::Budget && paused.pc == method && paused.cpu.q == cpu.q);
+    }
+
+    // Rewrite the translated IMP itself while retaining its address.
+    const auto patch = [&](uint32_t insn) {
+      protect(imp, rw);
+      auto* p = guest.translate(method, 4, Write);
+      assert(p);
+      std::memcpy(p, &insn, 4);
+      protect(imp, rx);
+    };
+    patch(svc);
+    assert(run(cpu, 22).pc == method + 4);
+    patch(0x1e67c020);
+    assert(run(cpu, 22).pc == method + 8);
+  }
+
+  void probe_inputs() {
+    // An unaligned receiver may cross a 4 KiB table boundary. A fault
+    // fetching its class must expose the earlier MOVK, never the table.
+    auto cpu = prepare();
+    cpu.x[0] = object + 4093;
+    store(cpu.x[0], isa);
+    assert(run(cpu, 21).pc == imp + 4);
+    protect(cls, 0);
+    const auto fault = run(cpu, 21);
+    assert(fault.stop == RunStop::Fault && fault.pc == entry + 0x20);
+    assert(fault.cpu.x[10] == (cpu.x[0] | 0x6ae1000000000000ULL));
+    assert(fault.cpu.x[14] == isa && fault.cpu.x[15] == cls && fault.cpu.x[16] == cls);
+    protect(cls, rw);
+
+    // Exercise all mask bits. The high nibble of a 48-bit table base
+    // cannot leak into the shifted index, even on the fault path.
+    constexpr uint64_t high = 0xf00000000000ULL;
+    for (uint64_t bits : {0x8000u, 0xa55au, 0xffffu}) {
+      cpu.x[1] = 0x123456789abcdef0ULL;
+      store(cls + 16, high | (bits << 48));
+      const auto bad = run(cpu, 21);
+      const auto i = index(cpu.x[1], bits);
+      assert(bad.stop == RunStop::Fault && bad.pc == entry + 0x38);
+      assert(bad.cpu.x[10] == high && bad.cpu.x[11] == bits && bad.cpu.x[12] == i);
+      assert(bad.cpu.x[13] == high + 16 * i);
+      assert(bad.cpu.x[9] == cpu.x[9] && bad.cpu.x[17] == cpu.x[17]);
+    }
+  }
+
   void callers() {
     // Preserve the live exclusive reservation across the lookup. STXR
     // writes back the same value so every data page can still be compared.
@@ -378,6 +446,8 @@ std::vector<Result> exercise(Site site, const char* mode) {
   t.hits();
   t.fallback();
   t.probe_chains();
+  t.hot_dispatch();
+  t.probe_inputs();
   t.callers();
   t.faults();
   t.invalidation();

@@ -4,83 +4,81 @@
 
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -920,4 +920,7 @@
-             !pending_call && !aot_successors && !private_pc_in_rbx && block_sets_fpcr) {
-             const auto reg = [](int n) { return qword[r15 + GuestRegOffset(n)]; };
-+            // Preserve first-bucket-only observations and the original
-+            // collision edges when collecting block counts.
-+            if (ctx.counts) retry = false;
-             const Xbyak::Reg64 sel{hi}, imp{lo};
-             Xbyak::Label original, collision, matched;
-@@ -947,4 +950,71 @@
-             code.mov(qword[r15 + JSO(pc)], imp);
-             if (imp != rbx) code.mov(rbx, imp);
-+            // No IR continuation after a verified first hit. The only live
-+            // values are the IMP in RBX, the cycle register, table and state.
-+            // Compare the previous observation, then proceed to the original
-+            // budget and dispatch unconditionally. Never call out or redirect.
-+            if (ctx.counts) {
-+                using Sites = cider::unrosetta2::profile::ObjcSites;
-+                using Slot = Sites::Slot;
-+                using Outcomes = Sites::Outcomes;
-+                static_assert(sizeof(Slot) == 32 && Sites::capacity == 4096);
-+                if (!ctx.counts->objc) ctx.counts->objc = std::make_unique<Sites>();
-+                code.mov(rax, reg(30));
-+                code.mov(rcx, reg(1));
-+                code.mov(rdx, reg(16));
-+                const auto observe = [&](Sites::Table& sites, bool mix_selector) {
-+                    code.mov(rdi, reinterpret_cast<u64>(&sites.outcomes));
-+                    code.mov(rsi, reinterpret_cast<u64>(sites.slots.data()));
-+                    // Full LR comparisons include upper bits. A nonzero
-+                    // selector marks a populated slot since O1 excludes zero.
-+                    code.mov(r8d, eax);
-+                    code.shr(r8d, 2);
-+                    if (mix_selector) {
-+                        code.mov(r9d, ecx);
-+                        code.shr(r9d, 7);
-+                        code.xor_(r9d, ecx);
-+                        code.xor_(r8d, r9d);
-+                    }
-+                    code.shl(r8d, 5);
-+                    code.and_(r8d, (Sites::capacity - 1) * sizeof(Slot));
-+                    code.add(rsi, r8);
-+                    const auto caller = qword[rsi + offsetof(Slot, lr)];
-+                    const auto selector = qword[rsi + offsetof(Slot, selector)];
-+                    const auto cls = qword[rsi + offsetof(Slot, cls)];
-+                    const auto method = qword[rsi + offsetof(Slot, imp)];
-+                    Xbyak::Label update, done, cold, collision, changed_selector, changed_class, changed_method;
-+                    code.cmp(selector, 0);
-+                    code.je(cold);
-+                    code.cmp(caller, rax);
-+                    code.jne(collision);
-+                    code.cmp(selector, rcx);
-+                    code.jne(changed_selector);
-+                    code.cmp(cls, rdx);
-+                    code.jne(changed_class);
-+                    code.cmp(method, rbx);
-+                    code.jne(changed_method);
-+                    code.inc(qword[rdi + offsetof(Outcomes, same)]);
-+                    code.jmp(done);
-+                    const auto miss = [&](Xbyak::Label& label, size_t offset) {
-+                        code.L(label);
-+                        code.inc(qword[rdi + offset]);
-+                        code.jmp(update);
-+                    };
-+                    miss(cold, offsetof(Outcomes, cold));
-+                    miss(collision, offsetof(Outcomes, collision));
-+                    miss(changed_selector, offsetof(Outcomes, selector));
-+                    miss(changed_class, offsetof(Outcomes, cls));
-+                    code.L(changed_method);
-+                    code.inc(qword[rdi + offsetof(Outcomes, changed)]);
-+                    code.L(update);
-+                    code.mov(caller, rax);
-+                    code.mov(selector, rcx);
-+                    code.mov(cls, rdx);
-+                    code.mov(method, rbx);
-+                    code.L(done);
-+                };
-+                observe(ctx.counts->objc->caller, false);
-+                observe(ctx.counts->objc->caller_selector, true);
+@@ -583,4 +583,5 @@
+
+     const auto reg = [](int n) { return qword[r15 + GuestRegOffset(n)]; };
++    if (ctx.counts) retry = false;  // Only count first hits.
+     const auto receiver = rdx, key = rdi, klass = r8, table = r9, mask = rcx;
+     const auto index = rsi, base = r10, sel = r11, imp = rbx, bias = rax;
+@@ -666,4 +667,71 @@
+     code.mov(reg(10), table);
+     code.mov(qword[r15 + JSO(pc)], imp);
++    // No IR continuation after a verified first hit. The only live
++    // values are the IMP in RBX, the cycle register, table and state.
++    // Compare the previous observation, then proceed to the original
++    // budget and dispatch unconditionally. Never call out or redirect.
++    if (ctx.counts) {
++        using Sites = cider::unrosetta2::profile::ObjcSites;
++        using Slot = Sites::Slot;
++        using Outcomes = Sites::Outcomes;
++        static_assert(sizeof(Slot) == 32 && Sites::capacity == 4096);
++        if (!ctx.counts->objc) ctx.counts->objc = std::make_unique<Sites>();
++        code.mov(rax, reg(30));
++        code.mov(rcx, key);
++        code.mov(rdx, klass);
++        const auto observe = [&](Sites::Table& sites, bool mix_selector) {
++            code.mov(rdi, reinterpret_cast<u64>(&sites.outcomes));
++            code.mov(rsi, reinterpret_cast<u64>(sites.slots.data()));
++            // Full LR comparisons include upper bits. A nonzero
++            // selector marks a populated slot since O1 excludes zero.
++            code.mov(r8d, eax);
++            code.shr(r8d, 2);
++            if (mix_selector) {
++                code.mov(r9d, ecx);
++                code.shr(r9d, 7);
++                code.xor_(r9d, ecx);
++                code.xor_(r8d, r9d);
 +            }
-             EmitAddCycles(15 + 3);
-             code.jle(code.GetForceReturnFromRunCodeAddress());
++            code.shl(r8d, 5);
++            code.and_(r8d, (Sites::capacity - 1) * sizeof(Slot));
++            code.add(rsi, r8);
++            const auto caller = qword[rsi + offsetof(Slot, lr)];
++            const auto selector = qword[rsi + offsetof(Slot, selector)];
++            const auto cls = qword[rsi + offsetof(Slot, cls)];
++            const auto method = qword[rsi + offsetof(Slot, imp)];
++            Xbyak::Label update, done, cold, collision, changed_selector, changed_class, changed_method;
++            code.cmp(selector, 0);
++            code.je(cold);
++            code.cmp(caller, rax);
++            code.jne(collision);
++            code.cmp(selector, rcx);
++            code.jne(changed_selector);
++            code.cmp(cls, rdx);
++            code.jne(changed_class);
++            code.cmp(method, rbx);
++            code.jne(changed_method);
++            code.inc(qword[rdi + offsetof(Outcomes, same)]);
++            code.jmp(done);
++            const auto miss = [&](Xbyak::Label& label, size_t offset) {
++                code.L(label);
++                code.inc(qword[rdi + offset]);
++                code.jmp(update);
++            };
++            miss(cold, offsetof(Outcomes, cold));
++            miss(collision, offsetof(Outcomes, collision));
++            miss(changed_selector, offsetof(Outcomes, selector));
++            miss(changed_class, offsetof(Outcomes, cls));
++            code.L(changed_method);
++            code.inc(qword[rdi + offsetof(Outcomes, changed)]);
++            code.L(update);
++            code.mov(caller, rax);
++            code.mov(selector, rcx);
++            code.mov(cls, rdx);
++            code.mov(method, rbx);
++            code.L(done);
++        };
++        observe(ctx.counts->objc->caller, false);
++        observe(ctx.counts->objc->caller_selector, true);
++    }
+     EmitAddCycles(15 + 3);
+     code.jle(code.GetForceReturnFromRunCodeAddress());

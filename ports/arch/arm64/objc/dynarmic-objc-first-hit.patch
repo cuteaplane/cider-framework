@@ -12,7 +12,7 @@
 +#include <openssl/sha.h>
  #include <optional>
  #include <tuple>
-@@ -435,4 +438,117 @@
+@@ -435,4 +438,323 @@
  #undef Axx
 
 +// 26B131, slide zero. Only use the executing address space's code reader.
@@ -59,20 +59,25 @@
 +    for (const int pinned : ctx.conf.pinned_regs) {
 +        if (pinned >= 0) return false;
 +    }
-+    // The fast exit consumes the published register file. Decline if a
-+    // future pass starts deferring these writes beyond the faulting LDP.
-+    constexpr std::array<unsigned, 8> writes{14, 16, 10, 15, 10, 11, 12, 13};
-+    size_t count = 0;
++    // Require the same guest-visible effects at each fault boundary.
++    // Never discard an extra side exit, store or system-register write.
++    constexpr std::array<unsigned, 11> writes{14, 16, 10, 15, 10, 11, 12, 13, 17, 9, 13};
++    constexpr std::array<unsigned, 4> before_read{0, 4, 8, 8};
++    size_t count = 0, loads = 0;
 +    for (const auto& inst : ctx.block) {
-+        if (&inst == high) break;
 +        const auto op = inst.GetOpcode();
-+        if (op != IR::Opcode::A64SetX && op != IR::Opcode::A64SetW) continue;
-+        if (count == writes.size() || static_cast<unsigned>(inst.GetArg(0).GetA64RegRef()) != writes[count]) {
++        if (op == IR::Opcode::A64ReadMemory64) {
++            if (loads == before_read.size() || count != before_read[loads++]) return false;
++        } else if (op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetW) {
++            if (count == writes.size() || static_cast<unsigned>(inst.GetArg(0).GetA64RegRef()) != writes[count] ||
++                (op == IR::Opcode::A64SetW) != (writes[count] == 12)) return false;
++            ++count;
++        } else if (inst.MayHaveSideEffects() && &inst != &ctx.block.back()) {
 +            return false;
 +        }
-+        ++count;
 +    }
-+    if (count != writes.size()) return false;
++    if (count != writes.size() || ctx.block.back().GetOpcode() != IR::Opcode::A64SetNZCV ||
++        !ObjCPostIndex(ctx, low)) return false;
 +    const auto* branch = boost::get<IR::Term::If>(&ctx.block.TerminalRef());
 +    if (!branch || branch->if_ != IR::Cond::NE) return false;
 +    const auto links = [&](const IR::Terminal& term, u64 target) {
@@ -89,7 +94,7 @@
 +        }
 +        return false;
 +    };
-+    if (guarded(ctx.conf, 0x3c, 0x48)) return false;
++    if (guarded(ctx.conf, 0, 0x48)) return false;
 +    // The main cache header is RX on this build. Missing code or any
 +    // difference (including an alternate ARM64e tail) retains the normal IR.
 +    const auto fetch = [&](u64 pc, auto& words) {
@@ -121,100 +126,231 @@
 +        0x28, 0x8f, 0x27, 0x9e, 0x28, 0x4d, 0xaa, 0xcc, 0x7d, 0x77, 0x64, 0xec, 0xf4, 0x86, 0x93, 0xaa,
 +        0x6e, 0x45, 0xcf, 0x5e, 0x81, 0x77, 0x13, 0x69, 0xbd, 0x7e, 0x20, 0x8b, 0x31, 0x3e, 0xb8, 0x50};
 +    std::array<u32, 3> tail;
-+    retry = !guarded(ctx.conf, 0x30, 0x54) && ObjCPostIndex(ctx, low) &&
++    retry = !guarded(ctx.conf, 0x48, 0x54) &&
 +            fetch(start + 0x48, tail) &&
 +            SHA256(reinterpret_cast<const u8*>(tail.data()), sizeof(tail), digest.data()) &&
 +            digest == back_edge;
 +    return true;
 +}
 +
++// At entry no IR temporaries are live. R12, R14 and R15 retain the private
++// cycle count, split table and state. Leave the two normal LinkBlock exits
++// to Emit(), including their original budget and invalidation handling.
++bool A64EmitX64::EmitObjCProbe(A64EmitContext& ctx) {
++    if (!code.PrivateBlockIndex() || !code.RegisterCycles() || code.HostCallStack() ||
++        !code.HasHostFeature(HostFeature::SSE42) || pending_call || aot_successors ||
++        private_pc_in_rbx || !block_sets_fpcr || !conf.page_table || !conf.writable_page_table_offset ||
++        !conf.ptrauth_address_keys_disabled || conf.fastmem_pointer || conf.shared_translations ||
++        !conf.check_halt_on_memory_access ||
++        !conf.absolute_offset_page_table || conf.silently_mirror_page_table ||
++        conf.page_table_address_space_bits != 39 || conf.page_table_pointer_mask_bits ||
++        conf.very_verbose_debugging_output || ctx.block.ConditionFailedCycleCount() ||
++        (conf.detect_misaligned_access_via_page_table & (64 | 128)) != (64 | 128) ||
++        !conf.only_detect_misalignment_via_page_table_on_page_boundary) return false;
++
++    // Keep the exact fault descriptors and require ordinary high-first LDP.
++    constexpr std::array<int, 4> offsets{0, 0x18, 0x30, 0x30};
++    std::array<IR::Inst*, 4> reads{};
++    size_t count = 0;
++    for (auto& inst : ctx.block) {
++        if (inst.GetOpcode() != IR::Opcode::A64ReadMemory64) continue;
++        if (count == reads.size() || inst.GetArg(2).GetAccType() != IR::AccType::NORMAL ||
++            inst.GetArg(0).GetU64() != ctx.Location().AdvancePC(offsets[count]).UniqueHash() ||
++            inst.GetArg(1).IsImmediate()) return false;
++        reads[count++] = &inst;
++    }
++    bool retry = false;
++    if (count != reads.size() || !ObjCFirstBucket(ctx, reads[2], reads[3], retry)) return false;
++    const auto* upper = reads[2]->GetArg(1).GetInst();
++    if (upper->GetOpcode() != IR::Opcode::Add64 || upper->GetArg(0).IsImmediate() ||
++        upper->GetArg(0).GetInst() != reads[3]->GetArg(1).GetInst() ||
++        !upper->GetArg(1).IsImmediate() || upper->GetArg(1).GetU64() != 8 ||
++        !upper->GetArg(2).IsImmediate() || upper->GetArg(2).GetU1()) return false;
++
++    const auto reg = [](int n) { return qword[r15 + GuestRegOffset(n)]; };
++    const auto receiver = rdx, key = rdi, klass = r8, table = r9, mask = rcx;
++    const auto index = rsi, base = r10, sel = r11, imp = rbx, bias = rax;
++    Xbyak::Label object_slow, class_slow, pair_slow, have_isa, have_cache;
++    Xbyak::Label compare, collision, matched;
++    Xbyak::Label object_check, object_lookup, pair_check, pair_lookup;
++    const auto lookup = [&](const Xbyak::Reg64& va, Xbyak::Label& slow) {
++        code.mov(bias, va);
++        code.shr(bias, int(page_bits));
++        code.test(bias, 0xf8000000u);  // sign-extended, check every bit above bit 38
++        code.jnz(slow, code.T_NEAR);
++        code.mov(bias, qword[r14 + bias * 8]);
++        code.test(bias, bias);
++        code.jz(slow, code.T_NEAR);
++    };
++    const auto read = [&](size_t i, const Xbyak::Reg64& va, const Xbyak::Reg64& dst) {
++        code.call(read_fallbacks.at(std::make_tuple(false, 64, va.getIdx(), dst.getIdx())));
++        EmitCheckMemoryAbort(ctx, reads[i]);
++    };
++
++    code.mov(receiver, reg(0));
++    code.test(receiver.cvt8(), 7);
++    code.jnz(object_check, code.T_NEAR);
++    code.L(object_lookup);
++    lookup(receiver, object_slow);
++    code.mov(klass, qword[bias + receiver]);
++    code.L(have_isa);
++    code.mov(reg(14), klass);
++    code.mov(rax, 0x007ffffffffffff8ULL);
++    code.and_(klass, rax);
++    code.lea(base, ptr[klass + 16]);  // always aligned
++    code.mov(reg(16), klass);
++    code.mov(reg(15), klass);
++    lookup(base, class_slow);
++    code.mov(table, qword[bias + base]);
++    code.L(have_cache);
++
++    // Shift the selector hash before it depends on the cache load. In
++    // (cache >> 44) the bottom four bits come from the table address;
++    // the shifted hash clears them. Extract X11/X12 off the address path.
++    code.mov(key, reg(1));
++    code.mov(index, key);
++    code.shr(index, 7);
++    code.xor_(index, key);
++    code.shl(index.cvt32(), 4);
++    code.mov(mask, table);
++    code.shr(mask, 44);
++    code.and_(index.cvt32(), mask.cvt32());
++    code.shr(mask.cvt32(), 4);
++    code.mov(rax, 0x0000ffffffffffffULL);
++    code.and_(table, rax);
++    code.lea(base, ptr[table + index]);
++    code.shr(index.cvt32(), 4);
++    code.mov(reg(11), mask);
++    code.mov(reg(12), index);
++    code.test(base.cvt8(), 15);
++    code.jnz(pair_check, code.T_NEAR);
++    code.L(pair_lookup);
++    lookup(base, pair_slow);
++    const auto address = bias + base;
++    code.mov(sel, qword[address + 8]);
++    code.mov(imp, qword[address]);
++    code.test(receiver, receiver);
++    code.jle(compare, code.T_NEAR);
++    code.test(key, key);
++    code.jz(compare, code.T_NEAR);
++    code.cmp(sel, key);
++    code.jne(retry ? collision : compare, code.T_NEAR);
++    code.L(matched);
++    code.WithRemainingCycles([&](const auto& ticks) { code.cmp(ticks, 15); });
++    code.jle(compare, code.T_NEAR);
++
++    const auto publish = [&] {
++        code.mov(reg(17), imp);
++        code.mov(reg(9), sel);
++        code.lea(base, ptr[base - 16]);
++        code.mov(reg(13), base);
++    };
++    publish();
++    code.mov(dword[r15 + JSO(cpsr_nzcv)], NZCV::ToX64(0x60000000));
++    code.xor_(table, key);
++    code.xor_(table, klass);
++    code.mov(reg(10), table);
++    code.mov(qword[r15 + JSO(pc)], imp);
++    EmitAddCycles(15 + 3);
++    code.jle(code.GetForceReturnFromRunCodeAddress());
++    private_pc_in_rbx = true;
++    block_sets_fpcr = false;
++    EmitTerminalImpl(IR::Term::FastDispatchHint{}, ctx.Location(), false);
++    block_sets_fpcr = true;
++    private_pc_in_rbx = false;
++
++    if (retry) {
++        // Same 4 KiB page, nonempty bucket, no wrap. To begin the next
++        // LDP we must have more than 15 + 1 + 2 ticks. Each extra probe
++        // consumes 1 + 2 + 3, leaving the first 15 to the final exit.
++        code.L(collision);
++        code.test(sel, sel);
++        code.jz(compare, code.T_NEAR);
++        code.cmp(base, table);
++        code.jbe(compare, code.T_NEAR);
++        code.test(base.cvt32(), u32(page_mask & ~size_t{15}));
++        code.jz(compare, code.T_NEAR);
++        code.WithRemainingCycles([&](const auto& ticks) { code.cmp(ticks, 18); });
++        code.jle(compare, code.T_NEAR);
++        EmitAddCycles(6);
++        code.sub(base, 16);
++        code.mov(sel, qword[address + 8]);
++        code.mov(imp, qword[address]);
++        code.cmp(sel, key);
++        code.jne(collision);
++        code.jmp(matched, code.T_NEAR);
++    }
++
++    // An unaligned access can still use the checked page unless its
++    // first byte lies in that page's last naturally aligned slot.
++    code.L(object_check);
++    code.mov(eax, receiver.cvt32());
++    code.not_(eax);
++    code.test(eax, u32(page_mask & ~size_t{7}));
++    code.jnz(object_lookup, code.T_NEAR);
++    code.L(object_slow);
++    read(0, receiver, klass);
++    code.jmp(have_isa, code.T_NEAR);
++
++    // Materialise the otherwise dead MOVK result before a class fault.
++    code.L(class_slow);
++    code.mov(rax, 0x0000ffffffffffffULL);
++    code.and_(rax, receiver);
++    code.mov(table, 0x6ae1000000000000ULL);
++    code.or_(rax, table);
++    code.mov(reg(10), rax);
++    read(1, base, table);
++    code.jmp(have_cache, code.T_NEAR);
++
++    // The slow pair publishes pre-LDP X10/X13 before either callback.
++    // On success go straight to CMP, without retrying either read.
++    code.L(pair_check);
++    code.mov(eax, base.cvt32());
++    code.not_(eax);
++    code.test(eax, u32(page_mask & ~size_t{15}));
++    code.jnz(pair_lookup, code.T_NEAR);
++    code.L(pair_slow);
++    code.mov(reg(10), table);
++    code.mov(reg(13), base);
++    code.lea(rax, ptr[base + 8]);
++    read(2, rax, sel);
++    read(3, base, imp);
++
++    // Short slices and misses still execute the original conditional
++    // terminal. Publish the post-index and the full CMP X9, X1 flags.
++    code.L(compare);
++    publish();
++    code.mov(reg(10), table);
++    code.cmp(sel, key);
++    code.cmc();  // ARM C = no borrow
++    code.lahf();
++    code.seto(al);
++    code.mov(dword[r15 + JSO(cpsr_nzcv)], eax);
++
++    const u64 entry = ctx.Location().PC() - 8;
++    flag_lookahead.emplace_back(entry, entry + (retry ? 92 : 80));
++    flag_lookahead.emplace_back(objc_header, objc_header + 104);
++    ctx.has_host_call = true;
++    return true;
++}
++
  void A64EmitX64::EmitA64ReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
      EmitMemoryRead<8, &A64::UserCallbacks::MemoryRead8>(ctx, inst);
-@@ -529,4 +645,87 @@
-         code.mov(Xbyak::Reg64{hi}, qword[address + 8]);
-         code.mov(Xbyak::Reg64{lo}, qword[address]);
-+        // Only this checked, single-page LDP has both results available.
-+        // The slow callbacks return to *end, never re-reading a bucket.
-+        bool retry = false;
-+        if (ObjCFirstBucket(ctx, high, low, retry) && code.PrivateBlockIndex() &&
-+            code.RegisterCycles() && !code.HostCallStack() && code.HasHostFeature(HostFeature::SSE42) &&
-+            !pending_call && !aot_successors && !private_pc_in_rbx && block_sets_fpcr) {
-+            const auto reg = [](int n) { return qword[r15 + GuestRegOffset(n)]; };
-+            const Xbyak::Reg64 sel{hi}, imp{lo};
-+            Xbyak::Label original, collision, matched;
-+            // A short slice still publishes PC +0x44.
-+            code.cmp(sel, reg(1));
-+            code.jne(retry ? collision : original, code.T_NEAR);
-+            code.test(sel, sel);
-+            code.jz(original, code.T_NEAR);
-+            code.cmp(reg(0), 0);
-+            code.jle(original, code.T_NEAR);
-+            code.L(matched);
-+            code.WithRemainingCycles([&](const auto& ticks) { code.cmp(ticks, 15); });
-+            code.jle(original, code.T_NEAR);
-+
-+            // Complete the post-indexed LDP and the successful compare.
-+            // All preceding SetX operations remain at their fault boundaries.
-+            code.mov(reg(17), imp);
-+            code.mov(reg(9), sel);
-+            code.lea(base, ptr[base - 16]);
-+            code.mov(reg(13), base);
-+            code.mov(dword[r15 + JSO(cpsr_nzcv)], NZCV::ToX64(0x60000000));
-+
-+            // The three-instruction tail updates X10 and branches to X17.
-+            // Use the unmodified guest PC and the ordinary private dispatch.
-+            code.xor_(sel, reg(10));
-+            code.xor_(sel, reg(16));
-+            code.mov(reg(10), sel);
-+            code.mov(qword[r15 + JSO(pc)], imp);
-+            if (imp != rbx) code.mov(rbx, imp);
-+            EmitAddCycles(15 + 3);
-+            code.jle(code.GetForceReturnFromRunCodeAddress());
-+            private_pc_in_rbx = true;
-+            block_sets_fpcr = false;
-+            EmitTerminalImpl(IR::Term::FastDispatchHint{}, ctx.Location(), false);
-+            block_sets_fpcr = true;
-+            private_pc_in_rbx = false;
-+            if (retry) {
-+                // Keep the first hit straight-line. No callbacks, dispatch
-+                // or page changes between probes. Each new pair replaces
-+                // only the live LDP results and their checked base.
-+                Xbyak::Label again;
-+                code.L(collision);
-+                code.cmp(reg(0), 0);
-+                code.jle(original);
-+                code.cmp(reg(1), 0);
-+                code.je(original);
-+                code.L(again);
-+                code.test(sel, sel);
-+                code.jz(original);
-+                // X13 = X10 + 16 * index, with a 48-bit table and a
-+                // 16-bit index. Stop before wrap or leaving this 4 KiB page.
-+                code.cmp(base, reg(10));
-+                code.jbe(original);
-+                code.test(base.cvt32(), u32(page_mask & ~size_t{15}));
-+                code.jz(original);
-+                // +08 costs 15, +50 costs 1, +54 costs 2. Only a positive
-+                // remainder may start +38. Charge 1+2+3 per extra probe;
-+                // the ordinary continuation still owns the original 15.
-+                code.WithRemainingCycles([&](const auto& ticks) { code.cmp(ticks, 18); });
-+                code.jle(original);
-+                EmitAddCycles(6);
-+                code.sub(base, 16);
-+                code.mov(sel, qword[address + 8]);
-+                code.mov(imp, qword[address]);
-+                code.cmp(sel, reg(1));
-+                code.jne(again);
-+                code.jmp(matched, code.T_NEAR);
-+            }
-+            code.L(original);
-+
-+            // Emit() registers extra code ranges from this list. Invalidate
-+            // on changes to either the header or any part of the fused span.
-+            const u64 entry = ctx.Location().PC() - 8;
-+            flag_lookahead.emplace_back(entry, entry + (retry ? 92 : 80));
-+            flag_lookahead.emplace_back(objc_header, objc_header + 104);
-+            ctx.has_host_call = true;  // Private experiment: no persistence.
-+        }
-         ctx.reg_alloc.DefineValue(high, Xbyak::Reg64{hi});
-         ctx.reg_alloc.DefineValue(low, Xbyak::Reg64{lo});
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -326,4 +326,5 @@
+     bool EmitPair(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low, IR::Inst* address_add);
++    bool EmitObjCProbe(A64EmitContext& ctx);
+     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+     void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2);
+     template<std::size_t bitsize, auto callback>
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -371,5 +371,6 @@
+     const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && (!conf.enable_cycle_counting || link_cycles) &&
+                                    !conf.very_verbose_debugging_output;
+-    for (auto iter = block.begin(); iter != block.end(); ++iter) {
++    const bool objc_probe = (ctx.Location().PC() & 0x7ffffff) == 0x808 && EmitObjCProbe(ctx);
++    for (auto iter = objc_probe ? block.end() : block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+         const IR::Opcode op = inst->GetOpcode();
