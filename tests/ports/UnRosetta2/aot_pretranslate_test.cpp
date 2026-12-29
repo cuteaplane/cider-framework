@@ -364,6 +364,9 @@ void synthetic() {
   warm.config.shared_translations = true;
   assert(warm.warm().status == Status::incompatible);
   warm.config.shared_translations = false;
+  warm.config.max_side_exits = 1;
+  assert(warm.warm().status == Status::incompatible);
+  warm.config.max_side_exits = 0;
   guards(warm, warm.config);
   auto& m = guest.mappings.back();
   m.shared = true;

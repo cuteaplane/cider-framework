@@ -4,6 +4,9 @@
 // guest pages). WSM's Rust bridge is replaced by direct C++ callbacks.
 
 #include "backend.h"
+#ifdef CIDER_DYNARMIC_COUNTED_PATHS
+#include "arch/arm64/translation/counted_paths.h"
+#endif
 #include "arch/arm64/threads/thread_scheduler.h"
 #ifdef CIDER_UNROSETTA2_AOT
 #include "arch/arm64/aot/pretranslate.h"
@@ -28,6 +31,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 
@@ -555,6 +559,16 @@ class DynarmicEngine final : public Engine {
       config.page_table_pointer_mask_bits = 0;
       config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
       config.only_detect_misalignment_via_page_table_on_page_boundary = true;
+#ifdef CIDER_DYNARMIC_COUNTED_PATHS
+      // The AOT verifier and the original-block profiler require the
+      // original translation boundaries. Give them precedence.
+      const char* paths = std::getenv("CIDER_COUNTED_PATHS");
+      if (paths && !std::getenv("CIDER_AOT_HOTLIST") &&
+          !std::getenv("UNROSETTA2_PROFILE") && !std::getenv("X86SIM_A64_BLOCKCOUNT")) {
+        config.counted_paths = translation::parse_paths(paths);
+        if (config.counted_paths) config.max_side_exits = 1;
+      }
+#endif
     }
 #ifdef CIDER_DYNARMIC_NATIVE_LOOPS
     loops_ = native::LoopRuntime::create(guest);

@@ -183,11 +183,12 @@ def counted(rows, kind):
     return [r for r in rows if r[:2] == ["ur2c1", kind]]
 
 
-def report(session, rows, valid=True):
+def report(session, rows, valid=True, paths=False):
     path = session / "counts.log"
     path.write_text("".join(" ".join(row) + "\n" for row in rows))
     script = Path(__file__).resolve().parents[3] / "scripts/unrosetta2-counts.py"
-    p = subprocess.run([sys.executable, "-B", script, path, "--top", "1"],
+    p = subprocess.run([sys.executable, "-B", script, path, "--top", "1"] +
+                       (["--paths"] if paths else []),
                        capture_output=True, text=True, timeout=10)
     assert (p.returncode == 0) == valid, (p.stdout, p.stderr)
     return p.stdout if valid else p.stderr
@@ -218,8 +219,26 @@ def check_counter_writes(runner, session):
 
 
 def check_counts(runner, session):
+    # Aggregate FPCR variants before applying the confidence threshold.
+    batches = ["ur2c1 begin 1 app 1 all"]
+    samples = [
+        ("1000", 0, 300, "1008", 0, 285), ("2000", 0, 300, "2004", 0, 300),
+        ("3000", 0, 300, "3008", 1, 300), ("4000", 0, 300, "4008", 0, 284),
+        ("5000", 0, 300, "5008", 0, 300), ("5000", 1, 100, "5004", 1, 100),
+        ("6ffc", 0, 300, "7000", 0, 300), ("7000", 0, 300, "7034", 0, 300),
+        ("8000", 0, 255, "8008", 0, 255), ("9000", 0, 300, "9030", 0, 300),
+    ]
+    for pc, fp, n, dst, dest_fp, edges in samples:
+        batches.append(f"ur2c1 block 1 app 2 {pc} {fp} {n} {dst} {dest_fp} {edges} 0 0 0 0")
+    totals = [len(samples), len(samples), sum(r[2] for r in samples), sum(r[5] for r in samples)]
+    batches.append("ur2c1 total 1 app 2 exit " + " ".join(map(str, totals + [0] * 8)))
+    synthetic = [line.split() for line in batches]
+    assert report(session, synthetic, paths=True).strip() == "2000+1,9000+12,1000+2"
+    assert "one session" in report(session, synthetic * 2, valid=False, paths=True)
+    assert "Incomplete" in report(session, synthetic[:-1], valid=False, paths=True)
     path = session / "root/loop.macho"
     rows = check(runner, session, "loop.macho", 0, 1)
+    assert "one session" in report(session, rows, valid=False, paths=True)
     assert not any(r[:2] == ["ur2p1", "block"] for r in rows)
     total, = counted(rows, "total")
     # The first iteration of each inner loop is part of the setup block.

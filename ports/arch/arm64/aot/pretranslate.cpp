@@ -303,7 +303,7 @@ Status warm(const Guest& guest, std::unique_ptr<a64::Jit>& jit, const a64::UserC
   const char* profile = std::getenv("UNROSETTA2_PROFILE");
   if ((profile && *profile) || !jit || jit->IsExecuting() || config.shared_translations ||
       !config.enable_cycle_counting || config.interpret_threshold || config.inline_objc_msgsend ||
-      config.fuse_svc_ret || config.link_import_stubs || !config.callbacks ||
+      config.max_side_exits || config.fuse_svc_ret || config.link_import_stubs || !config.callbacks ||
       !guest.memory_consistent() || !guest.cache_base || guest.cache_base % kPageSize ||
       guest.cache_base >= arch::arm64::kGuestAddressLimit ||
       guest.cache_size > arch::arm64::kGuestAddressLimit - guest.cache_base)

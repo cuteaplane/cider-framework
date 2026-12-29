@@ -128,12 +128,33 @@ class Recording:
             print(f"  edge {src.decode()} -> {dst.decode()} {n}")
 
 
+def path_hints(recording):
+    """Rank likely short fallthroughs. Only the JIT knows the actual branch."""
+    entries, candidates = Counter(), Counter()
+    for key, n in recording.blocks.items():
+        entries[int(key.split(b"/")[0], 16)] += n
+    for (source, target), n in recording.edges.items():
+        pc, fp = (int(part, 16) for part in source.split(b"/"))
+        dst, next_fp = (int(part, 16) for part in target.split(b"/"))
+        if (fp == next_fp and dst < 1 << 39 and not (pc | dst) & 3
+                and 4 <= dst - pc <= 48 and pc >> 12 == dst >> 12):
+            candidates[pc, dst] += n
+    # Include all other exits and missing edges in the denominator. Avoid
+    # top128's selection bias by requiring complete translation rows.
+    ranked = sorted(pair for pair, n in candidates.items()
+                    if n >= 256 and 100 * n >= 95 * entries[pair[0]])
+    ranked.sort(key=candidates.get, reverse=True)
+    return ",".join(f"{pc:x}+{(dst - pc) // 4}" for pc, dst in ranked[:256])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("log", type=Path)
     parser.add_argument("--pid", type=int)
     parser.add_argument("--name")
     parser.add_argument("--top", type=int, default=10)
+    parser.add_argument("--paths", action="store_true",
+                        help="emit CIDER_COUNTED_PATHS for one full counter session")
     args = parser.parse_args()
     if args.top < 0:
         parser.error("--top must be nonnegative")
@@ -151,6 +172,8 @@ def main():
                     continue
                 key = pid, name
                 if kind == b"begin" and values in ([b"all"], [b"top128"]):
+                    if args.paths and (current or values != [b"all"]):
+                        raise ValueError("--paths requires one session with UNROSETTA2_PROFILE_BLOCKS=1")
                     if key in current:
                         current[key].show(pid, name, args.top)
                     current[key] = Recording(time, values[0].decode())
@@ -163,6 +186,12 @@ def main():
     if not current:
         sys.exit("No matching counter sessions. Check the private split-table JIT, "
                  "image selection and UNROSETTA2_PROFILE_COUNTS=1.")
+    if args.paths:
+        recording, = current.values()
+        if recording.pending or not recording.totals:
+            sys.exit("Incomplete counter batch for --paths")
+        print(path_hints(recording))
+        return
     for key, recording in sorted(current.items()):
         recording.show(*key, args.top)
     print("Only completed deltas are included. A killed process can lose its final interval.")
