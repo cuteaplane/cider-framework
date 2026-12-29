@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cuteaplane <p785683853@outlook.com>
+Date: Wed, 30 Dec 2026 01:30:57 +0800
+Subject: [PATCH] trace: follow present queue blockers
+
+Record queue admission and changes to the first unmet condition, in
+the existing short circuit order. Include the writer queue and sequence
+and test an actual held writer. Flush short Vulkan test captures.
+
+Upstream-Status: Pending
+
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu/src/graphics/present.rs | 59 ++++++++++++++++++++---
+ crates/reims-vgpu/src/graphics/tests.rs   | 41 ++++++++++++++++
+ 2 files changed, 94 insertions(+), 6 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index 1399c1ba3c75b7c5ce2ad59630f3216b092d518f..f221170155b8ec5f1439bc540a7c657da3995fd0 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -215,6 +215,8 @@ struct Waiting<P: Platform> {
+     answer: PresentAnswer,
+     /// The command buffers it waits for.
+     writers: Vec<RgfxSurfaceWriter>,
++    /// Last observed blocker and its ordinal, for the display trace only.
++    check: Option<([u64; 3], u64)>,
+     /// The fill of its surface's device cache it waits for, where it asked one.
+     fill: Option<FillWait>,
+     /// The frame's signal it waits for, where it carries one.
+@@ -460,6 +462,7 @@ impl<P: Platform> PresentQueue<P> {
+                 signal,
+                 taken,
+                 last: None,
++                check: None,
+                 fill_done: None,
+             },
+         );
+@@ -489,6 +492,7 @@ impl<P: Platform> PresentQueue<P> {
+                 signal: None,
+                 taken,
+                 last: None,
++                check: None,
+                 fill_done: None,
+             },
+         );
+@@ -504,6 +508,16 @@ impl<P: Platform> PresentQueue<P> {
+         let Some(presents) = state.waiting.get_mut(display) else {
+             return;
+         };
++        reims_vgpu_vulkan::core::trace::event(
++            "pqueue",
++            &[
++                waiting.answer.control_sequence(),
++                presents.len() as u64,
++                waiting.writers.len() as u64,
++                u64::from(waiting.fill.is_some()),
++                u64::from(waiting.signal.is_some()),
++            ],
++        );
+         presents.push_back(waiting);
+         let gone = self.show_ready(&mut state);
+         drop(state);
+@@ -786,12 +800,45 @@ impl<P: Platform> PresentQueue<P> {
+         for (display, (presents, presented)) in waiting.iter_mut().zip(&self.presented).enumerate()
+         {
+             loop {
+-                let ready = presents.front().is_some_and(|front| {
+-                    front.fill.as_ref().is_none_or(FillWait::done)
+-                        && (front.signal.as_ref()).is_none_or(|s| signal_done(s, clock))
+-                        && (front.writers.iter()).all(|w| written(finished, submitted, apart, w))
+-                });
+-                if !ready {
++                let Some(front) = presents.front_mut() else {
++                    break;
++                };
++                // Keep the short circuit order. Never poll a signal or fill
++                // a second time just for diagnostics.
++                let check = if front.fill.as_ref().is_some_and(|f| !f.done()) {
++                    [1, 0, 0]
++                } else if front
++                    .signal
++                    .as_ref()
++                    .is_some_and(|s| !signal_done(s, clock))
++                {
++                    [2, 0, 0]
++                } else if let Some(w) = front
++                    .writers
++                    .iter()
++                    .find(|w| !written(finished, submitted, apart, w))
++                {
++                    [3, w.queue_obj_id, w.seqno]
++                } else {
++                    [0, 0, 0]
++                };
++                if reims_vgpu_vulkan::core::trace::presents()
++                    && front.check.is_none_or(|(prior, _)| prior != check)
++                {
++                    let ordinal = front.check.map_or(1, |(_, n)| n + 1);
++                    front.check = Some((check, ordinal));
++                    reims_vgpu_vulkan::core::trace::event(
++                        "pcheck",
++                        &[
++                            front.answer.control_sequence(),
++                            ordinal,
++                            check[0],
++                            check[1],
++                            check[2],
++                        ],
++                    );
++                }
++                if check[0] != 0 {
+                     break;
+                 }
+                 let Some(shown) = presents.pop_front() else {
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index ec2ca7b9c0c2034cf05cea33f835084320826c27..c583d4e14614ae28fc2102e87f0a394658ff118f 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -10397,6 +10397,45 @@ fn a_present_waits_for_the_command_buffer_that_wrote_its_surface() {
+     assert_eq!(device.control.pool.favoured(), None);
+ }
+ 
++/// Use the real control ring with a held writer in the test platform.
++/// As with the other trace tests, run in a dedicated process.
++#[test]
++fn display_trace_follows_a_held_writer_until_submission() {
++    use reims_vgpu_vulkan::core::trace;
++    let path = std::env::temp_dir().join(format!("rvg-writer-{}.txt", std::process::id()));
++    assert!(trace::to_file(&path));
++    trace::set_clock(|| 42);
++    a_present_waits_for_the_command_buffer_that_wrote_its_surface();
++    trace::flush_before_death();
++    let text = std::fs::read_to_string(&path).unwrap();
++    std::fs::remove_file(path).unwrap();
++    let stages: Vec<_> = text
++        .lines()
++        .filter_map(|line| {
++            let mut fields = line.split_whitespace().skip(2);
++            let kind = fields.next()?;
++            matches!(kind, "pqueue" | "pcheck" | "pshow").then(|| {
++                (
++                    kind,
++                    fields
++                        .map(|s| s.parse::<u64>().unwrap())
++                        .collect::<Vec<_>>(),
++                )
++            })
++        })
++        .collect();
++    let seq = stages[0].1[0];
++    assert_eq!(
++        stages,
++        [
++            ("pqueue", vec![seq, 0, 1, 0, 0]),
++            ("pcheck", vec![seq, 1, 3, obj(1, 1), 5]),
++            ("pcheck", vec![seq, 2, 0, 0, 0]),
++            ("pshow", vec![seq]),
++        ]
++    );
++}
++
+ /// The host's summary counts a present at the end of the window's first draw of its surface: the
+ /// time from its take to that end, and from its show to it, on the platform's clock. A second
+ /// draw of the surface counts nothing more
+@@ -15613,6 +15652,8 @@ fn on_vulkan_a_presented_surface_at_an_odd_width_reads_row_for_row() {
+         }
+         at += length;
+     }
++    // A short headless run can finish before the periodic trace flush.
++    reims_vgpu_vulkan::core::trace::flush_before_death();
+     assert!(wrong.is_empty(), "{wrong:#?}");
+ }
+ 

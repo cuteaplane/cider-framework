@@ -29,7 +29,7 @@ python3 -B tests/host/test_gpu_frame_wait.py
 
 `--adjacent --json` 输出 `adjacent`，各组的 `total_ns` 用整数纳秒求和，`ms` 给出分布。
 加 `--timeline` 后，只有有效对的后一条请求带有 `previous_seq`，便于按本次运行的
-`seq` 和设备报告核对。两套测试合计 25 项，其中两项需要 C++ 编译器。
+`seq` 和设备报告核对。两套测试合计 29 项，其中两项需要 C++ 编译器。
 
 ## 配对规则
 
@@ -80,5 +80,8 @@ COMPLETE 前置条件。拖动中没有直接记录哪个线程或事件触发�
 旧日志没有 `frame-ring` 和设备侧时间戳。先按同一 `seq` 和回复类型补齐
 [已有的设备与宿主分段](../../../gpu/README.md#tracing-the-linux-direct-window)，重点比较
 `r0jobdone → pshow → pready → r0post → read_ns → seen_ns`，区分等待就绪、显示路径和回复送达。
-若要确认是否有新的写入依赖，还需在就绪检查处关联表面代次、最后写入的提交或栅栏编号及其
-完成时刻。IDCP 表示可复用源表面，COMPLETE 单独到达时仍需保留源，不能按表面编号跳过同步。
+新版设备库在指定追踪文件后可用 `REIMS_VGPU_TRACE_PRESENTS=1` 缩小采集范围。
+`pqueue` 记录入队时排在前面的请求数和依赖数，`pcheck` 只记录首次检查和首个未满足条件的变化。
+用 `--timeline` 查看 `readiness.changes` 中写入队列和提交序号。每段时长包含直到下次观察的等待，
+多项依赖可能同时存在。写入提交后就可能允许显示，确认 GPU 完成仍需对应的栅栏或完成事件。
+IDCP 表示可复用源表面，COMPLETE 单独到达时仍需保留源，不能按表面编号跳过同步。

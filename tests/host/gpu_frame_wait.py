@@ -26,6 +26,8 @@ RING = re.compile(r"(?:^|\s)frame-ring:\s*")
 RING_FIELDS = ("irq_ns", "service_ns", "read_ns", "dispatch_ns")
 PRESENT, COMPLETE, IDCP = 6, 256, 0x49444350  # reims_graphics_wire.h, Host::kPresentCopied
 REPLY_TYPES = {IDCP: "idcp", COMPLETE: "complete"}
+CHECKS = ("ready", "fill", "signal", "writer")
+DEVICE_EVENTS = {"r0take", "r0job", "r0jobdone", "r0post", "pshow", "pready", "pqueue", "pcheck"}
 
 
 def unique(table, key, value, counts, error):
@@ -56,14 +58,38 @@ def device_stages(lines, wanted, counts):
     """Keep only selected sequence numbers. The trace can dwarf the host log."""
     events = defaultdict(dict)
     for line in lines:
-        if " r0" not in line and " pshow " not in line and " pready " not in line:
+        if " r0" not in line and " p" not in line:
             continue
         words = line.split()
-        if len(words) < 3 or words[2] not in ("r0take", "r0job", "r0jobdone", "r0post", "pshow", "pready"):
+        if len(words) < 3 or words[2] not in DEVICE_EVENTS:
             continue
         try:
-            stamp, thread = map(ledger.uint, words[:2])
             op = words[2]
+            if op in ("pqueue", "pcheck"):
+                if len(words) < 4:
+                    raise ValueError
+                seq = ledger.uint(words[3])
+                if seq not in wanted:
+                    continue
+                record = events[seq]
+                try:
+                    stamp, thread = map(ledger.uint, words[:2])
+                    a, b, c, d = map(ledger.uint, words[4:])
+                    if not stamp or not thread:
+                        raise ValueError
+                    if op == "pqueue":
+                        if c > 1 or d > 1:
+                            raise ValueError
+                        unique(record, op, (stamp, a, b, c, d), counts, "duplicate_device")
+                    else:
+                        if not a or b >= len(CHECKS) or (b != 3 and (c or d)):
+                            raise ValueError
+                        unique(record.setdefault(op, {}), a, (stamp, b, c, d), counts, "duplicate_device")
+                except ValueError:
+                    record["invalid_checks"] = True
+                    raise
+                continue
+            stamp, thread = map(ledger.uint, words[:2])
             values = list(map(ledger.uint, words[3:]))
             if op in ("r0jobdone", "pshow"):
                 (seq,) = values
@@ -97,6 +123,55 @@ def device_stages(lines, wanted, counts):
         except ValueError:
             counts["malformed_device"] += 1
     return events
+
+
+def readiness(result, events, counts, post, job, done, show):
+    """Partition only the part of job_done_to_show covered by observed checks."""
+    if not any(k in events for k in ("pqueue", "pcheck", "invalid_checks")):
+        return
+    checks = events.get("pcheck", {})
+    if (events.get("invalid_checks") or not events.get("pqueue") or not checks or
+            sorted(checks) != list(range(1, len(checks) + 1)) or not all(checks.values())):
+        counts["incomplete_checks"] += 1
+        return
+    queued, ahead, writers, fill, signal = events["pqueue"]
+    ordered = [checks[i] for i in range(1, len(checks) + 1)]
+    if not job <= queued <= ordered[0][0] or not ordered[-1][0] <= show or ordered[-1][1] != 0:
+        counts["invalid_checks"] += 1
+        return
+    # An earlier (short-circuit) condition can hide a later one. Durations
+    # measure time to the next observed state, never independent GPU timers.
+    allowed = (True, fill, signal, writers)
+    if len({entry[2:] for entry in ordered if entry[1] == 3}) > writers:
+        counts["invalid_checks"] += 1
+        return
+    for prev, cur in zip(ordered, ordered[1:]):
+        if (prev[0] > cur[0] or not prev[1] or not allowed[prev[1]] or prev[1:] == cur[1:]):
+            counts["invalid_checks"] += 1
+            return
+    floor = max(post, done)
+    # A synchronous answer can be posted before the worker returns. Keep
+    # the observations but never manufacture a zero-length parent sample.
+    timed = "job_done_to_show" in result["intervals_ns"]
+    durations = result["intervals_ns"] if timed else {}
+    durations["before_queue"] = max(floor, queued) - floor
+    durations["queue_to_check"] = max(floor, ordered[0][0]) - max(floor, queued)
+    durations.update({f"check_{name}": 0 for name in CHECKS})
+    changes = []
+    for i, (stamp, reason, queue, writer) in enumerate(ordered):
+        end = ordered[i + 1][0] if i + 1 < len(ordered) else show
+        duration = max(floor, end) - max(floor, stamp)
+        name = CHECKS[reason]
+        durations[f"check_{name}"] += duration
+        item = dict(at_ns=stamp, state=name)
+        if timed:
+            item["wait_ns"] = duration
+        if reason == 3:
+            item.update(queue=queue, writer=writer)
+        changes.append(item)
+    result["readiness"] = dict(queued_ns=queued, ahead=ahead, writers=writers,
+                               fill=bool(fill), signal=bool(signal), changes=changes)
+    counts["checks_matched" if timed else "checks_before_job_done"] += 1
 
 
 def split(frame, rings, events, counts):
@@ -167,6 +242,11 @@ def split(frame, rings, events, counts):
         counts["device_mismatch"] += 1
     elif not done <= answer <= seen:
         counts["unordered_device_reply"] += 1
+        show = events.get("pshow")
+        ready = events.get(("pready", kind))
+        if (answer < done and answer <= seen and show and ready
+                and job <= show[0] <= ready[0] <= answer):
+            readiness(result, events, counts, post, job, done, show[0])
     else:
         stamps.update(take_ns=take, job_ns=job, job_done_ns=done, answer_ns=answer)
         result["device_raised"] = raised
@@ -202,6 +282,7 @@ def split(frame, rings, events, counts):
         span("job_done_to_show", done, max(done, show))
         span("show_to_ready", max(done, show), max(done, ready))
         span("ready_to_answer", max(done, ready), answer)
+        readiness(result, events, counts, post, job, done, show)
     return result
 
 

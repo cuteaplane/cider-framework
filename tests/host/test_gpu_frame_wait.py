@@ -25,6 +25,76 @@ READY = f"22 6 pready 1229210448 {SEQ}"
 
 
 class FrameWaitTest(unittest.TestCase):
+    def test_present_checks_partition_the_wait_and_keep_writer_identity(self):
+        device = DEVICE + [f"18 2 pqueue {SEQ} 1 2 1 1",
+                           f"20 3 pcheck {SEQ} 1 1 0 0",
+                           f"22 4 pcheck {SEQ} 2 2 0 0",
+                           f"24 5 pcheck {SEQ} 3 3 {SEQ} 17",
+                           f"25 6 pcheck {SEQ} 4 3 2 9",
+                           f"27 6 pcheck {SEQ} 5 0 0 0",
+                           f"28 6 pshow {SEQ}", f"29 6 pready 1229210448 {SEQ}"]
+        keys = ("before_queue", "queue_to_check", "check_fill", "check_signal", "check_writer", "check_ready")
+        for post, expected in [(15, [0, 1, 2, 2, 3, 1]), (23, [0, 0, 0, 1, 3, 1]),
+                               (28, [0, 0, 0, 0, 0, 0])]:
+            with self.subTest(post=post):
+                frame = FRAME.replace(",15,", f",{post},")
+                data = REPORT([frame, REPLY], [BOOT], reversed(device), timeline=True)
+                self.assertEqual(data["counts"]["checks_matched"], 1)
+                row, = data["timeline"]
+                d = row["intervals_ns"]
+                self.assertEqual([d[k] for k in keys], expected)
+                self.assertEqual(sum(expected), d["job_done_to_show"])
+                self.assertEqual(row["readiness"]["ahead"], 1)
+                self.assertEqual(row["readiness"]["changes"][2]["queue"], SEQ)
+                self.assertEqual(row["readiness"]["changes"][3]["writer"], 9)
+                self.assertEqual(data["entry_shares"]["all"]["check_writer"]["total_ns"], 3 if post < 28 else 0)
+
+    def test_ready_at_first_check_or_before_job_return(self):
+        for queued, show, before in [(17, 18, 0), (20, 21, 1)]:
+            device = DEVICE + [f"{queued} 2 pqueue {SEQ} 0 0 0 0",
+                               f"{show} 2 pcheck {SEQ} 1 0 0 0", f"{show} 2 pshow {SEQ}", READY]
+            row, = REPORT([FRAME, REPLY], device=device, timeline=True)["timeline"]
+            self.assertEqual(row["intervals_ns"]["before_queue"], before)
+            self.assertEqual(row["intervals_ns"]["check_writer"], 0)
+
+    def test_early_complete_retains_observations_without_inventing_wait_samples(self):
+        host = [FRAME.replace("drawn", "shown"), REPLY.replace("idcp", "complete")]
+        device = DEVICE[:2] + [f"18 2 pqueue {SEQ} 0 0 0 0", f"19 2 pcheck {SEQ} 1 0 0 0",
+                               f"20 2 pshow {SEQ}", f"21 2 pready 256 {SEQ}",
+                               f"22 2 r0post 256 {SEQ} 0", f"23 2 r0jobdone {SEQ}"]
+        data = REPORT(host, device=reversed(device), timeline=True)
+        row, = data["timeline"]
+        self.assertEqual(row["readiness"]["changes"], [{"at_ns": 19, "state": "ready"}])
+        self.assertEqual(data["counts"]["checks_before_job_done"], 1)
+        self.assertNotIn("checks_matched", data["counts"])
+        self.assertNotIn("job_done_to_show", row["intervals_ns"])
+        self.assertNotIn("check_ready", data["wait_ms"]["complete"])
+        for i, bad in [(3, f"19 2 pcheck {SEQ} 2 0 0 0"), (5, READY),
+                       (6, f"51 2 r0post 256 {SEQ} 0"), (7, f"23 4 r0jobdone {SEQ}")]:
+            invalid = device.copy()
+            invalid[i] = bad
+            self.assertNotIn("readiness", REPORT(host, device=invalid, timeline=True)["timeline"][0])
+
+    def test_reject_partial_or_impossible_check_chains(self):
+        start = f"17 2 pqueue {SEQ} 0 1 0 0"
+        first = f"18 2 pcheck {SEQ} 1 3 7 8"
+        last = f"21 2 pcheck {SEQ} 2 0 0 0"
+        for bad in [[start], [first, last], [start, last], [start, first],
+                    [start, first, last, first], [start, first, last, start],
+                    [start, first, last, f"22 2 pcheck {SEQ} 3"],
+                    [start, f"18 2 pcheck {SEQ} 1 1 0 0", last],
+                    [start, f"18 2 pcheck {SEQ} 1 0 0 0", last],
+                    [start, f"22 2 pcheck {SEQ} 1 3 1 2", last],
+                    [start, first, f"19 3 pcheck {SEQ} 2 3 7 9", f"21 3 pcheck {SEQ} 3 0 0 0"],
+                    [start, first, f"19 3 pcheck {SEQ} 2 3 7 8", f"21 3 pcheck {SEQ} 3 0 0 0"]]:
+            device = DEVICE + bad + [f"22 5 pshow {SEQ}", READY]
+            data = REPORT([FRAME, REPLY], device=device, timeline=True)
+            row, = data["timeline"]
+            self.assertEqual(row["intervals_ns"]["job_done_to_show"], 3)
+            self.assertNotIn("check_writer", row["intervals_ns"])
+            self.assertNotIn("readiness", row)
+            self.assertNotIn("checks_matched", data["counts"])
+
     def test_reordered_full_path_and_post_race(self):
         data = REPORT([RING, FRAME, REPLY], [BOOT], reversed(DEVICE), [(80, 81)], True)
         row, = data["timeline"]

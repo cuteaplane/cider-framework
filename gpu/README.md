@@ -296,9 +296,9 @@ before SwapEnd; this display ledger does not measure walk/begin CPU work.
 Rebuild the Linux host with `scripts/build-gpu-linux.sh` or use its final
 host-only clang++ command with the matching local reims headers and library.
 For a short diagnostic run from the repository root, give the ARM64e launcher
-a private wrapper. Use a fresh tmpfs state as usual. Put the optional, much
-larger reims trace on disk with enough space. Omit the wrapper's `--env` pair
-and the report's `--reims` for the lighter host-only measurement.
+a private wrapper. Use a fresh tmpfs state as usual. Put the optional device
+trace on disk with enough space. Omit both `--env` options and the report's
+`--reims` for the lighter host-only measurement.
 
 ```bash
 capture=$(mktemp -d "$PWD/work/gpu-wait.XXXXXXXX")
@@ -306,7 +306,8 @@ state=$(mktemp -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cider-wait.XXXXXXXX")
 cat > "$capture/host" <<'EOF'
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-exec "$CIDER_GPU_HOST" --trace-frames --env "REIMS_VGPU_TRACE=$0.trace" "$@"
+exec "$CIDER_GPU_HOST" --trace-frames --env "REIMS_VGPU_TRACE=$0.trace" \
+  --env REIMS_VGPU_TRACE_PRESENTS=1 "$@"
 EOF
 chmod 700 "$capture/host"
 CIDER_GPU_HOST="$PWD/build/gpu-linux/bin/gpu-host" UNROSETTA2_TRACE_TIMELINE=1 \
@@ -341,6 +342,12 @@ each distribution's `n`. Older logs can lack entire stages.
   window scheduling, copy or refresh waits. `answer_to_read` measures the
   subsequent delivery when ordered. Publication can precede its trace stamp.
   The report clips stages to the wait and omits unordered splits.
+  Rebuild the device library before using `REIMS_VGPU_TRACE_PRESENTS=1`.
+  This limits the file named by `REIMS_VGPU_TRACE` to present and reply
+  events, thread identities and control job ends. Job ends carry only a
+  sequence number. The reader matches them and shared reply types offline.
+  Omit the second `--env` for full device tracing. The last buffered events
+  can be missing on exit. Allow at least one 250 ms flush after the drag.
 * Rebuild the device library with the present trace patch for two extra
   markers. `pshow seq` follows the readiness checks for the head of the
   display queue. `pready type seq` precedes handing the corresponding
@@ -353,6 +360,20 @@ each distribution's `n`. Older logs can lack entire stages.
   reported stages. Show includes queue and readiness dependencies. The
   interval from show to reply readiness can include scheduling, window
   work or refresh. Neither marker measures physical scanout or CPU load.
+* `pqueue seq ahead writers fill signal` records admission to the display
+  queue. `pcheck seq ordinal cause queue_id writer_seq` records the first
+  check at its head and each change of the first unmet condition. The
+  checks stop at a pending cache fill (1), frame signal (2) or writer (3),
+  in that order. Ready (0) precedes `pshow`. A submitted writer may qualify
+  before GPU completion. No additional polling or fences are issued.
+  With a complete sequence, `before_queue`, `queue_to_check`, `check_fill`,
+  `check_signal`, `check_writer` and `check_ready` partition the wait-clipped
+  `job_done_to_show`. These intervals include any time until the next check.
+  Inspect `readiness.changes` in the timeline for the observed writer IDs.
+  Incomplete or contradictory records leave the coarser intervals intact.
+  A reply can precede the worker's return. `checks_before_job_done` counts
+  such complete check histories separately. They retain their timestamps
+  without adding durations to any post-job distribution.
   Missing, duplicate or reversed markers leave the original split intact.
 * `entry_shares` divides summed stage time by summed adapter entry to RPC
   return time on the same matched frames, for all and the slowest tenth by

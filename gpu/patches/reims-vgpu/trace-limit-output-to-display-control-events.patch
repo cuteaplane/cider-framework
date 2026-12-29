@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cuteaplane <p785683853@outlook.com>
+Date: Wed, 30 Dec 2026 01:30:48 +0800
+Subject: [PATCH] trace: limit output to display control events
+
+Offer an optional filter for short display investigations. Keep control
+job completions for the offline join by sequence, and avoid unrelated
+command timing and formatting. Leave the full trace as the default.
+
+Upstream-Status: Pending
+
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu-vulkan/src/core/trace.rs | 85 +++++++++++++++++++++-
+ 1 file changed, 81 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/trace.rs b/crates/reims-vgpu-vulkan/src/core/trace.rs
+index 32d2ac9470b0d0ae82810e5d931bf852946cd26c..b746d4ce41e6e857055b532465c2739b36c3b8d6 100644
+--- a/crates/reims-vgpu-vulkan/src/core/trace.rs
++++ b/crates/reims-vgpu-vulkan/src/core/trace.rs
+@@ -34,6 +34,10 @@ use crate::core::sync::Mutex;
+ /// The environment variable naming the file.
+ pub const ENV_VAR: &str = "REIMS_VGPU_TRACE";
+ 
++/// Restrict the trace to display readiness and control-ring timing. Other
++/// instrumentation gated by on() stays off in this mode.
++const PRESENTS: &str = "REIMS_VGPU_TRACE_PRESENTS";
++
+ /// How long a line may wait in the buffer.
+ const FLUSH: Duration = Duration::from_millis(250);
+ 
+@@ -58,6 +62,7 @@ thread_local! {
+ /// The lines events appended and the file they go to. A write takes `out`, then `lines` only to
+ /// swap the buffer out; an event takes `lines` alone.
+ struct Writer {
++    presents: bool,
+     lines: Mutex<Vec<u8>>,
+     out: Mutex<Box<dyn std::io::Write + Send>>,
+ }
+@@ -65,6 +70,7 @@ struct Writer {
+ impl Writer {
+     fn new(out: Box<dyn std::io::Write + Send>) -> Self {
+         Self {
++            presents: std::env::var_os(PRESENTS).as_deref() == Some(OsStr::new("1")),
+             lines: Mutex::new(Vec::with_capacity(1 << 20)),
+             out: Mutex::new(out),
+         }
+@@ -94,11 +100,32 @@ pub fn now() -> u64 {
+     CLOCK.get().map_or(0, |clock| clock())
+ }
+ 
+-/// Whether events are written.
++/// Whether to collect the full trace, including optional per-command timing.
+ pub fn on() -> bool {
++    CLOCK.get().is_some() && writer().is_some_and(|w| !w.presents)
++}
++
++/// Whether display readiness checks are traced.
++pub fn presents() -> bool {
+     CLOCK.get().is_some() && writer().is_some()
+ }
+ 
++fn wanted(kind: &str, values: &[u64]) -> bool {
++    if CLOCK.get().is_none() {
++        return false;
++    }
++    let Some(w) = writer() else { return false };
++    !w.presents
++        || match kind {
++            // RGFX_CMD_PRESENT_SURFACE, RGFX_EVT_COMPLETE and the IDCP notice.
++            "r0take" | "r0job" => values.first() == Some(&6),
++            "r0post" => matches!(values.first(), Some(256 | 0x49444350)),
++            // A job completion has no command type. Join by sequence offline.
++            "r0jobdone" | "pqueue" | "pcheck" | "pshow" | "pready" => true,
++            _ => false,
++        }
++}
++
+ fn writer() -> Option<&'static Writer> {
+     let mut made = false;
+     let writer = WRITER
+@@ -185,14 +212,19 @@ pub fn flush_before_death() {
+ 
+ /// Writes one event, `kind` and `values`, timed now.
+ pub fn event(kind: &str, values: &[u64]) {
+-    if !on() {
+-        return;
++    if wanted(kind, values) {
++        append(now(), kind, values);
+     }
+-    event_at(now(), kind, values);
+ }
+ 
+ /// Writes one event, `kind` and `values`, timed `at`.
+ pub fn event_at(at: u64, kind: &str, values: &[u64]) {
++    if wanted(kind, values) {
++        append(at, kind, values);
++    }
++}
++
++fn append(at: u64, kind: &str, values: &[u64]) {
+     let mut line = String::with_capacity(96);
+     let _ = write!(line, "{at} {} {kind}", thread_number());
+     for v in values {
+@@ -248,6 +280,51 @@ fn thread_number() -> u64 {
+ mod tests {
+     use super::*;
+ 
++    // Trace tests each run in a separate process (the writer is global).
++    #[test]
++    fn present_trace_skips_unrelated_commands() {
++        let path = std::env::temp_dir().join(format!("rvg-present-{}.txt", std::process::id()));
++        let mut output = open(path.as_os_str()).unwrap();
++        output.presents = true;
++        assert!(install(Some(output)));
++        set_clock(|| 7);
++        assert!(presents());
++        assert!(!on());
++        event("r0take", &[2, 10, 3]);
++        event("r0take", &[6, 11, 4]);
++        event_at(8, "r0job", &[6, 11]);
++        event_at(9, "cmd", &[99]);
++        event_text("cbcommit", &[11], "ignored");
++        event("r0jobdone", &[11]);
++        event("pqueue", &[11, 0, 1, 0, 0]);
++        event("pcheck", &[11, 1, 3, 16, 32]);
++        event("pshow", &[11]);
++        event("pready", &[256, 11]);
++        event("r0post", &[0x49444350, 11, 1]);
++        event("r0post", &[256, 11, 0]);
++        event("r0post", &[512, 11, 0]);
++        flush_before_death();
++        let text = std::fs::read_to_string(&path).unwrap();
++        std::fs::remove_file(path).unwrap();
++        assert_eq!(
++            text.lines()
++                .map(|s| s.split_whitespace().nth(2).unwrap())
++                .collect::<Vec<_>>(),
++            [
++                "thread",
++                "r0take",
++                "r0job",
++                "r0jobdone",
++                "pqueue",
++                "pcheck",
++                "pshow",
++                "pready",
++                "r0post",
++                "r0post"
++            ]
++        );
++    }
++
+     /// Without the variable nothing is written, whatever the clock
+     #[test]
+     fn off_without_the_variable() {

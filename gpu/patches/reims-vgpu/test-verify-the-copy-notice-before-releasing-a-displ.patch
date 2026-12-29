@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cuteaplane <p785683853@outlook.com>
+Date: Wed, 30 Dec 2026 01:30:42 +0800
+Subject: [PATCH] test: verify the copy notice before releasing a display block
+
+Linux now posts IDCP for a completed draw. Verify its original present
+sequence separately before consuming the block release completion.
+Keep both early-release checks.
+
+Upstream-Status: Pending
+
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu/src/graphics/tests.rs | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index d103245349f5b007b2349a16cbd69dbc2040e183..ec2ca7b9c0c2034cf05cea33f835084320826c27 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -10845,6 +10845,8 @@ fn a_presented_surface_s_block_waits_for_the_display() {
+     // With no window, the present is answered as it is shown.
+     let status = answered(&device, &mut guest, present_surface(0x77));
+     assert_eq!(status, RGFX_STATUS_OK);
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    let present_seq = guest.seqno;
+     let (drawable, _, _) = device.control.presented[0]
+         .shown()
+         .expect("the surface shown");
+@@ -10889,6 +10891,14 @@ fn a_presented_surface_s_block_waits_for_the_display() {
+         None,
+         CompleteOn::Caller
+     ));
++    // A successful draw first posts the source-copy notice for the
++    // original present. The block release has a separate completion.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    {
++        let notice = next_event(&mut guest, 0x49444350); // IDCP
++        let header = RgfxMsgHeader::read_from_bytes(&notice).unwrap();
++        assert_eq!(header.seqno, present_seq);
++    }
+     assert_eq!(answer_of(&mut guest, release), RGFX_STATUS_OK);
+ }
+ 
