@@ -428,7 +428,7 @@ class GpuPerf {
       CPU_SET(c, &online_mask);
     }
 
-    std::vector<std::vector<int>> thread_masks;
+    bool saw_mask = false;
     cpu_set_t union_mask;
     CPU_ZERO(&union_mask);
     if (DIR* d = opendir("/proc/self/task")) {
@@ -440,28 +440,36 @@ class GpuPerf {
         cpu_set_t mask;
         CPU_ZERO(&mask);
         if (sched_getaffinity(static_cast<pid_t>(tid), sizeof mask, &mask) != 0) continue;
-        std::vector<int> one;
-        for (int c = 0; c < CPU_SETSIZE; ++c)
-          if (CPU_ISSET(c, &mask)) one.push_back(c);
-        thread_masks.push_back(std::move(one));
+        saw_mask = true;
         CPU_OR(&union_mask, &union_mask, &mask);
         if (all_online_fit) {
           cpu_set_t covered;
           CPU_AND(&covered, &union_mask, &online_mask);
-          if (CPU_EQUAL(&covered, &online_mask)) break;
+          if (CPU_EQUAL(&covered, &online_mask)) {
+            closedir(d);
+            return online;
+          }
         }
       }
       closedir(d);
     }
 
-    if (thread_masks.empty()) {
-      std::vector<int> status = read_status_cpus();
-      if (!status.empty()) thread_masks.push_back(std::move(status));
-    }
-    return gpu_process_allowed(thread_masks, online);
+    if (!saw_mask) return gpu_process_allowed({read_status_cpus()}, online);
+    // A restricted cpuset can require all threads. Expand the union once,
+    // without collecting and sorting a vector per thread.
+    return gpu_online(mask_cpus(union_mask), online);
   }
 
  private:
+  static std::vector<int> mask_cpus(const cpu_set_t& mask) {
+    const int count = CPU_COUNT(&mask);
+    std::vector<int> cpus;
+    cpus.reserve(count);
+    for (int c = 0; c < CPU_SETSIZE && static_cast<int>(cpus.size()) < count; ++c)
+      if (CPU_ISSET(c, &mask)) cpus.push_back(c);
+    return cpus;
+  }
+
   // One refusal line under lock, at most three for each of the two calls. They count their
   // refusals apart, so a thread whose render priority its process's ceiling refuses does not spend
   // the lines the affinity's refusal needs.
@@ -505,7 +513,15 @@ class GpuPerf {
       r.refused = true;
       r.error = errno;
     }
-    if (pin || restore) {
+    // An unprivileged host may retry nice on every scan. Skip the pin
+    // only after a successful placement and a matching live readback.
+    bool pinned = false;
+    if (pin && r.refused && comm && seams_.get_cpus) {
+      const auto prior = managed_affinity_.find(tid);
+      pinned = prior != managed_affinity_.end() && prior->second.cpus == plan_.cpus &&
+               affinity_intact_locked(tid);
+    }
+    if ((pin && !pinned) || restore) {
       const std::vector<int>& cpus = pin ? plan_.cpus : last_allowed_;
       if (seams_.set_cpus(tid, cpus) != 0) {
         // Both refused: the affinity is the one worth naming.
@@ -760,9 +776,7 @@ class GpuPerf {
     cpu_set_t mask;
     CPU_ZERO(&mask);
     if (sched_getaffinity(tid, sizeof mask, &mask) != 0) return -1;
-    cpus->clear();
-    for (int c = 0; c < CPU_SETSIZE; ++c)
-      if (CPU_ISSET(c, &mask)) cpus->push_back(c);
+    *cpus = mask_cpus(mask);
     return 0;
   }
 

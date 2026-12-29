@@ -459,6 +459,35 @@ void test_refusal_budgets() {
     check(logged("the render priority for reims-vgpu.wind (1) on tid 101 was refused") == 3,
           "a refused render priority is logged three times");
     check(logged("the affinity for") == 0, "and the affinity is not blamed for it");
+    check(fake.nices.size() == 6 && fake.pins.size() == 1,
+          "retry refused nice without resetting an intact affinity");
+    fake.affinities[101] = {2, 3};
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.pins.size() == 2 && joined(fake.affinities[101]) == "0,1,2,3,4,5",
+          "repair an external affinity change even while nice is refused");
+    fake.affinities.erase(101);
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.pins.size() == 3, "a failed readback still retries the affinity");
+    fake.allowed = {0, 1, 2, 3, 6, 7};
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.pins.size() == 4 && joined(fake.affinities[101]) == "0,1,2,3",
+          "repair a changed P set when only nice was refused");
+  }
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = sm8735();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.refuse_nice = true;
+    auto seams = test_seams();
+    seams.get_cpus = nullptr;
+    GpuPerf perf(seam_say, seams);
+    for (int i = 0; i < 2; ++i)
+      check(!perf.place_thread(101, "gpu-service"), "nice refusal remains visible");
+    check(fake.pins.size() == 2, "a cached mask alone cannot confirm a live affinity");
   }
   {
     // A thread whose priority is refused and whose affinity then is too: the affinity is the one
