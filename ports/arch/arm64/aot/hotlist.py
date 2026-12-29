@@ -296,6 +296,19 @@ class Cache:
                     yield line, key, fields
                     limit -= 1
 
+    def select_sorted(self, candidates):
+        """Check a PC-ordered census, retaining at most one code page."""
+        pages = {}
+        previous = None
+        for key, fields in candidates:
+            page = key[0] & -PAGE
+            if page != previous:
+                pages.clear()
+                previous = page
+            line = self._entry(*key, True, pages)
+            if line:
+                yield line, key, fields
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)

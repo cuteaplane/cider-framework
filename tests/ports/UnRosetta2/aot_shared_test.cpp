@@ -41,7 +41,7 @@ constexpr uint64_t base = 0x40000;
 constexpr uint32_t svc = 0xd4001001, b = 0x14000002, bl = 0x94000002;
 constexpr uint32_t add = 0x91000400, ret = 0xd65f03c0, br = 0xd61f0040, blr = 0xd63f0040;
 constexpr unsigned entries[] = {0, 4, 8, 12, 16, 24, 28, 36, 40, 44, 48, 52};
-constexpr uint64_t text = 0x180600000, batch_base = 0x50000;
+constexpr uint64_t text = 0x180600000, dispatch = 0x188000000, batch_base = 0x50000;
 using Page = std::array<uint32_t, 4096>;
 
 struct Callbacks final : Dynarmic::A64::UserCallbacks {
@@ -334,9 +334,49 @@ struct Fixture {
   }
   void translate(Engine& e) const {
     for (auto pc : pcs) e.jit->Pretranslate(pc);
-    assert(e.cb.fetches == (lo == text ? 38 : lo == base ? 6 : 512));
+    assert(e.cb.fetches == (lo == dispatch ? 36 : lo == text ? 38 : lo == base ? 6 : 512));
+  }
+  void check_dispatch(Engine& e, Engine& ref) const {
+    // One block per run. The 26B131 loads use a private synthetic object,
+    // class and bucket, never a pointer or an IMP from the recording.
+    constexpr uint64_t va = 0x20000;
+    alignas(16) std::array<uint64_t, 512> data{};
+    data[0] = va + 32;
+    data[6] = va + 64;
+    data[8] = base + 4;
+    for (bool hit : {false, true}) {
+      data[9] = hit ? 7 : 0;
+      auto block = [&](unsigned offset, unsigned ticks, uint64_t next) {
+        for (auto* engine : {&e, &ref}) {
+          engine->pages[va >> 12] = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(data.data()) - va);
+          engine->seed(0);
+          auto& jit = *engine->jit;
+          jit.SetPC(dispatch + offset);
+          jit.SetRegister(0, !hit && offset == 0x800 ? 0 : va);
+          jit.SetRegister(1, 7);
+          jit.SetRegister(9, data[9]);
+          jit.SetRegister(10, va + 64);
+          jit.SetRegister(13, !hit && offset == 0x854 ? va : va + 64);
+          jit.SetRegister(16, va + 32);
+          jit.SetRegister(17, base + 4);
+          assert(!engine->run(ticks) && engine->cb.result.charged == ticks);
+          assert(jit.GetPC() == next);
+          engine->pages[va >> 12] = nullptr;
+        }
+        assert(!e.cb.fetches);
+        e.match(ref);
+      };
+      block(0x800, 2, dispatch + (hit ? 0x808 : 0x880));
+      block(0x808, 15, dispatch + (hit ? 0x844 : 0x850));
+      block(0x81c, 10, dispatch + (hit ? 0x844 : 0x850));
+      block(0x838, 3, dispatch + (hit ? 0x844 : 0x850));
+      block(0x844, 3, base + 4);
+      block(0x850, 1, dispatch + (hit ? 0x854 : 0xb40));
+      block(0x854, 2, dispatch + (hit ? 0x838 : 0x85c));
+    }
   }
   void check(Engine& e, Engine& ref) const {
+    if (lo == dispatch) return check_dispatch(e, ref);
     auto run = [&](unsigned ticks) {
       assert(!e.run(ticks) && !ref.run(ticks));
       assert(e.cb.result.charged == ticks && !e.cb.fetches);
@@ -381,7 +421,7 @@ struct Fixture {
 };
 
 #ifdef CIDER_AOT_TEST_DSC
-bool firmware(Fixture& f) {
+bool firmware(Fixture& f, uint64_t page = text) {
   const char* path = std::getenv("CIDER_AOT_ARM_DSC");
   if (!path || !*path) return false;
   auto read_at = [](const std::string& file, off_t offset, void* buf, size_t size) {
@@ -395,17 +435,26 @@ bool firmware(Fixture& f) {
   f.uuid = {0xc2, 0x08, 0xf2, 0xeb, 0x29, 0xb0, 0x3d, 0x9e,
             0xba, 0x56, 0x45, 0xfd, 0x90, 0xe3, 0x7b, 0x16};
   std::array<uint8_t, 16> uuid{};
-  if (!read_at(path, 88, uuid.data(), uuid.size()) || uuid != f.uuid ||
-      !read_at(std::string(path) + ".01", 0x200000, f.page.data(), sizeof(Page))) return false;
+  if ((page != text && page != dispatch) ||
+      !read_at(path, 88, uuid.data(), uuid.size()) || uuid != f.uuid ||
+      !read_at(std::string(path) + ".01", page - 0x180400000, f.page.data(), sizeof(Page))) return false;
   constexpr std::array<uint8_t, 32> expected{
       0x7c, 0x87, 0x9f, 0x1c, 0x47, 0x09, 0xfe, 0x1a, 0xb5, 0x34, 0xe4, 0x90, 0x1d, 0x9e, 0x03, 0x18,
       0x8d, 0x7e, 0x86, 0x2b, 0xdd, 0x10, 0x9f, 0x48, 0x93, 0x88, 0xa5, 0x22, 0xf8, 0xfb, 0xf6, 0xeb};
+  constexpr std::array<uint8_t, 32> dispatch_hash{
+      0xcf, 0x76, 0x93, 0xad, 0x0a, 0x83, 0xaf, 0xcb, 0x0d, 0x43, 0x3e, 0xf7, 0x5b, 0x05, 0xf8, 0xb1,
+      0xb1, 0x4f, 0xdf, 0xba, 0x5b, 0x2f, 0x88, 0x20, 0xd2, 0xe5, 0x9d, 0xcb, 0x30, 0xf8, 0xec, 0xb3};
   std::array<uint8_t, 32> hash{};
   if (!SHA256(reinterpret_cast<const uint8_t*>(f.page.data()), sizeof(Page), hash.data()) ||
-      hash != expected) return false;
-  f.lo = text;
-  f.hi = text + sizeof(Page);
-  f.pcs = {text + 0x2124, text + 0x2150, text + 0x2e8c};
+      hash != (page == dispatch ? dispatch_hash : expected)) return false;
+  f.lo = page;
+  f.hi = page + sizeof(Page);
+  if (page == dispatch) {
+    f.pcs = {page + 0x800, page + 0x808, page + 0x81c, page + 0x838,
+             page + 0x844, page + 0x850, page + 0x854};
+  } else {
+    f.pcs = {text + 0x2124, text + 0x2150, text + 0x2e8c};
+  }
   return true;
 }
 #endif
@@ -585,10 +634,10 @@ uint64_t cpu_ns() {
   return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
 
-void compare_image(const Bytes& expected) {
+void compare_image(const Bytes& expected, int fd = image_fd) {
   Bytes actual(expected.size());
-  assert(lseek(image_fd, 0, SEEK_END) == off_t(actual.size()));
-  assert(pread(image_fd, actual.data(), actual.size(), 0) == ssize_t(actual.size()) && actual == expected);
+  assert(lseek(fd, 0, SEEK_END) == off_t(actual.size()));
+  assert(pread(fd, actual.data(), actual.size(), 0) == ssize_t(actual.size()) && actual == expected);
 }
 
 void consume(const Fixture& f, Origin source) {
@@ -833,7 +882,7 @@ void spawn_consumer(int fd, const Origin& source, bool authorize, const RxPages*
   }
 }
 
-void rx_round_trip(const Fixture& f) {
+void rx_round_trip(const Fixture& f, bool local = false) {
   // Destroy the builder before either process executes a shared block.
   const int fd = seal_image(aligned_image(f), Image::shared_rx);
   Engine loaded(true), ref(false);
@@ -842,6 +891,24 @@ void rx_round_trip(const Fixture& f) {
   RxPages rx(loaded, f, fd);
   f.check(loaded, ref);
   rx.verify(1);
+  if (local) {
+    size_t pss;
+    {
+      Engine second(true);
+      f.install(second);
+      RxPages alias(second, f, fd);
+      assert(alias.address != rx.address);
+      f.check(second, ref);
+      pss = alias.verify(2);
+      assert(pss == rx.verify(2));
+      compare_image(aligned_image(f), fd);
+    }
+    f.check(loaded, ref);
+    std::printf("local-rx guest=%#lx blocks=%zu aliases=2 alias_pss_kB=%zu restored_pss_kB=%zu "
+                "normalized=identical shared_fetches=0\n", f.lo, f.pcs.size(), pss, rx.verify(1));
+    close(fd);
+    return;
+  }
   const Origin source{getauxval(AT_SYSINFO_EHDR), reinterpret_cast<uintptr_t>(loaded.jit->ForceReturnAddress()),
                       reinterpret_cast<uintptr_t>(&loaded.tls), f.lo, false, rx.address};
   if (f.lo == base) spawn_consumer(fd, source, false, &rx);
@@ -905,13 +972,25 @@ int main(int argc, char** argv) {
     Fixture f;
     if (source.guest_base == batch_base) f.make_batch();
 #ifdef CIDER_AOT_TEST_DSC
-    if (source.guest_base == text && !firmware(f)) return 2;
+    if ((source.guest_base == text || source.guest_base == dispatch) &&
+        !firmware(f, source.guest_base)) return 2;
 #endif
     assert(f.lo == source.guest_base);
     if (source.rx) rx_child(f, source);
     else consume(f, source);
     return 0;
   }
+#ifdef CIDER_AOT_TEST_DSC
+  if (argc == 2 && !std::strcmp(argv[1], "--local-rx")) {
+    Fixture f;
+    if (!firmware(f, dispatch)) {
+      std::fprintf(stderr, "Expected the verified 26B131 dispatch page in .01\n");
+      return 2;
+    }
+    rx_round_trip(f, true);
+    return 0;
+  }
+#endif
   const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
   if (argc > 1 && !bench) return 2;
   compare();
@@ -932,6 +1011,11 @@ int main(int argc, char** argv) {
       return 2;
     }
     exec_round_trip(f, bench);
+    rx_round_trip(f);
+    if (!firmware(f, dispatch)) {
+      std::fprintf(stderr, "Expected the verified 26B131 dispatch page in .01\n");
+      return 2;
+    }
     rx_round_trip(f);
 #else
     std::fprintf(stderr, "CIDER_AOT_ARM_DSC requires CIDER_AOT_TEST_DSC and OpenSSL::Crypto\n");
