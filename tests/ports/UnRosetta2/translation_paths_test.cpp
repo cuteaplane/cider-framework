@@ -69,6 +69,76 @@ void check_shape() {
   }
 }
 
+void check_writeback_shape() {
+  // Before the first budget check this fixture can only store X0.
+  // A faulting successor load must still see the prefix write.
+  for (bool enabled : {false, true}) {
+    assert(!setenv("CIDER_COUNTED_PATHS_WRITEBACK", enabled ? "1" : "0", 1));
+    for (bool load : {false, true}) {
+      Machine m(true, 0, {.next = a + 8});
+      m.install(a, {add(0), cbz, load ? 0xf9400120u : add(0, 7), branch(a + 12, a), svc});
+      m.jit->Pretranslate(a);
+      const auto lines = m.jit->Disassemble();
+      const auto budget = std::find_if(lines.begin(), lines.end(), [](const auto& line) {
+        return line.find(" sub r12,") != std::string_view::npos;
+      });
+      assert(budget != lines.end());
+      const bool stored = std::any_of(lines.begin(), budget, [](const auto& line) {
+        return line.find(" mov [r15") != std::string_view::npos;
+      });
+      assert(stored == (!enabled || load));
+    }
+  }
+}
+
+void check_writeback(Comparison& t) {
+  constexpr uint32_t add_w0 = 0x11000400;
+  // Mix W/X views, carry a value used by the branch itself, and try
+  // both exits before resuming on the independently translated suffix.
+  for (auto first : {add(0), add_w0, 0x2a0103e0u}) {  // mov w0, w1
+    for (auto cond : {cbz, 0x35000060u, 0x37000060u, 0x54000060u}) {
+      for (auto second : {add(0, 7), add_w0}) {
+        t.install(a, {first, cond, second, branch(a + 12, a), add(1), branch(a + 20, a)});
+        for (unsigned seed = 0; seed < 8; ++seed) {
+          const auto reset = [&] {
+            t.seed(a, seed);
+            for (auto* m : {&t.reference, &t.candidate}) {
+              m->jit->SetRegister(0, UINT64_MAX - seed);
+              m->jit->SetRegister(1, 0x1234567800000000ULL + seed);
+              m->jit->SetRegister(3, seed & 1);
+            }
+          };
+          for (unsigned ticks : {1, 2, 3, 4, 5, 63}) {
+            reset();
+            t.compare(ticks);
+            t.compare(3);
+          }
+          reset();
+          for (unsigned i = 0; i < 4; ++i) t.compare(1, HaltReason::Step, true);
+        }
+      }
+    }
+  }
+
+  // A load into X0 can fault before replacing it. After a successful
+  // integer overwrite, a later fault must expose the new value.
+  for (bool overwrite : {false, true}) {
+    t.install(a, {add(0), cbz, overwrite ? add(0, 7) : 0xf9400120u,
+                  0xf9400121, branch(a + 16, a)});
+    t.seed(a, 2);
+    for (auto* m : {&t.reference, &t.candidate}) {
+      m->jit->SetRegister(3, 1);
+      m->jit->SetRegister(9, data);
+      m->slot(data, false) = nullptr;
+    }
+    const auto before = t.candidate.jit->GetRegister(0);
+    t.compare(5, HaltReason::MemoryAbort);
+    assert(t.candidate.jit->GetRegister(0) == before + (overwrite ? 8 : 1));
+    assert(t.candidate.jit->GetPC() == a + (overwrite ? 12 : 8));
+    assert(t.candidate.ticks == 2 && t.candidate.fault == data);
+  }
+}
+
 void check_branches(Comparison& t) {
   for (uint32_t cond : {cbz, 0xb5000063u, 0x34000063u, 0x35000063u,
                         0x36000063u, 0x37000063u, 0xb6f80063u, 0xb7f80063u,
@@ -257,8 +327,11 @@ int main(int argc, char** argv) {
   }
   assert(argc == 1);
   check_hints();
+  check_writeback_shape();
+  assert(!setenv("CIDER_COUNTED_PATHS_WRITEBACK", "1", 1));
   check_shape();
   Comparison t(0, a + 8);
+  check_writeback(t);
   check_branches(t);
   check_values(t);
   Comparison memory(0, a + 12);
