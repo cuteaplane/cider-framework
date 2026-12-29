@@ -106,6 +106,19 @@ bool apply_device_links(const runner::CliOptions& options, DeviceLinks& links,
 
 bool init_translated_services(int first_pid, const runner::CliOptions& options,
                               const DeviceLinks& links, std::string& error) {
+  // Match native boot before log_init and the first fork. A shell's usual
+  // 1024 soft limit leaves no private descriptors for fileports or FSEvents.
+  rlimit was{}, files{};
+  if (!idroid::fileport::raise_open_files(was, files)) {
+    error = "cannot read RLIMIT_NOFILE for translated desktop";
+    return false;
+  }
+  if (files.rlim_cur <= idroid::fileport::kPrivate) {
+    error = "RLIMIT_NOFILE " + std::to_string(files.rlim_cur) +
+            " leaves no private fileport descriptors for the translated desktop"
+            " (recommended limit " + std::to_string(idroid::fileport::kOpenFiles) + ")";
+    return false;
+  }
   idroid::log_init();
   if (options.has_log && !options.log.empty()) {
     idroid::g_log_mask |= [&] {

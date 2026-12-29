@@ -240,6 +240,9 @@ if(CIDER_BUILD_TESTS)
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES TIMEOUT 30)
   endfunction()
+  cider_add_arm_synthetic_test(unrosetta2_desktop_limits
+    "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/desktop_limits_test.cpp")
+  set_tests_properties(unrosetta2_desktop_limits PROPERTIES SKIP_RETURN_CODE 77)
   cider_add_arm_synthetic_test(unrosetta2_mach_msg2_vector
     "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/mach_msg2_vector_test.cpp")
   if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
