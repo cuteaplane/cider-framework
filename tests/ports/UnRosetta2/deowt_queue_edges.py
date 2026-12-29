@@ -52,9 +52,46 @@ def create_child(a):
     addr(a,21,19,0x1000); addr(a,2,19,0xfff0)
     a.adr(0,"worker"); a.mov_reg(1,19); a.mov_reg(3,21); a.mov_const(4,0x01000000); a.movz(5,0); call(a,360); a.b_cond(g.COND_CS,"fail")
     a.cmp_reg(0,21); a.b_cond(g.COND_NE,"fail")
+def read_ticks(a, reg):
+    # gettimeofday's third output uses the guest's Mach clock.
+    a.movz(0,0); a.movz(1,0); addr(a,2,19,TIMER)
+    call(a,116); success(a); a.ldr64(reg,19,TIMER)
+
+def qos_timer(a):
+    # The 72-byte kevent_qos_s layout has fflags at +24 and data at +32.
+    for i,v in enumerate((IDENT,(17<<16)|0xfff9,COOKIE,0x100,1_920_000,0,0,0,0)):
+        a.mov_const(6,v); str64(a,6,19,CHANGE+i*8)
+    read_ticks(a,24)
+    a.mov_const(23,1_920_000); a.emit(0x8b170318)  # add x24,x24,x23
+    a.ldr64(0,19,Q); addr(a,1,19,CHANGE); a.movz(2,1)
+    addr(a,3,19,EVENT); a.movz(4,1)
+    a.movz(5,0); a.movz(6,0); a.movz(7,0)
+    call(a,374); success(a,1)
+    read_ticks(a,25)
+    a.cmp_reg(25,24); a.b_cond(g.COND_CC,"fail")
+    for offset,value in ((EVENT,IDENT),(EVENT+16,COOKIE),(EVENT+32,1),(CHANGE+32,1_920_000)):
+        a.ldr64(6,19,offset); check_reg(a,6,value)
+
 def build_case(mode):
-    a=g.Arm64(); setup(a); which=369 if mode=="abi64" else 363
-    if mode=="timer":
+    a=g.Arm64(); setup(a); which=369 if mode in ("abi64","mach_absolute") else 363
+    if mode=="mach_qos":
+        qos_timer(a)
+    elif mode in ("mach_relative","mach_absolute"):
+        # NOTE_MACHTIME, with and without NOTE_ABSOLUTE. Check elapsed
+        # guest ticks so runner startup cannot hide an early expiry.
+        absolute = mode == "mach_absolute"
+        flags = 0x100 | (8 if absolute else 0)
+        for i,v in enumerate((IDENT,(flags<<32)|(17<<16)|0xfff9,0,COOKIE)):
+            a.mov_const(6,v); str64(a,6,19,CHANGE+i*8)
+        a.mov_const(23,1_920_000)  # 80 ms at 24 MHz
+        read_ticks(a,24)
+        a.emit(0x8b170318)  # add x24,x24,x23
+        str64(a,24 if absolute else 23,19,CHANGE+16)
+        event_call(a,Q,CHANGE,True,500,which); success(a,1); verify_event(a)
+        read_ticks(a,25)
+        a.cmp_reg(25,24); a.b_cond(g.COND_CC,"fail")
+        event_call(a,Q,0,True,0,which); success(a,0)
+    elif mode=="timer":
         for i,v in enumerate((IDENT,(17<<16)|0xfff9,20,COOKIE)):
             a.mov_const(6,v); str64(a,6,19,CHANGE+i*8)
         event_call(a,Q,CHANGE,True,150,which); success(a,1); verify_event(a)
@@ -88,7 +125,7 @@ def build_case(mode):
             else: event_call(a,Q,0,True,0,which); success(a,0)
     a.ldr64(0,19,Q); call(a,6); success(a)
     g.emit_write_imm(a,1,"ok",len(b"OK\n")); g.emit_exit(a,0)
-    if mode not in ("timer","deadline"):
+    if mode not in ("timer","mach_relative","mach_absolute","mach_qos","deadline"):
         a.label("worker"); a.mov_reg(19,3)
         call(a,20); success(a,100)
         addr(a,22,19,TIMER); timed_wait(a,22,0,20_000)
@@ -119,7 +156,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="deowt-queue-edge-runner-") as t:
         runner = pathlib.Path(t) / opts.runner.name
         print("runner sha256", snapshot(opts.runner.resolve(), runner), flush=True)
-        for mode in ("timer","deadline","abi64","indefinite","close","remap"):
+        for mode in ("timer","mach_relative","mach_absolute","mach_qos","deadline","abi64","indefinite","close","remap"):
             data=build_case(mode)
             with tempfile.TemporaryDirectory(prefix="cider-deowt-queue-edge-") as session:
                 root=pathlib.Path(session)/"root"; root.mkdir(mode=0o700); image=root/"queue.macho"; image.write_bytes(data)

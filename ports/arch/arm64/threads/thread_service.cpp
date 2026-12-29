@@ -1203,21 +1203,8 @@ Result dispatch(Guest& guest, State& s, uint64_t number, const uint64_t* a) {
           if (!changes.empty()) {
             if (memory::read(guest, a[1], changes.data(), changes.size()))
               return fail(d::EFAULT_);
-            // NOTE_MACHTIME uses guest counter ticks. The host kqueue uses ns.
-            for (size_t off = 0; off < changes.size(); off += stride) {
-              auto* slot = changes.data() + off;
-              int16_t filter;
-              uint32_t flags;
-              int64_t ticks;
-              std::memcpy(&filter, slot + 8, 2);
-              std::memcpy(&flags, slot + 24, 4);
-              std::memcpy(&ticks, slot + 32, 8);
-              if (filter != -7 || !(flags & 0x100) || ticks <= 0) continue;
-              const auto ns = (static_cast<__uint128_t>(ticks) * kSecond +
-                               kCounterHz - 1) / kCounterHz;
-              const int64_t value = ns > INT64_MAX ? INT64_MAX : static_cast<int64_t>(ns);
-              std::memcpy(slot + 32, &value, 8);
-            }
+            for (size_t off = 0; off < changes.size(); off += stride)
+              translate_kevent_timer(changes.data() + off, stride);
             idroid::kevent::workq_apply(reinterpret_cast<uint64_t>(changes.data()),
                                          static_cast<int>(a[2]));
           }
@@ -1266,6 +1253,7 @@ Result dispatch(Guest& guest, State& s, uint64_t number, const uint64_t* a) {
               sync_workloop_mirrors_impl(guest);
               for (size_t i = 0; i < nchanges; ++i) {
                 uint8_t* slot = changes.data() + i * 72;
+                translate_kevent_timer(slot, 72);
                 int16_t filter = 0;
                 std::memcpy(&filter, slot + 8, sizeof filter);
                 if (filter != -17) continue;

@@ -664,6 +664,7 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
     }
     for (size_t i = 0; i < nchanges; ++i) {
       uint8_t* slot = changes.data() + i * stride;
+      thread::translate_kevent_timer(slot, stride);
       int16_t filter = 0;
       std::memcpy(&filter, slot + 8, sizeof filter);
       if (ordinary && ordinary->queue && filter != -10 && filter != -7)
