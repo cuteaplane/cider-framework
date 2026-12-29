@@ -3755,7 +3755,13 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
   });
   const bool trace_parked = std::getenv("UNROSETTA2_TRACE_PARKED") != nullptr;
   uint64_t next_park_trace = 0;
-  bool trim_pending = guest->cache_size != 0;
+  constexpr uint64_t idle_window = 60ULL * kCounterHz;
+  // A spawned child inherits the parent runner's stack until exec.
+  // A new JIT gets its own window only once replacement has succeeded.
+  const auto startup_deadline = [&]() -> uint64_t {
+    return guest->cache_size ? counter_ticks() + idle_window : 0;
+  };
+  uint64_t startup_end = startup_deadline();
   uint32_t remote_generation = 0;
   for (;;) {
     {
@@ -4370,6 +4376,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
         idroid::proc::publish_dyld(info.address, info.size, !spawn_child, start_suspended);
         if (trace_hold) std::fprintf(stderr, "unrosetta2: spawn resumed pid=%d\n", process.pid);
         process.pending_path.clear();
+        startup_end = startup_deadline();
         continue;
       }
       process.pending_path.clear();
@@ -4404,12 +4411,16 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
       // Bound the host sleep, not the guest timeout. Even a long timed
       // wait must not prevent a Mach or workqueue event from waking its owner.
       const auto now = counter_ticks();
-      // Only one attempt per image. Even a single guest quantum breaks
-      // the idle interval. The scheduler still checks its original deadline.
-      if (trim_pending) {
-        if (!trim_at) trim_at = now + 60ULL * kCounterHz;
-        if (now >= trim_at) {
-          trim_pending = false;
+      // Only reclaim startup-only caches. Serving requests beyond the
+      // first window predicts reuse even after a long idle spell. Making
+      // a whole chain of such services recompile delays the next launch.
+      if (startup_end) {
+        if (!trim_at && now >= startup_end) {
+          startup_end = 0;
+        } else if (!trim_at) {
+          trim_at = now + idle_window;
+        } else if (now >= trim_at) {
+          startup_end = 0;
           const size_t released = engine->trim_idle_cache();
           if (released && std::getenv("UNROSETTA2_TRACE_TIMELINE"))
             std::fprintf(stderr, "unrosetta2: idle-cache pid=%d bytes=%zu\n", process.pid, released);
