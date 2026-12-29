@@ -423,6 +423,39 @@ void socketpair_io() {
              service.call(B_socketpair, {1, kSockDgram, 0, kUnmapped}), d::EFAULT_);
 }
 
+// Path-based setup of a launchd listener must find the bound inode even
+// when the session directory pushes the host path past sun_path.
+void rooted_listener() {
+  Root root;
+  Service service(root, true);
+  CHECK(service.ready);
+  if (!service.ready) return;
+
+  const std::string name = "/run/" + std::string(62, 'a') + "/service.sock";
+  const std::string host = root.top + "/root" + name;
+  CHECK(host.size() >= 108);
+  const auto addr = unix_path(name);
+  service.memory.str(PathMem, name.c_str());
+  put_unix(service.memory, AddrMem, addr);
+  const int server = EXPECT_FD("rooted listener",
+                               service.call(B_socket, {1, kSockStream | kSockNonblock, 0}));
+  if (server < 0) return;
+  EXPECT_OK("bind rooted listener", service.call(B_bind, {fd_arg(server), AddrMem, addr.length}));
+  EXPECT_OK("chmod bound socket", service.call(B_chmod, {PathMem, 0640}));
+  struct stat st{};
+  CHECK(::lstat(host.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0640);
+  EXPECT_OK("listen rooted socket", service.call(B_listen, {fd_arg(server), 1}));
+  const int client = EXPECT_FD("rooted client", service.call(B_socket, {1, kSockStream, 0}));
+  if (client < 0) return;
+  EXPECT_OK("connect rooted socket", service.call(B_connect, {fd_arg(client), AddrMem, addr.length}));
+  EXPECT_FD("accept rooted client", service.call(B_accept, {fd_arg(server), 0, 0}));
+  EXPECT_OK("unlink rooted listener", service.call(B_unlink, {PathMem}));
+  CHECK(!host_exists(host));
+  const int next = EXPECT_FD("replacement", service.call(B_socket, {1, kSockStream, 0}));
+  if (next < 0) return;
+  EXPECT_OK("rebind rooted listener", service.call(B_bind, {fd_arg(next), AddrMem, addr.length}));
+}
+
 void stream_pathname() {
   Root root;
   Service service(root, true);
@@ -1244,6 +1277,7 @@ int main() {
   run_group("socket_creation", socket_creation);
   run_group("socketpair_io", socketpair_io);
   run_group("stream_pathname", stream_pathname);
+  run_group("rooted_listener", rooted_listener);
   run_group("datagram_pathname", datagram_pathname);
   run_group("getsockname_queries", getsockname_queries);
   run_group("close_and_ebadf", close_and_ebadf);

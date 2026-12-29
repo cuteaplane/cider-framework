@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -1084,12 +1085,20 @@ int Vfs::socket_host_path(const std::string& name, std::string& out) const {
   out.assign(host_parent, static_cast<size_t>(n));
   if (!out.empty() && out.back() != '/') out.push_back('/');
   out += leaf;
-  // Linux's sockaddr_un.sun_path is 108 bytes including its NUL. A valid
-  // Darwin guest name (up to 103 bytes) under a rooted host prefix can exceed
-  // that; map it to a short name in a pinned private directory inside the
-  // same root, never outside it. The guest-facing name stays in Vfs state.
-  if (out.size() >= 108) return long_socket_host_path(name, out);
-  return 0;
+  if (out.size() < sizeof(sockaddr_un::sun_path)) return 0;
+  // A long session prefix must not move the socket away from the inode
+  // launchd inspects by pathname. Shorten just that prefix using the pinned
+  // root and the already resolved parent, never the raw guest path.
+  std::string relative;
+  constexpr size_t prefix = sizeof("/proc/self/fd/") - 1;
+  // Reserve ten decimal digits so bind and connect make the same choice
+  // even when the two processes have different root descriptor numbers.
+  if (!guest_path_from_host(out, relative) &&
+      prefix + 10 + relative.size() < sizeof(sockaddr_un::sun_path)) {
+    out = "/proc/self/fd/" + std::to_string(root_) + relative;
+    return 0;
+  }
+  return long_socket_host_path(name, out);
 }
 
 int Vfs::long_socket_host_path(const std::string& name, std::string& out) const {
