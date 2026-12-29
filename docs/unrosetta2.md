@@ -144,6 +144,47 @@ python3 scripts/unrosetta2-profile.py "$state/logs/boot.log" --pid "$pid" --host
 
 查询地址使用十六进制，`--at-us` 包含该时刻。地址表反映发射历史，整次清空缓存或成功换入新映像时重置。单独失效的块在重新使用空间之前仍可查到。子进程可以采到继承的块，报告不推断父进程的地址映射。
 
+在单独的诊断会话中设置 `UNROSETTA2_PROFILE_COUNTS=1`，沿用
+`UNROSETTA2_PROFILE` 的进程筛选。用
+`python3 scripts/unrosetta2-counts.py "$state/logs/boot.log" --top 8`
+查看块入口、已记录的后继、普通页表慢路径和私有 BR/BLR 探测。计数会改变发射的代码。
+分支统计排除 RET，成组访存、原子操作和原生替换也不计入该页表统计。
+请另开关闭计数的会话测量交互延迟。
+
+### 比较多个拖动区间
+
+用同一轮运行的两个日志做时间线分析。启动时设置 `UNROSETTA2_TRACE_TIMELINE=1`，
+同时给 `gpu-host` 加上 `--trace-frames`。桌面脚本的 `--gpu` 可指向一个执行
+`exec /绝对路径/gpu-host --trace-frames "$@"` 的本地 shell 脚本。
+记录宿主 `CLOCK_MONOTONIC` 秒数，每个文件包含一行 `down 1000.125` 和一行
+`up 1004.125` 这样的实际按下、松开时间。
+
+```bash
+python3 scripts/unrosetta2-frame-report.py "$state/logs/gpu-host.log" \
+  --boot-log "$state/logs/boot.log" --drag "$state/move1.txt" --drag "$state/move2.txt"
+```
+
+多个区间必须互不重叠。请求按结束时刻归入左闭右开区间，输入按进入时刻归入，
+晚到的回复仍与原请求配对。频率分母为所有拖动时长之和，间隔统计排除拖动之间的停顿。
+`--timeline` 额外输出逐条 JSON，多个区间的 `drag_index` 从零开始，按时间排序。
+`rpc_with_peer` 只表示提交前观察到了其他可运行客体线程。要确认能否安全重叠执行，
+还需检查锁、事件和表面生命周期。HID 入队和宿主确认都无法单独说明窗口实际移动时间。
+
+### 对照可选的执行优化
+
+下面是 Linux x86_64 的 Dynarmic 实验选项，均默认关闭。配置时使用
+`-DCIDER_UNROSETTA2_名称=ON`。建议每次只改变一个选项，保留一份原始构建。
+
+| 名称 | 范围 |
+| --- | --- |
+| `GROUP_MEMORY`、`SCALAR_MEMORY` | 同基址成组访存与标量地址检查，可独立开关 |
+| `LEAN_CACHE` | 压缩私有链接表，运行 `unrosetta2_lean_cache --pss` 测量合成负载 |
+| [`NATIVE_BRIDGE`](../ports/arch/arm64/native_bridge/README.md) | 固件匹配的循环，运行时另选后端 |
+| [`AOT`](../ports/arch/arm64/aot/README.md) | 校验热点列表后在当前进程预译。共享机器码只在合成测试中验证 |
+| [`OBJC`](../ports/arch/arm64/objc/README.md) | 运行时设置 `CIDER_OBJC_FIRST_HIT=1` 才尝试首桶命中优化 |
+| [`ADJACENT_LINKS`](../ports/arch/arm64/translation/README.md) | 私有代码布局相邻时，检查预算后顺序进入后继 |
+| [`FASTMEM_WINDOW`](../ports/arch/arm64/fastmem/README.md) | 独立的只读加载实验，桌面未选择加载点 |
+
 ## 想动手调试，从哪里看起？
 
 | 调试阶段 | 代码入口 | 建议先检查 |

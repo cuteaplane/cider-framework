@@ -211,6 +211,35 @@ class FrameReport(unittest.TestCase):
             path.write_text("down 7\n")
             self.assertEqual(invoke([], "--drag", str(path)).returncode, 2)
 
+    def test_disjoint_drags_skip_gaps_and_keep_late_replies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "a", Path(tmp) / "b"
+            first.write_text("down 0.041\nup 0.141\n")
+            second.write_text("down 1.041\nup 1.141\n")
+            args = ("--drag", str(second), "--drag", str(first))
+            offsets = [0, 50, 100, 1000, 1050]
+            lines = [frame(i, offset=t*MS) + f" swap_id={i}" for i, t in enumerate(offsets, 1)]
+            lines.append(reply(2, "complete", 350))
+            boot = [adapter(i, offset=t*MS) for i, t in enumerate(offsets, 1)]
+            for t in offsets:
+                ns = (t + 41)*MS
+                boot.append(f"frame-hid: sample_ns=0 queued=1 nonempty=0 enter_ns={ns} locked_ns={ns} done_ns={ns}")
+            d = self.combined(lines, boot, *args)
+            self.assertEqual(d["active_ns"], 200*MS)
+            self.assertEqual(d["host_completion_hz"], 20)
+            self.assertEqual(d["counts"]["confirmed"], 4)
+            self.assertEqual(d["input_counts"]["hid"], 4)
+            self.assertEqual([r["drag_index"] for r in d["timeline"]], [0, 0, 1, 1])
+            self.assertEqual(d["timeline"][1]["replies"]["complete"]["seen_ns"], 350*MS)
+            for table, name in [("confirmed_ms", "start"), ("confirmed_ms", "completion"),
+                                ("adapter_ms", "entry"), ("input_ms", "hid")]:
+                stats = d[table][name + "_interval"]
+                self.assertEqual((stats["n"], stats["max"]), (2, 50))
+            second.write_text("down 0.140\nup 0.200\n")
+            self.assertIn("overlap", invoke(lines, *args).stderr)
+            second.write_text("down 0.141\nup 0.200\n")
+            self.assertEqual(self.report(lines, *args)["counts"]["confirmed"], 3)
+
     def test_empty_window_and_errors(self):
         data = self.report([frame(1)], "--start-ns", "1", "--end", "0.001")
         self.assertEqual(data["counts"]["requests"], 0)

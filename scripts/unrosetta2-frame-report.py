@@ -12,12 +12,15 @@ Set UNROSETTA2_TRACE_TIMELINE=1 on the launcher for Linux direct pointer
 and translated HID/SwapEnd diagnostics. Use both logs from the same session.
 Use time.monotonic_ns() on the same host to delimit an interaction.
 Select requests by End in [start, end). Keep all stages of each selected
-request, including late replies. Only the reply corresponding to the state
-observed by the waiter contributes to the wait breakdown. Zero stamps mean
+request, including late replies. Repeat --drag for separate gestures from
+the same run. Rates exclude gaps and intervals never cross gesture boundaries.
+Only the reply matching the state observed by the waiter contributes
+to the wait breakdown. Zero stamps mean
 absent. One file must cover a single host run since seq numbers can restart.
 """
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 import json
@@ -69,6 +72,18 @@ def drag_bounds(path):
     if len(marks["down"]) != 1 or len(marks["up"]) != 1:
         raise ValueError("expected exactly one down and one up in drag file")
     return marks["down"][0], marks["up"][0]
+
+
+def select_drags(rows, key, windows):
+    # Match replies and check uniqueness against the entire session first.
+    starts = [a for a, _ in windows]
+    result = []
+    for row in rows:
+        index = bisect_right(starts, row[key]) - 1
+        if index >= 0 and row[key] < windows[index][1]:
+            row["drag_index"] = index
+            result.append(row)
+    return result
 
 
 def parse_frame(fields):
@@ -252,9 +267,10 @@ def input_stats(inputs):
         is_pointer = event["kind"] == "frame-pointer"
         kind = "pointer" if is_pointer else "hid"
         counts[kind] += 1
-        if kind in previous:
-            times[kind + "_interval"].append(enter - previous[kind])
-        previous[kind] = enter
+        stream = kind, event.get("drag_index", 0)
+        if stream in previous:
+            times[kind + "_interval"].append(enter - previous[stream])
+        previous[stream] = enter
         if is_pointer:
             counts["max_ring_depth"] = max(counts["max_ring_depth"], event["depth"])
             times["callback_to_queue"].append(event["queued_ns"] - enter)
@@ -277,7 +293,7 @@ def input_stats(inputs):
     return dict(counts), {key: distribution(values) for key, values in sorted(times.items())}
 
 
-def summarize(frames, records, start, end, inputs=()):
+def summarize(frames, records, start, end, inputs=(), windows=()):
     counts = Counter(requests=len(frames), confirmed=0, unconfirmed=0, clear=0, timeout=0)
     outcomes = Counter()
     waits = defaultdict(list)
@@ -295,7 +311,7 @@ def summarize(frames, records, start, end, inputs=()):
         if a and b and a <= b:
             times[key].append(b - a)
 
-    starts, ends, entries = [], [], []
+    stamps = defaultdict(lambda: defaultdict(list))
     for frame in frames:
         op, state = frame["op"], frame["state"]
         outcomes[f"{op}/{state}/{frame['result']:#x}"] += 1
@@ -310,8 +326,12 @@ def summarize(frames, records, start, end, inputs=()):
         if not confirmed(frame):
             counts["unconfirmed"] += 1
             continue
-        starts.append(begin)
-        ends.append(finish)
+        # Attribute every stage to the gesture selected by request End,
+        # even if the adapter entered before the button went down.
+        group = stamps[frame.get("drag_index", 0)]
+        group["start"].append(begin)
+        group["completion"].append(finish)
+        counts["confirmed"] += 1
         swap = frame["swap_ns"]
         if not swap or swap > begin:
             counts["missing_swap_ns" if not swap else "swap_after_start"] += 1
@@ -330,7 +350,7 @@ def summarize(frames, records, start, end, inputs=()):
         if call and call["host"]:
             counts["adapter_confirmed"] += 1
             entry = call["entry_ns"]
-            entries.append(entry)
+            group["entry"].append(entry)
             adapter["entry_to_call"].append(call["call_ns"] - entry)
             if "peers" in call:
                 counts["swap_snapshots"] += 1
@@ -392,15 +412,20 @@ def summarize(frames, records, start, end, inputs=()):
             if call and call["host"]:
                 adapter["entry_to_notify"].append(notify - call["entry_ns"])
 
-    starts.sort()
-    if entries:
-        entries.sort()
-        adapter["entry_interval"] = [b - a for a, b in zip(entries, entries[1:])]
-    for key, stamps in (("start_interval", starts), ("completion_interval", ends)):
-        times[key] = [b - a for a, b in zip(stamps, stamps[1:])]
+    for group in stamps.values():
+        for key, series in group.items():
+            series.sort()
+            table = adapter if key == "entry" else times
+            table[key + "_interval"].extend(b - a for a, b in zip(series, series[1:]))
     bounded = start is not None and end is not None
-    span = end - start if bounded else (ends[-1] - ends[0] if ends else 0)
-    hz = (len(ends) if bounded else len(ends) - 1) * 1e9 / span if span else None
+    if windows:
+        span = sum(b - a for a, b in windows)
+    elif bounded:
+        span = end - start
+    else:
+        ends = stamps[0]["completion"]
+        span = ends[-1] - ends[0] if ends else 0
+    hz = (counts["confirmed"] if bounded else counts["confirmed"] - 1) * 1e9 / span if span else None
     notes = NOTES.copy()
     if counts["adapter_confirmed"]:
         notes.append("Adapter intervals use confirmed submissions only. Event waits are summed per waiting call.")
@@ -427,24 +452,31 @@ def summarize(frames, records, start, end, inputs=()):
         notes.insert(0, "No request End in this window. Check the time bounds and clock origin.")
     elif bounded and (start < records["first_end_ns"] or end > records["last_end_ns"]):
         notes.insert(0, "Window extends beyond the recorded Ends. Rate uses the entire requested window.")
-    counts["confirmed"] = len(ends)
     input_counts, input_ms = input_stats(inputs)
-    return dict(clock="CLOCK_MONOTONIC", start_ns=start, end_ns=end, selection="start <= End < end",
-                log=records, counts=dict(counts), outcomes=dict(sorted(outcomes.items())),
-                host_completion_hz=round(hz, 6) if hz is not None else None,
-                rate_basis="count / window" if bounded else "intervals / first-to-last completion span",
-                confirmed_ms={key: distribution(values) for key, values in times.items()},
-                wait_by_state_ms={key: distribution(values) for key, values in sorted(waits.items())},
-                async_ms={key: distribution(values) for key, values in asynchronous.items()},
-                adapter_ms={key: distribution(values) for key, values in adapter.items()},
-                input_counts=input_counts, input_ms=input_ms,
-                notes=notes)
+    report = dict(
+        clock="CLOCK_MONOTONIC", start_ns=start, end_ns=end, selection="start <= End < end",
+        log=records, counts=dict(counts), outcomes=dict(sorted(outcomes.items())),
+        host_completion_hz=round(hz, 6) if hz is not None else None,
+        rate_basis="count / window" if bounded else "intervals / first-to-last completion span",
+        confirmed_ms={key: distribution(values) for key, values in times.items()},
+        wait_by_state_ms={key: distribution(values) for key, values in sorted(waits.items())},
+        async_ms={key: distribution(values) for key, values in asynchronous.items()},
+        adapter_ms={key: distribution(values) for key, values in adapter.items()},
+        input_counts=input_counts, input_ms=input_ms, notes=notes)
+    if windows:
+        report.update(drag_windows_ns=windows, active_ns=span, rate_basis="count / summed drag duration",
+                      selection="down <= End < up in any selected drag")
+    return report
 
 
 def print_summary(report):
     start = report["start_ns"] if report["start_ns"] is not None else "-inf"
     end = report["end_ns"] if report["end_ns"] is not None else "+inf"
-    print(f"CLOCK_MONOTONIC ns  [{start}, {end}) by request End")
+    if "drag_windows_ns" in report:
+        print("CLOCK_MONOTONIC ns ", len(report["drag_windows_ns"]), "drags by request End,",
+              report["active_ns"], "ns active")
+    else:
+        print(f"CLOCK_MONOTONIC ns  [{start}, {end}) by request End")
     for key in ("log", "counts", "outcomes", "input_counts"):
         print(key, " ".join(f"{k}={v}" for k, v in report[key].items()))
     hz = report["host_completion_hz"]
@@ -470,16 +502,22 @@ def main():
         group = parser.add_mutually_exclusive_group()
         group.add_argument("--" + name, type=seconds, dest=name, help="absolute monotonic seconds")
         group.add_argument("--" + name + "-ns", type=uint, dest=name, help="absolute monotonic nanoseconds")
-    parser.add_argument("--drag", type=Path, help="use down/up seconds from one drag log as the window")
+    parser.add_argument("--drag", type=Path, action="append", help="select down/up seconds, repeat for disjoint drags")
     parser.add_argument("--json", action="store_true", help="emit machine-readable summary")
     parser.add_argument("--timeline", action="store_true", help="include ordered requests and replies in JSON")
     args = parser.parse_args()
     start, end = args.start, args.end
+    windows = []
     try:
         if args.drag:
             if start is not None or end is not None:
                 parser.error("--drag cannot be combined with explicit bounds")
-            start, end = drag_bounds(args.drag)
+            windows = sorted(drag_bounds(p) for p in args.drag)
+            if any(a >= b for a, b in windows):
+                parser.error("each drag must end after it starts")
+            if any(a < prev for (_, prev), (a, _) in zip(windows, windows[1:])):
+                parser.error("drag windows must not overlap")
+            start, end = windows[0][0], windows[-1][1]
         if start is not None and end is not None and end <= start:
             parser.error("end must be greater than start")
         with ExitStack() as stack:
@@ -492,7 +530,10 @@ def main():
         parser.error(str(exc))
     if not records["requests"] and not inputs:
         parser.error(f"no valid frame records ({records['malformed']} malformed), enable gpu-host --trace-frames")
-    report = summarize(frames, records, start, end, inputs)
+    if len(windows) > 1:
+        frames = select_drags(frames, "end_ns", windows)
+        inputs = select_drags(inputs, "enter_ns", windows)
+    report = summarize(frames, records, start, end, inputs, windows if len(windows) > 1 else ())
     if args.timeline:
         report["timeline"] = frames
         report["input_timeline"] = inputs
