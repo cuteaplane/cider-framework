@@ -20,6 +20,8 @@ RING = f"frame-ring: seq={SEQ} kind=idcp irq_ns=30 service_ns=35 read_ns=40 disp
 BOOT = "frame-swap: swap_id=7 surface=4 host=1 waits=0 wait_ns=0 entry_ns=1 call_ns=9 return_ns=101"
 DEVICE = [f"14 1 r0take 6 {SEQ} {4 << 32}", f"17 2 r0job 6 {SEQ}", f"19 2 r0jobdone {SEQ}",
           f"29 3 r0post {0x49444350} {SEQ} 1", f"90 4 r0post 256 {SEQ} 1"]
+SHOW = f"18 5 pshow {SEQ}"
+READY = f"22 6 pready 1229210448 {SEQ}"
 
 
 class FrameWaitTest(unittest.TestCase):
@@ -35,17 +37,60 @@ class FrameWaitTest(unittest.TestCase):
                                              "read_to_dispatch", "dispatch_to_seen", "seen_to_observed")), 45)
         self.assertEqual(data["entry_shares"]["all"]["job_done_to_answer"]["percent"], 10)
         self.assertEqual(data["wait_ms"]["idcp"]["dispatch_to_seen"]["p50"], 0.000005)
+        self.assertNotIn("job_to_show", d)
+        self.assertNotIn("incomplete_show_ready", data["counts"])
         self.assertFalse(REPORT([FRAME, REPLY], windows=[(1, 80)])["wait_ms"])
+
+    def test_show_ready_partitions_only_the_observed_job_tail(self):
+        for show, ready, post, expected in [
+                (17, 18, 15, [0, 0, 10]), (18, 24, 15, [0, 5, 5]),
+                (21, 26, 15, [2, 5, 3]), (29, 29, 15, [10, 0, 0]),
+                (21, 26, 23, [0, 3, 3])]:
+            with self.subTest(show=show, ready=ready, post=post):
+                frame = FRAME.replace(",15,", f",{post},")
+                device = DEVICE + [f"{show} 5 pshow {SEQ}", f"{ready} 6 pready 1229210448 {SEQ}",
+                                   f"28 6 pready 256 {SEQ}", f"26 6 pready 7 {SEQ}",
+                                   "25 5 pshow 9", "27 6 pready 1229210448 9"]
+                data = REPORT([frame, REPLY], [BOOT], reversed(device), timeline=True)
+                row, = data["timeline"]
+                self.assertEqual(data["counts"]["show_ready_matched"], 1)
+                self.assertEqual(row["stamps_ns"]["show_ns"], show)
+                self.assertEqual(row["stamps_ns"]["ready_ns"], ready)
+                d = row["intervals_ns"]
+                self.assertEqual([d[k] for k in ("job_done_to_show", "show_to_ready", "ready_to_answer")],
+                                 expected)
+                self.assertEqual(sum(expected), d["job_done_to_answer"])
+                self.assertEqual(d["job_to_show"], show - 17)
+                self.assertEqual(d["show_to_ready_full"], ready - show)
+                self.assertEqual(d["ready_to_answer_full"], 29 - ready)
+                self.assertEqual(data["entry_shares"]["all"]["show_to_ready"]["total_ns"], expected[1])
+
+    def test_bad_show_ready_keeps_original_device_split(self):
+        for extra in ([SHOW], [READY], [SHOW, SHOW, READY], [SHOW, READY, READY],
+                      [SHOW, f"24 3 pready 256 {SEQ}"], [SHOW, f"24 3 pready 42 {SEQ}"],
+                      [SHOW, "24 3 pready 1229210448 9"], [f"16 5 pshow {SEQ}", READY],
+                      [f"23 5 pshow {SEQ}", READY], [SHOW, f"30 6 pready 1229210448 {SEQ}"],
+                      [SHOW, f"21 0 pready 1229210448 {SEQ}"], [SHOW, "21 6 pready 256"],
+                      [f"18 5 pshow {SEQ} 1", READY], [SHOW, f"21 6 pready 0x49444350 {SEQ}"]):
+            with self.subTest(extra=extra):
+                data = REPORT([FRAME, REPLY], device=DEVICE + extra, timeline=True)
+                self.assertEqual(data["counts"]["device_matched"], 1)
+                self.assertEqual(data["timeline"][0]["intervals_ns"]["job_done_to_answer"], 10)
+                self.assertNotIn("show_ns", data["timeline"][0]["stamps_ns"])
+                self.assertNotIn("job_to_show", data["wait_ms"]["idcp"])
+                self.assertNotIn("show_to_ready", data["wait_ms"]["idcp"])
 
     def test_complete_wins_without_covering_irq(self):
         host = [FRAME.replace("drawn", "shown"), REPLY.replace("idcp", "complete"),
                 RING.replace("idcp", "complete").replace("30", "0").replace("35", "0"),
                 REPLY.replace("50 notify_ns=52", "90 notify_ns=0"), RING]
-        device = DEVICE[:-1] + [f"25 4 r0post 256 {SEQ} 0"]
+        device = DEVICE[:-1] + [f"25 4 r0post 256 {SEQ} 0", SHOW, READY, f"24 4 pready 256 {SEQ}"]
         data = REPORT(host, device=device, timeline=True)
         row, = data["timeline"]
         self.assertEqual(row["kind"], "complete")
         self.assertEqual(row["intervals_ns"]["job_done_to_answer"], 6)
+        self.assertEqual(row["intervals_ns"]["ready_to_answer"], 1)
+        self.assertEqual(data["wait_ms"]["complete"]["show_to_ready"]["p50"], 0.000005)
         self.assertNotIn("post_to_irq", row["intervals_ns"])
         self.assertEqual(data["counts"]["no_covering_irq"], 1)
 

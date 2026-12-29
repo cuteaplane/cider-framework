@@ -65,3 +65,4 @@ build-allow-a-Wayland-only-SDL-build-and-compile-the.patch
 perf-notify-Linux-presents-copied-early.patch
 feat-show-live-frame-rate-in-the-Linux-window-title.patch
 feat-show-Cider-identity-in-the-Linux-window-and-sto.patch
+trace-mark-present-readiness-and-reply-handoff.patch

@@ -25,6 +25,7 @@ ledger = SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/unrosetta2-frame-r
 RING = re.compile(r"(?:^|\s)frame-ring:\s*")
 RING_FIELDS = ("irq_ns", "service_ns", "read_ns", "dispatch_ns")
 PRESENT, COMPLETE, IDCP = 6, 256, 0x49444350  # reims_graphics_wire.h, Host::kPresentCopied
+REPLY_TYPES = {IDCP: "idcp", COMPLETE: "complete"}
 
 
 def unique(table, key, value, counts, error):
@@ -55,17 +56,23 @@ def device_stages(lines, wanted, counts):
     """Keep only selected sequence numbers. The trace can dwarf the host log."""
     events = defaultdict(dict)
     for line in lines:
-        if " r0" not in line:
+        if " r0" not in line and " pshow " not in line and " pready " not in line:
             continue
         words = line.split()
-        if len(words) < 3 or words[2] not in ("r0take", "r0job", "r0jobdone", "r0post"):
+        if len(words) < 3 or words[2] not in ("r0take", "r0job", "r0jobdone", "r0post", "pshow", "pready"):
             continue
         try:
             stamp, thread = map(ledger.uint, words[:2])
             op = words[2]
             values = list(map(ledger.uint, words[3:]))
-            if op == "r0jobdone":
+            if op in ("r0jobdone", "pshow"):
                 (seq,) = values
+                extra = thread
+            elif op == "pready":
+                cmd, seq = values
+                if cmd not in REPLY_TYPES:
+                    continue
+                op = ("pready", REPLY_TYPES[cmd])
                 extra = thread
             elif op == "r0job":
                 cmd, seq = values
@@ -78,9 +85,9 @@ def device_stages(lines, wanted, counts):
                     if cmd != PRESENT:
                         continue
                 else:
-                    if cmd not in (IDCP, COMPLETE):
+                    if cmd not in REPLY_TYPES:
                         continue
-                    op = "idcp" if cmd == IDCP else "complete"
+                    op = REPLY_TYPES[cmd]
                     if extra > 1:
                         raise ValueError
             if seq in wanted:
@@ -175,6 +182,26 @@ def split(frame, rings, events, counts):
             span("answer_to_read", answer, read)
         if irq and answer <= irq:
             span("answer_to_irq", answer, irq)
+
+        ready_key = ("pready", kind)
+        if "pshow" not in events and ready_key not in events:
+            return result  # Older traces have neither marker.
+        if not events.get("pshow") or not events.get(ready_key):
+            counts["incomplete_show_ready"] += 1
+            return result
+        show, ready = events["pshow"][0], events[ready_key][0]
+        if not job <= show <= ready <= answer:
+            counts["unordered_show_ready"] += 1
+            return result
+        counts["show_ready_matched"] += 1
+        stamps.update(show_ns=show, ready_ns=ready)
+        # show_ready can run inside the job. Keep full latencies separate
+        # from the three pieces of the existing, wait-clipped interval.
+        durations.update(job_to_show=show - job, show_to_ready_full=ready - show,
+                         ready_to_answer_full=answer - ready)
+        span("job_done_to_show", done, max(done, show))
+        span("show_to_ready", max(done, show), max(done, ready))
+        span("ready_to_answer", max(done, ready), answer)
     return result
 
 

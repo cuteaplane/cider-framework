@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cuteaplane <p785683853@outlook.com>
+Date: Tue, 29 Dec 2026 21:38:22 +0800
+Subject: [PATCH] trace: mark present readiness and reply handoff
+
+Join show and reply timing to the original control sequence. Keep the
+copy notice distinct from the complete answer and record the time
+before each message can wait for the ring. No wire format change.
+
+Upstream-Status: Pending
+
+Signed-off-by: cuteaplane <p785683853@outlook.com>
+---
+ crates/reims-vgpu-graphics/src/device.rs  | 13 +++++++++++++
+ crates/reims-vgpu/src/graphics/present.rs |  1 +
+ 2 files changed, 14 insertions(+)
+
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 1874d132718fff6b4cb1fc0d462f228200865d11..70f1a532cae9fbcb35727067e5970a7b68935ff7 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -3196,6 +3196,11 @@ impl<'a> QueueClaim<'a> {
+ }
+ 
+ impl CompleteAnswer {
++    /// The control sequence of this command, used to correlate present trace events.
++    pub fn control_sequence(&self) -> u64 {
++        self.seqno
++    }
++
+     /// Android and Linux hosts can release this source early once a window draw has been
+     /// scheduled, or, on the direct plane, once the compositor has released the source it showed.
+     /// The control-ring sequence number identifies the present even across a host timeout.
+@@ -3210,6 +3215,9 @@ impl CompleteAnswer {
+         };
+         Box::new(move || {
+             if let Some(shared) = shared.upgrade() {
++                shared
++                    .host
++                    .trace("pready", &[u64::from(notice.r#type), notice.seqno]);
+                 shared.post_unwaiting(notice.as_bytes(), epoch);
+             }
+         })
+@@ -3251,6 +3259,11 @@ impl CompleteAnswer {
+             } else {
+                 crate::control::complete(self.seqno, status)
+             };
++            if self.asked.kind == RGFX_CMD_PRESENT_SURFACE {
++                shared
++                    .host
++                    .trace("pready", &[u64::from(RGFX_EVT_COMPLETE), self.seqno]);
++            }
+             shared.post_unwaiting(&message, self.epoch);
+             self.asked.posted(&shared);
+         }
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index addc9efbc0d6ba22697d3aff316cc0f6c2b65a17..1399c1ba3c75b7c5ce2ad59630f3216b092d518f 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -797,6 +797,7 @@ impl<P: Platform> PresentQueue<P> {
+                 let Some(shown) = presents.pop_front() else {
+                     break;
+                 };
++                reims_vgpu_vulkan::core::trace::event("pshow", &[shown.answer.control_sequence()]);
+                 if let Some(now) = now {
+                     let past = presented
+                         .answers

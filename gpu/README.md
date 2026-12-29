@@ -334,6 +334,19 @@ each distribution's `n`. Older logs can lack entire stages.
   window scheduling, copy or refresh waits. `answer_to_read` measures the
   subsequent delivery when ordered. Publication can precede its trace stamp.
   The report clips stages to the wait and omits unordered splits.
+* Rebuild the device library with the present trace patch for two extra
+  markers. `pshow seq` follows the readiness checks for the head of the
+  display queue. `pready type seq` precedes handing the corresponding
+  IDCP or COMPLETE to the ring. The report matches the kind that released
+  the host. The other answer can arrive later for the same sequence.
+  `job_done_to_show`, `show_to_ready` and `ready_to_answer` partition
+  `job_done_to_answer`. Boundaries before job completion are clipped to
+  that completion. `job_to_show`, `show_to_ready_full` and
+  `ready_to_answer_full` retain the full intervals and can overlap other
+  reported stages. Show includes queue and readiness dependencies. The
+  interval from show to reply readiness can include scheduling, window
+  work or refresh. Neither marker measures physical scanout or CPU load.
+  Missing, duplicate or reversed markers leave the original split intact.
 * `entry_shares` divides summed stage time by summed adapter entry to RPC
   return time on the same matched frames, for all and the slowest tenth by
   that duration. Some stages overlap. Compare their sample counts before
