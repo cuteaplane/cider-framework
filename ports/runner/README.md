@@ -1,68 +1,68 @@
 # Cider Framework · `ports/runner/`
 
-共享的纯宿主 CLI 前端（`cider_runner_cli`）与旧 Phase 1A/1B 自写桥运行器。
-默认主运行器 `cider` 由 `ports/upstream/` 基于 34 个上游 `kernel/*.cpp` 与 K1–K7
-适配层构建（`build/.../upstream/cider`）；本目录的旧自写桥 runner 仅在显式配置
-`-DCIDER_BUILD_LEGACY_BRIDGE=ON` 时构建为对照目标 `cider-legacy`（默认 `OFF`，
-不链接进默认构建）。以下旧 runner 说明保留作对照参考。
+来 `ports/runner/` 找编译好的 `cider`，结果没找到？名字确实有点误导人。这里放的是共用的命令行前端 `cider_runner_cli`，主程序由 [ports/upstream/](../upstream/boot/README.md) 把上游的 34 个 `kernel/*.cpp` 和 K1–K7 适配层一起编译、链接，最后生成 `build/.../upstream/cider`。
+
+这里还留着我们早期写的运行器。想做对照测试，可以在配置时加上 `-DCIDER_BUILD_LEGACY_BRIDGE=ON`，编译出来的程序叫 `cider-legacy`。默认构建不会把这套旧桥接代码链接进 `cider`。
 
 ## ARM64e 实验入口
 
-默认 `cider` 仍为原生 Intel 运行器。只有配置
-`-DCIDER_BUILD_UNROSETTA2=ON` 才编译并链接可选的 ARM64 翻译后端；
-`CIDER_UNROSETTA2_BACKEND=unicorn|dynarmic` 用于构建时选择执行引擎。
+默认编译出来的 `cider` 只能跑 Intel 程序。想跑 ARM64e，记得打开 `-DCIDER_BUILD_UNROSETTA2=ON`，再用 `CIDER_UNROSETTA2_BACKEND` 选 `unicorn` 或 `dynarmic`。还没编译的话，先跟着 [UnRosetta2 指南](../../docs/unrosetta2.md) 跑一下 Hello World。
+
+有 macOS 根目录就用第一条命令，已经准备好私有会话就用第二条。这里假设 `cider` 在你的 `PATH` 里，`/bin/program` 换成你要跑的客体程序。
 
 ```sh
 cider --arch arm64e --root /path/to/arm64e-root --dyld -- /bin/program arg
 cider --arch arm64e --session-dir /path/to/cider-session --dyld -- /bin/program arg
 ```
 
-这里的 `--arch arm64e` 选择实验性的 ARM 翻译入口和 ABI，不代表硬件指针认证、
-系统可信启动或授权语义已经实现。现有执行后端没有可验证的真正指针认证能力。
-如果程序依赖该能力，应使用 `--require-pointer-authentication`（兼容 runner
-同样可将其作为首个参数）；目前会明确拒绝并返回 2，不进入客体。
+`--arch arm64e` 只负责选择执行后端对应的 ARM64e 入口和 ABI。程序能跑起来，并不能说明硬件指针认证、可信启动和授权机制都已经实现了。
 
-单独的 `unrosetta2` 命令仍保留，并使用同一个 ARM64e CLI 启动实现。
-不依赖 dyld 的自有静态程序也使用私有会话：会话目录须符合现有的
-`cider-*` 命名及 0700 权限要求，并包含真实、当前用户拥有的 `root/`。
-将静态程序放入该根目录后，使用客体绝对路径，例如：
+如果你的程序依赖真正的指针认证，请加上 `--require-pointer-authentication`。用独立的 `unrosetta2` 时，把它放在第一个参数的位置。目前两个后端都无法保证这项能力，运行器会在执行客体程序前退出，返回 2。
+
+### 跑自己写的静态程序
+
+静态程序用不着 dyld，但还是得有个私有会话。目录名以 `cider-` 开头，权限设成 0700，里面的 `root/` 得是你自己拥有的真实目录。
+
+比如你把程序放在了 `/tmp/cider-local-fixture/root/fixture.macho`，客体看到的路径就是 `/fixture.macho`。下面两条命令任选一条就行，两边走的是同一套 ARM64e 启动代码。
 
 ```sh
 cider --arch arm64e --session-dir /tmp/cider-local-fixture -- /fixture.macho
 unrosetta2 --session-dir /tmp/cider-local-fixture -- /fixture.macho
 ```
 
-静态入口不接受裸宿主文件、`--root` 或固件 material 标记，并沿用原有会话
-锁、受限根目录装载、VFS 和 profile 初始化检查；初始化失败不会进入客体。
-源根路径由翻译运行器的受限 VFS 和根目录 fd 使用；提供会话时使用已准备的
-`root/` 和共享的会话互斥锁，不向 ARM64e 会话写入 Intel 设备配置。
-`fwprep prepare-session -arch arm64e` 对既有的合法系统材料作 CLI
-预检，并在私有会话外层写入 `guest.materials`（不改写系统材料、不生成 Intel 桌面标记），完整映射与子缓存检查仍由装载器处理。
-已有的 `cider_session_test run --session DIR -- cider --arch arm64e --session-dir DIR --dyld -- PROGRAM`
-会保留会话监督和日志输出；其中 `cider` 应使用实际的绝对路径。
-`ui/launcher.py` CLI JSON 配置也接受可选的 `"arch": "arm64e"` 和
-`"sessionDir": "/path/to/cider-session"`（提供会话时不再需要 `rootDir`）。
-如果需要由已有的管理器创建一次私有 CLI 会话（以下为合法、自备的系统材料路径，
-非下载或缓存修改步骤）：
+静态程序不能直接传宿主路径，也不能用 `--root` 或带有固件材料标记的会话。运行器会先检查会话锁、根目录、VFS 和 profile，检查没过就不会执行程序。
+
+### 准备和复用会话
+
+直接传 `--root` 时，运行器通过根目录文件描述符和受限 VFS 访问文件。传 `--session-dir` 时，它会用会话里准备好的 `root/`，也会和会话管理器共用同一把锁。ARM64e 会话不会写入 Intel 设备配置。
+
+如果你已经有了会话，在 `ui/launcher.py` 使用的 CLI 配置中填上 `"arch": "arm64e"` 和 `"sessionDir": "/path/to/cider-session"` 即可。这样就不用再填 `rootDir` 了。
+
+想从头建一个？把 `ARM64E_ROOT` 设为你自己的 macOS 根目录，确保 `fwprep` 在 `PATH` 里，下面的 `out` 指向你编译了 `cider` 和 `cider_session_test` 的目录。最后一条命令让会话管理器负责监督和记录日志，所以这里用 `realpath` 把运行器路径转成了绝对路径。
 
 ```sh
-SESSION=$(build/ports/session/cider_session_test create --source "$ARM64E_ROOT")
+out=build/arm64-unicorn  # 指向已启用 UnRosetta2 的构建目录
+SESSION=$("$out/session/cider_session_test" create --source "$ARM64E_ROOT")
 fwprep prepare-session -arch arm64e -root "$ARM64E_ROOT" -session-dir "$SESSION"
-build/ports/session/cider_session_test run --session "$SESSION" -- \
-  "$(realpath build/ports/upstream/cider)" --arch arm64e --session-dir "$SESSION" --dyld -- /bin/program
+"$out/session/cider_session_test" run --session "$SESSION" -- \
+  "$(realpath "$out/upstream/cider")" --arch arm64e --session-dir "$SESSION" --dyld -- /bin/program
 ```
 
-预检要求源根和私有根的系统 build、所选 dyld CPU subtype 及主缓存 UUID 一致；
-不会把不同目录的缓存片段拼接，也不会为缺少的材料生成替代品。
-描述符存在时，所请求架构与描述符必须一致，并由实际 CLI 装载器再次核对映射的缓存
-UUID、dyld subtype 和预检过的 SystemVersion.plist 内容摘要；无标记的旧 Intel 会话仍按原方式启动。ARM64e 无标记会话仅作为
-显式选择架构的 CLI 兼容模式，不视为已完成材料预检。当前 Go 材料预检
-采用受限的文件打开语义，拒绝指向根外的符号链接。它不是签名或完整子缓存验收。
+### 预检到底查了什么？
 
-ARM64e 的完整 launchd、交互桌面和 GPU 加速仍未验收。宿主面板及图形传输的
-独立测试通过不代表 ARM64 客体桌面已经可用；请勿把 CLI 验收当作桌面验收。
+`fwprep prepare-session -arch arm64e` 会比较源根和会话里的系统 build、dyld CPU subtype 和主缓存 UUID。它会拒绝指向根目录外的符号链接，也不会替你拼接不同目录里的缓存或者补齐缺失的文件。
 
-## CLI 与输出
+预检结果写在会话目录的 `guest.materials` 里。原始系统文件保持不变，也不会生成 Intel 桌面标记。注意，这一步只做 CLI 所需的检查。签名验证不在其中，完整映射和子缓存检查还得等装载器来做。
+
+如果有 `guest.materials`，指定的架构必须和文件里的记录一致。实际装载时，运行器还会再核对映射的缓存 UUID、dyld subtype 和 `SystemVersion.plist` 的内容摘要。
+
+手里还有没这个文件的老会话？Intel 会话照常启动。ARM64e 会话得显式指定架构才能按兼容模式运行，别把这当成预检已经通过了。
+
+想试 ARM64e 桌面的话，请用[独立启动脚本](../../docs/unrosetta2.md#桌面实验)。桌面能跑起来，流畅度还得继续优化。图形启动器目前只支持 ARM64e 命令行程序。
+
+## 旧版 cider-legacy 的 CLI 与输出
+
+下面保留了 Phase 1A 和 1B 的实现细节，方便对照老代码。只用主运行器的话，读到这里就可以了。旧文档里的 `cider` 指现在的 `cider-legacy`。
 
 - 用法：
   - `cider [--load-only] [--root <rootfs-dir>] <macho-path>`

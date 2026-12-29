@@ -1,9 +1,62 @@
-# Known issues
+# Cider Framework 已知问题与排查
+
+如果 Cider 在你的机器上跑不起来，先看看下面有没有你碰到的情况。没找到也欢迎[提 Issue](#报告-cider-问题)！文末还保留了 [iDroid 的上游记录](#idroid-上游记录)，在 x86_64 Linux 上跑 Cider 不用对照那张手机 GPU 表。
+
+## 命令行启动失败
+
+| 现象 | 先检查什么 |
+| --- | --- |
+| 连 Intel 版的 `uname` 都跑不起来 | 先照着[首页的例子](README.md#运行-macos-程序)试一次。用 `getconf PAGESIZE` 看看结果是不是 4096，再确认内核支持 Syscall User Dispatch |
+| 创建不了 `.cider-view` | 看看 macOS 根目录的**上一级**能不能写、空间够不够。别急着把系统卷挂成可写，Intel CLI 在旁边创建可写视图就够了 |
+| 明明开了 `CIDER_BUILD_UNROSETTA2=ON`，怎么还提示没开？ | 看一下你跑的是哪个 `cider`。如果按[指南](docs/unrosetta2.md)另建了构建目录，`build/ports/upstream/cider` 很可能还是原来那份 Intel 运行器 |
+| 自己编的 ARM64 静态程序跑不起来 | 检查 `cider-*` 会话目录是不是你的，权限是不是 0700。程序放在会话的 `root/` 下，命令里填客体看到的路径，比如 `/hello.macho` |
+| ARM64e 动态程序在 dyld 阶段退出 | 核对根目录、dyld 切片、主缓存和子缓存是否配套。已有会话还需检查[材料描述符](ports/runner/README.md#arm64e-实验入口) |
+
+## 桌面和显示
+
+### 启动器找不到 DCommon
+
+打开你填给 `CIDER_DCOMMON_DIR` 的目录，看看能不能找到 `Widgets/DButton.qml` 和 `Common/Style.qml`。如果还得再点进一层 DCommon，就把这一层也写进路径里。其他依赖见[图形启动器](README.md#图形启动器)。
+
+### 点了启动，怎么没看到 Intel 桌面？
+
+先确认你在 Wayland 会话里，再去启动器的「调试」页看看日志。如果你开了 GPU Direct，先关掉试一次。普通面板能显示的话，再检查 [Qt Wayland 的 linux-dmabuf 插件](README.md#图形加速)。
+
+### ARM64e 桌面都跑起来了，为什么启动器还说不支持？
+
+桌面确实跑起来了，不过图形启动器这边还只支持 ARM64e 命令行程序。想试桌面请用[独立脚本](docs/unrosetta2.md#桌面实验)。至于卡顿，我们也碰到了，还在优化。
+
+## ARM64e 回归测试
+
+我们在 `f87d9f87` 的本地工作树上用 Clang 和 Unicorn 跑测试时，有两项没过。当时没指定构建类型，换个后端或构建类型是否也能复现，还需要实测。
+
+- `unrosetta2_runtime_wait` 的 `workloop_wake_delete` 返回 91。
+- `unrosetta2_idle_workloops` 在 `idle_workloops_test.cpp` 的 `change()` 中触发断言。
+
+想帮忙复现的话，先按 [Unicorn 构建步骤](docs/unrosetta2.md#unicorn-2)设好 `out` 并配置 CMake，然后在同一个终端里跑下面两条命令。我们也放进了一项 Mach 消息向量测试，方便对照。
+
+```bash
+cmake --build "$out" --target unrosetta2 unrosetta2_idle_workloops unrosetta2_mach_msg2_vector
+ctest --test-dir "$out" --output-on-failure \
+    -R '^unrosetta2_(runtime_wait|idle_workloops|mach_msg2_vector)$'
+```
+
+## 报告 Cider 问题
+
+请把 Cider 提交号、发行版、内核版本、macOS 架构和系统 build 一起带上。你敲了什么命令、最后返回了什么退出码、出错前后打了哪些日志，这些都很有用。
+
+跑的是 ARM64e 的话，麻烦说一下选了哪个后端。遇到显示问题，也请写上显卡、驱动、分辨率和输出模式。贴日志前记得删掉个人信息。固件、共享缓存和整个会话目录就别一起打包发上来了。
+
+---
+
+## iDroid 上游记录
+
+以下保留上游 Android/iOS 项目的原始说明。版本号、设备列表和问题编号均属于 [tiann/iDroid](https://github.com/tiann/iDroid)。
 
 Read this before reporting. Please don't open a new issue for what is listed here; if you have
 something new about one, add it with your logs to the issue named.
 
-## Camera closes on v0.10
+### Camera closes on v0.10
 
 If `ikernel.previous.log` shows `cameracaptured` stopping on
 `-[RgfxRenderCommandEncoder setAlphaTestReferenceValue:]: unrecognized selector`
@@ -13,7 +66,7 @@ The Metal driver now handles that call ([#2962](https://github.com/tiann/iDroid/
 If the whole screen freezes, share logs before restarting iDroid and say whether it
 happened when opening Camera, switching lenses or changing modes.
 
-## First boot stuck (v0.1)
+### First boot stuck (v0.1)
 
 On v0.1, a boot that stays on the Apple logo or "Starting iOS for the first time" has three known
 causes, all fixed in [v0.2](https://github.com/tiann/iDroid/releases/tag/v0.2):
@@ -26,7 +79,7 @@ causes, all fixed in [v0.2](https://github.com/tiann/iDroid/releases/tag/v0.2):
 **Uninstall v0.1 first**, then install the latest release and let it download and prepare the
 firmware again: a system v0.1 prepared does not get the fixes.
 
-## Fixed in v0.5
+### Fixed in v0.5
 
 Seen on v0.4 and fixed in [v0.5](https://github.com/tiann/iDroid/releases/tag/v0.5), which installs
 over it and keeps the iOS system; these need no new issue:
@@ -63,14 +116,14 @@ Still open in v0.5 and on `main`:
   edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
   (Safari's forward) does not reach it for that.
 
-## How long it takes
+### How long it takes
 
 On the test phone (Adreno 840), preparing the firmware takes about two minutes after the download,
 and the first boot reaches the Home Screen in about 40 seconds; later boots take under a minute. A
 first boot still short of the Home Screen after several minutes is stuck, not loading: report it
 with the logs.
 
-## What a device needs
+### What a device needs
 
 The first-run guide checks these; a device with a red item cannot run iDroid for now, and needs
 no issue.
@@ -85,7 +138,7 @@ no issue.
 Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that requirement in
 [v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3) (#20).
 
-## GPU
+### GPU
 
 A device whose GPU cannot draw for iOS is not supported: the setup guide stops at its GPU
 step. CPU rendering can be chosen there. It is slow: animations and scrolling stutter, and
@@ -114,13 +167,13 @@ GPU, give its tracking issue a 👍 or write in
 [Discussions](https://github.com/tiann/iDroid/discussions/categories/ideas), rather than opening
 an issue.
 
-## The signing key
+### The signing key
 
 The project's signing key stays private: any APK signed with it installs as an update over the
 official app. Sign your own builds with your own key and package name
 ([TRADEMARKS.md](TRADEMARKS.md)); the official app's logs need no rebuild (#57).
 
-## How to report
+### How to report
 
 Right after the problem, before reopening the app (each boot overwrites the log), long-press
 iDroid's icon → **Settings** → **Feedback and diagnostics** → **Share logs**. Attach the ZIP to a
