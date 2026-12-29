@@ -212,43 +212,55 @@ void exercise(uint64_t boundary) {
   constexpr std::array<uint64_t, 2> pattern{0x1020304050607080, 0x90a0b0c0d0e0f001};
   for (size_t i = 0; i < widths.size(); ++i) {
     const auto width = widths[i];
+    auto run = [&](uint64_t address, bool write, bool fault) {
+      thread::CpuContext cpu{};
+      cpu.pc = code + 16 * i + (write ? 8 : 0);
+      cpu.sp = guest.sp;
+      cpu.x[0] = address;
+      if (write) {
+        cpu.q[1] = pattern;
+        cpu.x[1] = pattern[0];
+      }
+      const auto result = engine->run(guest, cpu, 32);
+      assert(result.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+      if (fault) {
+        assert(result.error && std::strstr(result.error, write ? "write fault" : "read fault"));
+      } else if (!write) {
+        if (width == 16) assert(cpu.q[1] == pattern);
+        else assert(cpu.x[1] == (pattern[0] & (UINT64_MAX >> (64 - width * 8))));
+      }
+    };
+    // Warm the same load/store sites with every low byte. The next
+    // byte stays nonzero, including when the address is aligned.
+    auto* interior = guest.translate(boundary + 0x500, 256 + width, rw);
+    assert(interior);
+    for (unsigned low = 0; low < 256; ++low) {
+      const auto address = boundary + 0x500 + low;
+      std::memset(interior + low, 0, width + 1);
+      run(address, true, false);
+      assert(!std::memcmp(interior + low, pattern.data(), width));
+      assert(interior[low + width] == 0);
+      run(address, false, false);
+    }
     for (unsigned n = width - 1; n; --n) {
       const auto address = boundary - n;
       assert(!guest.translate(address, width, Read));
-      auto run = [&](bool write, bool fault) {
-        thread::CpuContext cpu{};
-        cpu.pc = code + 16 * i + (write ? 8 : 0);
-        cpu.sp = guest.sp;
-        cpu.x[0] = address;
-        if (write) {
-          cpu.q[1] = pattern;
-          cpu.x[1] = pattern[0];
-        }
-        const auto result = engine->run(guest, cpu, 32);
-        assert(result.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
-        if (fault) {
-          assert(result.error && std::strstr(result.error, write ? "write fault" : "read fault"));
-        } else if (!write) {
-          if (width == 16) assert(cpu.q[1] == pattern);
-          else assert(cpu.x[1] == (pattern[0] & (UINT64_MAX >> (64 - width * 8))));
-        }
-      };
       const auto* bytes = reinterpret_cast<const uint8_t*>(pattern.data());
       std::memcpy(left + 16 - n, bytes, n);
       std::memcpy(right, bytes + n, width - n);
-      run(false, false);
+      run(address, false, false);
       std::memset(left, 0, 16);
       std::memset(right, 0, 16);
-      run(true, false);
+      run(address, true, false);
       assert(!std::memcmp(left + 16 - n, pattern.data(), n));
       assert(!std::memcmp(right, bytes + n, width - n));
       assert(guest.protect(boundary, page, Read) == 0);
-      run(false, false);
+      run(address, false, false);
       std::memset(left, 0, 16);
-      run(true, true);
+      run(address, true, true);
       for (int j = 0; j < 16; ++j) assert(left[j] == 0);
       assert(guest.protect(boundary, page, 0) == 0);
-      run(false, true);
+      run(address, false, true);
       assert(guest.protect(boundary, page, rw) == 0);
     }
   }
