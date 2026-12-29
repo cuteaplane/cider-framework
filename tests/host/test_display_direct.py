@@ -20,7 +20,14 @@ ROOT = Path(__file__).resolve().parents[2]
 CXX = os.environ.get('CXX', 'c++')
 
 HARNESS = r'''
+#include <signal.h>
+#include <poll.h>
+// Intercept at the call site. Fortified glibc can redirect ppoll to
+// __ppoll_chk, leaving a linker wrapper for ppoll unused.
+static int timer_ppoll(pollfd*, nfds_t, const timespec*, const sigset_t*);
+#define ppoll timer_ppoll
 #include "display_out.hpp"
+#undef ppoll
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -29,9 +36,7 @@ HARNESS = r'''
 #include <thread>
 #include <vector>
 #include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
-#include <signal.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -61,6 +66,27 @@ static void check(bool ok, const char* why) {
     std::fprintf(stderr, "FAIL: %s\n", why);
     std::abort();
   }
+}
+
+// Drive the real input loop through delayed ppoll timeouts without
+// depending on the host scheduler. Enabled only after the panel connects.
+static std::atomic<int64_t> fake_ns{0};
+static std::atomic<unsigned> drag_waits{0};
+extern "C" int __real_clock_gettime(clockid_t, timespec*);
+extern "C" int __wrap_clock_gettime(clockid_t id, timespec* ts) {
+  const auto now = fake_ns.load();
+  if (id != CLOCK_MONOTONIC || !now) return __real_clock_gettime(id, ts);
+  *ts = {now / 1000000000, now % 1000000000};
+  return 0;
+}
+static int timer_ppoll(pollfd* fds, nfds_t n, const timespec* ts, const sigset_t* mask) {
+  if (!fake_ns || !ts) return ppoll(fds, n, ts, mask);
+  const int64_t wait = ts->tv_sec * 1000000000LL + ts->tv_nsec;
+  const unsigned i = drag_waits++;
+  // At 20 Hz, absorb a 2 ms overrun but restart after missing a full period.
+  check(wait == (i == 1 ? 48000000 : 50000000), "drag deadline drift or catch-up");
+  fake_ns += wait + (i == 0 ? 2000000 : 60000000);
+  return 0;
 }
 
 static uint32_t le32(const uint8_t* p) {
@@ -300,6 +326,21 @@ void drag_motion(const char* path, const char* setting, bool paced, bool late = 
       check(false, "drag position and buttons");
     }
   };
+  if (setting && std::strcmp(setting, "20") == 0 && !late) {
+    fake_ns = 1000000000;
+    for (int i = 0; i < 5; ++i) {
+      move(i, 1);
+      point(i, 1);
+    }
+    fake_ns = 0;
+    check(drag_waits == 3, "expected three paced movements");
+    move(5, 0);
+    point(5, 0);
+    close(c);
+    close(srv);
+    unlink(path);
+    return;
+  }
   move(0, 1);
   move(1, 1);
   if (late) {
@@ -446,6 +487,7 @@ int main(int argc, char** argv) {
   shown_and_spec();
   input_bridge(argv[1]);
   drag_motion(argv[1], "2", true);
+  drag_motion(argv[1], "20", true);
   drag_motion(argv[1], "6x", false);
   drag_motion(argv[1], "0", false);
   drag_motion(argv[1], "241", false);
@@ -489,7 +531,7 @@ class DisplayDirectTest(unittest.TestCase):
                             '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',
                             '-I', str(ROOT / 'gpu/host'), '-I', str(ROOT / 'kernel'),
                             '-I', str(rvg / 'crates/reims-vgpu-c/include'),
-                            str(cpp), '-Wl,--wrap=write', '-o', str(binary)],
+                            str(cpp), '-Wl,--wrap=write,--wrap=clock_gettime', '-o', str(binary)],
                            check=True, timeout=90)
             result = subprocess.run([str(binary), str(d / 'panel.sock'), str(d / 'queue.sock')],
                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

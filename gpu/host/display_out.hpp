@@ -942,7 +942,11 @@ class DisplayOut {
       out.insert(out.end(), latest.begin(), latest.end());
       if (trace) trace->finish(trace->pending);
       pending = false;
-      next = mono_ns() + period;
+      // Keep the cadence through small ppoll overruns. Restart after a
+      // stall so the next two updates stay at least 7/8 of a period apart.
+      const int64_t now = mono_ns();
+      const bool on_time = next && now >= next && now - next <= period / 8;
+      next = (on_time ? next : now) + period;
     }
 
     void push(const Record& rec, std::vector<uint8_t>& out, PointerTrace* trace) {
@@ -1214,8 +1218,7 @@ class DisplayOut {
       };
       // A full outbound buffer already waits on POLLOUT. Avoid spinning on
       // an expired motion deadline while the socket is backpressured.
-      // Each deadline starts at the previous flush. Rounding the remaining
-      // time up to whole milliseconds accumulates drift over a long drag.
+      // Use the remaining nanoseconds without rounding to milliseconds.
       const int64_t ns = out_off < out.size() ? -1 : drag.wait_ns();
       int pr;
       if (ns < 0) {
