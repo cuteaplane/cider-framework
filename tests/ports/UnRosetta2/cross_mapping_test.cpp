@@ -387,6 +387,81 @@ void load_pair() {
   }
 }
 
+// Vary the number of live values before and after LDP. CASP's last use
+// of x0 must survive spilling those values for the 128-bit host callback.
+void casp_spills() {
+  constexpr uint64_t data = code + 2 * page;
+  std::vector<uint32_t> ops;
+  struct Site {
+    uint64_t start, casp;
+    unsigned live;
+  };
+  std::vector<Site> sites;
+  auto pc = [&] { return code + ops.size() * 4; };
+  auto inc = [&](unsigned i) {
+    ops.push_back(0x91000400u + 33 * (12 + i));  // add xn,xn,#1
+  };
+  for (unsigned before = 0; before <= 14; ++before) {
+    for (unsigned live = before; live <= 14; ++live) {
+      const auto start = pc();
+      for (unsigned i = 0; i < before; ++i) inc(i);
+      ops.push_back(0xa9401402);  // ldp x2,x5,[x0]
+      for (unsigned i = before; i < live; ++i) inc(i);
+      ops.push_back(0xaa0203e4);  // mov x4,x2
+      sites.push_back({start, pc(), live});
+      ops.push_back(0x4864fc06);  // caspal x4,x5,x6,x7,[x0]
+      for (unsigned i = 0; i < live; ++i) inc(i);
+      ops.push_back(svc);
+    }
+  }
+  assert(pc() <= data);
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, 2 * page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  using Pair = std::array<uint64_t, 2>;
+  Pair current{17, 19};
+  std::memcpy(guest.translate(data, sizeof current, Write), current.data(), sizeof current);
+  for (bool deny : {false, true, false}) {
+    assert(guest.protect(data, page, deny ? uint32_t(Read) : rw) == 0);
+    for (const auto& site : sites) {
+      thread::CpuContext cpu{};
+      cpu.pc = site.start;
+      cpu.x[0] = data;
+      cpu.x[6] = current[0] + 3;
+      cpu.x[7] = current[1] + 5;
+      const auto run = engine->run(guest, cpu, 64);
+      assert(run.stop == (deny ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+      assert(cpu.pc == site.casp + (deny ? 0 : 8 + 4 * site.live) && run.pc == cpu.pc);
+      assert(cpu.x[0] == data && cpu.x[2] == current[0]);
+      assert(cpu.x[4] == current[0] && cpu.x[5] == current[1]);
+      assert(cpu.x[6] == current[0] + 3 && cpu.x[7] == current[1] + 5);
+      for (unsigned i = 0; i < site.live; ++i) assert(cpu.x[12 + i] == (deny ? 1 : 2));
+      if (!deny) current = {cpu.x[6], cpu.x[7]};
+      assert(!std::memcmp(guest.translate(data, sizeof current, Read), current.data(), sizeof current));
+    }
+  }
+  // Enter directly at CASPAL with one mismatching half. Both expected
+  // registers must receive the old value and neither half may be stored.
+  for (unsigned half : {0u, 1u}) {
+    thread::CpuContext cpu{};
+    cpu.pc = sites.front().casp;
+    cpu.x[0] = data | 0xab00000000000000ULL;
+    cpu.x[4] = current[0];
+    cpu.x[5] = current[1];
+    ++cpu.x[4 + half];
+    const auto run = engine->run(guest, cpu, 2);
+    assert(run.stop == api::ExecutionStop::Syscall && cpu.pc == sites.front().casp + 8);
+    assert(cpu.x[4] == current[0] && cpu.x[5] == current[1]);
+    assert(!std::memcmp(guest.translate(data, sizeof current, Read), current.data(), sizeof current));
+  }
+}
+
 // Fill several cold pages, then revisit each translated block with a different
 // path through its misalignment test, callback, abort and return branches.
 void many_table_fallbacks() {
@@ -437,6 +512,7 @@ void many_table_fallbacks() {
 }  // namespace
 
 int main() {
+  casp_spills();
   load_pair();
   many_table_fallbacks();
   mixed_width_registers();

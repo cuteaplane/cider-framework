@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2022 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -926,20 +926,25 @@
+ void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     if (!conf.fastmem_pointer) {
+-        constexpr u32 stack_space = 32 + ABI_SHADOW_SPACE;
++        constexpr u32 stack_space = 48 + ABI_SHADOW_SPACE;
+         const auto vaddr = ctx.reg_alloc.UseGpr(args[1]);
+         const auto expected = ctx.reg_alloc.UseXmm(args[2]);
+         const auto desired = ctx.reg_alloc.UseXmm(args[3]);
+         const auto result = ctx.reg_alloc.ScratchXmm();
++        // HostCall can spill a live caller-saved GPR into the register
++        // holding the last use of vaddr once the allocation scope ends.
++        // Snapshot all three inputs first. RegAlloc accounts for this
++        // reservation when addressing its own spills during call setup.
++        ctx.reg_alloc.AllocStackSpace(stack_space);
++        code.mov(qword[rsp + ABI_SHADOW_SPACE + 32], vaddr);
++        code.movups(xword[rsp + ABI_SHADOW_SPACE], expected);
++        code.movups(xword[rsp + ABI_SHADOW_SPACE + 16], desired);
+         ctx.reg_alloc.EndOfAllocScope();
+
+         ctx.reg_alloc.HostCall(nullptr);
+-        ctx.reg_alloc.AllocStackSpace(stack_space);
+-        code.mov(code.ABI_PARAM2, vaddr);
++        code.mov(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + 32]);
+         code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
+         code.lea(code.ABI_PARAM4, ptr[rsp + ABI_SHADOW_SPACE + 16]);
+-        code.movups(xword[code.ABI_PARAM3], expected);
+-        code.movups(xword[code.ABI_PARAM4], desired);
+         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
+         code.CallFunction(&AtomicCAS128Fallback);
+         code.movups(result, xword[rsp + ABI_SHADOW_SPACE]);
