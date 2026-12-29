@@ -4,6 +4,7 @@
 
     python3 scripts/unrosetta2-frame-report.py logs/gpu-host.log --drag boost-00-0-20.txt
     python3 scripts/unrosetta2-frame-report.py logs/gpu-host.log --boot-log logs/boot.log --timeline
+    python3 scripts/unrosetta2-frame-report.py logs/gpu-host.log --boot-log logs/boot.log --adjacent
     python3 scripts/unrosetta2-frame-report.py logs/gpu-host.log --start 75900.16780436 --end 75904.16787478
     python3 scripts/unrosetta2-frame-report.py - --start-ns 75900167804360 --end-ns 75904167874780 --timeline
 
@@ -23,6 +24,7 @@ import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import ExitStack
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -32,6 +34,7 @@ import sys
 STAMPS = ("start_ns", "ready_ns", "locked_ns", "posted_ns", "observed_ns", "returned_ns", "end_ns")
 REPLY_KIND = {"drawn": "idcp", "shown": "complete", "refused": "refused"}
 STATES = (*REPLY_KIND, "pending", "none")
+ADJACENT_GROUPS = ("all", "same_surface", "changed_surface")
 MARKER = re.compile(r"(?:^|\s)(frame(?:-reply|-pointer|-pointer-loss)?):\s*")
 BOOT_MARKER = re.compile(r"(?:^|\s)(frame-(?:swap|hid)):\s*")
 NOTES = [
@@ -233,7 +236,7 @@ def read_log(lines, start, end, boot=()):
     return sorted(frames, key=lambda f: f["end_ns"]), records, inputs
 
 
-def distribution(samples):
+def distribution(samples, *, include_min=False):
     values = sorted(samples)
     n = len(values)
     if not n:
@@ -242,9 +245,12 @@ def distribution(samples):
     def ms(t):
         return round(t / 1_000_000, 6)
 
-    return dict(n=n, mean=ms(sum(values) / n), p50=ms(median(values)),
-                p90=ms(values[(90 * n - 1) // 100]), p99=ms(values[(99 * n - 1) // 100]),
-                max=ms(values[-1]))
+    result = dict(n=n, mean=ms(sum(values) / n), p50=ms(median(values)),
+                  p90=ms(values[(90 * n - 1) // 100]), p99=ms(values[(99 * n - 1) // 100]),
+                  max=ms(values[-1]))
+    if include_min:
+        result["min"] = ms(values[0])
+    return result
 
 
 def confirmed(frame):
@@ -256,6 +262,79 @@ def confirmed(frame):
     if frame["state"] == "drawn":
         return frame["result"] in (4, 5)
     return frame["result"] == 3
+
+
+def in_wait(frame, reply):
+    return 0 < frame["posted_ns"] <= reply["seen_ns"] <= frame["observed_ns"]
+
+
+def previous_phase(frame, name, next_entry):
+    reply = frame["replies"].get(name)
+    if not reply or reply["seen_ns"] < frame["posted_ns"]:
+        return "unknown"
+    if reply["seen_ns"] <= frame["adapter"]["return_ns"]:
+        return "by_return"
+    return "in_gap" if reply["seen_ns"] <= next_entry else "after_entry"
+
+
+def adjacent_stats(frames, timeline=False):
+    """Compare consecutive recorded Ends A, B. Never join across an excluded row."""
+    counts = Counter(candidates=0, unmatched_or_unconfirmed=0, invalid_reply=0,
+                     unordered_or_overlapping=0, pairs=0)
+    metrics = ("prev_post_to_seen", "return_to_entry", "entry_to_post", "post_to_seen",
+               "post_to_idcp", "post_to_complete", "seen_to_rpc_return", "entry_to_rpc_return")
+    samples = {g: {k: [] for k in metrics} for g in ADJACENT_GROUPS}
+    consecutive = Counter()
+    previous = {g: {k: Counter(by_return=0, in_gap=0, after_entry=0, unknown=0)
+                    for k in ("idcp", "complete")} for g in ADJACENT_GROUPS}
+    for a, b in zip(frames, islice(frames, 1, None)):
+        if a.get("drag_index") != b.get("drag_index"):
+            continue
+        counts["candidates"] += 1
+        if not all(f.get("adapter", {}).get("host") and confirmed(f) for f in (a, b)):
+            counts["unmatched_or_unconfirmed"] += 1
+            continue
+        old = a["replies"].get(REPLY_KIND[a["state"]])
+        kind = REPLY_KIND[b["state"]]
+        new = b["replies"].get(kind)
+        if not old or not new or not in_wait(a, old) or not in_wait(b, new):
+            counts["invalid_reply"] += 1
+            continue
+        returned = a["adapter"]["return_ns"]
+        entry, end = b["adapter"]["entry_ns"], b["adapter"]["return_ns"]
+        if a["seq"] >= b["seq"] or returned > entry:
+            counts["unordered_or_overlapping"] += 1
+            continue
+        counts["pairs"] += 1
+        if timeline:
+            b["previous_seq"] = a["seq"]
+        # Both replies can arrive, in either order. Only the state observed
+        # by B's waiter defines B's synchronous wait. Track A's tail separately.
+        phases = {name: previous_phase(a, name, entry) for name in ("idcp", "complete")}
+        wait = new["seen_ns"] - b["posted_ns"]
+        for group in ("all", "same_surface" if a["surface"] == b["surface"] else "changed_surface"):
+            consecutive[group] += b["seq"] == a["seq"] + 1
+            for name, phase in phases.items():
+                previous[group][name][phase] += 1
+            times = samples[group]
+            times["prev_post_to_seen"].append(old["seen_ns"] - a["posted_ns"])
+            times["return_to_entry"].append(entry - returned)
+            times["entry_to_post"].append(b["posted_ns"] - entry)
+            times["post_to_seen"].append(wait)
+            times["post_to_" + kind].append(wait)
+            times["seen_to_rpc_return"].append(end - new["seen_ns"])
+            times["entry_to_rpc_return"].append(end - entry)
+
+    result = dict(counts=dict(counts))
+    total = sum(samples["all"]["post_to_seen"])
+    for group, times in samples.items():
+        sums = {key: sum(values) for key, values in times.items()}
+        result[group] = dict(
+            pairs=len(times["post_to_seen"]), consecutive_seq=consecutive[group],
+            previous=previous[group], total_ns=sums,
+            wait_share_pct=round(100 * sums["post_to_seen"] / total, 3) if total else None,
+            ms={key: distribution(values, include_min=True) for key, values in times.items()})
+    return result
 
 
 def input_stats(inputs):
@@ -391,7 +470,7 @@ def summarize(frames, records, start, end, inputs=(), windows=()):
             counts["missing_" + kind + "_stamp"] += 1
             continue
         seen, notify = reply["seen_ns"], reply["notify_ns"]
-        if not post or not observed or not post <= seen <= observed:
+        if not in_wait(frame, reply):
             counts["reply_outside_wait"] += 1
             continue
         interval("post_to_" + kind, post, seen)
@@ -490,6 +569,21 @@ def print_summary(report):
             if stats["n"]:
                 values = " ".join(f"{stats[k]:11.6f}" for k in ("mean", "p50", "p90", "p99", "max"))
             print(f"{label:<23} {stats['n']:7} {values}")
+    if "adjacent" in report:
+        pairs = report["adjacent"]
+        print("\nadjacent", " ".join(f"{k}={v}" for k, v in pairs["counts"].items()))
+        for key in ADJACENT_GROUPS:
+            group = pairs[key]
+            print(f"\n{key} pairs={group['pairs']} consecutive_seq={group['consecutive_seq']}"
+                  f" wait_share_pct={group['wait_share_pct']}")
+            for kind, phases in group["previous"].items():
+                print("previous_" + kind, " ".join(f"{k}={v}" for k, v in phases.items()))
+            print(f"{'ms':<23} {'n':>7} {'sum':>13} {'min':>11} {'p50':>11} {'p90':>11} {'max':>11}")
+            for label, stats in group["ms"].items():
+                if not stats["n"]:
+                    continue
+                values = " ".join(f"{stats[k]:11.6f}" for k in ("min", "p50", "p90", "max"))
+                print(f"{label:<23} {stats['n']:7} {group['total_ns'][label] / 1e6:13.6f} {values}")
     print()
     print(*report["notes"], sep="\n")
 
@@ -503,9 +597,13 @@ def main():
         group.add_argument("--" + name, type=seconds, dest=name, help="absolute monotonic seconds")
         group.add_argument("--" + name + "-ns", type=uint, dest=name, help="absolute monotonic nanoseconds")
     parser.add_argument("--drag", type=Path, action="append", help="select down/up seconds, repeat for disjoint drags")
+    parser.add_argument("--adjacent", action="store_true",
+                        help="compare adjacent SwapEnd waits by surface ID (requires --boot-log)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable summary")
     parser.add_argument("--timeline", action="store_true", help="include ordered requests and replies in JSON")
     args = parser.parse_args()
+    if args.adjacent and not args.boot_log:
+        parser.error("--adjacent requires --boot-log")
     start, end = args.start, args.end
     windows = []
     try:
@@ -534,6 +632,15 @@ def main():
         frames = select_drags(frames, "end_ns", windows)
         inputs = select_drags(inputs, "enter_ns", windows)
     report = summarize(frames, records, start, end, inputs, windows if len(windows) > 1 else ())
+    if args.adjacent:
+        report["adjacent"] = adjacent_stats(frames, args.timeline)
+        report["notes"].extend([
+            "Adjacent pairs A,B use consecutive recorded Ends within a drag. Missing records can hide requests.",
+            "Previous replies are seen by A's RPC return, in (return, B entry], after B entry or unknown.",
+            "Return to entry is A's RPC return to B's adapter entry. Other times except prev use B.",
+            "Seen matches the observed reply. Wait share uses summed B post to seen across eligible pairs.",
+            "Surface IDs and consecutive host sequence numbers do not establish content changes or GPU work.",
+        ])
     if args.timeline:
         report["timeline"] = frames
         report["input_timeline"] = inputs

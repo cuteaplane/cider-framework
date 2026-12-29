@@ -180,6 +180,8 @@ python3 scripts/unrosetta2-frame-report.py "$state/logs/gpu-host.log" \
 多个区间必须互不重叠。请求按结束时刻归入左闭右开区间，输入按进入时刻归入，
 晚到的回复仍与原请求配对。频率分母为所有拖动时长之和，间隔统计排除拖动之间的停顿。
 `--timeline` 额外输出逐条 JSON，多个区间的 `drag_index` 从零开始，按时间排序。
+带上 `--boot-log` 和 `--adjacent` 可[比较相邻请求的等待](../tests/ports/UnRosetta2/frame_report.md)。
+报告按 IOSurface ID 是否改变分组。表面编号相同仍可能有新的写入，编号变化也不能证明发生了绘制。
 `rpc_with_peer` 只表示提交前观察到了其他可运行客体线程。要确认能否安全重叠执行，
 还需检查锁、事件和表面生命周期。HID 入队和宿主确认都无法单独说明窗口实际移动时间。
 

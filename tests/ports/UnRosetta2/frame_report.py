@@ -86,6 +86,71 @@ class FrameReport(unittest.TestCase):
                                              a.replace("raw_waits=2", "raw_waits=0")])
                          ["log"]["malformed_boot"], 3)
 
+    def test_adjacent_pairs_follow_end_and_observed_state(self):
+        lines = [frame(31) + " swap_id=4", reply(31, "idcp", 22, 23), reply(31, "complete", 51),
+                 frame(32, "shown", offset=50*MS) + " swap_id=5", reply(32, "complete", 70, 71),
+                 reply(32, "idcp", 112), frame(38, surface=9, offset=106*MS) + " swap_id=7",
+                 reply(38, "complete", 128), reply(38, "idcp", 134, 135)]
+        boot = [adapter(7, 9, 106*MS), adapter(4), adapter(5, offset=50*MS)]
+        self.assertNotIn("adjacent", self.combined(lines, boot))
+        report = self.combined(lines[::-1], boot, "--adjacent")
+        self.assertEqual([f.get("previous_seq") for f in report["timeline"]], [None, 31, 32])
+        data = report["adjacent"]
+        self.assertEqual(data["counts"]["pairs"], 2)
+        same, change, both = data["same_surface"], data["changed_surface"], data["all"]
+        self.assertEqual((same["consecutive_seq"], change["consecutive_seq"]), (1, 0))
+        self.assertEqual((same["wait_share_pct"], change["wait_share_pct"]), (25, 75))
+        self.assertEqual(both["previous"]["complete"], dict(by_return=1, in_gap=1, after_entry=0, unknown=0))
+        self.assertEqual(change["previous"]["idcp"]["after_entry"], 1)
+        self.assertEqual(same["ms"]["post_to_idcp"], {"n": 0})
+        self.assertEqual(same["ms"]["post_to_complete"]["p50"], 4)
+        self.assertEqual(change["ms"]["post_to_idcp"]["p50"], 12)
+        self.assertEqual(both["ms"]["return_to_entry"]["min"], 6)
+        self.assertEqual(both["ms"]["return_to_entry"]["p50"], 9)
+        self.assertEqual(both["total_ns"], {k: v*MS for k, v in dict(
+            prev_post_to_seen=10, return_to_entry=18, entry_to_post=30, post_to_seen=16,
+            post_to_idcp=12, post_to_complete=4, seen_to_rpc_return=42, entry_to_rpc_return=88).items()})
+
+    def test_adjacent_rejections_break_the_chain(self):
+        ends = [frame(1) + " swap_id=1", reply(1, "idcp", 20),
+                frame(3, offset=100*MS) + " swap_id=3", reply(3, "idcp", 120)]
+        boot = [adapter(1), adapter(2, offset=50*MS), adapter(3, offset=100*MS)]
+        mid = frame(2, offset=50*MS) + " swap_id=2"
+        for row, extra, reason in [
+                (frame(2, offset=50*MS), [], "unmatched_or_unconfirmed"),
+                (mid.replace("drawn", "pending"), [], "unmatched_or_unconfirmed"),
+                (mid, [], "invalid_reply"),
+                (mid, [reply(2, "idcp", 81)], "invalid_reply"),
+                (mid, [reply(2, "idcp", 75)] * 2, "invalid_reply")]:
+            with self.subTest(row=row, extra=extra):
+                data = self.combined(ends + [row] + extra, boot, "--adjacent")["adjacent"]
+                self.assertEqual(data["counts"][reason], 2)
+                self.assertEqual(data["all"]["pairs"], 0)
+                self.assertIsNone(data["all"]["wait_share_pct"])
+        for seq, offset in [(2, 42), (5, 50)]:
+            lines = ends + [frame(seq, offset=offset*MS) + " swap_id=2", reply(seq, "idcp", offset+20)]
+            boot[1] = adapter(2, offset=offset*MS)
+            data = self.combined(lines, boot, "--adjacent")["adjacent"]
+            self.assertEqual(data["counts"]["unordered_or_overlapping"], 1)
+            self.assertEqual(data["all"]["pairs"], 1)
+            self.assertEqual(data["all"]["previous"]["complete"]["unknown"], 1)
+
+    def test_adjacent_zero_wait_and_text(self):
+        lines = [frame(1) + " swap_id=1", reply(1, "idcp", 16),
+                 frame(2, offset=44*MS) + " swap_id=2", reply(2, "idcp", 60)]
+        self.assertIn("--boot-log", invoke(lines, "--adjacent").stderr)
+        boot = [adapter(1), adapter(2, offset=44*MS)]
+        both = self.combined(lines, boot, "--adjacent")["adjacent"]["all"]
+        self.assertEqual(both["ms"]["return_to_entry"]["max"], 0)
+        self.assertIsNone(both["wait_share_pct"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "boot.log"
+            path.write_text("\n".join(boot))
+            text = invoke(lines, "--boot-log", str(path), "--adjacent")
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("same_surface pairs=1", text.stdout)
+            self.assertIn("changed_surface pairs=0", text.stdout)
+
     def test_adapter_rejects_missing_ambiguous_or_outside_rpc(self):
         lines = [frame(1) + " swap_id=4", frame(2) + " swap_id=5", frame(3) + " swap_id=5",
                  frame(4) + " swap_id=6", frame(5), frame(6, op="swap", result="0x5") + " swap_id=7"]
@@ -235,6 +300,13 @@ class FrameReport(unittest.TestCase):
                                 ("adapter_ms", "entry"), ("input_ms", "hid")]:
                 stats = d[table][name + "_interval"]
                 self.assertEqual((stats["n"], stats["max"]), (2, 50))
+            replies = [reply(i, "idcp", t+20) for i, t in enumerate(offsets, 1)]
+            report = self.combined(lines + replies, boot, *args, "--adjacent")
+            self.assertEqual([f.get("previous_seq") for f in report["timeline"]], [None, 1, None, 4])
+            adj = report["adjacent"]
+            self.assertEqual(adj["counts"]["candidates"], 2)
+            self.assertEqual(adj["all"]["ms"]["return_to_entry"]["max"], 6)
+            self.assertEqual(adj["all"]["previous"]["complete"]["unknown"], 2)
             second.write_text("down 0.140\nup 0.200\n")
             self.assertIn("overlap", invoke(lines, *args).stderr)
             second.write_text("down 0.141\nup 0.200\n")
