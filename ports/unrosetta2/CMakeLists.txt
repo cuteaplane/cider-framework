@@ -72,6 +72,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-cold-memory.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-fault-registers.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-atomics.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-load-pair.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch")
     if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-native-loops.patch")

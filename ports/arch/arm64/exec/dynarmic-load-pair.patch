@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016, 2022 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -322,4 +322,5 @@
+
+     // Memory access helpers
++    bool EmitLoadPair64(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low);
+     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+     void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2);
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -448,5 +448,8 @@
+
+         // Call the relevant Emit* member function.
+-        switch (inst->GetOpcode()) {
++        if (op == IR::Opcode::A64ReadMemory64 && std::next(iter) != block.end() &&
++            EmitLoadPair64(ctx, inst, &*std::next(iter))) {
++            inst = &*++iter;
++        } else switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)            \
+     case IR::Opcode::name:                 \
+--- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -435,4 +435,57 @@
+ }
+
++// The A64 frontend emits a 64-bit LDP as high then low. Keep that order
++// and use the same page bias only when all 16 bytes pass one table check.
++bool A64EmitX64::EmitLoadPair64(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low) {
++    if (low->GetOpcode() != IR::Opcode::A64ReadMemory64 ||
++        !conf.page_table || !conf.writable_page_table_offset || conf.fastmem_pointer ||
++        conf.shared_translations || !conf.check_halt_on_memory_access ||
++        !conf.absolute_offset_page_table || conf.silently_mirror_page_table ||
++        conf.very_verbose_debugging_output ||
++        !(conf.detect_misaligned_access_via_page_table & 128) ||
++        !conf.only_detect_misalignment_via_page_table_on_page_boundary ||
++        high->GetArg(0).GetU64() != low->GetArg(0).GetU64() ||
++        high->GetArg(2).GetAccType() != IR::AccType::NORMAL ||
++        low->GetArg(2).GetAccType() != IR::AccType::NORMAL ||
++        high->GetArg(1).IsImmediate() || low->GetArg(1).IsImmediate()) {
++        return false;
++    }
++    const auto* add = high->GetArg(1).GetInst();
++    if (add->GetOpcode() != IR::Opcode::Add64 || add->GetArg(0).IsImmediate() ||
++        add->GetArg(0).GetInst() != low->GetArg(1).GetInst() ||
++        !add->GetArg(1).IsImmediate() || add->GetArg(1).GetU64() != 8 ||
++        !add->GetArg(2).IsImmediate() || add->GetArg(2).GetU1()) {
++        return false;
++    }
++
++    auto hi_args = ctx.reg_alloc.GetArgumentInfo(high);
++    auto lo_args = ctx.reg_alloc.GetArgumentInfo(low);
++    const auto upper = ctx.reg_alloc.UseGpr(hi_args[1]);
++    const auto base = ctx.reg_alloc.UseGpr(lo_args[1]);
++    const auto hi = ctx.reg_alloc.ScratchGpr();
++    const auto lo = ctx.reg_alloc.ScratchGpr();
++    const auto read_hi = read_fallbacks.at(std::make_tuple(false, 64, upper.getIdx(), hi.getIdx()));
++    const auto read_lo = read_fallbacks.at(std::make_tuple(false, 64, base.getIdx(), lo.getIdx()));
++    const auto abort = GenSharedLabel(), end = GenSharedLabel();
++    // Keep the optional boundary check and both scalar callbacks together.
++    // Either half can fault before any destination or writeback is committed.
++    ctx.deferred_emits.emplace_back([this] { code.BeginCold(160); });
++    const auto address = EmitVAddrLookup(code, ctx, 128, *abort, base, true);
++    code.mov(hi, qword[address + 8]);
++    code.mov(lo, qword[address]);
++    code.L(*end);
++    ctx.deferred_emits.emplace_back([=, this, &ctx] {
++        code.L(*abort);
++        code.call(read_hi);
++        EmitCheckMemoryAbort(ctx, high);
++        code.call(read_lo);
++        EmitCheckMemoryAbort(ctx, low, end.get());
++        code.EndCold();
++    });
++    ctx.reg_alloc.DefineValue(high, hi);
++    ctx.reg_alloc.DefineValue(low, lo);
++    return true;
++}
++
+ void A64EmitX64::EmitA64ReadMemory64(A64EmitContext& ctx, IR::Inst* inst) {
+     EmitMemoryRead<64, &A64::UserCallbacks::MemoryRead64>(ctx, inst);

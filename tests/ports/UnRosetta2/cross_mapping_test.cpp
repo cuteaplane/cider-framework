@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <span>
 
@@ -321,6 +322,71 @@ void exercise(uint64_t boundary) {
   assert(guest.deallocate(boundary, page) == 0);
   read_pair(boundary, true);
 }
+// The frontend reads the high half of LDP first. A fault in either half
+// must preserve both destinations and the post-indexed base, even with XZR.
+void load_pair() {
+  constexpr uint64_t data = code + page;
+  constexpr uint64_t boundary = data + page;
+  constexpr std::array<uint32_t, 4> ops{
+      0xa8c10801, svc,   // ldp x1,x2,[x0],#16
+      0xa8c17c01, svc};  // ldp x1,xzr,[x0],#16
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw},
+      {boundary, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  std::array<uint8_t, 48> bytes{};
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = 3 * i + 1;
+  std::memcpy(guest.translate(boundary - 32, 32, Write), bytes.data(), 32);
+  std::memcpy(guest.translate(boundary, 16, Write), bytes.data() + 32, 16);
+  auto check = [&](size_t left, bool discard, uint64_t tag, int fault_offset) {
+    const auto pc = code + (discard ? 8 : 0);
+    const auto address = (boundary - left) | tag;
+    thread::CpuContext cpu{};
+    cpu.pc = pc;
+    cpu.x[0] = address;
+    cpu.x[1] = cpu.x[2] = UINT64_MAX;
+    cpu.nzcv = 0xa0000000;
+    const auto run = engine->run(guest, cpu, 2);
+    assert(run.pc == cpu.pc && cpu.nzcv == 0xa0000000);
+    if (fault_offset >= 0) {
+      assert(run.stop == api::ExecutionStop::Fault && cpu.pc == pc);
+      assert(cpu.x[0] == address && cpu.x[1] == UINT64_MAX && cpu.x[2] == UINT64_MAX);
+      char expected[80];
+      std::snprintf(expected, sizeof expected, "read fault at %#llx (size 8)",
+                    static_cast<unsigned long long>(address + fault_offset));
+      assert(run.error && std::strstr(run.error, expected));
+    } else {
+      uint64_t values[2];
+      std::memcpy(values, bytes.data() + 32 - left, sizeof values);
+      assert(run.stop == api::ExecutionStop::Syscall && cpu.pc == pc + 8);
+      assert(cpu.x[0] == address + 16 && cpu.x[1] == values[0]);
+      assert(cpu.x[2] == (discard ? UINT64_MAX : values[1]));
+    }
+  };
+  for (auto rights : {rw, uint32_t(Read), 0u, rw}) {
+    assert(guest.protect(data, page, rights) == 0);
+    assert(guest.protect(boundary, page, rights) == 0);
+    for (size_t left = 0; left <= 32; ++left) {
+      for (bool discard : {false, true}) {
+        check(left, discard, 0, rights ? -1 : 8);
+        check(left, discard, 0xab00000000000000ULL, rights ? -1 : 8);
+      }
+    }
+  }
+  for (bool deny_high : {true, false}) {
+    assert(guest.protect(data, page, deny_high ? rw : 0) == 0);
+    assert(guest.protect(boundary, page, deny_high ? 0 : rw) == 0);
+    for (size_t left = 1; left < 16; ++left)
+      for (bool discard : {false, true}) check(left, discard, 0, deny_high || left > 8 ? 8 : 0);
+  }
+}
+
 // Fill several cold pages, then revisit each translated block with a different
 // path through its misalignment test, callback, abort and return branches.
 void many_table_fallbacks() {
@@ -371,6 +437,7 @@ void many_table_fallbacks() {
 }  // namespace
 
 int main() {
+  load_pair();
   many_table_fallbacks();
   mixed_width_registers();
   table_atomics();
