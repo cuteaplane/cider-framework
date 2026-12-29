@@ -76,7 +76,8 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-load-pair.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-casp-inputs.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-register-cycles.patch")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-register-cycles.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-index.patch")
     if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-native-loops.patch")
       set(_native_loops ON)

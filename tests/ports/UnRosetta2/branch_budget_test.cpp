@@ -173,6 +173,50 @@ void compare_and_branch() {
     }
   }
 }
+// More targets than the initial lock-free table could hold. Private JITs
+// must keep resolving indirect hits from their regular block descriptors,
+// including after a single executable page is rewritten.
+void private_dispatch_growth() {
+  constexpr size_t count = 16384;
+  constexpr uint64_t targets = code + page;
+  constexpr uint32_t rx = Read | Execute;
+  constexpr std::array<uint32_t, 2> branch{0xd61f0040, svc};  // br x2
+  std::vector<uint32_t> ops;
+  for (uint32_t i = 0; i < count; ++i) {
+    ops.push_back(0xd2800001 | (i << 5));  // mov x1,#i
+    ops.push_back(svc);
+  }
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, rx, std::as_bytes(std::span(branch)), -1, 0, rx},
+      {targets, 8 * count, rx, std::as_bytes(std::span(ops)), -1, 0, rx | Write}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  auto check = [&](size_t index, uint64_t expected) {
+    thread::CpuContext cpu{};
+    cpu.pc = code;
+    cpu.x[1] = UINT64_MAX;
+    cpu.x[2] = targets + index * 8;
+    const auto run = engine->run(guest, cpu, 3);
+    assert(run.stop == api::ExecutionStop::Syscall);
+    assert(cpu.x[1] == expected && run.pc == cpu.pc && cpu.pc == cpu.x[2] + 8);
+  };
+  for (size_t i = 0; i < count; ++i) check(i, i);
+  constexpr size_t changed = count / 2;
+  constexpr uint64_t address = targets + 8 * changed;
+  check(changed, changed);
+  assert(guest.protect(address, page, rw) == 0);
+  constexpr uint32_t replacement = 0xd28000e1;  // mov x1,#7
+  auto* bytes = guest.translate(address, sizeof replacement, Write);
+  assert(bytes);
+  std::memcpy(bytes, &replacement, sizeof replacement);
+  assert(guest.protect(address, page, rx) == 0);
+  for (size_t i = count; i-- > 0;) check(i, i == changed ? 7 : i);
+}
+
 // BR, BLR and RET publish their destination before the dispatcher probes
 // its cache. Even a hit must return to the scheduler at the slice boundary.
 void indirect_budget() {
@@ -228,6 +272,7 @@ void indirect_budget() {
 int main() {
   lookup_fpsr();
   indirect_budget();
+  private_dispatch_growth();
   relink_after_write();
   bit_loop();
   compare_and_branch();

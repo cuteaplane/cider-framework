@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/block_of_code.h
++++ b/dynarmic/backend/x64/block_of_code.h
+@@ -39,4 +39,5 @@
+     bool host_call_stack = false;  // x86Sim: guest calls are host calls (A64EmitX64::EmitCallTerminal)
+     bool register_cycles = false;
++    bool private_block_index = false;
+ };
+
+@@ -127,4 +128,6 @@
+     void UpdateTicks();
+
++    bool PrivateBlockIndex() const { return cb.private_block_index; }
++
+     // Select at emission time. The dispatcher and every block must use the
+     // same operand, including single-step, callback and early return paths.
+--- a/dynarmic/backend/x64/a64_interface.cpp
++++ b/dynarmic/backend/x64/a64_interface.cpp
+@@ -85,4 +85,8 @@
+         conf.enable_cycle_counting && conf.page_table && conf.writable_page_table_offset &&
+             !conf.shared_translations && conf.pinned_regs[0] < 0,
++        // Private split-table JITs always dispatch through GetBasicBlock.
++        // The shared dispatcher and interpreter can use LookupEntrypoint.
++        conf.page_table && conf.writable_page_table_offset &&
++            !conf.shared_translations && !conf.interpret_threshold,
+     };
+ }
+--- a/dynarmic/backend/x64/emit_x64.cpp
++++ b/dynarmic/backend/x64/emit_x64.cpp
+@@ -625,5 +625,7 @@
+     BlockDescriptor block_desc{entrypoint, static_cast<u32>(size)};
+     block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
+-    lf_map.Set(descriptor.Value(), entrypoint);
++    if (!code.PrivateBlockIndex()) {
++        lf_map.Set(descriptor.Value(), entrypoint);
++    }
+     return block_desc;
+ }
