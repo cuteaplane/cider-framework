@@ -35,6 +35,7 @@
 #include "arch/x86_64/image/dyld_load.h"
 #include "codesign_parse.h"
 #include "dsmos/dsmos.h"
+#include "image_fd.h"
 #include "loader.h"
 #include "loader_internal.h"
 #include "log.h"
@@ -774,6 +775,17 @@ void check_stack_contents(const idroid::loader::Image& exe, uint64_t sp, uint64_
 
 int main() {
   idroid::log_init();
+  // Exercise high descriptors even when the test shell starts at 1024.
+  rlimit limit{};
+  if (getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
+      limit.rlim_cur < idroid::fileport::kOpenFiles) {
+    limit.rlim_cur = std::min(limit.rlim_max, idroid::fileport::kOpenFiles);
+    (void)setrlimit(RLIMIT_NOFILE, &limit);
+  }
+  using idroid::loader::is_image_descriptor;
+  CHECK(!is_image_descriptor(-1, -1));
+  CHECK(is_image_descriptor(2011, 2011));
+  CHECK(!is_image_descriptor(2012, 2011));
   if (std::getenv("K5_VERBOSE")) {
     idroid::g_log_mask = static_cast<uint32_t>(idroid::Log::kLoad);
   }
@@ -837,6 +849,17 @@ int main() {
   idroid::loader::reset_and_map_shared_cache("/System/Library/dyld");
   idroid::loader::CacheDiagnostics diag = idroid::loader::cache_diagnostics();
   CHECK(diag.ready);
+  const int baseline = diag.baseline_fd;
+  if (baseline >= 0) {
+    CHECK(baseline >= idroid::fileport::kPrivate);
+    CHECK(is_image_descriptor(baseline, -1));
+    CHECK(is_image_descriptor(baseline, baseline + 1));
+    CHECK(!is_image_descriptor(baseline + 1, -1));
+    constexpr int required = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    const int seals = fcntl(baseline, F_GET_SEALS);
+    CHECK(seals >= 0 && (seals & required) == required);
+    CHECK_EQ(fcntl(baseline, F_GETFD), FD_CLOEXEC);
+  }
   CHECK_EQ(idroid::loader::g_cache.base, kCacheBase);
   CHECK_EQ(idroid::loader::g_cache.size, 0x10003000ull);
   CHECK_EQ(idroid::loader::g_cache.dyld_mh, kCacheBase + 0x100);
@@ -985,7 +1008,8 @@ int main() {
   CHECK(diag.ready);
   CHECK_EQ(idroid::loader::g_cache.base, kCacheBase);
   CHECK_EQ(idroid::loader::g_cache.size, 0x10003000ull);
-  CHECK(diag.rebased_pointers == 3u || diag.rebased_pointers == 6u);  // 3u when baseline skips re-slide
+  CHECK_EQ(diag.baseline_fd, baseline);
+  CHECK_EQ(diag.rebased_pointers, baseline >= 0 ? 3u : 6u);
   CHECK(std::memcmp(reinterpret_cast<const void*>(kCacheBase), cache.main_text.data(),
                     0x100) == 0);
   CHECK_EQ(read_u64(kCacheBase + 0x2000 + 0x100), kCacheBase + 0x1234);

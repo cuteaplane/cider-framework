@@ -18,6 +18,7 @@
 //     vm::reset_keeping) and remaps writable segments fresh per process.
 
 #include "loader_internal.h"
+#include "image_fd.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -369,8 +370,8 @@ void seal_wr_baseline() {
 
   int raw_fd = memfd_create("cider-dsc-wr-baseline", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   if (raw_fd < 0) return;
-  // Move to Cider's private high-fd range so guest close()/posix_spawn never
-  // closes our internal baseline descriptor.
+  // Publish this descriptor to the image guard only after sealing and
+  // remapping. A high number alone does not protect it across guest spawn.
   int fd = fcntl(raw_fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   close(raw_fd);
   if (fd < 0) return;
@@ -514,6 +515,7 @@ void rollback_mapped(const std::vector<std::pair<uint64_t, uint64_t>>& mapped) {
 }  // namespace
 
 SharedCache g_cache;
+bool is_shared_cache_fd(int fd) { return fd >= 0 && fd == g_wr_baseline_fd; }
 uint32_t g_platform = 1;  // PLATFORM_MACOS by default; updated from LC_BUILD_VERSION
 
 void reset_known_files() { g_nknown = 0; }
@@ -937,6 +939,7 @@ CacheDiagnostics cache_diagnostics() {
   d.dynamic_len = g_dynamic_len;
   d.ro_ranges = static_cast<uint32_t>(g_ro_ranges.size());
   d.wr_maps = static_cast<uint32_t>(g_wr_maps.size());
+  d.baseline_fd = g_wr_baseline_fd;
   d.wr_files = static_cast<uint32_t>(g_wr_files.size());
   d.cache_entries = g_cache_entries;
   d.rebased_pointers = g_rebased_pointers;

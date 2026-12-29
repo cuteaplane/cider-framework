@@ -19,6 +19,7 @@ struct CacheDiagnostics {
   uint64_t dynamic_len = 0;
   uint32_t ro_ranges = 0;
   uint32_t wr_maps = 0;
+  int baseline_fd = -1;
   uint32_t wr_files = 0;
   uint32_t cache_entries = 0;
   uint32_t rebased_pointers = 0;

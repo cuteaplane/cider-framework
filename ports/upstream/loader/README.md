@@ -47,8 +47,12 @@ verified Phase 1A/1B components:
   `register_file` for `fsgetpath`.
 - `reset_and_map_shared_cache()` reuses pristine read-only/RX ranges across
   exec via `vm::reset_keeping` when `vm::ro_cache_dirty()` is false, remaps
-  writable segments fresh and re-applies slide v2 rebases to them; otherwise
-  performs a full `vm::reset()` + remap.
+  writable segments privately from a sealed memfd containing the rebased data.
+  The K5 image descriptor check protects this fd and the executable during
+  guest spawn, including the high descriptors scanned by `CLOEXEC_DEFAULT`.
+  The host descriptors retain `FD_CLOEXEC`. If a baseline cannot be created
+  or mapped, the loader reopens raw segments and reapplies slide v2 rebases.
+  A dirty read-only mapping or changed cache directory requires a full reset.
 
 ## Image and stack mapping
 

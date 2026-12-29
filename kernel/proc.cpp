@@ -54,6 +54,7 @@
 #include "ipc.h"
 #include "kevent.h"
 #include "loader.h"
+#include "../ports/upstream/loader/image_fd.h"
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
@@ -5734,7 +5735,7 @@ bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
   return true;
 }
 
-bool is_image_fd(int fd) { return fd >= 0 && fd == g_image_fd; }
+bool is_image_fd(int fd) { return loader::is_image_descriptor(fd, g_image_fd); }
 
 bool update_dyld_info(uint64_t addr, uint64_t size) {
   shm::Hold h(g->lock);
