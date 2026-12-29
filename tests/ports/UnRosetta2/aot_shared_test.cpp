@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -410,19 +411,55 @@ bool firmware(Fixture& f) {
 #endif
 
 using Bytes = std::vector<uint8_t>;
-Bytes snapshot(Engine& e, const Fixture& f) {
+struct Header {
+  char magic[8];
+  uint8_t uuid[16];
+  uint64_t build, bytes, blocks, prelude, relocs, fastmem, bases[9], pool, links;
+};
+struct Entry {
+  uint64_t pc, offset, size;
+};
+static_assert(sizeof(Header) == 160 && sizeof(Entry) == 24);
+
+constexpr size_t host_page = 4096;
+size_t round_page(size_t n) { return (n + host_page - 1) & ~(host_page - 1); }
+
+// The allocation ends on a host page boundary. Leave the last page of
+// the private prelude alone, including its process-local dispatcher.
+size_t prefix(Engine& e) { return Jit::CodeCapacity(*e.cache) % host_page; }
+
+// Find the first page through the local reverse map. A producer address
+// must never select a mapping in another process.
+uintptr_t first_page(Engine& e, const Fixture& f) {
+  const auto start = round_page(reinterpret_cast<uintptr_t>(e.jit->ForceReturnAddress()));
+  const auto prelude = e.config.code_cache_size - Jit::CodeCapacity(*e.cache);
+  for (auto p = start; p - start <= prelude; p += host_page) {
+    if (e.jit->GuestBlockAtHostAddress(p) == f.pcs.front()) {
+      assert(!e.jit->GuestBlockAtHostAddress(p - 1));
+      return p;
+    }
+  }
+  std::abort();
+}
+
+uintptr_t checked_entry(Engine& e, const Entry& entry, uintptr_t address, size_t pad, size_t bytes) {
+  assert(entry.offset >= pad && entry.offset < bytes && entry.size && entry.size <= bytes - entry.offset);
+  const auto rip = address + entry.offset - pad;
+  assert(e.jit->GuestBlockAtHostAddress(rip) == entry.pc);
+  assert(e.jit->GuestBlockAtHostAddress(rip + entry.size - 1) == entry.pc);
+  return rip;
+}
+
+enum class Image { copied, shared_rx };
+
+Bytes snapshot(Engine& e, const Fixture& f, Image kind = Image::copied) {
   // The writer requires O_CREAT|O_EXCL. Never reopen a name in a shared
   // directory. Only the anonymous sealed copy survives until fork.
   auto dir = (std::filesystem::temp_directory_path() / "cider-aot-XXXXXX").string();
   assert(mkdtemp(dir.data()));
   const auto path = dir + "/blocks";
   const auto size = Jit::SavePersistentCache(*e.cache, path, f.uuid.data(), Jit::HostFeatures(), f.lo, f.hi);
-  struct Header {
-    char magic[8];
-    uint8_t uuid[16];
-    uint64_t build, bytes, blocks, prelude, relocs, fastmem, bases[9], pool, links;
-  } h;
-  static_assert(sizeof(h) == 160);
+  Header h{};
   assert(size > sizeof(h) && size < 65536);
   int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   assert(fd >= 0 && !unlink(path.c_str()) && !rmdir(dir.c_str()));
@@ -431,8 +468,37 @@ Bytes snapshot(Engine& e, const Fixture& f) {
   close(fd);
   std::memcpy(&h, image.data(), sizeof(h));
   assert(!std::memcmp(h.magic, "A64JC06", 8) && h.blocks == f.pcs.size());
-  assert(!h.relocs && !h.fastmem && !h.links && !h.pool && size == sizeof(h) + h.blocks * 24 + h.bytes);
+  assert(!h.relocs && !h.fastmem && !h.links && !h.pool && size == sizeof(h) + h.blocks * sizeof(Entry) + h.bytes);
   assert(!std::memcmp(h.uuid, f.uuid.data(), sizeof(h.uuid)) && h.build == Jit::HostFeatures());
+  if (kind == Image::shared_rx) {
+    // Use the normal loader for its descriptor/range registration only.
+    // Give it INT3 placeholders, reserving the entire final page so later
+    // private emissions cannot append into it. The sole executable copy
+    // in the file follows this index, at a page-aligned file offset.
+    const auto pad = prefix(e);
+    const auto address = first_page(e, f);
+    assert(address == h.bases[0] + pad);
+    const auto index = sizeof(h) + h.blocks * sizeof(Entry);
+    assert(h.bytes == Jit::ChunkCodeEnd(*e.cache) && h.bytes > pad);
+    const auto span = round_page(h.bytes - pad);
+    const auto offset = round_page(index + pad + span);
+    Bytes packed(offset + span, 0xcc);
+    std::copy_n(image.begin(), index, packed.begin());
+    auto missing = f.pcs;
+    for (size_t i = 0; i < h.blocks; ++i) {
+      Entry entry;
+      std::memcpy(&entry, image.data() + sizeof(h) + i * sizeof(entry), sizeof(entry));
+      assert(std::erase(missing, entry.pc) == 1);
+      assert((entry.pc == f.pcs.front()) == (entry.offset == pad));
+      const auto rip = checked_entry(e, entry, address, pad, h.bytes);
+      const auto* live = reinterpret_cast<const uint8_t*>(rip);
+      assert(!std::memcmp(live, image.data() + index + entry.offset, entry.size));
+      std::copy_n(live, entry.size, packed.data() + offset + entry.offset - pad);
+    }
+    assert(missing.empty());
+    h.bytes = pad + span;
+    image.swap(packed);
+  }
   // With zero relocation records the loader only compares nullness.
   // Never forward producer addresses, even in non-executable metadata.
   for (auto& addr : h.bases) addr = addr != 0;
@@ -448,6 +514,23 @@ bool sealed(int fd) {
   int flags = fcntl(fd, F_GET_SEALS);
   return flags >= 0 && (flags & seals) == seals && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
          st.st_uid == geteuid() && !st.st_nlink && st.st_size > 0 && st.st_size < 65536;
+}
+
+int seal_image(const Bytes& image, Image kind) {
+  const bool rx = kind == Image::shared_rx;
+  unsigned flags = MFD_CLOEXEC | MFD_ALLOW_SEALING;
+#ifdef MFD_EXEC
+  if (rx) flags |= MFD_EXEC;
+#endif
+  int fd = memfd_create(rx ? "cider-aot-rx" : "cider-aot-test", flags);
+#ifdef MFD_EXEC
+  if (rx && fd < 0 && errno == EINVAL)  // older kernels
+    fd = memfd_create("cider-aot-rx", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+#endif
+  assert(fd >= 0 && write(fd, image.data(), image.size()) == ssize_t(image.size()));
+  assert(!sealed(fd) && !fcntl(fd, F_ADD_SEALS, seals) && sealed(fd));
+  assert(pwrite(fd, image.data(), 1, 0) == -1 && errno == EPERM);
+  return fd;
 }
 
 // A UUID, seals or a command-line marker alone cannot establish provenance.
@@ -474,6 +557,7 @@ struct Origin {
   // Observations sent separately over the pipe. Never dereferenced.
   uintptr_t vdso, dispatcher, tls;
   uint64_t guest_base, bench;
+  uintptr_t rx = 0;
 };
 
 bool authenticate(Origin& source) {
@@ -499,6 +583,12 @@ uint64_t cpu_ns() {
   timespec t{};
   assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
   return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+}
+
+void compare_image(const Bytes& expected) {
+  Bytes actual(expected.size());
+  assert(lseek(image_fd, 0, SEEK_END) == off_t(actual.size()));
+  assert(pread(image_fd, actual.data(), actual.size(), 0) == ssize_t(actual.size()) && actual == expected);
 }
 
 void consume(const Fixture& f, Origin source) {
@@ -538,10 +628,7 @@ void consume(const Fixture& f, Origin source) {
       assert(!loaded.cb.fetches && !fresh.cb.fetches);
       compile();
       // An unrecorded absolute address in the emitted code would differ.
-      auto expected = snapshot(fresh, f);
-      Bytes actual(expected.size());
-      assert(lseek(image_fd, 0, SEEK_END) == off_t(actual.size()));
-      assert(pread(image_fd, actual.data(), actual.size(), 0) == ssize_t(actual.size()) && actual == expected);
+      compare_image(snapshot(fresh, f));
     } else if (i % 2) {
       compile();
       load();
@@ -566,7 +653,139 @@ void consume(const Fixture& f, Origin source) {
               median(loads), median(compiles), loads.front(), compiles.front());
 }
 
-void spawn_consumer(int fd, const Origin& source, bool authorize) {
+// Only constructed in the publishing process or after authenticate().
+// One quiescent, freshly created JIT owns the entire destination slab.
+struct RxPages {
+  uintptr_t address;
+  size_t span, offset;
+  struct stat file{};
+
+  RxPages(Engine& e, const Fixture& f, int fd) {
+    assert(sealed(fd) && !fstat(fd, &file) && sysconf(_SC_PAGESIZE) == long(host_page));
+    assert(!Jit::ChunkCodeEnd(*e.cache));
+    const auto pad = prefix(e);
+    Header h{};
+    assert(pread(fd, &h, sizeof(h), 0) == sizeof(h));
+    assert(h.blocks == f.pcs.size() && !h.relocs && !h.fastmem && !h.pool && !h.links);
+    assert(h.prelude + Jit::CodeCapacity(*e.cache) == e.config.code_cache_size);
+    assert(h.bytes > pad && h.bytes < 65536 && h.bytes < Jit::CodeCapacity(*e.cache));
+    span = h.bytes - pad;
+    offset = round_page(sizeof(h) + h.blocks * sizeof(Entry) + h.bytes);
+    assert(!(span % host_page) && offset + span == size_t(file.st_size));
+    const auto path = "/proc/self/fd/" + std::to_string(fd);
+    assert(Jit::LoadPersistentCache(*e.cache, path, f.uuid.data(), Jit::HostFeatures(), f.lo, f.hi) == h.blocks);
+    assert(Jit::ChunkCodeEnd(*e.cache) == h.bytes);
+
+    // Check every registered extent before replacing only the reserved
+    // INT3 pages. Neither the prelude nor the next emission is in range.
+    address = first_page(e, f);
+    for (size_t i = 0; i < h.blocks; ++i) {
+      Entry entry;
+      assert(pread(fd, &entry, sizeof(entry), sizeof(h) + i * sizeof(entry)) == sizeof(entry));
+      checked_entry(e, entry, address, pad, h.bytes);
+    }
+    void* slot = reinterpret_cast<void*>(address);
+    assert(mmap(slot, span, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, offset) == slot);
+    verify(0);  // No data reads or prefaults. Run() must fault the code in.
+    // Engine destruction unmaps the whole slab, including this range.
+  }
+
+  size_t verify(unsigned owners) const {
+    FILE* in = std::fopen("/proc/self/smaps", "r");
+    assert(in);
+    char line[512], perms[5];
+    bool found = false;
+    size_t rss = 0, pss = 0, clean = 0, dirty = 0;
+    while (std::fgets(line, sizeof(line), in)) {
+      uintptr_t lo, hi, off, ino;
+      unsigned maj, min;
+      if (std::sscanf(line, "%lx-%lx %4s %lx %x:%x %lu", &lo, &hi, perms, &off, &maj, &min, &ino) == 7) {
+        if (found) break;
+        if (lo != address) continue;
+        assert(hi - lo == span && !std::strcmp(perms, "r-xs") && off == offset);
+        assert(ino == file.st_ino && makedev(maj, min) == file.st_dev);
+        found = true;
+      } else if (found) {
+        std::sscanf(line, "Rss: %zu kB", &rss);
+        std::sscanf(line, "Pss: %zu kB", &pss);
+        std::sscanf(line, "Shared_Clean: %zu kB", &clean);
+        std::sscanf(line, "Shared_Dirty: %zu kB", &dirty);
+      }
+    }
+    std::fclose(in);
+    assert(found && rss * 1024 == (owners ? span : 0) && pss == (owners ? rss / owners : 0));
+    assert(clean + dirty == (owners == 2 ? rss : 0));
+    return pss;
+  }
+};
+
+Bytes aligned_image(const Fixture& f) {
+  Engine producer(true);
+  f.install(producer);
+  Jit::BeginChunk(*producer.cache, prefix(producer));
+  f.translate(producer);
+  return snapshot(producer, f, Image::shared_rx);
+}
+
+void rx_child(const Fixture& f, Origin source) {
+  Engine loaded(true), ref(false);
+  f.install(loaded);
+  f.install(ref);
+  loaded.tls = ref.tls = 0xbeef;
+  RxPages rx(loaded, f, image_fd);
+  const auto dispatcher = reinterpret_cast<uintptr_t>(loaded.jit->ForceReturnAddress());
+  assert(rx.address != source.rx && dispatcher != source.dispatcher);
+  assert(rx.address - dispatcher == source.rx - source.dispatcher);
+  assert(reinterpret_cast<uintptr_t>(&loaded.tls) != source.tls);
+  f.check(loaded, ref);
+  assert(!loaded.cb.fetches);
+  rx.verify(2);
+  // Independently reproduce the aligned instructions only after both
+  // processes executed them. No producer addresses may survive in RX.
+  compare_image(aligned_image(f));
+  if (f.lo == base) {
+    for (unsigned ticks : {1, 2, 3, 4}) {
+      loaded.seed(4);
+      ref.seed(4);
+      assert(loaded.run(ticks) == ref.run(ticks));
+      loaded.match(ref);
+      assert(loaded.cb.result.charged == (ticks == 2 ? 3 : ticks));
+      assert(loaded.cb.result.calls == (ticks == 4));
+      assert(loaded.cb.fetches == (ticks == 4));  // SVC is a local exit
+    }
+    // Change just the second instruction of the leaf to RET X2. The
+    // original return would land at +20. Only this process must fetch
+    // and append the replacement off RX, then reuse it on the next run.
+    const auto before = Jit::ChunkCodeEnd(*loaded.cache);
+    loaded.cb.code[7] = 0xd65f0040;
+    loaded.jit->InvalidateCacheRange(base + 28, 4);
+    for (int pass = 0; pass < 2; ++pass) {
+      loaded.seed(4);
+      loaded.jit->SetRegister(2, base + 4);
+      assert(!loaded.run(3) && loaded.cb.result.charged == 3 && !loaded.cb.result.calls);
+      assert(loaded.jit->GetPC() == base + 4 && loaded.jit->GetRegister(0) == 1);
+      assert(loaded.cb.fetches == 4);  // SVC, BL and two leaf instructions
+    }
+    assert(Jit::ChunkCodeEnd(*loaded.cache) > before);
+    // BlockRangeInformation invalidates by 4 KiB guest page. The TLS
+    // pair on the same page must now be fetched exactly once as well.
+    for (int pass = 0; pass < 2; ++pass) {
+      loaded.seed(40);
+      assert(!loaded.run(3) && loaded.jit->GetRegister(0) == loaded.tls && loaded.cb.fetches == 7);
+    }
+    loaded.jit->ClearCache();
+    loaded.cb.code[7] = ret;
+    check_result(loaded, 4, 1);
+    assert(loaded.cb.fetches == 11);
+  }
+  // Hold both mappings until each process has sampled its own smaps.
+  const size_t pss = rx.verify(2);
+  assert(write(request_fd, &pss, sizeof(pss)) == sizeof(pss));
+  char ack;
+  assert(read(response_fd, &ack, 1) == 1 && ack == 'y');
+}
+
+void spawn_consumer(int fd, const Origin& source, bool authorize, const RxPages* rx = nullptr) {
   int request[2], response[2];
   assert(!pipe2(request, O_CLOEXEC) && !pipe2(response, O_CLOEXEC));
   auto pid = fork();
@@ -591,6 +810,11 @@ void spawn_consumer(int fd, const Origin& source, bool authorize) {
   auto lock = challenge(offset);
   if (authorize) assert(!fcntl(fd, F_SETLK, &lock));
   assert(write(response[1], &source, sizeof(source)) == sizeof(source));
+  size_t child_pss = 0, parent_pss = 0;
+  if (rx && authorize && read(request[0], &child_pss, sizeof(child_pss)) == sizeof(child_pss)) {
+    parent_pss = rx->verify(2);
+    assert(parent_pss == child_pss && write(response[1], "y", 1) == 1);
+  }
   close(request[0]);
   close(response[1]);
   int status;
@@ -600,17 +824,37 @@ void spawn_consumer(int fd, const Origin& source, bool authorize) {
     return;
   }
   assert(WEXITSTATUS(status) == (authorize ? 0 : 1));
+  if (rx && authorize) {
+    assert(parent_pss && rx->verify(1) == parent_pss + child_pss);
+    std::printf("shared-rx guest=%#lx pids=%d,%d inode=%lu offset=%zu r-xs shared_kB=%zu "
+                "parent_pss_kB=%zu child_pss_kB=%zu distinct_va=1 initial_rss_kB=0 shared_fetches=0\n",
+                source.guest_base, getpid(), pid, rx->file.st_ino, rx->offset, rx->span / 1024,
+                parent_pss, child_pss);
+  }
+}
+
+void rx_round_trip(const Fixture& f) {
+  // Destroy the builder before either process executes a shared block.
+  const int fd = seal_image(aligned_image(f), Image::shared_rx);
+  Engine loaded(true), ref(false);
+  f.install(loaded);
+  f.install(ref);
+  RxPages rx(loaded, f, fd);
+  f.check(loaded, ref);
+  rx.verify(1);
+  const Origin source{getauxval(AT_SYSINFO_EHDR), reinterpret_cast<uintptr_t>(loaded.jit->ForceReturnAddress()),
+                      reinterpret_cast<uintptr_t>(&loaded.tls), f.lo, false, rx.address};
+  if (f.lo == base) spawn_consumer(fd, source, false, &rx);
+  spawn_consumer(fd, source, true, &rx);
+  f.check(loaded, ref);  // Child invalidation must not affect this JIT.
+  close(fd);
 }
 
 void exec_round_trip(const Fixture& f, bool bench) {
   Engine producer(true);
   f.install(producer);
   f.translate(producer);
-  const auto image = snapshot(producer, f);
-  int fd = memfd_create("cider-aot-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-  assert(fd >= 0 && write(fd, image.data(), image.size()) == ssize_t(image.size()));
-  assert(!sealed(fd) && !fcntl(fd, F_ADD_SEALS, seals) && sealed(fd));
-  assert(pwrite(fd, image.data(), 1, 0) == -1 && errno == EPERM);
+  const int fd = seal_image(snapshot(producer, f), Image::copied);
   const Origin source{getauxval(AT_SYSINFO_EHDR), reinterpret_cast<uintptr_t>(producer.jit->ForceReturnAddress()),
                       reinterpret_cast<uintptr_t>(&producer.tls), f.lo, bench};
   // Even the correct image, sealed and inherited from this test, must
@@ -664,7 +908,8 @@ int main(int argc, char** argv) {
     if (source.guest_base == text && !firmware(f)) return 2;
 #endif
     assert(f.lo == source.guest_base);
-    consume(f, source);
+    if (source.rx) rx_child(f, source);
+    else consume(f, source);
     return 0;
   }
   const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
@@ -677,6 +922,8 @@ int main(int argc, char** argv) {
   Fixture batch;
   batch.make_batch();
   exec_round_trip(batch, bench);
+  rx_round_trip(Fixture{});
+  rx_round_trip(batch);
   if (const char* path = std::getenv("CIDER_AOT_ARM_DSC"); path && *path) {
 #ifdef CIDER_AOT_TEST_DSC
     Fixture f;
@@ -685,6 +932,7 @@ int main(int argc, char** argv) {
       return 2;
     }
     exec_round_trip(f, bench);
+    rx_round_trip(f);
 #else
     std::fprintf(stderr, "CIDER_AOT_ARM_DSC requires CIDER_AOT_TEST_DSC and OpenSSL::Crypto\n");
     return 2;

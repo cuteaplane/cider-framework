@@ -161,6 +161,54 @@ for i in {1..21}; do nice -n 10 "$test_bin" --bench; done
 
 计时只覆盖从密封 fd 调用 `LoadPersistentCache` 或对同批描述符调用 `Pretranslate`。
 不含生成和封存镜像、进程启动、父子校验、固件校验、JIT 构造或执行。短程序的
-装载优势不稳定。实验验证了跨进程复用翻译结果，每个子进程仍有自己的代码页。
+装载优势不稳定。以上计时对应复制装载，每个子进程仍有自己的代码页。
 尚未验证并发发布、任意框架块、跨版本复用或桌面收益。运行器仍然拒绝对共享配置
 使用热点列表，也没有持久机器码的加载入口。
+
+### P8 父子进程共用 RX 页
+
+同一测试目标还会输出 `shared-rx`。这部分单独运行，不计入上表的装载时间。
+需要 4 KiB 宿主页、允许执行的 memfd 以及可读的 `/proc/self/smaps`。在已启用
+`CIDER_BUILD_UNROSETTA2=ON`、`CIDER_UNROSETTA2_BACKEND=dynarmic`、
+`CIDER_UNROSETTA2_AOT=ON` 的独立测试构建目录中复现。
+
+```bash
+nice -n 12 cmake --build "$out" --target unrosetta2_aot_shared -j2
+test_bin="$out/unrosetta2/unrosetta2_aot_shared"
+env -u CIDER_AOT_ARM_DSC nice -n 12 "$test_bin"
+export CIDER_AOT_ARM_DSC="$root/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"
+nice -n 12 "$test_bin"
+```
+
+1. 父进程用 `BeginChunk` 跳过调度代码所在页的尾部，按上述限制筛选块。
+   逐块核对客体 PC、宿主地址归属和长度，将本次 JIT 实际生成的指令复制到
+   memfd 的整页区，封印后销毁生成器。子进程沿用跨 exec 的父进程挑战和固件校验。
+   没有从命令行、环境变量或外部缓存导入宿主代码的接口。
+2. 双方各建一套计费 JIT。标准装载器只读入描述符和填满 `INT3` 的占位区，
+   登记失效范围并把下一次发射位置推到整页区之后。停机时通过
+   `GuestBlockAtHostAddress` 核对本地保留区，用同一 fd 和偏移的
+   `MAP_SHARED`、`PROT_READ | PROT_EXEC` 映射替换占位页。父子映射的虚拟地址
+   不同，相对各自调度出口的距离相同。宿主返回路径、TLS 和可写状态仍归各进程。
+3. 双方首次运行前要求该映射 RSS 为零。执行后与私有 JIT 比较寄存器、停点、
+   预算和回调，命中共享块时客体取指次数须为零。子进程随后独立重译，检查对齐后
+   的完整镜像逐字节一致。另测 1 至 4 tick、进程内 SVC、把叶函数第二条指令
+   改为 `RET X2` 后按范围失效、同页 TLS 重译和整库清空。父进程再次执行原块时
+   仍无新增取指。
+4. 父子用管道同步，各读自己的 `smaps`，核对设备、inode、偏移、长度和 `r-xs`。
+   两端均须满足 `Shared_Clean + Shared_Dirty = RSS = 2 × PSS`。子进程退出后，
+   父进程的 PSS 必须恢复为整个映射大小。没有独立 ASLR 时沿用前述跳过逻辑。
+   验收时检查两条合成输出，提供固件时还应有第三条输出。
+
+用 Clang 21 和 GCC 15（测试程序启用 UBSan）分别编译测试，链接同一份
+`8334ae30` 全选项 Dynarmic 静态库。带固件各跑 12 轮，以下读数均相同，单位为 KiB。
+
+| 用例 | 每进程 RX 页 RSS | 父进程 PSS | 子进程 PSS | 子进程退出后父进程 PSS |
+| --- | ---: | ---: | ---: | ---: |
+| 调用、计算和 TLS 四块 | 4 | 2 | 2 | 4 |
+| 合成 256 块 | 12 | 6 | 6 | 12 |
+| 26B131 三块 | 4 | 2 | 2 | 4 |
+
+这些数字只统计共享代码映射。占位区、索引、调度代码、私有对照 JIT 和其他内存
+均未计入，不能据此推算整个进程的净节省或桌面加速。两个进程先后执行同一批块，
+同时保留映射采样。当前只验证同一测试程序生成的受限块，不需要额外 Dynarmic
+补丁或运行器开关。
