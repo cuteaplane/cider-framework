@@ -25,6 +25,7 @@ HARNESS = r'''
 #include <cstdio>
 #include <cstring>
 #include <chrono>
+#include <future>
 #include <thread>
 #include <vector>
 #include <fcntl.h>
@@ -248,12 +249,23 @@ void input_bridge(const char* path) {
   unlink(path);
 }
 
-void drag_motion(const char* path, const char* setting, bool paced) {
+// The trace callback runs on the input thread, outside its ring lock. Hold
+// it just after the first displacement arms the timer so the next drain
+// sees several moves together and a deadline that has already passed.
+static std::promise<void> first_motion, resume_input;
+static void delay_after_motion(const char* fmt, ...) {
+  static int points = 0;
+  if (std::strncmp(fmt, "frame-pointer:", 14) != 0 || ++points != 2) return;
+  first_motion.set_value();
+  resume_input.get_future().wait();
+}
+
+void drag_motion(const char* path, const char* setting, bool paced, bool late = false) {
   if (setting) setenv("CIDER_GPU_DRAG_HZ", setting, 1);
   else unsetenv("CIDER_GPU_DRAG_HZ");
   int srv = listen_at(path);
   check(srv >= 0, "listen for drag test");
-  DisplayOut out(say);
+  DisplayOut out(late ? delay_after_motion : say);
   check(out.start(256, 256, std::string("direct:") + path), "start drag bridge");
   int c = accept_timeout(srv, 2000);
   uint8_t rec[20];
@@ -271,13 +283,25 @@ void drag_motion(const char* path, const char* setting, bool paced) {
       check(false, "drag position and buttons");
     }
   };
-  for (int i = 0; i < 5; ++i) move(i, 1);
+  move(0, 1);
+  move(1, 1);
+  if (late)
+    check(first_motion.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+          "input thread reached first motion");
+  for (int i = 2; i < 5; ++i) move(i, 1);
+  if (late) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));  // past the 20 Hz deadline
+    resume_input.set_value();
+  }
   point(0, 1);  // Press and first displacement are immediate.
   point(1, 1);
-  if (paced) check(no_data(c, 40), "motion waits for deadline");
-  else { point(2, 1); point(3, 1); }
-  point(4, 1);  // Last sample arrives even while stationary.
-  if (paced) {
+  if (!paced) { point(2, 1); point(3, 1); }
+  else if (!late) check(no_data(c, 40), "motion waits for deadline");
+  point(4, 1);  // Even a late wake must send the latest position, not point 2.
+  if (late) {
+    move(5, 0);
+    point(5, 0);
+  } else if (paced) {
     move(5, 1);
     move(6, 1);
     move(7, 0);
@@ -407,6 +431,8 @@ int main(int argc, char** argv) {
   drag_motion(argv[1], nullptr, false);
   overflow_and_shutdown(argv[2]);
   close_requests_sigterm();
+  setenv("UNROSETTA2_TRACE_TIMELINE", "1", 1);
+  drag_motion(argv[1], "20", true, true);
   std::printf("display direct: ok\n");
   return 0;
 }

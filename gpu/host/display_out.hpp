@@ -951,7 +951,10 @@ class DisplayOut {
           }
           latest = rec;
           pending = true;
-          if (mono_ns() >= next) flush(out, trace);
+          // Only the first displacement bypasses the timer. If we woke
+          // late, consume the whole run before spending this interval on
+          // a position. Otherwise the freshest sample waits another period.
+          if (!next) flush(out, trace);
           return;
         }
         // Deliver motion before a release, wheel, key or button transition.
@@ -963,9 +966,8 @@ class DisplayOut {
       if (trace) trace->finish(trace->current);
     }
 
-    int wait_ms() const {
-      if (!pending) return -1;
-      return static_cast<int>(std::max<int64_t>(0, next - mono_ns() + 999999) / 1000000);
+    int64_t wait_ns() const {
+      return pending ? std::max<int64_t>(0, next - mono_ns()) : -1;
     }
   };
 
@@ -987,7 +989,7 @@ class DisplayOut {
         input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
         --input_count_;
       }
-      if (!input_count_ && drag.wait_ms() == 0) drag.flush(out, trace);
+      if (!input_count_ && drag.wait_ns() == 0) drag.flush(out, trace);
     }
     if (trace) {
       if (lost) say_("frame-pointer-loss: count=%zu", lost);
@@ -1208,7 +1210,16 @@ class DisplayOut {
       };
       // A full outbound buffer already waits on POLLOUT. Avoid spinning on
       // an expired motion deadline while the socket is backpressured.
-      const int pr = poll(pfds, 2, out_off < out.size() ? -1 : drag.wait_ms());
+      // Each deadline starts at the previous flush. Rounding the remaining
+      // time up to whole milliseconds accumulates drift over a long drag.
+      const int64_t ns = out_off < out.size() ? -1 : drag.wait_ns();
+      int pr;
+      if (ns < 0) {
+        pr = poll(pfds, 2, -1);
+      } else {
+        const timespec timeout{ns / 1'000'000'000, ns % 1'000'000'000};
+        pr = ppoll(pfds, 2, &timeout, nullptr);
+      }
       if (pr < 0) {
         if (errno == EINTR) continue;
         disconnect(strerror(errno));
