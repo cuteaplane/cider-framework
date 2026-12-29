@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "arch/arm64/exec/backend.h"
+#include "arch/arm64/exec/link_sites.h"
 #include "arch/arm64/threads/thread_scheduler.h"
 
 #include <array>
@@ -23,6 +24,55 @@ constexpr uint64_t page = arch::arm64::kPageSize;
 constexpr uint32_t rx = Read | Execute;
 constexpr uint32_t svc = 0xd4001001;
 constexpr uint64_t base = 0x180000000;
+
+// Interleave incoming chains. Decode already linked sites again after each
+// optional column appears, including both orders of first use and pool reuse.
+void site_storage() {
+  constexpr uint64_t mib = 1ull << 20;
+  constexpr uint64_t first = 0x7f123456789bull;
+  struct Record {
+    uint64_t address;
+    uint8_t kind;
+    int32_t stub;
+    bool operator==(const Record&) const = default;
+  };
+  LinkSites<> sites;
+  for (bool far_first : {false, true}) {
+    std::array<uint32_t, 2> heads{};
+    std::array<std::vector<Record>, 2> expected;
+    auto check = [&] {
+      for (size_t i = 0; i < heads.size(); ++i) {
+        auto it = expected[i].rbegin();
+        sites.for_each(heads[i], [&](uint64_t address, uint8_t kind, int32_t stub) {
+          assert(it != expected[i].rend());
+          assert((*it == Record{address, kind, stub}));
+          ++it;
+        });
+        assert(it == expected[i].rend());
+      }
+    };
+    auto add = [&](size_t i, uint64_t address, uint8_t kind, int32_t stub = 0) {
+      heads[i] = sites.add(address, kind, heads[i], stub);
+      expected[i].push_back({address, kind, stub});
+    };
+    check();
+    add(0, first, 0);
+    add(1, first - 64 * mib, 1);
+    add(0, first + 448 * mib - 1, 2);
+    check();
+    if (!far_first) add(1, first + 1, 4, -17);
+    add(1, first + 448 * mib, 3);
+    check();
+    add(0, first - 64 * mib - 1, 4, INT32_MIN);
+    add(1, (1ull << 61) - 1, 4, INT32_MAX);
+    add(0, 0, 0);
+    add(0, first + 3, 3);
+    check();
+    sites.clear();
+  }
+  sites = {};
+  assert(sites.memory_bytes() == 0);
+}
 
 // Multiple incoming sites per target, identical low PC words in both banks
 // and four FPCR variants per PC. Grow the table before translating any of
@@ -177,6 +227,7 @@ int main(int argc, char** argv) {
     measure();
   } else {
     assert(argc == 1);
+    site_storage();
     relink();
   }
 }

@@ -5,60 +5,87 @@
 
 --- a/dynarmic/backend/x64/emit_x64.h
 +++ b/dynarmic/backend/x64/emit_x64.h
-@@ -267,25 +267,34 @@
-         }
-         // stub: REL32: where the unlinked site goes, from the site
+@@ -16,6 +16,7 @@
+
+ #include <sys/mman.h>
+ #include "dynarmic/common/vma_name.h"
++#include "dynarmic/cider_link_sites.h"
+ #include <new>
+
+ #include <mcl/bitsizeof.hpp>
+@@ -250,59 +251,61 @@
+     struct PatchInformation {
+         enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, REL32 = 4 };  // x86Sim: REL32 (shared translations): the site is the 4-byte displacement of a jump or call
+     };
+-    // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
+-    // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
+-    // std::vector (40 B buckets for every block ever registered, since Patch() used operator[]): SpringBoard 195 MB.
++    // Keep the full target descriptor and one-based chain head per bucket.
+     class PatchTable {
+     public:
+-        // x86Sim (Speed 11): robin hood probing stays short at 0.9; the default 0.5 left half of the 24 B buckets empty
+         PatchTable() { heads.max_load_factor(0.9f); }
+-        // x86sim-retail: empty, its memory given back (clear keeps the bucket arrays and the vectors' capacity)
+         void Release() {
+             decltype(heads){}.swap(heads);
+             heads.max_load_factor(0.9f);
+-            decltype(sites){}.swap(sites);
+-            decltype(next){}.swap(next);
+-            decltype(stubs){}.swap(stubs);
+-        }
+-        // stub: REL32: where the unlinked site goes, from the site
++            sites = {};
++        }
          void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site, s32 stub = 0) {
 -            u32& head = heads[target.Value()];
-+            u32& head = heads[Target{target.Value()}];
-+            // Private JG/JZ/JMP and RSB sites have no stub displacement. Keep
-+            // indices identical even when a REL32 follows ordinary sites.
-+            if (stub != 0 || !stubs.empty()) {
-+                if (stubs.empty()) {
-+                    stubs.resize(sites.size(), 0);
-+                }
-+                stubs.push_back(stub);
-+            }
-             sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 61));
-             next.push_back(head);
+-            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 61));
+-            next.push_back(head);
 -            stubs.push_back(stub);
-             head = static_cast<u32>(sites.size());
-         }
+-            head = static_cast<u32>(sites.size());
+-        }
 -        bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
++            u32& head = heads[Target{target.Value()}];
++            head = sites.add(reinterpret_cast<u64>(site), kind, head, stub);
++        }
 +        bool count(const IR::LocationDescriptor& target) const { return heads.count(Target{target.Value()}) != 0; }
          template<typename F>
          void ForEachSite(const IR::LocationDescriptor& target, F&& f) const {
 -            const auto it = heads.find(target.Value());
-+            const auto it = heads.find(Target{target.Value()});
-             for (u32 i = it == heads.end() ? 0 : it->second; i; i = next[i - 1]) {
+-            for (u32 i = it == heads.end() ? 0 : it->second; i; i = next[i - 1]) {
 -                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), stubs[i - 1]);
-+                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61),
-+                  reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), Stub(i - 1));
-             }
+-            }
++            const auto it = heads.find(Target{target.Value()});
++            if (it == heads.end()) return;
++            sites.for_each(it->second, [&](u64 address, u8 kind, s32 stub) {
++                f(static_cast<PatchInformation::Kind>(kind), reinterpret_cast<CodePtr>(address), stub);
++            });
          }
          template<typename F>
          void ForEach(F&& f) const {
              for (const auto& [target, head] : heads) {
-                 for (u32 i = head; i; i = next[i - 1]) {
+-                for (u32 i = head; i; i = next[i - 1]) {
 -                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), stubs[i - 1]);
-+                    f(target.Value(), static_cast<PatchInformation::Kind>(sites[i - 1] >> 61),
-+                      reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), Stub(i - 1));
-                 }
+-                }
++                sites.for_each(head, [&](u64 address, u8 kind, s32 stub) {
++                    f(target.Value(), static_cast<PatchInformation::Kind>(kind), reinterpret_cast<CodePtr>(address), stub);
++                });
              }
          }
-@@ -296,10 +305,27 @@
-             stubs.clear();
+         void clear() {
+             heads.clear();
+             sites.clear();
+-            next.clear();
+-            stubs.clear();
          }
          size_t size() const { return heads.size(); }
 -        size_t MemoryBytes() const { return heads.bucket_count() * 24 + sites.capacity() * 8 + next.capacity() * 4; }
-+        size_t MemoryBytes() const {
-+            return heads.bucket_count() * 16 + sites.capacity() * 8 + (next.capacity() + stubs.capacity()) * 4;
-+        }
++        size_t MemoryBytes() const { return heads.bucket_count() * 16 + sites.memory_bytes(); }
 
      private:
 -        tsl::robin_map<u64, u32, PcHash, std::equal_to<u64>, MetaAlloc<std::pair<u64, u32>, kMetaLinks>> heads;
-+        s32 Stub(size_t index) const { return stubs.empty() ? 0 : stubs[index]; }
-+
+-        std::vector<u64, MetaAlloc<u64, kMetaLinks>> sites;
+-        std::vector<u32, MetaAlloc<u32, kMetaLinks>> next;
+-        std::vector<s32, MetaAlloc<s32, kMetaLinks>> stubs;
 +        // Preserve the entire descriptor, including FPCR and single-step.
 +        // Two words need only 4-byte alignment: with the u32 head and the
 +        // robin_map control bytes this is a 16-byte bucket instead of 24.
@@ -73,6 +100,9 @@
 +        };
 +        static_assert(sizeof(std::pair<Target, u32>) == 12);
 +        tsl::robin_map<Target, u32, TargetHash, std::equal_to<Target>, MetaAlloc<std::pair<Target, u32>, kMetaLinks>> heads;
-         std::vector<u64, MetaAlloc<u64, kMetaLinks>> sites;
-         std::vector<u32, MetaAlloc<u32, kMetaLinks>> next;
-         std::vector<s32, MetaAlloc<s32, kMetaLinks>> stubs;
++        template<class T>
++        using LinkAlloc = MetaAlloc<T, kMetaLinks>;
++        cider::unrosetta2::LinkSites<LinkAlloc> sites;
+     };
+     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
+     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
