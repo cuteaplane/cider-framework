@@ -139,9 +139,16 @@ polling intervals. The first shown GPU present does not identify the login
 screen. `cpu.json` tracks cumulative user and system CPU of sampled Cider
 descendants every two seconds. Short-lived tasks can be missed. Waited
 child CPU times can omit processes that outlive their parent.
-`--memory-at` samples Cider PSS and private dirty pages once. Stats runs
-also break out named dyld cache mappings in smaps. Anonymous copies are
-included only in the process totals. GPU host memory is excluded.
+Repeat `--memory-at` to compare Cider processes before and after idle time.
+For example, use `--memory-at 50 --memory-at 125 --seconds 145`.
+The summary keeps the earliest sample in `memory` and lists all completed
+samples in `memory_samples`, with requested and actual start times and scan
+duration in seconds. Each scan sums RSS, PSS and private dirty pages across
+live Cider processes. RSS counts shared pages once per mapping. GPU host
+memory is excluded. With `--stats`, smaps also separates file-backed dyld
+cache mappings, named JIT code and `a64:meta:*` indices. Unnamed copies
+contribute only to totals. Leave time between scans and keep full smaps
+scans outside measured interactions.
 Timeout 124 is expected at the configured limit. Check the milestones, GPU
 log and guest errors before interpreting any result.
 

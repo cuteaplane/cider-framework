@@ -65,8 +65,9 @@ def cpu_sample(parent, latest, identities, tracked):
 
 
 def memory_snapshot(parent, detailed):
-    """Measure file-backed DSC ranges separately on instrumented runs."""
-    sampled = missing = total = dirty = dsc = dsc_dirty = 0
+    """Separate named JIT mappings and file-backed DSC on instrumented runs."""
+    sampled = missing = total = dirty = rss = dsc = dsc_dirty = 0
+    code = metadata = 0
     for pid in cider_pids(parent):
         try:
             data = Path(f"/proc/{pid}", "smaps" if detailed else "smaps_rollup").read_bytes()
@@ -76,19 +77,31 @@ def memory_snapshot(parent, detailed):
         if not data:
             missing += 1
             continue
-        sampled += 1
         if not detailed:
-            total += int(re.search(rb"^Pss:\s+(\d+)", data, re.M)[1])
-            dirty += int(re.search(rb"^Private_Dirty:\s+(\d+)", data, re.M)[1])
+            fields = dict(re.findall(rb"^(Pss|Rss|Private_Dirty):\s+(\d+)", data, re.M))
+            if len(fields) != 3:
+                missing += 1
+                continue
+            sampled += 1
+            total += int(fields[b"Pss"])
+            dirty += int(fields[b"Private_Dirty"])
+            rss += int(fields[b"Rss"])
             continue
-        cache = False
-        for match in re.finditer(rb"^([a-f0-9]+-[a-f0-9]+ .*|Pss: +\d+|Private_Dirty: +\d+)", data, re.M):
+        sampled += 1
+        cache = jit_code = jit_meta = False
+        for match in re.finditer(rb"^([a-f0-9]+-[a-f0-9]+ .*|(?:Pss|Rss|Private_Dirty): +\d+)", data, re.M):
             line = match[1]
             if line.startswith(b"Pss:"):
                 size = int(line.split()[1])
                 total += size
                 if cache:
                     dsc += size
+                elif jit_code:
+                    code += size
+                elif jit_meta:
+                    metadata += size
+            elif line.startswith(b"Rss:"):
+                rss += int(line.split()[1])
             elif line.startswith(b"Private_Dirty:"):
                 size = int(line.split()[1])
                 dirty += size
@@ -96,10 +109,14 @@ def memory_snapshot(parent, detailed):
                     dsc_dirty += size
             else:
                 cache = b"dyld_shared_cache_" in line
+                jit_code = line.endswith(b" [anon:a64:codecache]")
+                jit_meta = b" [anon:a64:meta:" in line
     result = dict(sampled=sampled, missing=missing, pss_kib=total if sampled else None,
+                  rss_kib=rss if sampled else None,
                   private_dirty_kib=dirty if sampled else None)
     if detailed and sampled:
-        result.update(dsc_pss_kib=dsc, dsc_private_dirty_kib=dsc_dirty)
+        result.update(dsc_pss_kib=dsc, dsc_private_dirty_kib=dsc_dirty,
+                      jit_code_pss_kib=code, jit_meta_pss_kib=metadata)
     return result
 
 
@@ -186,7 +203,9 @@ def run_probe(args, mode, state, report):
         cmd.extend(["--apfs-media", str(args.apfs_media.resolve())])
     log = state / "logs/boot.log"
     marks = {}
-    memory = None
+    memory_samples = []
+    memory_times = iter(sorted(set(args.memory_at)))
+    next_memory = next(memory_times, None)
     cpu, samples = {}, {}
     guests, engines, identities, service_samples = {}, {}, {}, {}
     process_samples = {}
@@ -226,8 +245,14 @@ def run_probe(args, mode, state, report):
                         record.update(pid=pid, path=path, name=tracked[host])
                         record["cpu_s"][at] = seconds
                     next_sample += 2
-                if args.memory_at and memory is None and elapsed >= args.memory_at:
-                    memory = dict(at_s=round(elapsed, 3), **memory_snapshot(proc.pid, args.stats))
+                if next_memory is not None and elapsed >= next_memory:
+                    at = time.monotonic_ns()
+                    snapshot = memory_snapshot(proc.pid, args.stats)
+                    memory_samples.append(dict(requested_s=next_memory,
+                                               at_s=round((at - start) / 1e9, 3),
+                                               scan_s=round((time.monotonic_ns() - at) / 1e9, 3),
+                                               **snapshot))
+                    next_memory = next(memory_times, None)
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     if proc.returncode not in (0, 124):
         detail = (f"see {state}/launcher.log" if state == report else
@@ -253,7 +278,8 @@ def run_probe(args, mode, state, report):
                   apfs_media=bool(args.apfs_media),
                   engines=sum(path == mode for _, path in engines.values()),
                   stages_s=marks, shown=shown, reporting_hosts=len(latest), counters=counters,
-                  memory=memory, sampled_cpu_s=list(samples.values())[-1] if samples else None,
+                  memory=memory_samples[0] if memory_samples else None, memory_samples=memory_samples,
+                  sampled_cpu_s=list(samples.values())[-1] if samples else None,
                   execs=execs,
                   waited_user_s=round(after.ru_utime - before.ru_utime, 3),
                   waited_system_s=round(after.ru_stime - before.ru_stime, 3))
@@ -276,12 +302,13 @@ def main():
                         help="keep JSON reports only, discard this run's temporary state and logs")
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--stats", action="store_true")
-    parser.add_argument("--memory-at", type=int, help="sample Cider process PSS once at this second")
+    parser.add_argument("--memory-at", type=int, action="append", default=[],
+                        help="sample Cider process memory at this second (repeatable)")
     parser.add_argument("modes", nargs="+", choices=["off", "libc", "intel"])
     args = parser.parse_args()
     if args.seconds <= 0 or not args.output.is_absolute():
         parser.error("use a positive duration and an absolute tmpfs output directory")
-    if args.memory_at is not None and not 0 < args.memory_at < args.seconds:
+    if any(not 0 < at < args.seconds for at in args.memory_at):
         parser.error("sample memory between startup and timeout")
     if "intel" in args.modes and not os.getenv("CIDER_NATIVE_INTEL_DSC"):
         parser.error("Intel mode needs CIDER_NATIVE_INTEL_DSC")

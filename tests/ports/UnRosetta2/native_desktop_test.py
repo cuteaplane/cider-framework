@@ -11,6 +11,31 @@ import native_desktop as probe
 
 
 class Reports(unittest.TestCase):
+    def test_memory_categories(self):
+        # A shared DSC can have much higher RSS than PSS. A JIT trim
+        # should reduce code and index PSS without changing either DSC sum.
+        def mapping(name, rss, pss, dirty):
+            return (f"1000-9000 rw-p 00000000 00:00 0  {name}\n"
+                    f"Rss: {rss} kB\nPss: {pss} kB\nPrivate_Dirty: {dirty} kB\n").encode()
+
+        cache = mapping("/lib/dyld_shared_cache_arm64e.01", 32, 4, 0)
+        anon = mapping("", 4, 4, 4)
+        code = mapping("[anon:a64:codecache]", 16, 16, 16)
+        meta = mapping("[anon:a64:meta:links]", 8, 8, 8)
+        with patch.object(probe, "cider_pids", return_value=[123, 456]), \
+             patch.object(Path, "read_bytes", side_effect=[cache + code + anon + meta,
+                                                          FileNotFoundError(), cache + anon, b""]):
+            before = probe.memory_snapshot(1, True)
+            after = probe.memory_snapshot(1, True)
+        for sample in before, after:
+            self.assertEqual((sample["sampled"], sample["missing"]), (1, 1))
+            self.assertEqual((sample["dsc_pss_kib"], sample["dsc_private_dirty_kib"]), (4, 0))
+        self.assertEqual((before["rss_kib"], before["pss_kib"], before["private_dirty_kib"]),
+                         (60, 32, 28))
+        self.assertEqual((before["jit_code_pss_kib"], before["jit_meta_pss_kib"]), (16, 8))
+        self.assertEqual(after["pss_kib"], 8)
+        self.assertEqual((after["jit_code_pss_kib"], after["jit_meta_pss_kib"]), (0, 0))
+
     def test_streaming(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
