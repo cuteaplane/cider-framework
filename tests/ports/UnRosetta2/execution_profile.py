@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise profile selection and the private JIT address map without firmware."""
+"""Exercise sampling and private x64 execution counters without firmware."""
 
 import os
 from pathlib import Path
@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+import bsd_fs
+import dynamic
 import guest
 
 
@@ -28,12 +30,242 @@ def fixture():
     return guest.build_padded_arm64(a.assemble())
 
 
-def check(runner, session, selection, blocks):
-    env = dict(os.environ, UNROSETTA2_PROFILE=selection, UNROSETTA2_PROFILE_BLOCKS=str(blocks))
-    p = subprocess.run([runner, "--session-dir", session, "--", "/loop.macho"],
+def branch_fixture():
+    a = guest.Arm64()
+    # BR to three targets, then a warm BLR with a RET (not a probe).
+    a.movz(19, 4)
+    a.adr(10, "first")
+    a.b("dispatch")
+    a.label("dispatch")
+    a.emit(0xD61F0140)  # br x10
+    a.label("first")
+    a.emit(0xF1000673)  # subs x19, x19, #1
+    a.b_cond(guest.COND_NE, "dispatch")
+    a.adr(10, "second")
+    a.b("dispatch")
+    a.label("second")
+    a.adr(10, "third")
+    a.b("dispatch")
+    a.label("third")
+    a.movz(11, 5)
+    a.adr(12, "callee")
+    a.b("call")
+    a.label("call")
+    a.emit(0xD63F0180)  # blr x12
+    a.emit(0xF100056B)  # subs x11, x11, #1
+    a.b_cond(guest.COND_NE, "call")
+    guest.emit_exit(a, 17)
+    a.label("callee")
+    a.emit(0xD65F03C0)  # ret
+    return guest.build_padded_arm64(a.assemble())
+
+
+def memory_fixture():
+    a = guest.Arm64()
+    a.emit(0xD10103FF)  # sub sp, sp, #64
+    a.add_imm(7, 31, 0)
+    a.mov_reg(8, 7)
+    a.movk(8, 0xAB00, 48)
+    a.movz(9, 0)
+    # Tagged X8 takes the callback, untagged X7 the direct path.
+    # Alternate across several cold slabs, checking every result.
+    for _ in range(100):
+        a.add_imm(9, 9, 1)
+        a.emit(0xF90000E9)  # str x9, [x7]
+        a.ldr64(10, 8)
+        a.cmp_reg(9, 10)
+        a.b_cond(guest.COND_NE, "fail")
+        a.add_imm(9, 9, 1)
+        a.emit(0xF9000109)  # str x9, [x8]
+        a.ldr64(10, 7)
+        a.cmp_reg(9, 10)
+        a.b_cond(guest.COND_NE, "fail")
+    a.movz(16, 0)  # indirect exit via x0
+    a.movz(0, 1)
+    a.movz(1, 17)
+    a.svc()
+    a.label("fail")
+    guest.emit_exit(a, 18)
+    return guest.build_padded_arm64(a.assemble())
+
+
+def fault_fixture():
+    a = guest.Arm64()
+    a.movz(7, 0x1000)
+    a.ldr64(10, 7)
+    a.emit(0xF90000E9)
+    guest.emit_exit(a, 17)
+    return guest.build_padded_arm64(a.assemble())
+
+
+def cache_fixture():
+    a = guest.Arm64()
+    a.movz(19, 4)
+    a.label("body")
+    a.ldr64(10, 31)
+    a.adr(7, "body")
+    a.emit(0xD50B7527)  # ic ivau, x7
+    a.emit(0xF1000673)
+    a.b_cond(guest.COND_NE, "body")
+    a.emit(0xD508751F)  # ic iallu
+    a.ldr64(10, 31)
+    guest.emit_exit(a, 17)
+    return guest.build_padded_arm64(a.assemble())
+
+
+def fork_exec_fixture(root):
+    a = guest.Arm64()
+    # Re-enter an inherited translation before replacing the image.
+    a.movz(19, 0)
+    a.b("shared")
+    a.label("shared")
+    a.ldr64(20, 31)
+    a.cmp_imm(19, 0)
+    a.b_cond(guest.COND_NE, "child")
+    a.movz(19, 1)
+    a.movz(16, 2)  # fork
+    a.svc()
+    a.b_cond(guest.COND_CS, "fail")
+    a.cmp_imm(1, 0)
+    a.b_cond(guest.COND_NE, "shared")
+    for reg in (1, 2, 3):
+        a.movz(reg, 0)
+    a.movz(16, 7)  # wait4
+    a.svc()
+    a.b_cond(guest.COND_CS, "fail")
+    guest.emit_exit(a, 17)
+    a.label("child")
+    a.emit(0xD10043FF)  # sub sp, sp, #16
+    a.adr(0, "path")
+    a.emit(0xF90003E0)  # argv[0] = path
+    a.b("argv_end")  # Keep these accesses out of an optional memory group.
+    a.label("argv_end")
+    a.emit(0xF90007FF)  # argv[1] = null
+    a.add_imm(1, 31, 0)
+    a.movz(2, 0)
+    a.movz(16, 59)  # execve
+    a.svc()
+    a.label("fail")
+    guest.emit_exit(a, 18)
+    a.label("path")
+    a.raw(b"/child\0")
+    (root / "parent").write_bytes(bsd_fs.image(a.assemble()))
+    a = guest.Arm64()
+    guest.emit_exit(a, 23)
+    (root / "child").write_bytes(bsd_fs.image(a.assemble()))
+    (root / "child").chmod(0o755)
+    a = guest.Arm64()
+    a.mov_const(16, dynamic.MAIN_BASE + dynamic.CODE_OFF)
+    dynamic._br(a, 16)
+    (root / "usr/lib").mkdir(parents=True, exist_ok=True)
+    (root / "usr/lib/dyld").write_bytes(dynamic.build_dyld_macho((), code=a.assemble()))
+    (root / "usr/lib/dyld").chmod(0o755)
+
+
+def check(runner, session, selection, blocks, counts=0, status=17, fork=False):
+    env = dict(os.environ, UNROSETTA2_PROFILE=selection, UNROSETTA2_PROFILE_BLOCKS=str(blocks),
+               UNROSETTA2_PROFILE_COUNTS=str(counts))
+    args = (["--root", session / "root", "--", "/parent"] if fork else
+            ["--session-dir", session, "--", "/loop.macho"])
+    p = subprocess.run([runner, *args],
                        env=env, capture_output=True, text=True, timeout=15)
-    assert p.returncode == 17 and not p.stdout, (p.returncode, p.stdout, p.stderr[:500])
-    return [x.split() for x in p.stderr.splitlines() if x.startswith("ur2p1 ")]
+    assert p.returncode == status and not p.stdout, (p.returncode, p.stdout, p.stderr[:500])
+    if status == 4:
+        assert "guest read fault at 0x1000 (size 8)" in p.stderr, p.stderr
+    rows = [x.split() for x in p.stderr.splitlines() if x.startswith(("ur2p1 ", "ur2c1 "))]
+    if counts != 1:
+        assert all(row[0] == "ur2p1" for row in rows)
+    return rows
+
+
+def counted(rows, kind):
+    return [r for r in rows if r[:2] == ["ur2c1", kind]]
+
+
+def report(session, rows, valid=True):
+    path = session / "counts.log"
+    path.write_text("".join(" ".join(row) + "\n" for row in rows))
+    script = Path(__file__).resolve().parents[3] / "scripts/unrosetta2-counts.py"
+    p = subprocess.run([sys.executable, "-B", script, path, "--top", "1"],
+                       capture_output=True, text=True, timeout=10)
+    assert (p.returncode == 0) == valid, (p.stdout, p.stderr)
+    return p.stdout if valid else p.stderr
+
+
+def check_counts(runner, session):
+    path = session / "root/loop.macho"
+    rows = check(runner, session, "loop.macho", 0, 1)
+    assert not any(r[:2] == ["ur2p1", "block"] for r in rows)
+    total, = counted(rows, "total")
+    # The first iteration of each inner loop is part of the setup block.
+    # 256 getpid calls plus exit must leave 257 entries without a predecessor.
+    entries = 256 * 60000 + 513
+    assert list(map(int, total[8:])) == [entries, 15359999, 257, 0, 15360000, 0, 0, 0, 0, 0], total
+    hot = max(counted(rows, "block"), key=lambda r: int(r[7]))
+    assert hot[5:7] == hot[8:10] and int(hot[7]) == 256 * 59999
+    assert int(hot[10]) == 256 * 59998 and int(hot[13]) == 256
+
+    path.write_bytes(branch_fixture())
+    rows = check(runner, session, "loop.macho", 1, 1)
+    total, = counted(rows, "total")
+    assert list(map(int, total[8:12])) == [30, 25, 3, 1], total
+    dispatch, = [r for r in counted(rows, "block") if r[7] == "6"]
+    assert dispatch[8] != dispatch[11]
+    assert (dispatch[10], dispatch[13], dispatch[14]) == ("4", "1", "1")
+    # Only SSE4.2 hosts have the private inline probe.
+    sse42 = "sse4_2" in Path("/proc/cpuinfo").read_text().split()
+    assert total[16:] == (["11", "7"] if sse42 else ["0", "0"]), total
+    summary = report(session, rows)
+    assert "identified=28/29" in summary and "other=1" in summary
+    assert ("hits=7/11" if sse42 else "hits=n/a") in summary
+    assert "Incomplete final batch" in report(session, [r for r in rows if r != total])
+    bad = [r for r in rows if r != dispatch]
+    assert "missing block rows" in report(session, bad, valid=False)
+
+    path.write_bytes(memory_fixture())
+    for detail in (0, 1):
+        rows = check(runner, session, "loop.macho", detail, 1)
+        total, = counted(rows, "total")
+        assert total[5] == "exit" and len(counted(rows, "block")) == (201 if detail else 128)
+        assert list(map(int, total[6:16])) == [
+            201, 201 if detail else 128, 201, 200, 0, 0, 200, 100, 200, 100], total
+        summary = report(session, rows)
+        assert "combined=200/400" in summary
+        assert ("lower bounds" in summary) == (not detail)
+
+    path.write_bytes(fault_fixture())
+    rows = check(runner, session, "loop.macho", 0, 1, status=4)
+    total, = counted(rows, "total")
+    assert total[12:16] == ["1", "1", "0", "0"], total
+
+    path.write_bytes(cache_fixture())
+    rows = check(runner, session, "loop.macho", 1, 1)
+    # Partial invalidation retains old slots. Full reset releases them
+    # after recording the old generation, even within the same quantum.
+    old, new = counted(rows, "total")
+    assert (old[5], old[8], old[12]) == ("clear", "9", "4")
+    assert (new[5], new[8], new[12]) == ("exit", "1", "1")
+    assert new[9:12] == ["0", "0", "0"]
+    assert "entries=10 without_predecessor=6" in report(session, rows)
+
+
+def check_fork_exec(runner, session):
+    fork_exec_fixture(session / "root")
+    for selection in ("parent,child", "parent", "child"):
+        rows = check(runner, session, selection, 0, 1, fork=True)
+        totals = [r for r in counted(rows, "total") if int(r[8])]
+        assert {r[3] for r in totals} == set(selection.split(",")), totals
+        if "parent" in selection:
+            fork, = [r for r in rows if r[1] == "fork"]
+            before, = [r for r in totals if r[2:4] == [fork[2], "parent"]]
+            parent, = [r for r in totals if r[2:4] == [fork[5], "parent"]]
+            assert parent[12:16] == ["1", "0", "0", "0"]
+            assert before[5] == "stop" and before[12:16] == ["1", "0", "2", "0"], before
+        if "child" in selection:
+            after, = [r for r in totals if r[3] == "child"]
+            assert after[5] == "exit" and after[12:16] == ["0"] * 4
+            if "parent" in selection:
+                assert before[2] == after[2]
 
 
 def main():
@@ -42,7 +274,9 @@ def main():
         root = session / "root"
         root.mkdir(mode=0o700)
         (root / "loop.macho").write_bytes(fixture())
-        assert not check(sys.argv[1], session, "loop.macho.extra,loop", 1)
+        assert not check(sys.argv[1], session, "loop.macho.extra,loop", 1, 1)
+        assert not check(sys.argv[1], session, "", 0, 1)
+        check(sys.argv[1], session, "loop.macho", 1, "true")
         for detail in (0, 1):
             rows = check(sys.argv[1], session, "other,loop.macho", detail)
             assert rows and rows[0][1] == "reset", rows[:3]
@@ -61,6 +295,8 @@ def main():
                     hits += 1
             assert bool(ranges) == bool(detail)
             assert hits, rows[:5]
+        check_counts(sys.argv[1], session)
+        check_fork_exec(sys.argv[1], session)
 
 
 if __name__ == "__main__":

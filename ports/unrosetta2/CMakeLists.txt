@@ -126,6 +126,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     endif()
     if(CIDER_UNROSETTA2_PROFILE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-profile.patch")
+      list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-profile-counts.patch")
       configure_file("../arch/arm64/profile/execution_profile.h"
                      "${_include}/dynarmic/cider_profile.h" COPYONLY)
       target_sources(dynarmic PRIVATE ../arch/arm64/profile/execution_profile.cpp)

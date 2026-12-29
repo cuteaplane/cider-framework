@@ -42,6 +42,9 @@ struct Recorder {
   pid_t pid = getpid();
   std::string name;
   bool blocks = false;
+  bool want_counts = false, in_quantum = false;
+  std::shared_ptr<Counts> counts;
+  uint64_t next_report = 0;
   std::vector<Range> ranges;
   timer_t timer{};
   bool armed = false;
@@ -54,6 +57,8 @@ struct Recorder {
 
   void drain();
   void reset();
+  void start_counts();
+  void report(const char* reason);
   bool arm();
 };
 
@@ -136,6 +141,77 @@ void Recorder::reset() {
   std::fprintf(stderr, "ur2p1 reset %d %s %lu\n", pid, name.c_str(), monotonic_us());
 }
 
+void Recorder::start_counts() {
+  // Announce only once a private split-table engine actually binds.
+  // A full cache clear starts a new table in the same recording.
+  const auto now = monotonic_us();
+  if (!next_report)
+    std::fprintf(stderr, "ur2c1 begin %d %s %lu %s\n", pid, name.c_str(), now,
+                 blocks ? "all" : "top128");
+  next_report = now + 5'000'000;
+}
+
+// Each interval starts with no predecessor. Keep the same first two
+// successor identities across reports, even if neither ran this time.
+// Only the child of fork must also forget its parent's target choices.
+void clear_counts(Counts& c, bool child) {
+  c.previous = nullptr;
+  c.exit_requested = false;
+  c.reads = c.slow_reads = c.writes = c.slow_writes = c.probes = c.hits = 0;
+  for (auto& b : c.blocks) {
+    if (!child && !b.entries) continue;
+    b.entries = b.edges[0] = b.edges[1] = b.other = 0;
+    if (child) b.target[0] = b.target[1] = nullptr;
+  }
+}
+
+void Recorder::report(const char* reason) {
+  auto& c = *counts;
+  const auto now = monotonic_us();
+  next_report = now + 5'000'000;
+  // Bound default log volume for long-lived desktop processes. Summaries
+  // include ALL translations. PROFILE_BLOCKS requests every active row.
+  std::array<const BlockCounts*, 128> hot;
+  size_t used = 0, active_blocks = 0;
+  uint64_t entries = 0, first = 0, second = 0, other = 0;
+  const auto hotter = [](const auto* a, const auto* b) {
+    return a->entries > b->entries;
+  };
+  const auto emit = [&](const BlockCounts& b) {
+    const auto* t0 = b.target[0];
+    const auto* t1 = b.target[1];
+    std::fprintf(stderr, "ur2c1 block %d %s %lu %lx %x %lu %lx %x %lu %lx %x %lu %lu\n",
+                 pid, name.c_str(), now, b.pc, b.fpcr, b.entries,
+                 t0 ? t0->pc : 0, t0 ? t0->fpcr : 0, b.edges[0],
+                 t1 ? t1->pc : 0, t1 ? t1->fpcr : 0, b.edges[1], b.other);
+  };
+  for (const auto& b : c.blocks) {
+    if (!b.entries) continue;
+    ++active_blocks;
+    entries += b.entries;
+    first += b.edges[0];
+    second += b.edges[1];
+    other += b.other;
+    if (blocks) {
+      emit(b);
+    } else if (used < hot.size() || hotter(&b, hot.front())) {
+      if (used == hot.size()) {
+        std::pop_heap(hot.begin(), hot.end(), hotter);
+        --used;
+      }
+      hot[used++] = &b;
+      std::push_heap(hot.begin(), hot.begin() + used, hotter);
+    }
+  }
+  if (!active_blocks) return;  // Already flushed at the exit SVC.
+  for (size_t i = 0; i < used; ++i) emit(*hot[i]);
+  std::fprintf(stderr, "ur2c1 total %d %s %lu %s %zu %zu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
+               pid, name.c_str(), now, reason, active_blocks, blocks ? active_blocks : used,
+               entries, first, second, other, c.reads, c.slow_reads, c.writes, c.slow_writes,
+               c.probes, c.hits);
+  clear_counts(c, false);
+}
+
 bool selected(std::string_view name) {
   const char* value = std::getenv("UNROSETTA2_PROFILE");
   if (!value || name.empty() || name.size() > 127 ||
@@ -162,7 +238,10 @@ void stop() {
   ignore.sa_handler = SIG_IGN;
   sigaction(timer_signal(), &ignore, nullptr);
   sigaction(timer_signal(), &r->previous, nullptr);
-  if (r->pid == getpid()) r->drain();
+  if (r->pid == getpid()) {
+    r->drain();
+    if (r->counts && r->armed) r->report("stop");
+  }
 }
 
 }  // namespace
@@ -183,6 +262,8 @@ void Session::replace(std::string_view path, std::string_view cache_uuid) {
   r->name = name;
   const char* detail = std::getenv("UNROSETTA2_PROFILE_BLOCKS");
   r->blocks = detail && std::string_view(detail) == "1";
+  const char* counts = std::getenv("UNROSETTA2_PROFILE_COUNTS");
+  r->want_counts = counts && std::string_view(counts) == "1";
   sigset_t mask{};
   struct sigaction action{};
   action.sa_sigaction = tick;
@@ -217,15 +298,21 @@ void after_fork() {
   r->armed = false;
   r->tail.store(r->head.load());
   r->lost.store(0);
+  r->next_report = 0;
+  if (r->counts) clear_counts(*r->counts, true);
   std::fprintf(stderr, "ur2p1 fork %d %s %lu %d\n", r->pid, r->name.c_str(), monotonic_us(), parent);
   if (!r->arm()) {
     std::fprintf(stderr, "ur2p1 error %d %s timer-unavailable\n", r->pid, r->name.c_str());
     stop();
+  } else if (r->counts) {
+    r->start_counts();
   }
 }
 
 void Session::enter(uint32_t port) {
   if (auto* r = active.load(std::memory_order_relaxed)) {
+    r->in_quantum = true;
+    if (r->counts) r->counts->previous = nullptr;
     r->port.store(port, std::memory_order_relaxed);
     r->phase.store(Phase::Engine, std::memory_order_relaxed);
   }
@@ -234,9 +321,34 @@ void Session::enter(uint32_t port) {
 void Session::leave() {
   if (auto* r = active.load(std::memory_order_relaxed)) {
     r->phase.store(Phase::Outside, std::memory_order_relaxed);
+    r->in_quantum = false;
     if (r->head.load(std::memory_order_relaxed) != r->tail.load(std::memory_order_relaxed))
       r->drain();
+    if (r->counts) {
+      if (r->counts->exit_requested)
+        r->report("exit");
+      else if (monotonic_us() >= r->next_report)
+        r->report("period");
+    }
   }
+}
+
+std::shared_ptr<Counts> acquire_counts() {
+  auto* r = active.load(std::memory_order_relaxed);
+  // An exec candidate can be constructed while the old image is still
+  // selected. Only bind during execution of the committed engine.
+  if (!r || !r->want_counts || !r->in_quantum || r->counts) return {};
+  r->counts = std::make_shared<Counts>();
+  r->start_counts();
+  return r->counts;
+}
+
+void retire_counts(std::shared_ptr<Counts>& counts) {
+  if (auto* r = active.load(std::memory_order_relaxed); r && counts && r->counts == counts) {
+    r->report("clear");
+    r->counts.reset();
+  }
+  counts.reset();
 }
 
 Scope::Scope(Phase phase) : previous_(Phase::Outside) {

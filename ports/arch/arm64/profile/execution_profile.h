@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <string_view>
 
 namespace cider::unrosetta2::profile {
@@ -24,6 +26,31 @@ void after_fork();
 void reset_cache();
 void block(uint64_t pc, uint32_t fpcr, const void* entry, size_t size,
            uint64_t end_ns, uint64_t elapsed_ns);
+
+// Private x64 code embeds these addresses. Append only, even on partial
+// invalidation. A successor is a translation, not just an address that
+// may have been remapped. No timer callback accesses the counters.
+struct BlockCounts {
+  uint64_t pc;
+  uint32_t fpcr;
+  uint64_t entries = 0;
+  BlockCounts* target[2]{};
+  uint64_t edges[2]{};
+  uint64_t other = 0;
+};
+
+struct Counts {
+  std::deque<BlockCounts> blocks;
+  BlockCounts* previous = nullptr;
+  uint64_t reads = 0, slow_reads = 0, writes = 0, slow_writes = 0;
+  uint64_t probes = 0, hits = 0;
+  bool exit_requested = false;
+};
+
+// The emitter keeps its own reference for as long as its code can run,
+// including after fork if the child's sampling timer cannot be rearmed.
+std::shared_ptr<Counts> acquire_counts();
+void retire_counts(std::shared_ptr<Counts>& counts);
 
 enum class Phase : uint32_t { Outside, Engine, Compile, Bridge };
 

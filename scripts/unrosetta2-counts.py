@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Summarize private x64 JIT counter deltas in a single Cider stderr log.
+
+Build with CIDER_UNROSETTA2_PROFILE=ON. Set UNROSETTA2_PROFILE to a comma-
+separated list of exact executable names and UNROSETTA2_PROFILE_COUNTS=1.
+This changes generated code and cache pressure. Measure CPU time separately.
+Every ~5 s at quantum boundaries, on full cache clear, exit SVC or session
+stop, the runner emits the busiest 128 translations and totals for ALL of
+them. Add UNROSETTA2_PROFILE_BLOCKS=1 for all active rows (large logs).
+
+ur2c1 begin PID IMAGE US all|top128
+ur2c1 block PID IMAGE US PC FPCR entries PC0 FPCR0 edges0 PC1 FPCR1 edges1 other
+ur2c1 total PID IMAGE US reason active shown entries edges0 edges1 other
+            reads slow_reads writes slow_writes probes hits
+PC and FPCR are hexadecimal. Other numbers are decimal. US is the host
+monotonic timestamp of a batch, not an individual event time.
+"""
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import sys
+
+
+FIELDS = ("active", "shown", "entries", "first", "second", "other",
+          "reads", "slow_reads", "writes", "slow_writes", "probes", "hits")
+
+
+def ratio(part, total):
+    return f"{part}/{total} ({100 * part / total:.2f}%)" if total else "n/a (0 attempts)"
+
+
+@dataclass
+class Recording:
+    start: int
+    mode: str
+    end: int = 0
+    reason: str = ""
+    totals: Counter = field(default_factory=Counter)
+    blocks: Counter = field(default_factory=Counter)
+    edges: Counter = field(default_factory=Counter)
+    pending: list = field(default_factory=list)
+
+    def add(self, kind, time, values):
+        if time < (self.end or self.start) or (self.pending and self.pending[0][0] != time):
+            raise ValueError("missing total or out-of-order batch")
+        if kind == "block" and len(values) == 10:
+            pc, fp, n, p0, f0, e0, p1, f1, e1, other = values
+            if any(not re.fullmatch(rb"[a-fA-F0-9]{1,16}", x) for x in (pc, fp, p0, f0, p1, f1)):
+                raise ValueError("invalid PC or FPCR")
+            n, e0, e1, other = map(int, (n, e0, e1, other))
+            if n <= 0 or min(e0, e1, other) < 0 or e0 + e1 + other > n:
+                raise ValueError("inconsistent block counts")
+            self.pending.append((time, pc + b"/" + fp, n, p0 + b"/" + f0, e0,
+                                 p1 + b"/" + f1, e1, other))
+            return
+        if kind != "total" or len(values) != 1 + len(FIELDS):
+            raise ValueError("unknown record or incorrect field count")
+        reason = values[0].decode("ascii")
+        if reason not in ("period", "exit", "clear", "stop"):
+            raise ValueError("unknown report reason")
+        t = dict(zip(FIELDS, map(int, values[1:])))
+        shown = min(128, t["active"]) if self.mode == "top128" else t["active"]
+        if (min(t.values()) < 0 or shown != t["shown"] or shown != len(self.pending)
+                or t["first"] + t["second"] + t["other"] > t["entries"]
+                or t["slow_reads"] > t["reads"] or t["slow_writes"] > t["writes"]
+                or t["hits"] > t["probes"]):
+            raise ValueError("inconsistent totals or missing block rows")
+        for column, key in ((2, "entries"), (4, "first"), (6, "second"), (7, "other")):
+            subtotal = sum(row[column] for row in self.pending)
+            if subtotal > t[key] or (shown == t["active"] and subtotal != t[key]):
+                raise ValueError("block rows disagree with totals")
+        for _, src, n, dst0, e0, dst1, e1, _ in self.pending:
+            self.blocks[src] += n
+            if e0:
+                self.edges[src, dst0] += e0
+            if e1:
+                self.edges[src, dst1] += e1
+        self.pending.clear()
+        self.end, self.reason = time, reason
+        self.totals.update(t)
+
+    def show(self, pid, name, top):
+        print(f"{name} pid={pid} start_us={self.start} mode={self.mode}")
+        if self.pending:
+            print("  Incomplete final batch discarded")
+        if not self.reason:
+            print("  No complete batch. The recording ended before the first report.")
+            return
+        t = self.totals
+        known = t["first"] + t["second"]
+        edges = known + t["other"]
+        print(f"  through_us={self.end} last={self.reason} entries={t['entries']} "
+              f"without_predecessor={t['entries'] - edges}")
+        print(f"  edges={edges} first={t['first']} second={t['second']} other={t['other']} "
+              f"identified={ratio(known, edges)}")
+        print(f"  table slow reads={ratio(t['slow_reads'], t['reads'])} "
+              f"writes={ratio(t['slow_writes'], t['writes'])} "
+              f"combined={ratio(t['slow_reads'] + t['slow_writes'], t['reads'] + t['writes'])}")
+        print(f"  private BR/BLR hits={ratio(t['hits'], t['probes'])}")
+        print(f"  detail coverage by entries={ratio(sum(self.blocks.values()), t['entries'])} "
+              f"by edges={ratio(sum(self.edges.values()), edges)}")
+        if t["shown"] < t["active"]:
+            print("  Hot rows are lower bounds. Some translations were omitted.")
+        for key, n in self.blocks.most_common(top):
+            print(f"  block {key.decode()} {n}")
+        for (src, dst), n in self.edges.most_common(top):
+            print(f"  edge {src.decode()} -> {dst.decode()} {n}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--pid", type=int)
+    parser.add_argument("--name")
+    parser.add_argument("--top", type=int, default=10)
+    args = parser.parse_args()
+    if args.top < 0:
+        parser.error("--top must be nonnegative")
+    current = {}
+    with args.log.open("rb") as log:
+        for line_no, line in enumerate(log, 1):
+            if not line.startswith(b"ur2c1 "):
+                continue
+            try:
+                _, kind, pid, name, time, *values = line.split()
+                if not re.fullmatch(rb"[a-zA-Z0-9._-]{1,127}", name):
+                    raise ValueError("invalid executable name")
+                pid, name, time = int(pid), name.decode(), int(time)
+                if (args.pid is not None and pid != args.pid) or (args.name and name != args.name):
+                    continue
+                key = pid, name
+                if kind == b"begin" and values in ([b"all"], [b"top128"]):
+                    if key in current:
+                        current[key].show(pid, name, args.top)
+                    current[key] = Recording(time, values[0].decode())
+                elif key in current:
+                    current[key].add(kind.decode("ascii"), time, values)
+                else:
+                    raise ValueError("missing begin record")
+            except ValueError as error:
+                sys.exit(f"invalid ur2c1 record at line {line_no} ({error})")
+    if not current:
+        sys.exit("No matching counter sessions. Check the private split-table JIT, "
+                 "image selection and UNROSETTA2_PROFILE_COUNTS=1.")
+    for key, recording in sorted(current.items()):
+        recording.show(*key, args.top)
+    print("Only completed deltas are included. A killed process can lose its final interval.")
+    print("Blocks merge guest PC/FPCR across retranslations. Edges connect consecutive counted "
+          "body entries within a JIT run. The first two successor translations get slots. "
+          "Coverage is by traversals, not distinct control-flow edges.")
+    print("Table attempts include faults. Fused pairs/groups, exclusive and atomic emitters, "
+          "native and interpreter work are excluded. BR/BLR covers only private inline probes "
+          "past the budget check, excluding RET and dispatcher lookups.")
+
+
+if __name__ == "__main__":
+    main()
