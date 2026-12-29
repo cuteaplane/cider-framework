@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/reg_alloc.h
++++ b/dynarmic/backend/x64/reg_alloc.h
+@@ -35,4 +35,8 @@
+     bool IsLocked() const;
+     bool IsEmpty() const;
++    bool Drained() const {
++        return values.empty() && !is_being_used_count && !is_scratch && !is_set_last_use &&
++               !current_references && !accumulated_uses && !total_uses && !max_bit_width;
++    }
+     bool IsLastUse() const;
+
+@@ -158,4 +162,13 @@
+     void SetHostCallFlag(bool* flag) { host_call_flag = flag; }
+
++    bool Drained() const {
++        if (preserve_flags || reserved_stack_space || scope_dirty[0] || scope_dirty[1])
++            return false;
++        for (const auto& info : hostloc_info)
++            if (!info.Drained())
++                return false;
++        return true;
++    }
++
+ private:
+     friend struct Argument;
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -11,4 +11,5 @@
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -178,4 +179,5 @@
+     const A64::UserConfig conf;
+     A64::Jit* jit_interface;
++    std::unique_ptr<RegAlloc> idle_allocator;
+     BlockRangeInformation<u64> block_ranges;
+
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -372,5 +372,5 @@
+     };
+
+-    const std::vector<HostLoc> gpr_order = [this] {
++    const auto gpr_order = [this] {
+         std::vector<HostLoc> gprs{any_gpr};
+         if (conf.page_table) {
+@@ -395,7 +395,12 @@
+         }
+         return gprs;
+-    }();
+-
+-    RegAlloc reg_alloc{code, gpr_order, any_xmm};
++    };
++
++    // The register order is fixed for the lifetime of this emitter. Keep
++    // its scratch storage outside the cache, never a partially emitted block.
++    auto allocator = std::move(idle_allocator);
++    if (!allocator)
++        allocator = std::make_unique<RegAlloc>(code, gpr_order(), any_xmm);
++    auto& reg_alloc = *allocator;
+     if (const auto p = PinnedHost(32)) {
+         nzcv_pinned = p->cvt32();
+@@ -742,4 +747,10 @@
+         block_descriptors.find(descriptor).value().persistable = 1;
+         bd.persistable = 1;
++    }
++    if (code.PrivateBlockIndex() && reg_alloc.Drained()) {
++        // Detach the block-local hook. On errors or an incomplete drain,
++        // the local owner destroys the scratch state instead of caching it.
++        reg_alloc.SetHostCallFlag(nullptr);
++        idle_allocator = std::move(allocator);
+     }
+     return bd;

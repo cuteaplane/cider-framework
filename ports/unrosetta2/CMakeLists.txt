@@ -130,7 +130,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     endif()
     set(_emitter backend/x64/a64_emit_x64.cpp)
     set(_files backend/x64/a64_emit_x64.h backend/x64/emit_x64.h interface/A64/config.h interface/A64/a64.h
-               backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
+               backend/x64/reg_alloc.h backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
     if(CIDER_UNROSETTA2_LEAN_CACHE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-lean-cache.patch")
       # In an existing build Ninja may still track the upstream emit_x64.h.
@@ -200,6 +200,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     endif()
     # Keep the checked callback and its fault exit together after instrumentation.
     list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-thunks.patch")
+    list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-regalloc.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
     foreach(_file IN LISTS _files)
       configure_file("${dynarmic_SOURCE_DIR}/src/dynarmic/${_file}"
