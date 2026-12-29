@@ -174,6 +174,8 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
       # Recompile consumers of the private RunCodeCallbacks layout on toggles.
       target_compile_definitions(dynarmic PRIVATE CIDER_DYNARMIC_COUNTED_CALLS=1)
     endif()
+    # Keep the checked callback and its fault exit together after instrumentation.
+    list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-thunks.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
     foreach(_file IN LISTS _files)
       configure_file("${dynarmic_SOURCE_DIR}/src/dynarmic/${_file}"

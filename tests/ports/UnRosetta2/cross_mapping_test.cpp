@@ -847,6 +847,53 @@ void large_table_invalidation() {
   check(rw, 0, 6);
 }
 
+// Each private table fault exit supplies the high word of the faulting PC.
+// Exercise every high word with bit 31 set in the low word. A successful
+// tagged callback must also restore the table for an untagged access in the
+// same block, including after an earlier visit faulted.
+void table_fault_pcs() {
+  constexpr uint64_t data = code + page;
+  constexpr uint64_t tag = 0xabull << 56;
+  constexpr uint64_t top = arch::arm64::kGuestAddressLimit >> 32;
+  constexpr std::array<uint32_t, 4> ops{
+      0xc8dffc01,  // ldar x1,[x0]
+      0xf9400043,  // ldr x3,[x2]
+      0xc89ffc81,  // stlr x1,[x4]
+      svc};
+  constexpr auto entry = [](uint64_t high) { return (high << 32) | 0xffff0000; };
+  Guest guest;
+  std::vector<Segment> segments{{data, page, rw, {}, -1, 0, rw}};
+  for (uint64_t high = 0; high < top; ++high)
+    segments.push_back({entry(high), page, Read | Execute, std::as_bytes(std::span(ops)),
+                        -1, 0, Read | Execute});
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = entry(0);
+  auto engine = create_engine(guest);
+  assert(engine);
+  auto* bytes = guest.translate(data, 24, rw);
+  assert(bytes);
+  for (uint64_t high = 0; high < top; ++high) {
+    for (int fail : {0, 2, -1}) {
+      const std::array<uint64_t, 3> words{0x123456789abcdef0ull + high, 47 + high, 0};
+      std::memcpy(bytes, words.data(), sizeof(words));
+      thread::CpuContext cpu{};
+      cpu.pc = entry(high);
+      cpu.x[0] = tag | (data + (fail == 0 ? page : 0));
+      cpu.x[2] = data + 8;
+      cpu.x[4] = tag | (data + (fail == 2 ? page : 16));
+      const auto result = engine->run(guest, cpu, 4);
+      assert(result.stop == (fail < 0 ? api::ExecutionStop::Syscall : api::ExecutionStop::Fault));
+      assert(result.pc == cpu.pc && cpu.pc == entry(high) + (fail < 0 ? 16 : fail * 4));
+      assert(cpu.x[1] == (fail == 0 ? 0 : words[0]));
+      assert(cpu.x[3] == (fail == 0 ? 0 : words[1]));
+      uint64_t out;
+      std::memcpy(&out, bytes + 16, sizeof(out));
+      assert(out == (fail < 0 ? words[0] : 0));
+    }
+  }
+}
+
 // Fill several cold pages, then revisit each translated block with a different
 // path through its misalignment test, callback, abort and return branches.
 void many_table_fallbacks() {
@@ -904,6 +951,7 @@ int main() {
   load_pair();
   offset_pairs();
   store_pair();
+  table_fault_pcs();
   many_table_fallbacks();
   large_table_invalidation();
   mixed_width_registers();
