@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -184,6 +185,9 @@ void shared_anonymous() {
   assert(bytes && !bytes[0] && !bytes[len - 1]);
   bytes[0] = 1;
   bytes[len - 1] = 2;
+  const uint64_t release[] = {source.v0, len, 7};
+  errno_is(s::dispatch(guest, idroid::gen::B_madvise, release), 0);
+  assert(bytes[0] == 1 && bytes[len - 1] == 2);
   const uint64_t middle = source.v0 + P;
   auto remap_page = [&](bool copy) {
     uint64_t dest = 0;
@@ -384,6 +388,85 @@ void protection_contract() {
   errno_is(protect(guest, Low+2*P, 2*P, r::Read|r::Write), 0);
   preserved();
 }
+void advice_ranges() {
+  Observer observer;
+  r::Guest guest;
+  guest.observer = &observer;
+  constexpr uint32_t rw = r::Read | r::Write;
+  const auto advise = [&](uint64_t addr, uint64_t size, uint64_t advice) {
+    const uint64_t args[] = {addr, size, advice};
+    return s::dispatch(guest, idroid::gen::B_madvise, args);
+  };
+  const long host_page = sysconf(_SC_PAGESIZE);
+  assert(host_page > 0 && P % host_page == 0);
+  std::vector<unsigned char> residency(P / host_page);
+  const auto resident = [&](uint8_t* bytes, bool expected) {
+    assert(::mincore(bytes, P, residency.data()) == 0);
+    for (auto page : residency) assert(bool(page & 1) == expected);
+  };
+  uint64_t addr = 0;
+  assert(!guest.map_anonymous(Base, 3*P, rw, true, &addr));
+  assert(mmap(guest, Base+3*P, P, rw).v0 == Base+3*P);
+  auto* bytes = guest.translate(Base, 3*P, rw);
+  auto* fixed = guest.translate(Base+3*P, P, rw);
+  assert(bytes && fixed);
+  const auto before = observer.pages;
+  for (unsigned advice : {5, 7}) {
+    std::memset(bytes, 0x45, 3*P);
+    std::memset(fixed, 0x46, P);
+    resident(bytes+P, true);
+    errno_is(advise(Base+1, 3*P-2, advice), 0);
+    // Check before reading: memset alone would leave all host pages resident.
+    resident(bytes+P, false);
+    for (size_t i = 0; i < P; ++i)
+      assert(bytes[i] == 0x45 && !bytes[P+i] && bytes[2*P+i] == 0x45);
+    errno_is(advise(Base+2*P, 2*P, advice), 0);
+    resident(bytes+2*P, false);
+    resident(fixed, false);
+    fixed[0] = 21;
+    errno_is(advise(Base+3*P, P, 8), 0);
+    assert(fixed[0] == 21 && guest.translate(Base+3*P, P, rw) == fixed);
+    assert(observer.pages == before && guest.wait_identity(Base, P, rw) == before.at(Base).epoch);
+  }
+  errno_is(advise(UINT64_MAX, 2, 7), d::EINVAL_);
+  errno_is(advise(Base, 0, 5), 0);
+  std::memset(bytes, 0x57, 3*P);
+  assert(!guest.protect(Base+P, P, r::Read));
+  assert(!guest.protect(Base+2*P, P, rw | r::Execute));
+  errno_is(advise(Base+P, 2*P, 7), 0);
+  assert(bytes[P] == 0x57 && bytes[2*P] == 0x57);
+  errno_is(advise(Base+P-1, 2, 11), d::EPERM_);
+  resident(bytes, false);
+  assert(!bytes[0] && !bytes[P-1] && bytes[P] == 0x57);
+  fixed[0] = 55;
+  errno_is(advise(Base+3*P, P+1, 11), d::EINVAL_);
+  assert(!fixed[0]);
+
+  // Mach allocations come through a different entry point from BSD mmap.
+  assert(!guest.allocate(Base+3*P, P, 0, 1 /*ANYWHERE*/, rw));
+  std::memcpy(&addr, fixed, sizeof(addr));
+  auto* allocated = guest.translate(addr, P, rw);
+  assert(allocated);
+  std::memset(allocated, 0x61, P);
+  errno_is(advise(addr, P, 7), 0);
+  resident(allocated, false);
+  errno_is(advise(addr, P, 8), 0);
+  allocated[0] = 42;
+  assert(*guest.translate(addr, 1, rw) == 42);
+
+  // Both no-copy views and private snapshots can have anonymous host VMAs.
+  int cur = 0, max = 0;
+  uint64_t alias = Base+5*P, copy = Base+6*P;
+  bytes[0] = 31;
+  assert(!guest.remap(&copy, P, 0, 0, Base, true, &cur, &max));
+  assert(!guest.remap(&alias, P, 0, 0, Base, false, &cur, &max));
+  errno_is(advise(Base, P, 5), 0);
+  errno_is(advise(alias, 2*P, 7), 0);
+  assert(*guest.translate(Base, 1, rw) == 31 && *guest.translate(copy, 1, rw) == 31);
+  errno_is(advise(alias, P, 11), 0);
+  assert(!*guest.translate(Base, 1, rw) && *guest.translate(copy, 1, rw) == 31);
+}
+
 void sync_ranges() {
   r::Guest guest;
   const auto sync = [&](uint64_t addr, uint64_t size, uint32_t flags) {
@@ -460,6 +543,7 @@ int main() {
   overlapping_views();
   fail_stop();
   protection_contract();
+  advice_ranges();
   sync_ranges();
   std::puts("PASS BSD anonymous mmap: tags, shared aliases, private copies, fixed replacement, observer rollback, fail-stop; mprotect lowVA/coverage/max/errno/rollback");
 }

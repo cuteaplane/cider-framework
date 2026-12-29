@@ -37,6 +37,9 @@ struct Mapping {
   uint64_t object_id = epoch;  // aliases share identity but not allocation receipts
   bool shared = false;
   bool external = false;
+  // Only zero-fill allocations opt in. File/image snapshots and remap
+  // copies can also have private anonymous host storage.
+  bool anonymous_allocation = false;
   // No-copy views share one host VMA with per-VA guest protection.
   // Private until exported to an external memory-entry backing.
   std::shared_ptr<uint8_t> local_alias{};

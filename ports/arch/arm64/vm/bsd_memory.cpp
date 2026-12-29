@@ -168,32 +168,42 @@ Result madvise_call(Guest& guest, const uint64_t* a) {
   // available in MACH_ASSERT kernels and returns ENOTSUP in release builds.
   if (advice == 10) return fail(d::ENOTSUP_);
   if (advice > 11) return fail(d::EINVAL_);
-  // MADV_ZERO with a zero length is a successful no-op (XNU sanitizer
-  // SIZE_ZERO_FALLTHROUGH; verified by the ABI baseline). Other advice values
-  // are advisory and may conservatively be ignored.
-  if (!len || advice != 11) return Result{0, 0};
-  if (address > std::numeric_limits<uint64_t>::max() - (kPageSize - 1) - len)
-    return fail(d::EINVAL_);
-  const uint64_t start = address & ~kPageMask;
-  const uint64_t end = (address + len + kPageMask) & ~kPageMask;
-  if (end <= start) return fail(d::EINVAL_);
-  // XNU vm_map_zero requires every page in the range to belong to a mapped,
-  // writable, non-executable entry with no holes. It zeros the valid prefix
-  // before reporting the first hole (EINVAL) or protected page (EPERM); this
-  // is what libsystem_malloc's calloc relies on after MADV_ZERO.
-  for (uint64_t page = start; page < end; page += kPageSize) {
-    const Mapping* hit = nullptr;
-    for (const auto& mapping : guest.mappings) {
-      if (page >= mapping.begin && page < mapping.end) {
-        hit = &mapping;
-        break;
-      }
-      if (mapping.begin > page) break;
+  const bool zero = advice == 11;
+  // MADV_FREE (5) and MADV_FREE_REUSABLE (7) permit immediate discard.
+  // Nothing is queued, so MADV_FREE_REUSE (8) cannot lose later stores.
+  if (!len || (!zero && advice != 5 && advice != 7)) return {};
+
+  // FREE only covers whole guest pages. ZERO guarantees every touched page.
+  uint64_t start = address & ~kPageMask;
+  uint64_t end = (address + len) & ~kPageMask;
+  if (zero) {
+    if (!align_up_checked(address + len, end)) return fail(d::EINVAL_);
+  } else if (!align_up_checked(address, start) || start >= end) {
+    return {};
+  }
+
+  const auto& maps = guest.mappings;
+  auto it = std::lower_bound(maps.begin(), maps.end(), start,
+      [](const Mapping& m, uint64_t va) { return m.end <= va; });
+  for (uint64_t pos = start; pos < end; ++it) {
+    // Keep ZERO's prefix effects before the first hole or protection error.
+    if (it == maps.end() || it->begin > pos || !it->host)
+      return zero ? fail(d::EINVAL_) : Result{};
+    const uint64_t next = std::min(end, it->end);
+    auto* host = it->host + (pos - it->begin);
+    const size_t size = next - pos;
+    // Keep the VMA, host pointers, permissions and waiter identity intact.
+    // Only non-executable private data can change without JIT invalidation.
+    const bool discardable = it->anonymous_allocation && !it->shared &&
+        !it->external && !it->local_alias && it->protection == (Read | Write);
+    const bool discarded = discardable && ::madvise(host, size, MADV_DONTNEED) == 0;
+    // A declined FREE is advisory. ZERO must still clear writable views
+    // in place, including aliases and private file snapshots.
+    if (zero && !discarded) {
+      if (!(it->protection & Write) || (it->protection & Execute)) return fail(d::EPERM_);
+      std::memset(host, 0, size);
     }
-    if (!hit) return fail(d::EINVAL_);
-    if ((hit->protection & Write) == 0 || (hit->protection & Execute) != 0)
-      return fail(d::EPERM_);
-    std::memset(hit->host + (page - hit->begin), 0, static_cast<size_t>(kPageSize));
+    pos = next;
   }
   return Result{0, 0};
 }

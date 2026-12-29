@@ -180,6 +180,7 @@ int insert_mapping(std::vector<Mapping>& mappings, MemoryObserver* observer, uin
   if (raw == MAP_FAILED) return -1;
   Mapping mapping{base, base + size, protection, maximum, static_cast<uint8_t*>(raw),
                   epoch, 0, epoch, shared};
+  mapping.anonymous_allocation = true;
   auto pos = std::lower_bound(mappings.begin(), mappings.end(), base,
                               [](const Mapping& m, uint64_t a) { return m.begin < a; });
   pos = mappings.insert(pos, mapping);
@@ -567,8 +568,9 @@ int Guest::map_anonymous_fixed_replace(uint64_t address, uint64_t size, uint32_t
   void* raw = anonymous_backing(map_size, protection, shared);
   if (raw == MAP_FAILED) return d::err(errno);
   PendingBacking pending{raw, map_size};
-  const Mapping candidate{address, address + map_size, protection, Read | Write | Execute,
-                          static_cast<uint8_t*>(raw), epoch, 0, epoch, shared};
+  Mapping candidate{address, address + map_size, protection, Read | Write | Execute,
+                    static_cast<uint8_t*>(raw), epoch, 0, epoch, shared};
+  candidate.anonymous_allocation = true;
   if (int error = publish_mappings({&candidate, 1}, true)) return error;
   pending.release();
   *out = address;
@@ -696,7 +698,7 @@ api::VmStatus Guest::promote_local_aliases(const api::HostOwnedSharedBuffer& bac
       const uint64_t end = begin + (hi - lo);
       candidates.push_back({begin, end, m.protection, m.maximum & (Read | Write),
                             owner.get() + (lo - start), epoch, lo - start, object,
-                            true, true, owner});
+                            true, true, false, owner});
       receipts.push_back({{{begin, end}, {epoch}}, lo - start, static_cast<P>(m.protection)});
     }
   } catch (const std::bad_alloc&) {

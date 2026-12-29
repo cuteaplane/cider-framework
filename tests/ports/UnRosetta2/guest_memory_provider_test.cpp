@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Real ARM Guest memory provider, without CPU engine or system images.
 #include "arch/arm64/contract/guest_memory_provider.h"
+#include "arch/arm64/vm/bsd_memory.h"
+#include "gen/trap_names.inc"
 
 #include <array>
 #include <cassert>
@@ -167,6 +169,14 @@ void synthetic_file_snapshot() {
   assert(provider.map_file(Base,Page,P::read,readonly,data.size(),0,true,receipt,error)!=S::ok);
   assert(receipt.lifetime==original.lifetime && receipt.range.start==original.range.start);
   assert(provider.copy_in(output.data(),Base,8,error)==S::ok && output==data);
+  // The file snapshot looks like private anonymous memory to Linux even
+  // after becoming writable. Neither FREE hint may discard its contents.
+  assert(!guest.protect(Base,Page,r::Read | r::Write));
+  for (unsigned advice : {5, 7}) {
+    const uint64_t args[] = {Base,Page,advice};
+    assert(!r::bsd_memory::dispatch(guest,idroid::gen::B_madvise,args).err);
+    assert(provider.copy_in(output.data(),Base,8,error)==S::ok && output==data);
+  }
   assert(provider.release(receipt,error)==S::ok && guest.mappings.empty());
   output.fill(0);
   assert(::pread(readonly,output.data(),8,0)==8 && output==data);
