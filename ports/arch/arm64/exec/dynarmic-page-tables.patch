@@ -15,7 +15,21 @@
      /// Determines the size of page_table. Valid values are between 12 and 64 inclusive.
 --- a/dynarmic/backend/x64/emit_x64_memory.h
 +++ b/dynarmic/backend/x64/emit_x64_memory.h
-@@ -46,5 +46,7 @@
+@@ -27,4 +27,13 @@
+ template<typename EmitContext>
+ void EmitDetectMisalignedVAddr(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, Xbyak::Reg64 tmp) {
++    // A Q pair is often 16-byte aligned. Check its entire 32-byte span
++    // here without requiring 32-byte alignment or touching the address.
++    if (bitsize == 256) {
++        code.mov(tmp.cvt32(), vaddr.cvt32());
++        code.and_(tmp.cvt32(), u32(page_mask));
++        code.cmp(tmp.cvt32(), u32(page_size - 32));
++        code.ja(abort, code.T_NEAR);
++        return;
++    }
+     if (bitsize == 8 || (ctx.conf.detect_misaligned_access_via_page_table & bitsize) == 0) {
+         return;
+@@ -46,5 +55,7 @@
      }();
 
 -    code.test(vaddr, align_mask);
@@ -24,7 +38,7 @@
 +    code.test(vaddr.cvt8(), align_mask);
 
      if (!ctx.conf.only_detect_misalignment_via_page_table_on_page_boundary) {
-@@ -71,8 +73,8 @@
+@@ -71,8 +82,8 @@
 
  template<typename EmitContext>
 -Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr);
@@ -35,14 +49,14 @@
 +[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool) {
      const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
      const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
-@@ -101,5 +103,5 @@
+@@ -101,5 +112,5 @@
 
  template<>
 -[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
 +[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load) {
      const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
      const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
-@@ -138,5 +140,6 @@
+@@ -138,5 +149,6 @@
          code.jnz(abort, code.T_NEAR);
      }
 -    code.mov(page, qword[r14 + tmp * sizeof(void*)]);

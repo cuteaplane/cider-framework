@@ -334,6 +334,104 @@ void exercise(uint64_t boundary) {
   assert(guest.deallocate(boundary, page) == 0);
   read_pair(boundary, true);
 }
+
+// Both Q accesses must fit on the same 4 KiB fast page. The guest may
+// revoke either 16 KiB mapping even after this instruction has run.
+void offset_pairs() {
+  constexpr uint64_t data = code + page, boundary = data + page;
+  constexpr struct {
+    uint32_t op;
+    bool store;
+    int offset;
+    int writeback;
+    size_t width;
+  } cases[] = {
+      {0xacc17c03, false, 0, 32, 16},   // ldp q3,q31,[x0],#32
+      {0xac817c03, true, 0, 32, 16},    // stp q3,q31,[x0],#32
+      {0xad427c03, false, 64, 0, 16},   // ldp q3,q31,[x0,#64]
+      {0xadbe7c03, true, -64, -64, 16}, // stp q3,q31,[x0,#-64]!
+      {0xa97c1003, false, -64, 0, 8},   // ldp x3,x4,[x0,#-64]
+      {0xa9041003, true, 64, 0, 8},     // stp x3,x4,[x0,#64]
+  };
+  std::array<uint32_t, 2 * std::size(cases)> ops{};
+  for (size_t i = 0; i < std::size(cases); ++i) {
+    ops[2 * i] = cases[i].op;
+    ops[2 * i + 1] = svc;
+  }
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw},
+      {boundary, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (size_t i = 0; i < std::size(cases); ++i) {
+    const auto& test = cases[i];
+    const bool store = test.store;
+    const size_t width = test.width;
+    const auto pc = code + 8 * i;
+    for (unsigned denied : {0u, 1u, 2u, 3u, 0u}) {
+      for (size_t left = 0; left <= 2 * width; ++left) {
+        for (uint64_t tag : {0ULL, 0xab00000000000000ULL}) {
+          std::array<uint8_t, 64> bytes{};
+          for (size_t j = 0; j < bytes.size(); ++j) bytes[j] = 5 * j + 3;
+          std::memcpy(guest.translate(boundary - 32, 32, Write), bytes.data(), 32);
+          std::memcpy(guest.translate(boundary, 32, Write), bytes.data() + 32, 32);
+          const uint32_t perm = store ? uint32_t(Read) : 0u;
+          if (denied & 1) assert(!guest.protect(data, page, perm));
+          if (denied & 2) assert(!guest.protect(boundary, page, perm));
+
+          const auto address = tag | (boundary - left);
+          thread::CpuContext cpu{};
+          cpu.pc = pc;
+          cpu.x[0] = address - test.offset;
+          cpu.x[3] = 42;
+          cpu.x[4] = 43;
+          cpu.q[3] = {44, 45};
+          cpu.q[31] = {46, 47};
+          cpu.nzcv = 0x60000000;
+          auto expected = cpu;
+          // The integer LDP backend reads high first. Q pairs and both
+          // kinds of STP start with the low address.
+          size_t done = 0, pos = 0;
+          for (; done < 2 * width; done += width) {
+            pos = width == 8 && !store ? width - done : done;
+            if (((denied & 1) && pos < left) || ((denied & 2) && pos + width > left)) break;
+            void* reg = width == 16 ? static_cast<void*>(expected.q[pos ? 31 : 3].data())
+                                    : static_cast<void*>(&expected.x[pos ? 4 : 3]);
+            auto* ptr = bytes.data() + 32 - left + pos;
+            if (store) std::memcpy(ptr, reg, width);
+            else std::memcpy(reg, ptr, width);
+          }
+          const bool fault = done != 2 * width;
+          if (fault) {
+            expected = cpu;  // No register writeback, even on a second access fault.
+          } else {
+            expected.x[0] += test.writeback;
+          }
+          const auto run = engine->run(guest, cpu, 2);
+          assert(run.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+          assert(run.pc == cpu.pc && cpu.pc == (fault ? pc : pc + 8));
+          assert(cpu.x == expected.x && cpu.q == expected.q && cpu.nzcv == expected.nzcv);
+          if (fault) {
+            char msg[96];
+            std::snprintf(msg, sizeof msg, "%s fault at %#llx (size %zu)", store ? "write" : "read",
+                          static_cast<unsigned long long>(address + pos), width);
+            assert(run.error && std::strstr(run.error, msg));
+          }
+          if (denied & 1) assert(!guest.protect(data, page, rw));
+          if (denied & 2) assert(!guest.protect(boundary, page, rw));
+          assert(!std::memcmp(guest.translate(boundary - 32, 32, Read), bytes.data(), 32));
+          assert(!std::memcmp(guest.translate(boundary, 32, Read), bytes.data() + 32, 32));
+        }
+      }
+    }
+  }
+}
+
 // The frontend reads the high half of LDP first. A fault in either half
 // must preserve both destinations and the post-indexed base, even with XZR.
 void load_pair() {
@@ -597,6 +695,7 @@ void many_table_fallbacks() {
 int main() {
   casp_spills();
   load_pair();
+  offset_pairs();
   store_pair();
   many_table_fallbacks();
   mixed_width_registers();
