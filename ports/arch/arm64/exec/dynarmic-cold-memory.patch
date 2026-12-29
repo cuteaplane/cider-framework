@@ -4,8 +4,16 @@
 
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -13,4 +13,24 @@
+@@ -13,4 +13,32 @@
  namespace {
++// Allocate two distinct labels together. Each deferred emitter keeps its
++// label's address stable by sharing ownership of the enclosing pair.
++std::pair<SharedLabel, SharedLabel> MemoryLabels() {
++    struct Pair { Xbyak::Label first, second; };
++    auto labels = std::make_shared<Pair>();
++    return {SharedLabel{labels, &labels->first}, SharedLabel{labels, &labels->second}};
++}
++
  using Vector = std::array<u64, 2>;
 +
 +// Keep the optional misalignment check and its fallthrough callback together.
@@ -29,13 +37,20 @@
 +
  }
 
-@@ -166,4 +186,5 @@
+@@ -124,5 +152,5 @@
+     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+
+-    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
++    const auto [abort, end] = MemoryLabels();
+     bool end_bound = false;
+
+@@ -166,4 +194,5 @@
          // Use page table
          ASSERT(conf.page_table);
 +        const bool cold = BeginTableFallback(code, ctx);
          // Ordered 128-bit loads use a locked compare-exchange, which needs write access.
          const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, !(ordered && bitsize == 128));
-@@ -174,5 +195,9 @@
+@@ -174,5 +203,9 @@
              code.call(wrapped_fn);
              EmitCheckMemoryAbort(ctx, inst, end.get());
 -            code.jmp(*end, code.T_NEAR);
@@ -46,13 +61,20 @@
 +            }
          });
      }
-@@ -278,4 +303,5 @@
+@@ -236,5 +269,5 @@
+     const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+
+-    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
++    const auto [abort, end] = MemoryLabels();
+     bool end_bound = false;
+
+@@ -278,4 +311,5 @@
          // Use page table
          ASSERT(conf.page_table);
 +        const bool cold = BeginTableFallback(code, ctx);
          const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
          EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
-@@ -285,5 +311,9 @@
+@@ -285,5 +319,9 @@
              code.call(wrapped_fn);
              EmitCheckMemoryAbort(ctx, inst, end.get());
 -            code.jmp(*end, code.T_NEAR);

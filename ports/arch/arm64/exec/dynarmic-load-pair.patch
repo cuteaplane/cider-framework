@@ -98,7 +98,7 @@
 +    const auto& callbacks = store ? write_fallbacks : read_fallbacks;
 +    const auto high_fn = callbacks.at(std::make_tuple(false, bits, upper.getIdx(), hi));
 +    const auto low_fn = callbacks.at(std::make_tuple(false, bits, base.getIdx(), lo));
-+    const auto abort = GenSharedLabel(), end = GenSharedLabel();
++    const auto [abort, end] = MemoryLabels();
 +    ctx.deferred_emits.emplace_back([this] { code.BeginCold(160); });
 +    const auto address = EmitVAddrLookup(code, ctx, bits * 2, *abort, base, !store);
 +    if (simd && store) {

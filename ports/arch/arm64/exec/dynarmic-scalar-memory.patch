@@ -31,7 +31,7 @@
 +            (conf.detect_misaligned_access_via_page_table & bitsize)) {
 +            const u32 align_mask = u32(bitsize / 8 - 1);
 +            const auto bias = ctx.reg_alloc.ScratchGpr();
-+            const auto check = GenSharedLabel(), lookup = GenSharedLabel();
++            const auto [check, lookup] = MemoryLabels();
 +            code.mov(bias, (~u64(0) << 39) | align_mask);
 +            code.and_(bias, vaddr);
 +            code.jnz(*check, code.T_NEAR);

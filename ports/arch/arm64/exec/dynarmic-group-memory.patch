@@ -233,8 +233,8 @@
 +    }
 +
 +    // Allocate everything before the first branch, including any spills.
-+    const auto abort = GenSharedLabel(), done = GenSharedLabel();
-+    const auto cross = GenSharedLabel(), ready = GenSharedLabel();
++    const auto [abort, done] = MemoryLabels();
++    const auto [cross, ready] = MemoryLabels();
 +    const auto tmp = alloc.ScratchGpr(), bias = alloc.ScratchGpr();
 +    const auto slot = [this, abort, store](Xbyak::Reg64 addr) {
 +        code.shr(addr, int(page_bits));
