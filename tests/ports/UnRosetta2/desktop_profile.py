@@ -4,8 +4,10 @@
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
+import time
 
 wrapper = Path(__file__).resolve().parents[3] / "scripts/with-desktop-performance.sh"
 with tempfile.TemporaryDirectory() as tmp:
@@ -21,6 +23,7 @@ case $1 in
     [[ $2 == --profile && $3 == performance ]]
     while [[ $1 != /* ]]; do shift; done
     echo performance >profile
+    trap : TERM
     status=0
     "$@" || status=$?
     if [[ $(cat profile) == performance ]]; then echo balanced >profile; fi
@@ -51,3 +54,29 @@ esac
     run("power-saver", "balanced", "touch held")
     (directory / "held").touch()
     run("power-saver", "power-saver", status=2)
+
+    # A terminal interrupt targets the whole foreground group. A supervisor
+    # may instead signal just the wrapper. Both must stop the desktop before
+    # the wrapper releases the hold and restores power-saver.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        ready = directory / "ready"
+        stopped = directory / "stopped"
+        with subprocess.Popen(
+            [wrapper, "/bin/bash", "-c",
+             "trap 'touch stopped; exit 0' TERM; touch ready; sleep 5"],
+            env=env, cwd=tmp, start_new_session=True,
+        ) as proc:
+            for _ in range(200):
+                if ready.exists() or proc.poll() is not None:
+                    break
+                time.sleep(0.01)
+            assert ready.exists()
+            if sig == signal.SIGINT:
+                os.killpg(proc.pid, sig)
+            else:
+                proc.send_signal(sig)
+            assert proc.wait(timeout=3) == 128 + sig
+        assert stopped.exists()
+        assert (directory / "profile").read_text().strip() == "power-saver"
+        ready.unlink()
+        stopped.unlink()

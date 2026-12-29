@@ -40,7 +40,9 @@ restore_profile() {
 trap restore_profile EXIT
 
 echo "Requesting host performance mode for this session (previously $before)." >&2
-powerprofilesctl launch --profile performance --appid org.cider.desktop \
+# Give the hold and desktop their own process group. The terminal can
+# interrupt this wrapper, or a supervisor can signal only its PID.
+setsid powerprofilesctl launch --profile performance --appid org.cider.desktop \
   --reason "Cider desktop" "$BASH" -c '
     state=$1
     shift
@@ -50,5 +52,19 @@ powerprofilesctl launch --profile performance --appid org.cider.desktop \
       fi
     }
     trap check_profile EXIT
+    # TERM also reaches the desktop directly. Wait for it and check the
+    # profile before powerprofilesctl drops the hold.
+    trap : TERM
     "$@"
-  ' cider-desktop "$state" "$@"
+  ' cider-desktop "$state" "$@" <&0 &
+pid=$!
+stop_session() {
+  trap '' INT TERM HUP
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid" || true
+  exit "$1"
+}
+trap 'stop_session 130' INT
+trap 'stop_session 143' TERM
+trap 'stop_session 129' HUP
+wait "$pid"
