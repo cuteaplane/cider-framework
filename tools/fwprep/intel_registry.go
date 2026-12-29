@@ -16,9 +16,7 @@
 //
 // Reference: the Apfelkern project (GPL-3.0-or-later), tools/fwprep/intel_registry.go
 // (f80b051). This file reuses its logic for the Intel tree, display EDID and disk
-// layout, but does NOT copy its `disk1` APFS container numbering: the mount table
-// this project actually uses is kernel/bsd_fs.cpp:kMacMounts, whose devices are
-// disk0s1s1/disk0s1s2/disk0s1s3 (root/Data/Preboot, Cryptex reuses Preboot).
+// layout. Intel volume BSD names follow kernel/bsd_fs.cpp:kMacMounts.
 package main
 
 import (
@@ -42,6 +40,10 @@ const (
 	intelSerial  = "C02ILNX0IDRD"
 	intelUUID    = "6B0E3C9A-DAC0-4F2A-9C11-DAC000000086"
 )
+
+// Intel prepare-session must replace mac-7 registries with legacy disk0sNsM
+// volume names. Keep the shared Apple Silicon registry stamp unchanged.
+const intelRegistryVersion = "intel-1\n"
 
 // The size of the screen in pixels.
 const (
@@ -109,7 +111,7 @@ func intelTreeFor(profile IntelPlatformInfo) *dtNode {
 			{name: "boot-args", value: dtString("")},
 			{name: "boot-file", value: dtString("")},
 			{name: "booter-name", value: dtString("bootbase.efi")},
-			// The System volume: its UUID comes from its name in intelDiskLayout.
+			// Keep the System UUID derived from the original buildMacRegistry key.
 			{name: "boot-uuid", value: dtString(intelValidUUID(macVolumeUUID("disk0s1s1")))},
 			{name: "machine-signature", value: u32(0)},
 		},
@@ -535,18 +537,16 @@ type intelMount struct {
 	Device string
 }
 
-// intelMounts mirrors kMacMounts (macOS SSV): root, Data and Preboot on disk0s1s1/2/3,
-// and the Cryptex OS mount reusing Preboot's device (disk0s1s3). This is the contract
-// intelDiskLayout keeps the registry to; it is deliberately not Apfelkern's disk1.
+// kMacMounts uses the same Preboot device for the OS cryptex.
 var intelMounts = []intelMount{
-	{"/", "/dev/disk0s1s1"},
-	{"/System/Volumes/Data", "/dev/disk0s1s2"},
-	{"/System/Volumes/Preboot", "/dev/disk0s1s3"},
-	{"/System/Cryptexes/OS", "/dev/disk0s1s3"},
+	{"/", "/dev/disk1s1"},
+	{"/System/Volumes/Data", "/dev/disk1s2"},
+	{"/System/Volumes/Preboot", "/dev/disk1s3"},
+	{"/System/Cryptexes/OS", "/dev/disk1s3"},
+	{"/System/Volumes/Hardware", "/dev/disk2s3"},
 }
 
-// intelDiskLayout keeps the APFS volume tree buildMacRegistry made, whose volume names
-// already match kMacMounts (disk0s1s1 System, disk0s1s2 Data, disk0s1s3 Preboot), and
+// intelDiskLayout maps the shared tree to the native Intel mount table and
 // makes each mounted BSD Name resolve to exactly one IOMedia:
 //
 //   - the AppleAPFSContainer node carries no BSD Name (the physical store IOMedia
@@ -563,11 +563,23 @@ func intelDiskLayout(reg *regNode) {
 		if n.class == "AppleAPFSContainer" {
 			n.props.del("BSD Name")
 		}
-		if n.class != "AppleAPFSVolume" {
+		if n.class != "AppleAPFSVolume" && n.class != "AppleAPFSSnapshot" {
 			return
 		}
+		// Keep physical stores, minor numbers, volume UUIDs and parentage
+		// intact. A snapshot retains the suffix of its parent volume.
 		bsd, _ := n.props.get("BSD Name")
 		name, _ := bsd.(vStr)
+		if suffix, ok := strings.CutPrefix(string(name), "disk0s1s"); ok {
+			n.props.set("BSD Name", vStr("disk1s"+suffix))
+			n.props.set("BSD Unit", vNum(1))
+		} else if suffix, ok := strings.CutPrefix(string(name), "disk0s2s"); ok {
+			n.props.set("BSD Name", vStr("disk2s"+suffix))
+			n.props.set("BSD Unit", vNum(2))
+		}
+		if n.class == "AppleAPFSSnapshot" {
+			return
+		}
 		switch string(name) {
 		case "disk0s1s1", "disk0s1s2":
 			n.props.set("VolGroupUUID", vStr(groupUUID))
@@ -657,7 +669,6 @@ func installIntelRegistryWithOptions(root string, opts IntelRegistryOptions) err
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	dt := intelTreeFor(profile)
 	if err := writeIntelIdentity(dir, root, profile); err != nil {
 		return err
 	}
@@ -665,7 +676,7 @@ func installIntelRegistryWithOptions(root string, opts IntelRegistryOptions) err
 		return err
 	}
 	version, _ := intelKernelVersion(root)
-	return writeRegistryAndStamp(dir, nodeValue(buildIntelRegistryWithOptions(version, opts)), stampFor(dt))
+	return writeRegistryAndStamp(dir, nodeValue(buildIntelRegistryWithOptions(version, opts)), intelRegistryVersion)
 }
 
 // writeIntelIdentity writes the Intel identity from the same profile as the

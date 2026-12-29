@@ -693,7 +693,7 @@ func PrepareIntelSessionWithOptions(sourceRoot, sessionDir, expectBuild string, 
 	preserveIdentity := existing.HasIdentity && existing.Profile != nil && EqualIntelPlatformInfo(platform, *existing.Profile)
 	preservePlatformFile := existing.HasPlatformFile && existing.Profile != nil && EqualIntelPlatformInfo(platform, *existing.Profile)
 	preserveRegistry := existing.HasRegistry && existing.Profile != nil && EqualIntelPlatformInfo(platform, *existing.Profile) &&
-		existing.RegistryBattery == opts.Battery && existing.HasRegistryStamp && existing.RegistryStamp == strings.TrimSpace(macRegistryVersion)
+		existing.RegistryBattery == opts.Battery && existing.HasRegistryStamp && existing.RegistryStamp == strings.TrimSpace(intelRegistryVersion)
 	preserveStamp := preserveRegistry && existing.HasRegistryStamp
 
 	// A stale completion marker must not survive a new attempt: drop it first so
@@ -993,8 +993,8 @@ func verifyGeneratedRegistry(dir string, opts IntelRegistryOptions) error {
 	if err != nil {
 		return fmt.Errorf("read stamp: %w", err)
 	}
-	if string(stamp) != macRegistryVersion {
-		return fmt.Errorf("registry stamp %q != %q", strings.TrimSpace(string(stamp)), strings.TrimSpace(macRegistryVersion))
+	if string(stamp) != intelRegistryVersion {
+		return fmt.Errorf("registry stamp %q != %q", strings.TrimSpace(string(stamp)), strings.TrimSpace(intelRegistryVersion))
 	}
 	return nil
 }

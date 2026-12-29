@@ -190,14 +190,35 @@ func TestIntelAPFSMountsMatchKMacMounts(t *testing.T) {
 		}
 		return ^uint64(0)
 	}
-	if role("disk0s1s1") != 0x1 { // System
-		t.Errorf("disk0s1s1 role = %#x, want System(0x1)", role("disk0s1s1"))
+	if role("disk1s1") != 0x1 { // System
+		t.Errorf("disk1s1 role = %#x, want System(0x1)", role("disk1s1"))
 	}
-	if role("disk0s1s2") != 0x40 { // Data
-		t.Errorf("disk0s1s2 role = %#x, want Data(0x40)", role("disk0s1s2"))
+	if role("disk1s2") != 0x40 { // Data
+		t.Errorf("disk1s2 role = %#x, want Data(0x40)", role("disk1s2"))
 	}
-	if role("disk0s1s3") != 0x10 { // Preboot
-		t.Errorf("disk0s1s3 role = %#x, want Preboot(0x10)", role("disk0s1s3"))
+	if role("disk1s3") != 0x10 { // Preboot
+		t.Errorf("disk1s3 role = %#x, want Preboot(0x10)", role("disk1s3"))
+	}
+
+	if role("disk1s4") != 0x8 || role("disk2s3") != 0x140 {
+		t.Error("VM or Hardware has the wrong APFS role")
+	}
+	for name, unit := range map[string]vNum{
+		"disk0": 0, "disk0s1": 0, "disk0s2": 0,
+		"disk1s1": 1, "disk1s1s1": 1, "disk1s2": 1, "disk1s3": 1,
+		"disk1s4": 1, "disk1s5": 1, "disk1s6": 1,
+		"disk2s1": 2, "disk2s2": 2, "disk2s3": 2,
+	} {
+		media := intelMediaForBSDName(reg, name)
+		if len(media) != 1 {
+			t.Fatalf("expected one medium for %s, got %d", name, len(media))
+		}
+		if got, _ := media[0].props.get("BSD Unit"); got != unit {
+			t.Errorf("%s BSD Unit = %v, want %d", name, got, unit)
+		}
+	}
+	if got, _ := byBSD["disk1s1"].props.get("UUID"); got != vStr(intelValidUUID(macVolumeUUID("disk0s1s1"))) {
+		t.Errorf("System UUID changed: %v", got)
 	}
 
 	// System and Data are one volume group; every other volume has the zero UUID.
@@ -207,16 +228,16 @@ func TestIntelAPFSMountsMatchKMacMounts(t *testing.T) {
 	for bsd, n := range byBSD {
 		g, _ := n.props.get("VolGroupUUID")
 		if g == zero {
-			if bsd == "disk0s1s1" || bsd == "disk0s1s2" {
+			if bsd == "disk1s1" || bsd == "disk1s2" {
 				t.Errorf("%s has no volume group", bsd)
 			}
 			continue
 		}
 		grouped++
-		if bsd == "disk0s1s1" {
+		if bsd == "disk1s1" {
 			sysGroup = g
 		}
-		if bsd == "disk0s1s2" {
+		if bsd == "disk1s2" {
 			dataGroup = g
 		}
 	}
@@ -296,8 +317,8 @@ func TestInstallIntelRegistry(t *testing.T) {
 	if !bytes.Contains(id, []byte("kern_version=Darwin Kernel Version 25.6.0")) {
 		t.Errorf("identity lacks kern_version: %s", id)
 	}
-	// The stamp must be the macOS registry version so a later boot regenerates it.
-	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
+	// Intel and Apple Silicon sessions have different volume names.
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != intelRegistryVersion {
 		t.Errorf("stamp = %q err=%v", b, err)
 	}
 }
@@ -341,7 +362,7 @@ func TestGenerateIntelRegistryOutsideSource(t *testing.T) {
 	if _, err := readRegistry(filepath.Join(out, registryFile)); err != nil {
 		t.Errorf("generated registry.bin does not parse: %v", err)
 	}
-	if b, err := os.ReadFile(filepath.Join(out, registryStamp)); err != nil || string(b) != macRegistryVersion {
+	if b, err := os.ReadFile(filepath.Join(out, registryStamp)); err != nil || string(b) != intelRegistryVersion {
 		t.Errorf("stamp = %q err=%v", b, err)
 	}
 

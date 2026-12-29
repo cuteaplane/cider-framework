@@ -93,7 +93,7 @@ func TestPrepareIntelSessionSuccess(t *testing.T) {
 	if marker.Build != testProductBuild {
 		t.Errorf("marker build = %q", marker.Build)
 	}
-	if marker.RegistryStamp != strings.TrimSpace(macRegistryVersion) {
+	if marker.RegistryStamp != strings.TrimSpace(intelRegistryVersion) {
 		t.Errorf("marker stamp = %q", marker.RegistryStamp)
 	}
 	if len(marker.Files) != 5 {
@@ -114,6 +114,36 @@ func TestPrepareIntelSessionSuccess(t *testing.T) {
 
 	assertNoPrepareTemp(t, sess)
 	snapshotSame(t, before, snapshotIntelTree(t, src))
+}
+
+// An existing mac-7 Intel session has the correct platform but wrong
+// volume names. Its registry and stamp must be replaced together.
+func TestPrepareIntelSessionMigratesLegacyMedia(t *testing.T) {
+	src, session := makePrepareSource(t), makePrepareSession(t)
+	args := []string{"-root", src, "-session-dir", session}
+	if err := prepareSessionCmd(args); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(session, "root", registryDir)
+	reg := buildIntelRegistry("")
+	media := intelMediaForBSDName(reg, "disk1s3")
+	if len(media) != 1 {
+		t.Fatal("missing Intel Preboot medium")
+	}
+	media[0].props.set("BSD Name", vStr("disk0s1s3"))
+	if err := writeRegistryAndStamp(dir, nodeValue(reg), "mac-7\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareSessionCmd(args); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err != nil || !strings.Contains(string(got), "disk1s3") || strings.Contains(string(got), "disk0s1s3") {
+		t.Fatalf("Preboot registry not refreshed, err=%v", err)
+	}
+	if stamp, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(stamp) != intelRegistryVersion {
+		t.Fatalf("Intel stamp = %q, err=%v", stamp, err)
+	}
 }
 
 // PrepareIntelSession must pre-create the standard mount points and log directories
