@@ -54,3 +54,41 @@
 +    }
      if (InlineFastDispatch()) {
          EmitInlineFastDispatch(initial_location, false);
+@@ -3904,13 +3931,18 @@
+ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
+     EmitX64::Unpatch(location);
+     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+-        code.DisableWriting();
+-        auto& entry = (*fast_dispatch_table_lookup)(location.Value());
+         if (conf.shared_translations) {
++            code.DisableWriting();
++            auto& entry = (*fast_dispatch_table_lookup)(location.Value());
+             _mm_store_si128(reinterpret_cast<__m128i*>(&entry), _mm_setzero_si128());
++            code.EnableWriting();
+         } else {
+-            entry = {};
++            // The private table is data. Avoid dirtying demand-zero pages
++            // or evicting a different descriptor that hashes to this slot.
++            auto* entry = FastDispatchSlot(location.Value());
++            if (entry->location_descriptor == ~location.Value()) {
++                *entry = {};
++            }
+         }
+-        code.EnableWriting();
+     }
+ }
+--- a/dynarmic/backend/x64/emit_x64.cpp
++++ b/dynarmic/backend/x64/emit_x64.cpp
+@@ -89,4 +89,6 @@
+ void EmitX64::LockFreeBlockMap::Set(u64 k, CodePtr c) {
+     if (!k) return;
++    // Private block indices normally never publish a key in this map.
++    if (!c && !used) return;
+     Table* t = table.load(std::memory_order_relaxed);
+     if (!c) {
+@@ -202,4 +204,5 @@
+ void EmitX64::LockFreeBlockMap::Clear() {
++    if (!used) return;
+     Table* t = table.load(std::memory_order_relaxed);
+     for (size_t i = 0; i <= t->mask; i++) {
+         if (t->e[i].key.load(std::memory_order_relaxed)) t->e[i].code.store(nullptr, std::memory_order_release);

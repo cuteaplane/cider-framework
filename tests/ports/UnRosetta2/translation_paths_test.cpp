@@ -23,6 +23,25 @@ void check_hints() {
   assert(parse_paths(full) && !parse_paths(full + ",257000+1"));
 }
 
+void check_indirect_invalidation() {
+  Machine m(true);
+  m.install(a, {0xd61f0260});  // br x19
+  m.install(b, {add(0), svc});
+  auto jump = [&](unsigned rounding, unsigned increment) {
+    m.reset(a, rounding);
+    m.jit->SetRegister(19, b);
+    const auto x = m.jit->GetRegister(0);
+    assert(m.run(8) == HaltReason::UserDefined1);
+    assert(m.jit->GetRegister(0) == x + increment);
+  };
+  // Warm an indirect target with a nonzero FPCR. A stale dispatch hit
+  // bypasses GetBlock even if the private block index was invalidated.
+  for (unsigned i : {0, 1, 1}) jump(i, 1);
+  m.code.at(b)[0] = add(0, 7);
+  m.jit->InvalidateCacheRange(b, 4);
+  for (unsigned i : {1, 0, 0}) jump(i, 7);
+}
+
 void check_shape() {
   // A short slice stops on the original boundary. A joined block has
   // already translated the second half but has not executed it.
@@ -327,6 +346,7 @@ int main(int argc, char** argv) {
   }
   assert(argc == 1);
   check_hints();
+  check_indirect_invalidation();
   check_writeback_shape();
   assert(!setenv("CIDER_COUNTED_PATHS_WRITEBACK", "1", 1));
   check_shape();
