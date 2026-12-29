@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -234,4 +234,7 @@
+     // x86Sim Load 1: unlinked links go here with the guest PC in rax (EmitRel32Link)
+     const void* terminal_handler_store_pc_dispatch = nullptr;
++    // One per high PC word in Cider's 39-bit guest address space.
++    std::array<const void*, 1u << (39 - 32)> private_link_exits{};
++    bool compact_link_exits = false;
+     FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
+     void GenTerminalHandlers();
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -363,4 +363,8 @@
+         link_cycles = block.CycleCount();
+     }
++    // Only conditional blocks with two checked direct links pay for two
++    // fallback sequences. Leave single-exit blocks at their original stride.
++    compact_link_exits = link_cycles && code.PrivateBlockIndex() &&
++                         !boost::get<IR::Term::LinkBlock>(&block.TerminalRef());
+     // x86Sim: the block ends in a CheckBit terminal right after its last instruction (nothing emitted in between)
+     const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && (!conf.enable_cycle_counting || link_cycles) &&
+@@ -2581,2 +2585,14 @@
++    // Keep the PC store and dispatcher branch out of each direct link.
++    // These handlers belong to this JIT's prelude and survive ClearCache.
++    if (code.PrivateBlockIndex() && conf.enable_cycle_counting && !code.HostCallStack()) {
++        for (size_t high = 0; high < private_link_exits.size(); ++high) {
++            private_link_exits[high] = code.getCurr<const void*>();
++            code.mov(rdx, static_cast<u64>(high) << 32);
++            code.or_(rax, rdx);
++            code.mov(qword[r15 + JSO(pc)], rax);
++            code.ReturnFromRunCode();
++        }
++    }
++
+     // x86Sim Load 1: the tails of shared (AOT image) link sites. An unlinked site is `mov rax, pc` (its patchable head)
+     // then one jcc/jmp here; these store rax as the guest PC and go on to the fast dispatch probe or out of the run
+@@ -3679,5 +3695,15 @@
+     }
+
+-    code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
++    // JG still links directly when the budget permits. A miss or exhausted
++    // slice supplies the low PC word in EAX (zero-extended by the write).
++    const u64 next_pc = A64::LocationDescriptor{terminal.next}.PC();
++    const u64 high = next_pc >> 32;
++    if (compact_link_exits && high < private_link_exits.size()) {
++        code.mov(eax, static_cast<u32>(next_pc));
++        code.jmp(private_link_exits[high]);
++        return;
++    }
++
++    code.mov(rax, next_pc);
+     code.mov(qword[r15 + JSO(pc)], rax);
+     if (conf.enable_cycle_counting) {

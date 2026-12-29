@@ -80,7 +80,8 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-broadcast.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-exclusive-state.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-fallbacks.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-index.patch")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-index.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-compact-exits.patch")
     if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-native-loops.patch")
       set(_native_loops ON)

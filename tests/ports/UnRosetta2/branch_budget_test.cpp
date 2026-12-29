@@ -61,28 +61,28 @@ void lookup_fpsr() {
 
 // A cold, linked or invalidated direct branch must finish at the same PC
 // when the slice ends. Only the next slice may execute the destination.
-void relink_after_write() {
-  constexpr uint64_t target = code + page;
+void relink_after_write(uint64_t base) {
+  const uint64_t target = base + page;
   constexpr uint32_t rx = Read | Execute;
   constexpr uint32_t cbz = 0xb4000000u | ((page / 4) << 5);
   const std::array<uint32_t, 2> source{cbz, svc};  // cbz x0, target
   const std::array<uint32_t, 2> dest{0xd28000e1, svc};  // mov x1,#7
   Guest guest;
   std::vector<Segment> segments{
-      {code, page, rx, std::as_bytes(std::span(source)), -1, 0, rx},
+      {base, page, rx, std::as_bytes(std::span(source)), -1, 0, rx},
       {target, page, rx, std::as_bytes(std::span(dest)), -1, 0, rx | Write}};
   std::string error;
   assert(guest.install(segments, error));
-  guest.pc = code;
+  guest.pc = base;
   auto engine = create_engine(guest);
   assert(engine);
   auto branch = [&](bool taken, uint64_t value, size_t budget) {
     thread::CpuContext cpu{};
-    cpu.pc = code;
+    cpu.pc = base;
     cpu.x[0] = !taken;
     cpu.nzcv = 0xa0000000;
     const auto run = engine->run(guest, cpu, budget);
-    const uint64_t next = taken ? target : code + 4;
+    const uint64_t next = taken ? target : base + 4;
     assert(run.stop == (budget == 1 ? api::ExecutionStop::Budget : api::ExecutionStop::Syscall));
     assert(run.pc == cpu.pc && cpu.pc == (budget == 1 ? next : next + (taken ? 8 : 4)));
     assert(cpu.x[1] == (budget == 1 || !taken ? 0 : value));
@@ -273,7 +273,12 @@ int main() {
   lookup_fpsr();
   indirect_budget();
   private_dispatch_growth();
-  relink_after_write();
+  relink_after_write(code);
+  // Cross a 4 GiB boundary on the taken path. The two exits have
+  // different high words and the fallthrough has bit 31 set.
+  relink_after_write(code - page);
+  relink_after_write((uint64_t{127} << 32) - page);
+  relink_after_write((uint64_t{127} << 32) + 0x80000000);
   bit_loop();
   compare_and_branch();
 }
