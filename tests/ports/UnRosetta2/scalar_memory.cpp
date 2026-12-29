@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Differential A64/x64 test for single scalar accesses. The reference has
+// Differential A64/x64 test for single scalar and Q accesses. The reference has
 // an empty, unsplit page table and must call back for every memory operation.
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -234,6 +234,7 @@ void bench(const char* name, const Block& block, unsigned shift = 0) {
 
 int main(int argc, char** argv) {
   constexpr uint32_t ldr = 0xf9400100, str = 0xf9000100;  // X0, [X8]
+  constexpr uint32_t ldrq = 0x3dc00100, strq = 0x3d800100;  // Q0, [X8]
   constexpr uint32_t push = 0xf81f0fe0, pop = 0xf84107e1;  // [SP,#-16]! and [SP],#16
   if (argc == 2 && std::string_view(argv[1]) == "--bench") {
     bench("ldr64", {ldr});
@@ -242,6 +243,11 @@ int main(int argc, char** argv) {
     bench("str32", {0xb9000100});
     bench("ldr16", {0x79400100});
     bench("str16", {0x79000100});
+    bench("ldr-q", {ldrq});
+    bench("str-q", {strq});
+    bench("ldr-q-unaligned", {ldrq}, 1);
+    bench("str-q-unaligned", {strq}, 1);
+    bench("ldr-q-str-q", {ldrq, 0x3d800500});  // STR Q0,[X8,#16]
     // STR W0,[SP,#8] prevents the two stores from forming a memory group.
     bench("stack", {push, 0xb9000be0, pop});
     bench("unaligned", {ldr}, 1);
@@ -253,9 +259,9 @@ int main(int argc, char** argv) {
   Comparison c;
   // Every in-page offset, including the last aligned slot and every
   // possible overhang. A straddle calls back once with the whole access.
-  for (uint32_t op : {0x79400100u, 0x79000100u, 0xb9400100u, 0xb9000100u, ldr, str}) {
+  for (uint32_t op : {0x79400100u, 0x79000100u, 0xb9400100u, 0xb9000100u, ldr, str, ldrq, strq}) {
     c.install({op});
-    const unsigned width = 1u << (op >> 30);
+    const unsigned width = op == ldrq || op == strq ? 16 : 1u << (op >> 30);
     const bool store = !(op & (1u << 22));
     for (unsigned offset = 0; offset < page; ++offset) {
       c.run(base + offset);
@@ -283,6 +289,7 @@ int main(int argc, char** argv) {
     for (unsigned n = 0; n <= width; ++n) {
       c.run(limit - n);
       assert(c.fast.fault.has_value() == (n < width));
+      if (n < width) assert(c.fast.calls == c.ref.calls);
     }
   }
 
@@ -293,6 +300,9 @@ int main(int argc, char** argv) {
       {0xf940011f},               // LDR XZR,[X8] still faults
       {0xf9000108, 0xf9400108},   // address also used as store data and load result
       {0xf8408d00, 0xf8008500},   // pre-index load and post-index store
+      {0xf1000463, ldrq, 0x9a811004},  // SUBS, LDR Q0, CSEL X4,X0,X1,NE
+      {0xf1000463, strq, 0x9a811004},  // same flags across a Q store
+      {0x3cc10500, 0x3c810500},   // LDR then STR Q0, each [X8],#16
       {push, pop},
       {0xf9000125, ldr},          // store through alias, load through original
       {0xf1000463, str, 0xca050042, 0xd53bd04c, 0xd53bd06d}};  // flags, live data, TLS
@@ -305,6 +315,16 @@ int main(int argc, char** argv) {
       }
     }
   }
+
+  // Only the first post-index Q store completes. The second straddles
+  // the VA limit and must fault once, without another writeback.
+  c.install({0x3c810500, 0x3c810501});  // STR Q0 then Q1, each [X8],#16
+  c.run(limit - 24);
+  assert((c.fast.calls == std::vector<Access>{{limit - 8, 16, true}}));
+  assert(c.fast.fault == c.fast.calls.front());
+  assert(c.fast.jit->GetPC() == pc + 4 && c.fast.jit->GetRegister(8) == limit - 8);
+  const auto saved_q = c.fast.jit->GetVector(0);
+  assert(!std::memcmp(&c.fast.data[2][page - 24], saved_q.data(), sizeof(saved_q)));
 
   // A tagged read must see a prior direct write through another VA.
   c.install({0xf9000125, 0xf9400108});  // STR X5,[X9]; LDR X8,[X8]
