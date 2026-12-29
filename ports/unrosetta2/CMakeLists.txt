@@ -412,6 +412,11 @@ if(CIDER_BUILD_TESTS)
   set(_unrosetta2_test_src "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2")
   set(_unrosetta2_arm_src "${CIDER_PORTS_DIR}/arch/arm64")
 
+  cider_add_arm_model_test(unrosetta2_guest_input_retry
+    "${_unrosetta2_test_src}/guest_input_retry.cpp"
+    "${CIDER_PORTS_DIR}/host/linux/image/guest_input.cpp")
+  target_link_options(unrosetta2_guest_input_retry PRIVATE
+    "LINKER:--wrap=syscall" "LINKER:--wrap=open")
   cider_add_arm_model_test(unrosetta2_bootstrap_service
     "${_unrosetta2_test_src}/bootstrap_service_test.cpp"
     "${_unrosetta2_arm_src}/dispatch/bootstrap_service.cpp")

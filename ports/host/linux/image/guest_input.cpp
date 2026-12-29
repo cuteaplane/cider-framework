@@ -40,9 +40,15 @@ bool InputFile::open(int root_fd, const std::string& path, std::string& error) {
   if (root_fd == AT_FDCWD) {
     fd = ::open(path.c_str(), flags);
   } else {
-    // Absolute symlink targets are guest paths too. Never retry against host /.
-    const open_how how{.flags = flags, .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
-    fd = static_cast<int>(syscall(SYS_openat2, root_fd, path.c_str(), &how, sizeof how));
+    // RESOLVE_IN_ROOT can return EAGAIN during a rename race. Repeat the
+    // same confined lookup only, keeping absolute symlinks inside the guest.
+    const open_how how{.flags = flags, .mode = 0,
+                       .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
+    constexpr int kMaxAttempts = 4;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+      fd = static_cast<int>(syscall(SYS_openat2, root_fd, path.c_str(), &how, sizeof how));
+      if (fd >= 0 || errno != EAGAIN) break;
+    }
   }
   if (fd < 0) return fail(errno);
   struct stat st{};
