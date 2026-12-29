@@ -339,6 +339,43 @@ def sole_idle_case() -> bytes:
     return finish(a)
 
 
+def stream_readiness_case() -> bytes:
+    # A new Unix stream has no pending connection. A disconnected peer,
+    # on the other hand, must remain readable so the guest can see EOF.
+    a = guest.Arm64()
+    mapping(a, PAGE)
+    a.mov_reg(19, 0)
+    for syscall in (97, 135):  # socket, socketpair
+        a.movz(0, 1)
+        a.movz(1, 1)
+        a.movz(2, 0)
+        a.mov_reg(3, 19)
+        call(a, syscall)
+        result(a, 3 if syscall == 97 else 0)
+    a.ldr64(6, 19)
+    equal(a, 6, (5 << 32) | 4)
+    for syscall, ready in ((93, 0), (407, 1)):
+        if ready:
+            a.movz(0, 5)
+            call(a, 6)
+            result(a)
+        a.movz(6, (1 << 3) | (1 << 4))
+        str64(a, 6, 19)
+        a.movz(6, 2000)
+        str64(a, 6, 19, 16)  # timeval.tv_usec, seconds are initially zero
+        a.movz(0, 5)
+        a.mov_reg(1, 19)
+        a.movz(2, 0)
+        a.movz(3, 0)
+        a.add_imm(4, 19, 8)
+        call(a, syscall)
+        result(a, ready)
+        a.ldr64(6, 19)
+        equal(a, 6, ready << 4)
+    main_child_finish(a, "main_msg")
+    return finish(a)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, required=True)
@@ -356,6 +393,7 @@ def main() -> int:
         ("mach_deadline", mach_deadline_case, (b"M",)),
         ("mach_single", mach_deadline_case, (b"M",)),
         ("sole_idle", sole_idle_case, (b"M",)),
+        ("stream_readiness", stream_readiness_case, (b"M",)),
     ]
     failures = 0
     for name, make, outputs in cases:

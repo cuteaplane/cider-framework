@@ -41,6 +41,7 @@
 
 #include <fcntl.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -385,6 +386,21 @@ bool defer_pipe_read(Guest& guest, bsd::Vfs& vfs, uint64_t number, const uint64_
   return true;
 }
 
+// Linux reports POLLHUP even on a newly created or bound Unix stream
+// before connect/listen. There is nothing to read or accept in that state.
+// A peer closing a connected Unix stream also sets POLLIN, including EOF.
+bool select_readable(const bsd::Vfs& vfs, int fd, int host, short revents) {
+  if (revents & (POLLIN | POLLERR)) return true;
+  if (!(revents & POLLHUP)) return false;
+  if (!vfs.is_socket(fd)) return true;  // e.g. the last writer of a pipe
+  int domain = 0, type = 0;
+  socklen_t size = sizeof(domain);
+  if (::getsockopt(host, SOL_SOCKET, SO_DOMAIN, &domain, &size) || domain != AF_UNIX)
+    return true;
+  size = sizeof(type);
+  return ::getsockopt(host, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM;
+}
+
 // Darwin fd_sets consist of 32-bit words. Resolve only guest VFS entries,
 // and keep the host poll nonblocking while other guest threads run.
 bsd::Result select_call(Guest& guest, const uint64_t* a) {
@@ -457,7 +473,7 @@ bsd::Result select_call(Guest& guest, const uint64_t* a) {
         if (revents & POLLNVAL) return Completion{d::EBADF_, 0};
         const int fd = watched[i].first;
         auto mark = [&](int set) { ready[set][fd / 32] |= 1u << (fd % 32); ++count; };
-        if ((events & POLLIN) && (revents & (POLLIN | POLLHUP | POLLERR))) mark(0);
+        if ((events & POLLIN) && select_readable(*vfs, fd, host, revents)) mark(0);
         if ((events & POLLOUT) && (revents & (POLLOUT | POLLERR))) mark(1);
         if ((events & POLLPRI) && (revents & POLLPRI)) mark(2);
       }
