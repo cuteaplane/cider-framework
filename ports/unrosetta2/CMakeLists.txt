@@ -351,6 +351,15 @@ if(CIDER_BUILD_TESTS)
           "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/lean_cache.cpp")
       endif()
       if(CIDER_UNROSETTA2_FASTMEM_WINDOW)
+        # Only this diagnostic CLI binds an execution survey to a private JIT.
+        add_executable(unrosetta2_fastmem_survey EXCLUDE_FROM_ALL main.cpp
+          "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/fastmem_survey.cpp"
+          $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
+        target_link_libraries(unrosetta2_fastmem_survey PRIVATE cider_unrosetta2_core
+          cider_kernel_adapters cider_runner_cli cider_session cider_image Threads::Threads)
+        target_include_directories(unrosetta2_fastmem_survey PRIVATE "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
+        target_link_options(unrosetta2_fastmem_survey PRIVATE
+          "LINKER:--wrap=_ZN5cider10unrosetta213create_engineERNS0_5GuestE")
         add_executable(unrosetta2_fastmem_window
           "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/fastmem_window_test.cpp")
         target_link_libraries(unrosetta2_fastmem_window PRIVATE cider_arm64_vm dynarmic merry::mcl)

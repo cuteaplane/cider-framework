@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Two private A64 JITs, two live Guest ledgers. No firmware or runner needed.
-#include "arch/arm64/fastmem/window.h"
+#include "arch/arm64/fastmem/coverage.h"
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -414,6 +414,99 @@ void lifecycle() {
   std::puts("window: lifecycle, rollback, fork, new guest, file/execute/shared rejection passed");
 }
 
+// Exhaustively try all page anchors as a slow independent oracle for
+// the sliding window. Include unaligned loads and unrelated mappings.
+void coverage() {
+  using Event = fastmem::Survey::Event;
+  Guest g;
+  constexpr auto cap = Window::capacity;
+  allocate(g, data, 3 * cap);
+  allocate(g, other, 2 * page);
+  allocate(g, other + 2 * page, page, true);
+  assert(!g.protect(other + page, page, Read));
+  const auto old = g.wait_identity(other, 8, Read);
+  const Event samples[] = {
+      {pc, data + 2 * cap - 7}, {pc, data + 2 * cap - 8}, {pc, data + cap},
+      {pc + 4, other}, {pc + 4, other}, {pc + 4, other + page},
+      {pc, tag | data}, {pc, other + 2 * page}, {pc, other + page - 7}};
+  auto q = fastmem::measure(g, samples, {other, old}, {data, g.wait_identity(data, 8, Read)});
+  assert(q.total.reads == 9 && q.total.eligible == 5 && q.total.best == 2);
+  assert(!q.total.stack && q.total.reuse == 2 && q.total.first == 2 && q.total.locality == 5);
+  assert(q.sites.at(pc).common == 2 && q.sites.at(pc + 4).common == 0);
+  assert(q.sites.at(pc + 4).best == 2 && q.sites.at(pc + 4).locality == 3);
+  uint64_t new_va = 0;
+  assert(!g.map_anonymous_fixed_replace(other, page, rw, &new_va));
+  assert(!fastmem::measure(g, samples, {other, old}).total.reuse);
+  assert(!fastmem::measure(g, {}).total.reads);
+
+  std::mt19937 rng(17);
+  for (unsigned i = 0; i < 128; ++i) {
+    std::array<Event, 64> reads;
+    for (auto& e : reads) e = {pc + 4 * (rng() % 2), data + rng() % (3 * cap - 7)};
+    q = fastmem::measure(g, reads);
+    for (uint64_t site : {uint64_t{0}, pc, pc + 4}) {
+      size_t best = 0;
+      for (auto base = data; base < data + 3 * cap; base += page) {
+        size_t hits = 0;
+        for (auto e : reads)
+          hits += (!site || e.pc == site) && e.va >= base && e.va + 8 <= base + cap;
+        best = std::max(best, hits);
+      }
+      const auto& c = site ? q.sites.at(site) : q.total;
+      assert(c.best == best && c.locality == best && c.best >= c.first);
+      assert(c.ticket.epoch == g.wait_identity(c.ticket.address, 8, Read));
+      assert(Window::range(*Window::eligible(g, c.ticket.address), c.ticket.address).begin ==
+             c.optimal.begin);
+    }
+  }
+}
+
+// Test the actual emitted buffer stores, both saturated and disabled,
+// without a Window selection. Cold and warm table paths must agree.
+void survey() {
+  using fastmem::Survey;
+  assert(!Survey::emitting);
+  for (bool control : {false, true}) {
+    auto sink = std::make_unique<Survey>();
+    sink->control = control;
+    Guest g;
+    allocate(g, data, page);
+    put(g, data, data + 16);
+    put(g, data + 24, data + 32);
+    put(g, data + 32, data);
+    Machine m(g, {});
+    m.install({chase, 0xf9400508, chase});  // x8 = *x8, *(x8+8), *x8
+    for (bool warm : {false, true}) {
+      m.populate(warm);
+      for (int mode : {0, 1, 2}) {
+        m.reset(data);
+        sink->start(mode != 0);
+        if (mode == 2) sink->remaining = sizeof(Survey::Event);
+        {
+          Survey::Bind during_compile(*sink);
+          assert(!m.jit->Run() && !m.fault);
+        }
+        assert(!Survey::emitting && m.ticks == 4 && m.calls == (warm ? 0 : 3));
+        assert(m.jit->GetRegister(8) == data && m.jit->GetPC() == pc);
+        auto events = sink->stop();
+        assert(!sink->remaining);
+        if (!mode) assert(events.empty());
+        else if (mode == 2) {
+          assert(events.size() == Survey::capacity);
+          assert(events[0].pc == pc + (control ? 0 : 4));
+          assert(events[0].va == data + (control ? 0 : 24));
+        } else if (control) {
+          assert(events.size() == 1 && events[0].pc == pc && events[0].va == data);
+        } else {
+          assert(events.size() == 2 && events[0].pc == pc + 8 && events[0].va == data + 32);
+          assert(events[1].pc == pc + 4 && events[1].va == data + 24);
+        }
+      }
+    }
+  }
+  std::puts("survey: 128 oracle trials, dependent/control, cold/hot, disabled and full passed");
+}
+
 uint64_t now() {
   timespec t{};
   assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
@@ -490,6 +583,8 @@ void benchmark(unsigned nodes, unsigned quantum, unsigned unroll) {
 int main(int argc, char** argv) {
   differential();
   lifecycle();
+  coverage();
+  survey();
   if (argc == 2 && std::string_view(argv[1]) == "--bench") {
     benchmark(4096, 4096, 8);
     benchmark(65536, 4096, 8);

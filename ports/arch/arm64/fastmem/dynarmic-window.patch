@@ -4,11 +4,12 @@
 
 --- a/dynarmic/backend/x64/emit_x64_memory.h
 +++ b/dynarmic/backend/x64/emit_x64_memory.h
-@@ -3,4 +3,6 @@
+@@ -3,4 +3,7 @@
   * SPDX-License-Identifier: 0BSD
   */
 +
 +#include "arch/arm64/fastmem/window.h"
++#include "arch/arm64/fastmem/emit_survey.h"
 
  #include <mcl/bit_cast.hpp>
 @@ -82,8 +84,8 @@
@@ -59,7 +60,7 @@
      }
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -43,2 +43,22 @@
+@@ -43,2 +43,23 @@
      if constexpr (std::is_same_v<Context, A64EmitContext>) {
 +        // Select the experimental lookup before the scalar shortcut.
 +        // Unselected PCs keep the same scalar code and fallback.
@@ -77,6 +78,7 @@
 +            inst->GetArg(2).GetAccType() == IR::AccType::NORMAL) {
 +            const auto* owner = dynamic_cast<const Window*>(ctx.conf.callbacks);
 +            const A64::LocationDescriptor site{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
++            cider::unrosetta2::fastmem::emit_survey(code, inst->GetArg(1), site.PC(), vaddr);
 +            if (owner && owner->selected(ctx.conf.page_table, site.PC())) {
 +                return EmitVAddrLookup(code, ctx, bitsize, abort, vaddr, plain_load, true);
 +            }

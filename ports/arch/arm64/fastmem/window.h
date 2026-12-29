@@ -66,6 +66,34 @@ class Window {
     uint64_t epoch;
   };
 
+  // The sampler and the actual lease must agree even at a split record
+  // or a tagged, unaligned or straddling address. Stopped Guest only.
+  static const Mapping* eligible(const Guest& guest, uint64_t va) noexcept {
+    if (!guest.memory_consistent() || va >= arch::arm64::kGuestAddressLimit) return nullptr;
+    const auto& ledger = guest.mappings;
+    const auto it = std::lower_bound(ledger.begin(), ledger.end(), va,
+        [](const Mapping& m, uint64_t address) { return m.end <= address; });
+    if (it == ledger.end() || it->begin > va || it->end > arch::arm64::kGuestAddressLimit ||
+        (it->begin | it->end) % kPageSize || it->end - va < 8 ||
+        !it->epoch || it->object_id != it->epoch || !it->host ||
+        it->protection != (Read | Write) || it->shared || it->external || it->local_alias) return nullptr;
+    return &*it;
+  }
+
+  struct Range {
+    uint64_t begin = 0, end = 0;
+    bool covers(uint64_t va) const noexcept {
+      return va >= begin && va < end && end - va >= 8;
+    }
+  };
+
+  // Precondition: eligible(guest, va) returned this record. Clip to a single current record.
+  static Range range(const Mapping& mapping, uint64_t va) noexcept {
+    const auto last = (va + 7) & ~(kPageSize - 1);
+    const auto begin = std::max(mapping.begin, last - std::min(last, capacity / 2));
+    return {begin, std::min(mapping.end, begin + capacity)};
+  }
+
   // Single-owner stopped-guest discipline, as for Guest::observer. Create
   // immediately around one synchronous JIT Run; no concurrent VM mutation.
   // Invalidate *before* publishing even a failed or rolled-back change.
@@ -121,23 +149,12 @@ class Window {
   }
 
   bool prepare(Ticket t) noexcept {
-    if (!descriptor_ || sites_.empty() || !t.epoch || !guest_.memory_consistent() ||
-        t.address >= arch::arm64::kGuestAddressLimit) return false;
-    const auto& ledger = guest_.mappings;
-    const auto it = std::lower_bound(ledger.begin(), ledger.end(), t.address,
-        [](const Mapping& m, uint64_t va) { return m.end <= va; });
-    if (it == ledger.end() || it->begin > t.address || it->end > arch::arm64::kGuestAddressLimit ||
-        (it->begin | it->end) % kPageSize || it->end - t.address < 8 ||
-        it->epoch != t.epoch || it->object_id != t.epoch || !it->host ||
-        it->protection != (Read | Write) || it->shared || it->external || it->local_alias) return false;
-
-    // Clip to a single current record, even if two neighbours have the
-    // same epoch and bias. Keep the ticket's complete load inside the span.
-    const auto last = (t.address + 7) & ~(kPageSize - 1);
-    const auto begin = std::max(it->begin, last - std::min(last, capacity / 2));
-    const auto length = std::min(capacity, it->end - begin);
+    if (!descriptor_ || sites_.empty() || !t.epoch) return false;
+    const auto* it = eligible(guest_, t.address);
+    if (!it || it->epoch != t.epoch) return false;
+    const auto span = range(*it, t.address);
     const auto bias = reinterpret_cast<uintptr_t>(it->host) - it->begin;
-    *descriptor_ = {begin, length - 7, bias};
+    *descriptor_ = {span.begin, span.end - span.begin - 7, bias};
     return true;
   }
 };
