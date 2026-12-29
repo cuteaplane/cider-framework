@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <xmmintrin.h>
 
@@ -155,7 +156,7 @@ int backing(const Buffer& data) {
 }
 
 // Both files go through Guest::install's real MAP_PRIVATE path.
-std::string install(Guest& guest) {
+std::string install(Guest& guest, bool overlap = false) {
   Buffer main(kPageSize), text(2 * kPageSize);
   for (auto* file : {&main, &text}) {
     std::memcpy(file->data(), "dyld_v1  arm64e", 16);
@@ -184,21 +185,29 @@ std::string install(Guest& guest) {
   word(text, h + 8, 0x80000002);
   word(text, h + 12, 6);
   word(text, h + 16, 2);
-  word(text, h + 20, 152 + 24);
+  const uint32_t length = overlap ? 232 : 152;
+  word(text, h + 20, length + 24);
   word(text, seg, 0x19);
-  word(text, seg + 4, 152);
+  word(text, seg + 4, length);
   std::memcpy(text.data() + seg + 8, "__TEXT", 7);
   word(text, seg + 24, image);
   word(text, seg + 32, kPageSize);
-  word(text, seg + 64, 1);
+  word(text, seg + 64, overlap ? 2 : 1);
   std::memcpy(text.data() + section, "__text", 7);
   std::memcpy(text.data() + section + 16, "__TEXT", 7);
   word(text, section + 32, pc);
   word(text, section + 40, kPageSize - (pc - image));
   word(text, section + 64, 0x80000400);
-  word(text, seg + 152, 0x1b);
-  word(text, seg + 156, 24);
-  std::memset(text.data() + seg + 160, 0x33, 16);
+  if (overlap) {
+    // Only the second PC is in both sections. Its shorter section ends
+    // just before the B, so this entry must remain unbounded.
+    std::memcpy(text.data() + section + 80, text.data() + section, 80);
+    word(text, section + 80 + 32, pc + 4);
+    word(text, section + 80 + 40, 4);
+  }
+  word(text, seg + length, 0x1b);
+  word(text, seg + length + 4, 24);
+  std::memset(text.data() + seg + length + 8, 0x33, 16);
   constexpr uint32_t ops[]{
       0x1e621820, 0x91000400, 0x14000001,  // fdiv d0,d1,d2; add x0,x0,#1; b +4
       0xf1000463, 0xb5ffff83, 0xd4001001,  // subs x3,x3,#1; cbnz x3,-16; svc #0x80
@@ -251,6 +260,56 @@ void guards(Machine& m, Config& cfg) {
   }
 }
 
+void batch(File& file, const std::string& header, const std::string& suffix,
+           const std::string& bad_digest) {
+  Machine m;
+  assert(install(m.cb.guest) == suffix);
+  const auto row = "18400 0 0 400" + suffix;
+  const auto mixed = header + "9\n18400 400000 0 400" + bad_digest + row +
+                     "18404 0 0 404" + std::string(suffix).replace(1, 1, "4") +
+                     "18408 0 0 404" + suffix + "1840c 0 1 40c" + suffix +
+                     "183fc 0 0 3fc" + suffix + "18410 0 0 410" + bad_digest +
+                     "1bffc 0 0 3ffc" + suffix + "18414 0 0 414" + suffix;
+  file.put(mixed);
+  auto r = m.warm();
+  assert(r.status == Status::complete && r.requested == 2 && r.rejected == 6 &&
+         r.unbounded == 1 && m.cb.fetches == 4);
+  // A successful batch cannot vouch for a later writable mapping.
+  m.cb.guest.mappings.back().maximum |= Write;
+  assert(m.warm().rejected == 9 && m.cb.fetches == 4);
+  m.cb.guest.mappings.back().maximum = rx;
+
+  // Exercise collisions at capacity, including a nonadjacent duplicate
+  // and malformed final nibbles beyond the request cap. Parse all or none.
+  std::string full = header + "256\n1840c 0 0 40c" + suffix;
+  for (unsigned i = 0; i < 254; ++i) {
+    char entry[64];
+    const unsigned offset = 0x800 + 4 * i;
+    std::snprintf(entry, sizeof entry, "%x 0 0 %x", unsigned(image) + offset, offset);
+    full += entry + bad_digest;
+  }
+  setenv("CIDER_AOT_MAX_BLOCKS", "1", 1);
+  for (const auto& tail : {std::string("1840c 0 0 40c") + suffix,
+                           std::string(row).replace(row.size() - 2, 1, "g"),
+                           std::string(row).replace(row.size() - 3, 1, "\xff")}) {
+    file.put(full + tail);
+    r = m.warm();
+    assert(r.status == Status::malformed && !r.requested && m.cb.fetches == 4);
+  }
+  unsetenv("CIDER_AOT_MAX_BLOCKS");
+  file.put(full + row);
+  r = m.warm();
+  assert(r.status == Status::complete && r.requested == 2 && r.rejected == 254 &&
+         m.cb.fetches == 6);
+
+  Machine multi;
+  const auto other = install(multi.cb.guest, true);
+  file.put(header + "2\n18400 0 0 400" + other + "18404 0 0 404" + other);
+  r = multi.warm();
+  assert(r.status == Status::complete && r.requested == 1 && r.unbounded == 1 &&
+         multi.cb.fetches == 3);
+}
+
 void synthetic() {
   Machine ref, warm;
   auto& guest = warm.cb.guest;
@@ -294,6 +353,8 @@ void synthetic() {
     unsetenv(name);
   }
   setenv("CIDER_AOT_BUDGET_US", "50000", 1);
+  batch(file, header, suffix, bad_digest);
+  file.put(one);
   setenv("CIDER_AOT_GUEST_PID", "123", 1);
   assert(warm.warm().status == Status::incompatible);
   unsetenv("CIDER_AOT_GUEST_PID");
@@ -390,7 +451,13 @@ void synthetic() {
   assert(r.status == Status::limited && r.requested <= 1 && timed.cb.fetches == 3 * r.requested);
 }
 
-void real(const char* root, const char* list) {
+uint64_t thread_ns() {
+  timespec ts{};
+  assert(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0);
+  return uint64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
+void real(const char* root, const char* list, bool bench = false) {
   int fd = open(root, O_DIRECTORY | O_CLOEXEC | O_RDONLY);
   assert(fd >= 0);
   Cache cache;
@@ -405,11 +472,27 @@ void real(const char* root, const char* list) {
   m.cb.guest.cache_size = cache.size;
   setenv("CIDER_AOT_HOTLIST", list, 1);
   setenv("CIDER_AOT_MAX_BLOCKS", "256", 1);
-  setenv("CIDER_AOT_STATS", "1", 1);
+  if (!bench) setenv("CIDER_AOT_STATS", "1", 1);
+  const auto start = thread_ns();
   auto result = m.warm();
+  const auto first = thread_ns() - start;
   const auto reads = m.cb.fetches;
   assert(result.status == Status::complete && result.requested && reads);
-  assert(m.warm().requested == result.requested && reads == m.cb.fetches);
+  std::array<uint64_t, 15> repeats;
+  for (auto& ns : repeats) {
+    const auto before = thread_ns();
+    const auto again = m.warm();
+    ns = thread_ns() - before;
+    assert(again.status == Status::complete && again.requested == result.requested &&
+           again.rejected == result.rejected && again.guarded == result.guarded &&
+           again.unbounded == result.unbounded && reads == m.cb.fetches);
+    if (!bench) break;
+  }
+  if (bench) {
+    std::sort(repeats.begin(), repeats.end());
+    std::printf("requested=%u rejected=%u first_cpu_ns=%" PRIu64 " repeat_cpu_ns=%" PRIu64 "\n",
+                result.requested, result.rejected, first, repeats[repeats.size() / 2]);
+  }
   assert(!m.cb.svc && !m.cb.charges && !m.jit->GetPC());
   std::printf("DSC %s, %" PRIu64 " initial code fetches, zero additional fetches\n",
               cache.uuid.c_str(), reads);
@@ -422,6 +505,7 @@ int main(int argc, char** argv) {
   unsetenv("CIDER_AOT_MAX_BLOCKS");
   unsetenv("CIDER_AOT_GUEST_PID");
   setenv("CIDER_AOT_BUDGET_US", "50000", 1);
-  if (argc == 3) real(argv[1], argv[2]);
+  if (argc == 4 && !std::strcmp(argv[1], "--bench")) real(argv[2], argv[3], true);
+  else if (argc == 3) real(argv[1], argv[2]);
   else synthetic();
 }

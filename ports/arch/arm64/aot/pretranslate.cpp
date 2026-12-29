@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cfenv>
 #include <charconv>
@@ -39,7 +40,25 @@ struct Entry {
   uint32_t fpcr, image;
   Uuid uuid;
   Digest digest;
-  bool verified = false;
+};
+
+// One-based row indices. At most one insertion per row keeps each table
+// at most half full. The hash only selects a probe start, never identity.
+struct Index {
+  static constexpr unsigned size = 2 * max_blocks;
+  static_assert(std::has_single_bit(size));
+  uint16_t rows[size]{};
+
+  template <typename Match>
+  uint16_t& find(uint64_t key, Match matches) {
+    unsigned pos = (key * 0x9e3779b97f4a7c15ULL) >> (64 - std::countr_zero(size));
+    while (rows[pos] && !matches(rows[pos] - 1)) pos = (pos + 1) % size;
+    return rows[pos];
+  }
+};
+
+struct Text {
+  uint64_t begin, end;
 };
 
 struct List {
@@ -48,6 +67,11 @@ struct List {
   uint64_t base;
   unsigned count;
   Entry entries[max_blocks];
+  // Only indexed rows are read. No mapping identity or digest outlives warm().
+  Index images, pages;
+  Text sections[max_blocks];
+  Digest actual[max_blocks];
+  uint64_t epochs[max_blocks];
 };
 
 template <typename T>
@@ -60,9 +84,20 @@ bool number(std::string_view s, T& out, int base = 10) {
 template <size_t N>
 bool hex(std::string_view s, std::array<uint8_t, N>& out) {
   if (s.size() != 2 * N) return false;
-  for (size_t i = 0; i < N; ++i)
-    if (!number(s.substr(2 * i, 2), out[i], 16)) return false;
-  return true;
+  static constexpr auto digits = [] {
+    std::array<uint8_t, 256> table;
+    table.fill(0xff);
+    for (unsigned i = 0; i < 10; ++i) table['0' + i] = i;
+    for (unsigned i = 0; i < 6; ++i) table['a' + i] = table['A' + i] = 10 + i;
+    return table;
+  }();
+  unsigned check = 0;
+  for (size_t i = 0; i < N; ++i) {
+    const auto hi = digits[uint8_t(s[2 * i])], lo = digits[uint8_t(s[2 * i + 1])];
+    check |= hi | lo;
+    out[i] = (hi << 4) | lo;
+  }
+  return check < 16;
 }
 
 std::string_view take(std::string_view& text, char delimiter = ' ') {
@@ -79,6 +114,7 @@ bool parse(std::string_view text, List& list) {
   if (take(text) != "ur2-aot-v1" || !hex(take(text), list.uuid) || list.uuid == Uuid{} ||
       !number(take(text), list.base, 16) || !number(take(text, '\n'), list.count) ||
       !list.count || list.count > max_blocks) return false;
+  Index seen;
   for (unsigned i = 0; i < list.count; ++i) {
     auto& e = list.entries[i];
     if (!number(take(text), e.pc, 16) || !number(take(text), e.fpcr, 16) ||
@@ -86,8 +122,11 @@ bool parse(std::string_view text, List& list) {
         !hex(take(text), e.uuid) || e.uuid == Uuid{} || !hex(take(text, '\n'), e.digest) ||
         e.pc >= arch::arm64::kGuestAddressLimit || e.pc < list.base || (e.pc & 3) ||
         (e.fpcr & ~a64::LocationDescriptor::fpcr_mask)) return false;
-    for (unsigned j = 0; j < i; ++j)
-      if (list.entries[j].pc == e.pc && list.entries[j].fpcr == e.fpcr) return false;
+    auto& row = seen.find(e.pc ^ e.fpcr, [&](unsigned j) {
+      return list.entries[j].pc == e.pc && list.entries[j].fpcr == e.fpcr;
+    });
+    if (row) return false;
+    row = i + 1;
   }
   return text.empty();
 }
@@ -115,7 +154,7 @@ T field(Bytes bytes, size_t offset) {
 // Modern slide-zero arm64e caches only. Guest::install marks MAP_PRIVATE
 // file mappings external. Exclude anonymous copies, writable maxima,
 // shared backings, views and split/replaced portions of a subcache.
-Bytes cache_file(const Guest& guest, uint64_t va, uint64_t& base) {
+Bytes cache_file(const Guest& guest, uint64_t va, uint64_t& base, uint64_t* epoch = nullptr) {
   const auto& maps = guest.mappings;
   auto it = std::lower_bound(maps.begin(), maps.end(), va,
                              [](const Mapping& m, uint64_t a) { return m.end <= a; });
@@ -134,6 +173,7 @@ Bytes cache_file(const Guest& guest, uint64_t va, uint64_t& base) {
       field<uint64_t>(file, pos) != base || field<uint64_t>(file, pos + 8) != size ||
       field<uint64_t>(file, pos + 16) || field<uint32_t>(file, pos + 48) != it->maximum ||
       field<uint32_t>(file, pos + 52) != it->protection) return {};
+  if (epoch) *epoch = it->epoch;
   return file;
 }
 
@@ -151,13 +191,23 @@ bool subcache(Bytes main, Bytes file, uint64_t delta) {
 // An RX mapping alone also includes headers, literal pools and padding.
 // Bind the main image table entry to LC_UUID and __TEXT,__text. Return the
 // number of code bytes left in that section at the requested PC.
-uint64_t text_remaining(Bytes main, Bytes file, uint64_t base, const Entry& e) {
+uint64_t text_remaining(Bytes main, Bytes file, uint64_t base, List& list, unsigned index) {
+  const auto& e = list.entries[index];
   if (e.image >= field<uint32_t>(main, 0x1c4)) return 0;
   const uint64_t pos = field<uint32_t>(main, 0x1c0) + uint64_t(e.image) * 32;
   if (pos + 32 > main.size()) return 0;
   const uint64_t image = field<uint64_t>(main, pos);
   if (image < base || image > e.pc || e.pc - image != e.offset ||
       image - base > file.size() - 32) return 0;
+  auto& row = list.images.find(e.image, [&](unsigned j) {
+    return list.entries[j].image == e.image && list.epochs[j] == list.epochs[index];
+  });
+  if (row) {
+    const Text text = list.sections[row - 1];
+    return list.entries[row - 1].uuid == e.uuid && text.begin <= e.pc && e.pc < text.end
+               ? text.end - e.pc : 0;
+  }
+  if (!subcache(main, file, base - list.base)) return 0;
   const auto header = file.subspan(image - base);
   if (field<uint32_t>(header, 0) != 0xfeedfacf || field<uint32_t>(header, 4) != 0x0100000c ||
       (field<uint32_t>(header, 8) & 0xffffff) != 2 || field<uint32_t>(header, 12) != 6) return 0;
@@ -165,6 +215,7 @@ uint64_t text_remaining(Bytes main, Bytes file, uint64_t base, const Entry& e) {
   if (count > 512 || size > 65536 || size > header.size() - 32) return 0;
   auto cmds = header.subspan(32, size);
   uint64_t remaining = 0;
+  unsigned text_count = 0;
   bool matched = false;
   for (uint32_t i = 0; i < count; ++i) {
     if (cmds.size() < 8) return 0;
@@ -185,12 +236,20 @@ uint64_t text_remaining(Bytes main, Bytes file, uint64_t base, const Entry& e) {
         const auto addr = field<uint64_t>(section, 32), bytes = field<uint64_t>(section, 40);
         if (addr < image + 32 + size || bytes > extent || addr - image > extent - bytes ||
             !(field<uint32_t>(section, 64) & 0x80000000)) return 0;
-        if (e.pc >= addr && e.pc - addr < bytes) remaining = bytes - (e.pc - addr);
+        ++text_count;
+        if (e.pc >= addr && e.pc - addr < bytes) {
+          remaining = bytes - (e.pc - addr);
+          list.sections[index] = {addr, addr + bytes};
+        }
       }
     }
     cmds = cmds.subspan(len);
   }
-  return matched && cmds.empty() ? remaining : 0;
+  if (!matched || !cmds.empty()) return 0;
+  // With multiple __text sections the last matching section wins. Keep
+  // walking all commands for each PC in that case, even for overlaps.
+  if (remaining && text_count == 1) row = index + 1;
+  return remaining;
 }
 
 // Translate has no instruction cap. With cycle counting, no side exits,
@@ -220,16 +279,17 @@ bool guarded(const Config& config, uint64_t page) {
   return false;
 }
 
-// Several hot entries often share a single immutable page. Reuse a
-// successful comparison only inside this stopped-guest call.
-bool verify_page(const List& list, unsigned index, uint64_t page, const uint8_t* data) {
-  const auto& e = list.entries[index];
-  for (unsigned j = 0; j < index; ++j) {
-    const auto& prev = list.entries[j];
-    if (prev.verified && prev.pc - page < kPageSize) return prev.digest == e.digest;
+// Cache the measured bytes' digest, never the list's claim. A bad first
+// digest on this page must neither poison nor authorize subsequent rows.
+bool verify_page(List& list, unsigned index, uint64_t page, const uint8_t* data) {
+  auto& row = list.pages.find(page, [&](unsigned j) {
+    return list.entries[j].pc - page < kPageSize && list.epochs[j] == list.epochs[index];
+  });
+  if (!row) {
+    if (!SHA256(data, kPageSize, list.actual[index].data())) return false;
+    row = index + 1;
   }
-  Digest digest;
-  return SHA256(data, kPageSize, digest.data()) && digest == e.digest;
+  return list.actual[row - 1] == list.entries[index].digest;
 }
 
 bool option(const char* key, unsigned& value, unsigned limit) {
@@ -271,22 +331,20 @@ Status warm(const Guest& guest, std::unique_ptr<a64::Jit>& jit, const a64::UserC
 
   for (unsigned i = 0; i < list->count; ++i) {
     if (result.requested == cap || Clock::now() >= deadline) return Status::limited;
-    Entry& e = list->entries[i];
+    const auto& e = list->entries[i];
     const uint64_t page = e.pc & ~(kPageSize - 1);
     if (guarded(config, page)) {
       ++result.guarded;
       continue;
     }
     uint64_t sub_base = 0;
-    const auto file = cache_file(guest, page, sub_base);
-    const uint64_t left = file.empty() || !subcache(main, file, sub_base - base)
-                              ? 0 : text_remaining(main, file, sub_base, e);
+    const auto file = cache_file(guest, page, sub_base, &list->epochs[i]);
+    const uint64_t left = file.empty() ? 0 : text_remaining(main, file, sub_base, *list, i);
     if (!left || page - sub_base > file.size() - kPageSize ||
         !verify_page(*list, i, page, file.data() + (page - sub_base))) {
       ++result.rejected;
       continue;
     }
-    e.verified = true;
     if (!bounded(file.subspan(e.pc - sub_base, std::min(left, page + kPageSize - e.pc)))) {
       ++result.unbounded;
       continue;

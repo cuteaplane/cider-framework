@@ -10,6 +10,7 @@ from struct import pack, pack_into
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 BUILDER = Path(__file__).resolve().parents[3] / "ports/arch/arm64/aot/hotlist.py"
 PAGE = 16384
@@ -42,7 +43,8 @@ def cache(root):
 
 
 def main():
-    bounded = runpy.run_path(str(BUILDER))["bounded"]
+    builder = runpy.run_path(str(BUILDER))
+    bounded = builder["bounded"]
     ret = pack("<I", 0xd65f03c0)
     assert bounded(bytes(63 * 4) + ret)
     assert not bounded(bytes(64 * 4) + ret)
@@ -98,6 +100,16 @@ ur2p1 sample 7 Finder 4 4 jit 18400 0
         rows = [f"18400 0 0 400 {'33' * 16} {digest}",
                 f"18404 400000 0 404 {'33' * 16} {digest}"]
         assert p.stdout.splitlines() == [header + "2", *rows]
+        dsc = builder["Cache"](path)
+        keys = [((0x18400, 0), ()), ((0x18404, 0x400000), ()), ((0x18404, 0), ())]
+        with patch.object(hashlib, "sha256", wraps=hashlib.sha256) as sha:
+            selected = list(dsc.select(keys, 2, require_bound=True))
+            assert [row for row, _, _ in selected] == rows and sha.call_count == 1
+        # Skipping an out-of-section PC must refill in rank order and
+        # leave the first candidate beyond the quota untouched.
+        stream = iter([((0x18408, 0), ()), *keys])
+        assert list(dsc.select(stream, 2, require_bound=True)) == selected
+        assert next(stream) == keys[-1]
         assert p.stderr.splitlines()[1:] == ["18400 0 3 2 1 30 16", "18404 400000 1 1 1 100 32"]
         if len(sys.argv) == 2:
             manifest = d / "list"
@@ -151,6 +163,10 @@ ur2p1 block 1 Finder 4 18402 0 ab70 16 999
         build(*window, cold, ok=False)
         updated = hashlib.sha256(path.with_suffix(".01").read_bytes()[PAGE:]).hexdigest()
         assert updated != digest
+        # A new selection must read fresh bytes. Its first PC has a stop,
+        # but neither FPCR of the next PC can use the stop past __text.
+        assert list(dsc.select(keys, 3, require_bound=True)) == [
+            (rows[0].replace(digest, updated), *keys[0])]
         assert build("--first-compile-pid", "1", trace).stdout.splitlines() == [
             header + "1", rows[0].replace(digest, updated)]
         with path.with_suffix(".01").open("r+b") as stream:

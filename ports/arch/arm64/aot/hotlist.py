@@ -25,6 +25,7 @@ import dataclasses
 import functools
 import gzip
 import hashlib
+from itertools import islice
 from operator import itemgetter
 from pathlib import Path
 import re
@@ -256,6 +257,9 @@ class Cache:
         return None
 
     def entry(self, pc, fpcr, *, require_bound=False):
+        return self._entry(pc, fpcr, require_bound, None)
+
+    def _entry(self, pc, fpcr, require_bound, pages):
         j = bisect.bisect_right(self.files, pc, key=itemgetter(0)) - 1
         i = bisect.bisect_right(self.images, pc, key=itemgetter(0)) - 1
         if min(i, j) < 0 or not (span := self.mapping(j)):
@@ -268,11 +272,29 @@ class Cache:
         image = self.image(path, addr - base)
         if not image or not image[1] <= pc < image[2]:
             return None
-        data = read_at(path, page - base, PAGE)
+        offset = page - base
+        hit = pages.get((path, offset)) if pages is not None else None
+        data = hit[0] if hit else read_at(path, offset, PAGE)
         if require_bound and not bounded(memoryview(data)[pc - page:image[2] - page]):
             return None
-        digest = hashlib.sha256(data).hexdigest()
+        digest = hit[1] if hit else hashlib.sha256(data).hexdigest()
+        if pages is not None and not hit:
+            pages[path, offset] = data, digest
         return f"{pc:x} {fpcr:x} {ordinal} {pc - addr:x} {image[0]} {digest}"
+
+    def select(self, candidates, limit, *, require_bound=False):
+        # Never look ahead beyond the remaining quota. Refill after skips,
+        # keeping bytes only for repeated pages (at most 128 x 16 KiB).
+        candidates = iter(candidates)
+        while batch := list(islice(candidates, limit)):
+            counts = collections.Counter(key[0] & -PAGE for key, _ in batch)
+            pages = {}
+            for key, fields in batch:
+                shared = pages if counts[key[0] & -PAGE] > 1 else None
+                line = self._entry(*key, require_bound, shared)
+                if line:
+                    yield line, key, fields
+                    limit -= 1
 
 
 def main():
@@ -316,15 +338,10 @@ def main():
     if args.report:
         print("pc fpcr end_us first_compile_ns hot_bytes" if cold else
               "pc fpcr samples processes logs first_compile_ns_sum max_hot_bytes", file=sys.stderr)
-    for key, fields in candidates:
-        line = cache.entry(*key, require_bound=cold)
-        if not line:
-            continue
+    for line, key, fields in cache.select(candidates, args.limit, require_bound=cold):
         entries.append(line)
         if args.report:
             print(f"{key[0]:x} {key[1]:x}", *fields, file=sys.stderr)
-        if len(entries) == args.limit:
-            break
     if not entries:
         ap.error("no eligible first compilations in DSC __text" if cold else
                  "no eligible samples with matching block records and DSC __text")
