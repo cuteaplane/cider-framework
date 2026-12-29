@@ -39,6 +39,23 @@ HARNESS = r'''
 
 static void say(const char* fmt, ...) { (void)fmt; }
 
+// Only intercept the producer's eventfd writes while the consumer is
+// parked in delay_after_motion. Interrupt the sole wake of a new burst.
+static thread_local bool watch_wake, interrupt_wake;
+static thread_local unsigned wakes;
+extern "C" ssize_t __real_write(int, const void*, size_t);
+extern "C" ssize_t __wrap_write(int fd, const void* p, size_t n) {
+  if (watch_wake && n == sizeof(uint64_t)) {
+    if (interrupt_wake) {
+      interrupt_wake = false;
+      errno = EINTR;
+      return -1;
+    }
+    ++wakes;
+  }
+  return __real_write(fd, p, n);
+}
+
 static void check(bool ok, const char* why) {
   if (!ok) {
     std::fprintf(stderr, "FAIL: %s\n", why);
@@ -285,11 +302,15 @@ void drag_motion(const char* path, const char* setting, bool paced, bool late = 
   };
   move(0, 1);
   move(1, 1);
-  if (late)
+  if (late) {
     check(first_motion.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready,
           "input thread reached first motion");
+    watch_wake = interrupt_wake = true;
+  }
   for (int i = 2; i < 5; ++i) move(i, 1);
   if (late) {
+    watch_wake = false;
+    check(!interrupt_wake && wakes == 1, "retry interrupted wake once and batch the rest");
     std::this_thread::sleep_for(std::chrono::milliseconds(60));  // past the 20 Hz deadline
     resume_input.set_value();
   }
@@ -468,7 +489,7 @@ class DisplayDirectTest(unittest.TestCase):
                             '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',
                             '-I', str(ROOT / 'gpu/host'), '-I', str(ROOT / 'kernel'),
                             '-I', str(rvg / 'crates/reims-vgpu-c/include'),
-                            str(cpp), '-o', str(binary)],
+                            str(cpp), '-Wl,--wrap=write', '-o', str(binary)],
                            check=True, timeout=90)
             result = subprocess.run([str(binary), str(d / 'panel.sock'), str(d / 'queue.sock')],
                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

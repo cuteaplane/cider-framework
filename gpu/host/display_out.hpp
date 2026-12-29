@@ -885,11 +885,22 @@ class DisplayOut {
     }
   };
 
+  static void wake_input(int fd) {
+    if (fd < 0) return;
+    const uint64_t one = 1;
+    // EAGAIN on a nonblocking eventfd already means a wake is pending.
+    while (write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+  }
+
   // 非阻塞入队 20 字节记录，并通过 eventfd 唤醒输入桥接线程；绝不阻塞 UI 线程。
   void enqueue_input(const std::array<uint8_t, kInputRecordBytes>& rec, int64_t enter = 0) {
     if (panel_sock_.empty() || stopping_.load(std::memory_order_acquire)) return;
+    bool wake;
     {
       std::lock_guard<std::mutex> hold(input_mu_);
+      // The consumer drains the ring under this lock before sleeping.
+      // Leftovers wait for POLLOUT or reconnect, never for more input.
+      wake = input_count_ == 0;
       if (input_count_ == kMaxQueuedInputs) {
         if (pointer_trace_ && pointer_trace_->ring[input_begin_].enter) ++pointer_trace_->lost;
         input_begin_ = (input_begin_ + 1) % kMaxQueuedInputs;
@@ -901,11 +912,7 @@ class DisplayOut {
       if (pointer_trace_)
         pointer_trace_->ring[slot] = {enter, enter ? mono_ns() : 0, 0, 0, input_count_, false};
     }
-    const int fd = wake_fd_.load(std::memory_order_acquire);
-    if (fd >= 0) {
-      const uint64_t one = 1;
-      (void)!write(fd, &one, sizeof(one));
-    }
+    if (wake) wake_input(wake_fd_.load(std::memory_order_acquire));
   }
 
   // Optional for slow translated desktops. Only the input thread owns this
@@ -1062,10 +1069,7 @@ class DisplayOut {
     stopping_.store(true, std::memory_order_release);
     shown_cv_.notify_all();
     const int wfd = wake_fd_.load(std::memory_order_acquire);
-    if (wfd >= 0) {
-      const uint64_t one = 1;
-      (void)!write(wfd, &one, sizeof(one));
-    }
+    wake_input(wfd);
     if (input_thread_.joinable()) input_thread_.join();
     wake_fd_.store(-1, std::memory_order_release);
     if (wfd >= 0) close(wfd);
