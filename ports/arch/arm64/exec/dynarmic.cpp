@@ -4,6 +4,9 @@
 // guest pages). WSM's Rust bridge is replaced by direct C++ callbacks.
 
 #include "backend.h"
+#ifdef CIDER_DYNARMIC_OBJC_WINDOW
+#include "arch/arm64/objc/class_window.h"
+#endif
 #ifdef CIDER_DYNARMIC_COUNTED_PATHS
 #include "arch/arm64/translation/counted_paths.h"
 #endif
@@ -179,7 +182,11 @@ bool compare_half(a64::Jit& jit, uint32_t insn) {
   return true;
 }
 
-class Callbacks final : public a64::UserCallbacks {
+class Callbacks final : public a64::UserCallbacks
+#ifdef CIDER_DYNARMIC_OBJC_WINDOW
+                      , public objc::ClassWindow
+#endif
+{
  public:
   Callbacks(Guest& guest, void** table) : guest_(guest), table_(table) {}
 
@@ -660,6 +667,9 @@ class DynarmicEngine final : public Engine {
 
  private:
   HaltReason run_jit() {
+#ifdef CIDER_DYNARMIC_OBJC_WINDOW
+    const objc::ClassWindow::Lease lease(callbacks_, guest_);
+#endif
 #ifdef CIDER_DYNARMIC_NATIVE_LOOPS
     if (loops_ && loops_->tracing()) {
       const auto start = native::LoopRuntime::thread_ns();

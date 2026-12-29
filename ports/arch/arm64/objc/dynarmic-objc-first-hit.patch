@@ -4,15 +4,18 @@
 
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -8,4 +8,7 @@
+@@ -8,4 +8,10 @@
  #include <initializer_list>
  #include <map>
 +#include <cstdlib>
 +#include <iterator>
 +#include <openssl/sha.h>
++#ifdef CIDER_DYNARMIC_OBJC_WINDOW
++#include "arch/arm64/objc/class_window.h"
++#endif
  #include <optional>
  #include <tuple>
-@@ -435,4 +438,323 @@
+@@ -435,4 +441,356 @@
  #undef Axx
 
 +// 26B131, slide zero. Only use the executing address space's code reader.
@@ -200,7 +203,27 @@
 +    code.lea(base, ptr[klass + 16]);  // always aligned
 +    code.mov(reg(16), klass);
 +    code.mov(reg(15), klass);
-+    lookup(base, class_slow);
++#ifdef CIDER_DYNARMIC_OBJC_WINDOW
++    using ClassWindow = cider::unrosetta2::objc::ClassWindow;
++    using View = ClassWindow::State;
++    auto* window = dynamic_cast<ClassWindow*>(conf.callbacks);
++    auto* view = window ? window->state() : nullptr;
++    Xbyak::Label window_miss;
++    if (view) {
++        // Private code only. The descriptor outlives this JIT, its bias
++        // is valid only inside Run. Check all eight bytes before loading.
++        code.mov(bias, reinterpret_cast<u64>(view));
++        code.mov(table, base);
++        code.sub(table, qword[bias + offsetof(View, begin)]);
++        code.cmp(table, qword[bias + offsetof(View, starts)]);
++        code.jae(window_miss, code.T_NEAR);
++        if (window->tracing()) code.inc(qword[bias + offsetof(View, hits)]);
++        code.mov(bias, qword[bias + offsetof(View, bias)]);
++    } else
++#endif
++    {
++        lookup(base, class_slow);
++    }
 +    code.mov(table, qword[bias + base]);
 +    code.L(have_cache);
 +
@@ -291,6 +314,19 @@
 +    code.L(object_slow);
 +    read(0, receiver, klass);
 +    code.jmp(have_isa, code.T_NEAR);
++
++#ifdef CIDER_DYNARMIC_OBJC_WINDOW
++    if (view) {
++        code.L(window_miss);
++        // Only train the next Run. This access still takes the complete
++        // page-table path with its original callback and fault boundary.
++        code.mov(qword[bias + offsetof(View, hint)], base);
++        if (window->tracing()) code.inc(qword[bias + offsetof(View, misses)]);
++        lookup(base, class_slow);
++        code.mov(table, qword[bias + base]);
++        code.jmp(have_cache, code.T_NEAR);
++    }
++#endif
 +
 +    // Materialise the otherwise dead MOVK result before a class fault.
 +    code.L(class_slow);

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "objc_fixture.h"
 
+#ifdef CIDER_TEST_OBJC_WINDOW
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #ifdef CIDER_TEST_OBJC_SITES
 #include "arch/arm64/profile/execution_profile.h"
 #include <optional>
@@ -38,7 +43,23 @@ struct Cases : Machine {
 
   Cases(Site site) : Machine(site), entry(site.entry) {
     page(object);
-    page(cls);
+#ifdef CIDER_TEST_OBJC_WINDOW
+    if (std::getenv("CIDER_TEST_FILE_CLASS")) {
+      // Before creating the JIT, append a private file page above all
+      // existing mappings, as with the writable part of the shared cache.
+      assert(guest.mappings.back().end <= cls);
+      const int fd = memfd_create("objc-class", MFD_CLOEXEC);
+      assert(fd >= 0 && !ftruncate(fd, kPageSize));
+      std::array<std::byte, kPageSize> bytes{};
+      std::vector<Segment> segments{{cls, kPageSize, rw, bytes, fd, 0, rw}};
+      std::string error;
+      assert(guest.install(segments, error) && guest.mappings.back().external);
+      assert(!close(fd));
+    } else
+#endif
+    {
+      page(cls);
+    }
     page(buckets);
     auto* target = page(imp);
     for (unsigned n = 0; n < 16; ++n) std::memcpy(target + 4 * n, &svc, 4);
@@ -389,6 +410,24 @@ struct Cases : Machine {
     assert(run(cpu, 21).pc == imp + 16);
   }
 
+#ifdef CIDER_TEST_OBJC_WINDOW
+  void replace_class() {
+    if (!std::getenv("CIDER_TEST_FILE_CLASS")) return;
+    const auto cpu = prepare();
+    for (int i = 0; i < 2; ++i) assert(run(cpu, 21).pc == imp + 4);
+    assert(!guest.deallocate(cls, kPageSize));
+    const auto fault = run(cpu, 21);
+    assert(fault.stop == RunStop::Fault && fault.pc == entry + 0x20);
+    page(cls);
+    // Keep the same class VA. A stale bias or cache word would return
+    // the original IMP or fault instead of following the new bucket.
+    store(cls + 16, buckets);
+    store(buckets, imp + 8);
+    store(buckets + 8, selector);
+    for (int i = 0; i < 2; ++i) assert(run(cpu, 21).pc == imp + 12);
+  }
+#endif
+
   void invalidation() {
     const auto cpu = prepare();
     protect(header, rw);
@@ -449,6 +488,9 @@ std::vector<Result> exercise(Site site, const char* mode) {
   t.hot_dispatch();
   t.probe_inputs();
   t.callers();
+#ifdef CIDER_TEST_OBJC_WINDOW
+  t.replace_class();
+#endif
   t.faults();
   t.invalidation();
   return std::move(t.results);

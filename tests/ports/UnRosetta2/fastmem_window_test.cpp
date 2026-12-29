@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Two private A64 JITs, two live Guest ledgers. No firmware or runner needed.
 #include "arch/arm64/fastmem/coverage.h"
+#ifdef CIDER_TEST_OBJC_WINDOW
+#include "arch/arm64/objc/class_window.h"
+#endif
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -411,6 +414,45 @@ void lifecycle() {
   Window rejected(direct, {pc});
   for (const auto& mapping : direct.mappings)
     assert(!Window::Lease(rejected, {mapping.begin, mapping.epoch}).active());
+#ifdef CIDER_TEST_OBJC_WINDOW
+  // This independent read-only shortcut allows private RW file pages.
+  assert(!setenv("CIDER_OBJC_CLASS_WINDOW", "0", 1));
+  assert(!objc::ClassWindow{}.state());
+  assert(!setenv("CIDER_OBJC_CLASS_WINDOW", "1", 1));
+  objc::ClassWindow classes;
+  auto* view = classes.state();
+  assert(view);
+  const auto probe = [&](Guest& guest, uint64_t va, bool accept) {
+    view->hint = va;
+    {
+      objc::ClassWindow::Lease lease(classes, guest);
+      assert(bool(view->starts) == accept);
+      if (accept) {
+        assert(va - view->begin < view->starts);
+        assert(view->bias + va == reinterpret_cast<uintptr_t>(guest.translate(va, 8, Read)));
+      }
+    }
+    assert(!view->begin && !view->bias && !view->starts && view->hint == va);
+  };
+  probe(direct, data + page - 8, true);
+  probe(direct, data + page - 7, false);
+  probe(direct, tag | data, false);
+  probe(direct, other, false);
+  assert(!direct.protect(data, page, Read));
+  probe(direct, data, false);
+  assert(!direct.protect(data, page, rw));
+  probe(direct, data, true);
+  probe(g, other, false);  // shared
+  Guest local;
+  allocate(local, data, page);
+  probe(local, data, true);
+  uint64_t alias = other;
+  int cur = 0, max = 0;
+  assert(!local.remap(&alias, page, 0, 0, data, false, &cur, &max));
+  probe(local, data, false);
+  probe(local, alias, false);
+  probe(local, data + page, false);
+#endif
   std::puts("window: lifecycle, rollback, fork, new guest, file/execute/shared rejection passed");
 }
 
