@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/block_of_code.h
++++ b/dynarmic/backend/x64/block_of_code.h
+@@ -21,4 +21,5 @@
+ #include "dynarmic/backend/x64/host_feature.h"
+ #include "dynarmic/backend/x64/jitstate_info.h"
++#include "dynarmic/backend/x64/stack_layout.h"
+ #include "dynarmic/common/cast_util.h"
+ #include "dynarmic/interface/halt_reason.h"
+@@ -36,4 +37,5 @@
+     // x86Sim Perf 14: emitted where RunCode returns to its caller (stores pinned guest registers)
+     std::function<void(BlockOfCode&)> exit_hook;
+     bool host_call_stack = false;  // x86Sim: guest calls are host calls (A64EmitX64::EmitCallTerminal)
++    bool register_cycles = false;
+ };
+@@ -124,4 +126,17 @@
+     /// @note this clobbers ABI caller-save registers
+     void UpdateTicks();
++
++    // Select at emission time. The dispatcher and every block must use the
++    // same operand, including single-step, callback and early return paths.
++    bool RegisterCycles() const { return cb.register_cycles; }
++
++    template<typename Emit>
++    void WithRemainingCycles(Emit emit) {
++        if (RegisterCycles()) {
++            emit(r12);
++        } else {
++            emit(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
++        }
++    }
+     /// Code emitter: Performs a block lookup based on current state
+     /// @note this clobbers ABI caller-save registers
+--- a/dynarmic/backend/x64/a64_interface.cpp
++++ b/dynarmic/backend/x64/a64_interface.cpp
+@@ -80,4 +80,8 @@
+             }
+         },
+         conf.shared_translations,
++        // Private split-table engines can keep the budget in a SysV
++        // callee-saved register. Never displace a pinned guest register.
++        conf.enable_cycle_counting && conf.page_table && conf.writable_page_table_offset &&
++            !conf.shared_translations && conf.pinned_regs[0] < 0,
+     };
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -298,4 +298,7 @@
+         if (conf.fastmem_pointer && !FastmemUnchecked(conf)) {
+             gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R13));
++        }
++        if (code.RegisterCycles()) {
++            std::erase(gprs, HostLoc::R12);
+         }
+         // Perf 14: pinned guest registers own r12/r13/r14
+@@ -3630,5 +3633,7 @@
+             EmitAddCycles(*link_cycles);
+         } else {
+-            code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++            code.WithRemainingCycles([&](const auto& remaining) {
++                code.cmp(remaining, 0);
++            });
+         }
+
+--- a/dynarmic/backend/x64/block_of_code.cpp
++++ b/dynarmic/backend/x64/block_of_code.cpp
+@@ -502,5 +502,7 @@
+         cb.GetTicksRemaining->EmitCall(*this);
+         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], ABI_RETURN);
+-        mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], ABI_RETURN);
++        WithRemainingCycles([&](const auto& remaining) {
++            mov(remaining, ABI_RETURN);
++        });
+     }
+
+@@ -534,5 +536,7 @@
+     if (cb.enable_cycle_counting) {
+         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], 1);
+-        mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 1);
++        WithRemainingCycles([&](const auto& remaining) {
++            mov(remaining, 1);
++        });
+     }
+
+@@ -564,5 +568,7 @@
+     jne(return_to_caller);
+     if (cb.enable_cycle_counting) {
+-        cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++        WithRemainingCycles([&](const auto& remaining) {
++            cmp(remaining, 0);
++        });
+         jng(return_to_caller);
+     }
+@@ -576,5 +582,7 @@
+     jne(return_to_caller_mxcsr_already_exited);
+     if (cb.enable_cycle_counting) {
+-        cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++        WithRemainingCycles([&](const auto& remaining) {
++            cmp(remaining, 0);
++        });
+         jng(return_to_caller_mxcsr_already_exited);
+     }
+@@ -599,5 +607,7 @@
+         cb.AddTicks->EmitCall(*this, [this](RegList param) {
+             mov(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
+-            sub(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
++            WithRemainingCycles([&](const auto& remaining) {
++                sub(param[0], remaining);
++            });
+         });
+     }
+@@ -650,10 +660,14 @@
+     cb.AddTicks->EmitCall(*this, [this](RegList param) {
+         mov(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
+-        sub(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
++        WithRemainingCycles([&](const auto& remaining) {
++            sub(param[0], remaining);
++        });
+     });
+
+     cb.GetTicksRemaining->EmitCall(*this);
+     mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], ABI_RETURN);
+-    mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], ABI_RETURN);
++    WithRemainingCycles([&](const auto& remaining) {
++        mov(remaining, ABI_RETURN);
++    });
+ }
+
+--- a/dynarmic/backend/x64/emit_x64.cpp
++++ b/dynarmic/backend/x64/emit_x64.cpp
+@@ -535,4 +535,6 @@
+ void EmitX64::EmitAddCycles(size_t cycles) {
+     ASSERT(cycles < std::numeric_limits<s32>::max());
+-    code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
++    code.WithRemainingCycles([&](const auto& remaining) {
++        code.sub(remaining, static_cast<u32>(cycles));
++    });
+ }

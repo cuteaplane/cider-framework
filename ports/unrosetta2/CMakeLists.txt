@@ -75,17 +75,20 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-atomics.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-load-pair.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-casp-inputs.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-register-cycles.patch")
     if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-native-loops.patch")
       set(_native_loops ON)
     endif()
     set(_emitter backend/x64/a64_emit_x64.cpp)
-    set(_files ${_emitter} backend/x64/a64_emit_x64.h interface/A64/config.h
+    set(_files backend/x64/a64_emit_x64.h interface/A64/config.h
                backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
     set(_memory_emitter backend/x64/a64_emit_x64_memory.cpp)
     set(_interface backend/x64/a64_interface.cpp)
-    list(APPEND _files ${_memory_emitter} ${_interface})
+    set(_x64_sources ${_emitter} ${_memory_emitter} ${_interface}
+                     backend/x64/block_of_code.cpp backend/x64/emit_x64.cpp)
+    list(APPEND _files ${_x64_sources} backend/x64/block_of_code.h)
     set(_stage "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-stage")
     set(_include "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-include")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
@@ -100,13 +103,15 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
       configure_file("${_stage}/dynarmic/${_file}" "${_include}/dynarmic/${_file}" COPYONLY)
     endforeach()
     # Compile the private copies in place of the upstream translation units.
-    foreach(_source IN ITEMS ${_emitter} ${_memory_emitter} ${_interface})
+    foreach(_source IN LISTS _x64_sources)
       set_source_files_properties("${dynarmic_SOURCE_DIR}/src/dynarmic/${_source}"
         TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY TRUE)
       target_sources(dynarmic PRIVATE "${_include}/dynarmic/${_source}")
     endforeach()
     target_include_directories(dynarmic BEFORE PUBLIC "$<BUILD_INTERFACE:${_include}>")
-    target_compile_definitions(dynarmic INTERFACE CIDER_DYNARMIC_SPLIT_TABLES=1)
+    # Rebuild the emitter's own users of the shadowed BlockOfCode header
+    # on upgrades from an existing split-table build as well.
+    target_compile_definitions(dynarmic PUBLIC CIDER_DYNARMIC_SPLIT_TABLES=1)
   endif()
   target_sources(cider_unrosetta2_core PRIVATE ../arch/arm64/exec/dynarmic.cpp)
   target_link_libraries(cider_unrosetta2_core PRIVATE dynarmic merry::mcl)
@@ -242,6 +247,14 @@ if(CIDER_BUILD_TESTS)
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/cross_mapping_test.cpp")
     cider_add_arm_synthetic_test(unrosetta2_branch_budget
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/branch_budget_test.cpp")
+    if(_x64_sources)
+      add_executable(unrosetta2_cycle_counter
+        "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/cycle_counter_test.cpp")
+      target_link_libraries(unrosetta2_cycle_counter PRIVATE dynarmic merry::mcl)
+      target_compile_options(unrosetta2_cycle_counter PRIVATE -UNDEBUG)
+      add_test(NAME unrosetta2_cycle_counter COMMAND unrosetta2_cycle_counter)
+      set_tests_properties(unrosetta2_cycle_counter PROPERTIES TIMEOUT 15)
+    endif()
   endif()
   cider_add_arm_synthetic_test(cider_arm_shared_backend
     "${CIDER_PORTS_DIR}/upstream/tests/arm_shared_backend_test.cpp")
