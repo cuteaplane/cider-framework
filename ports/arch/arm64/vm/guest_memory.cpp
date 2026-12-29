@@ -94,6 +94,108 @@ struct PendingBacking {
   void release() noexcept { ptr = nullptr; }
 };
 
+// One bounded, append-only pool inherited by the desktop's host processes.
+// The source VFS descriptor is never mapped or retained. File identity is
+// only an index: even a matching inode can have new bytes or a new EOF.
+struct SnapshotPool {
+  static constexpr size_t MiB = 1u << 20;
+  static constexpr size_t capacity = 256 * MiB;
+  enum State : uint32_t { empty, claiming, seen, filling, ready };
+  struct Entry {
+    std::atomic<uint32_t> state{empty};
+    pid_t first_reader;
+    dev_t device;
+    ino_t inode;
+    uint64_t offset, size, backing;
+  };
+  struct Directory {
+    std::atomic<uint64_t> next{0};
+    Entry entries[256];
+  };
+  static_assert(std::atomic<uint64_t>::is_always_lock_free &&
+                std::atomic<uint32_t>::is_always_lock_free);
+
+  Directory* index = nullptr;
+  int fd = -1;
+
+  ~SnapshotPool() {
+    if (index) munmap(index, sizeof(Directory));
+    if (fd >= 0) close(fd);
+  }
+
+  bool start() noexcept {
+    if (index) return true;
+    const int file = memfd_create("cider-snapshot", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (file < 0) return false;
+    void* ptr = MAP_FAILED;
+    if (!ftruncate(file, capacity) &&
+        !fcntl(file, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL))
+      ptr = mmap(nullptr, sizeof(Directory), PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) {
+      close(file);
+      return false;
+    }
+    fd = file;
+    index = new (ptr) Directory{};
+    return true;
+  }
+
+  // A failed or interrupted publisher burns at most one reservation. Never
+  // wait for a sibling, reclaim its extent, or reuse any published bytes.
+  bool publish(Entry& e, const PendingBacking& src) const noexcept {
+    auto pos = index->next.load(std::memory_order_relaxed);
+    do {
+      if (src.size > capacity - pos) return false;
+    } while (!index->next.compare_exchange_weak(pos, pos + src.size, std::memory_order_relaxed));
+    for (size_t n = 0; n < src.size;) {
+      const auto count = pwrite(fd, static_cast<const uint8_t*>(src.ptr) + n, src.size - n, pos + n);
+      if (count < 0 && errno == EINTR) continue;
+      if (count <= 0) return false;
+      n += count;
+    }
+    e.backing = pos;
+    e.state.store(ready, std::memory_order_release);
+    return true;
+  }
+
+  void share(const struct stat& st, uint64_t offset, PendingBacking& src) const noexcept {
+    if (!index || src.size < 2 * MiB || src.size > capacity / 2) return;
+    for (auto& e : index->entries) {
+      auto state = e.state.load(std::memory_order_acquire);
+      if (state == empty) {
+        if (!e.state.compare_exchange_strong(state, claiming)) return;
+        e.first_reader = getpid();
+        e.device = st.st_dev;
+        e.inode = st.st_ino;
+        e.offset = offset;
+        e.size = src.size;
+        e.state.store(seen, std::memory_order_release);
+        return;  // Do not pin one-off files.
+      }
+      if (state == claiming || e.device != st.st_dev || e.inode != st.st_ino ||
+          e.offset != offset || e.size != src.size) continue;
+      if (state == filling) return;
+      if (state == seen) {
+        // Reopening a large file in one daemon does not establish demand
+        // from another process. Leave room for genuinely shared views.
+        if (e.first_reader == getpid() ||
+            !e.state.compare_exchange_strong(state, filling) || !publish(e, src))
+          return;
+      }
+      // Use COW even for read-only views: the guest can grant write access
+      // later. Compare the entire snapshot including all zero-filled tails.
+      void* view = mmap(nullptr, src.size, PROT_READ, MAP_PRIVATE, fd, e.backing);
+      if (view == MAP_FAILED) return;
+      if (std::memcmp(view, src.ptr, src.size) == 0) std::swap(view, src.ptr);
+      munmap(view, src.size);
+      return;
+    }
+  }
+};
+
+SnapshotPool snapshots;
+
 Mapping clipped(const Mapping& m, uint64_t begin, uint64_t end) noexcept {
   Mapping result = m;
   result.begin = begin;
@@ -193,6 +295,10 @@ int insert_mapping(std::vector<Mapping>& mappings, MemoryObserver* observer, uin
 }
 
 }  // namespace
+
+bool Guest::enable_file_snapshot_pool() noexcept {
+  return snapshots.start();
+}
 
 Guest::~Guest() {
   for (const auto& m : mappings) release_mapping(m);
@@ -748,8 +854,8 @@ int Guest::map_file(uint64_t address, uint64_t size, uint32_t protection, bool f
   const uint64_t epoch = new_mapping_epoch();
   if (!epoch) return d::ENOMEM_;
 
-  // Never expose file-backed host pages to either CPU backend: even an
-  // initially in-bounds file mapping may SIGBUS after the file is truncated.
+  // Never expose the source file to either CPU backend: even an initially
+  // in-bounds file mapping may SIGBUS after the file is truncated.
   // Snapshot accessible bytes into a private anonymous mapping instead.
   // Untouched bytes (the final partial page and all subsequent pages) are
   // zero-filled by the host. Guest writes never reach the source file.
@@ -771,8 +877,10 @@ int Guest::map_file(uint64_t address, uint64_t size, uint32_t protection, bool f
   }
   if (mprotect(raw, map_size, host_protection(protection)) != 0) return d::err(errno);
 
+  if (protection == Read && filled == available && available > map_size - kGuestPage)
+    snapshots.share(st, offset, pending);
   const Mapping candidate{base, base + map_size, protection, Read | Write | Execute,
-                          bytes, epoch};
+                          static_cast<uint8_t*>(pending.ptr), epoch};
   if (int error = publish_mappings({&candidate, 1}, fixed)) return error;
   pending.release();
   *out = base;

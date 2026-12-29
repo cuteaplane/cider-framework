@@ -121,6 +121,19 @@ CIDER_ARM64E_BUNDLE=/path/to/reims-graphics.bundle \
 
 更多测试与已知失败见[排查指南](../KNOWN-ISSUES.md#arm64e-回归测试)。
 
+### 桌面会话的文件快照
+
+ARM64e 桌面在启动 launchd 前建立一个 256 MiB 的稀疏 memfd。不同进程重复映射
+同一个文件区间时，运行器才会为 2–128 MiB 的只读快照保留空间。每次仍从调用者
+获准读取的文件描述符取得数据，核对整个区间和末页补零，内容相同才共用物理页。
+每份映射都使用私有写时复制。源文件改写、截断、池满或发布未完成时仍可用自己的快照。
+池中已发布的区间只在会话结束时回收。命令行程序不创建该池。
+
+比较前后内存时，分别统计所有执行进程的 PSS、Private Dirty 和整个 cgroup 的
+`anon`、`shmem`、`file`。`file` 已包含 `shmem`。RSS 会重复计算共享页。
+可用 `UNROSETTA2_TRACE_SPAWN=1` 输出的 `host_pid` 与 `/proc/<pid>/status` 中
+`NSpid` 的最后一项对应。日志里的 `pid` 是客体进程号。
+
 ### 采集 ARM64 执行线程的 CPU 样本
 
 在 Linux x86_64 上按前面的 Dynarmic 配置另建一个 Release 构建目录，加上 `-DCIDER_UNROSETTA2_PROFILE=ON`。默认构建完全排除采样器和对应的 JIT 补丁。诊断构建还需要用环境变量指定要测的可执行文件名，区分大小写。先运行一次只采样的测试。

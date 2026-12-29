@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <map>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace a = cider::api;
@@ -182,6 +183,68 @@ void synthetic_file_snapshot() {
   assert(::pread(readonly,output.data(),8,0)==8 && output==data);
   assert(::close(readonly)==0 && ::close(writable)==0);
 }
+// A private snapshot can acquire write permission, outlive the source,
+// or coexist with a different version of the same inode after guest exec.
+void repeated_snapshots() {
+  assert(r::Guest::enable_file_snapshot_pool());
+  constexpr uint64_t size = 2u << 20;
+  char path[] = "/tmp/cider-repeated-map-XXXXXX";
+  const int writer = mkstemp(path);
+  assert(writer >= 0 && ftruncate(writer, size - 1) == 0);
+  const int reader = open(path, O_RDONLY | O_CLOEXEC);
+  assert(reader >= 0 && !unlink(path));
+  assert(pwrite(writer, "x", 1, size - 2) == 1);
+  auto snapshot = [&](r::Guest& guest) {
+    uint64_t addr;
+    assert(!guest.map_file(Base, size, r::Read, true, reader, size, 0, &addr));
+    auto* p = guest.translate(Base, size, r::Read);
+    assert(addr == Base && p && !p[size - 1] && !guest.translate(Base, size, r::Write));
+    return p;
+  };
+  auto pooled = [](uint8_t* p) {
+    FILE* maps = fopen("/proc/self/maps", "r");
+    assert(maps);
+    bool found = false;
+    char line[512];
+    while (fgets(line, sizeof(line), maps)) {
+      unsigned long lo, hi;
+      if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 &&
+          lo <= uintptr_t(p) && uintptr_t(p) < hi) {
+        found = strstr(line, "/memfd:cider-snapshot") != nullptr;
+        break;
+      }
+    }
+    fclose(maps);
+    return found;
+  };
+  r::Guest first, next, changed;
+  auto* old = snapshot(first);
+  assert(!pooled(old));
+  {
+    r::Guest reopened;
+    assert(!pooled(snapshot(reopened)));
+  }
+  const auto child = fork();
+  assert(child >= 0);
+  if (!child) {
+    r::Guest other;
+    auto* p = snapshot(other);
+    assert(pooled(p) && p[size - 2] == 'x');
+    assert(!other.protect(Base, size, r::Read | r::Write));
+    p[size - 2] = 'z';
+    _exit(0);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  auto* copy = snapshot(next);
+  assert(pooled(copy) && copy[size - 2] == 'x');
+  assert(pwrite(writer, "y", 1, size - 2) == 1);
+  auto* fresh = snapshot(changed);
+  assert(!pooled(fresh) && fresh[size - 2] == 'y');
+  assert(!ftruncate(writer, 0) && !close(writer) && !close(reader));
+  assert(old[size - 2] == 'x' && copy[size - 2] == 'x' && fresh[size - 2] == 'y');
+}
+
 void translated_remap() {
   Observer observer;
   r::Guest guest;
@@ -309,6 +372,7 @@ int main() {
   anonymous_copy();
   separate_guests();
   synthetic_file_snapshot();
+  repeated_snapshots();
   translated_remap();
   std::puts("PASS ARM guest memory provider: actual VM copies, readonly snapshot, no-replace, receipt lifetime and transactional release");
 }

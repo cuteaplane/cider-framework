@@ -96,6 +96,9 @@ struct Guest {
   api::VmStatus promote_local_aliases(const api::HostOwnedSharedBuffer& backing, uint64_t address,
                                       std::vector<api::SharedAlias>& aliases, api::VmError& error);
   bool memory_consistent() const noexcept { return vm_consistent_; }
+  // Called once in the desktop runner before launchd forks. The optional
+  // pool is inherited across guest exec and dies with the host session.
+  static bool enable_file_snapshot_pool() noexcept;
   // Private file snapshot. host_fd is a borrowed read-only regular-file
   // descriptor obtained through the VFS; it is never retained. Returns
   // 0 or a positive Darwin errno. A fixed mapping replaces overlapping pages.

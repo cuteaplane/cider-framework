@@ -3610,8 +3610,8 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
     process.pending_asid = spawn_asid;
     process.pending_start_suspended = spawn_plan.attrs.start_suspended;
     if (trace_spawn)
-      std::fprintf(stderr, "unrosetta2: spawn setexec ok path='%s' pid=%d\n",
-                   path.c_str(), process.pid);
+      std::fprintf(stderr, "unrosetta2: spawn setexec ok path='%s' pid=%d host_pid=%d\n",
+                   path.c_str(), process.pid, getpid());
     if (std::getenv("UNROSETTA2_TRACE_SYSCALLS") || std::getenv("UNROSETTA2_TRACE_WAITS") ||
         std::getenv("UNROSETTA2_TRACE_XPC"))
       std::fprintf(stderr, "unrosetta2: setexec ok '%s' pid=%d\n", path.c_str(), process.pid);
@@ -3646,8 +3646,8 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
   process.pending_asid = spawn_asid;
   process.pending_spawn_child = true;
   if (trace_spawn)
-    std::fprintf(stderr, "unrosetta2: spawn ok path='%s' pid=%d\n",
-                 path.c_str(), process.pid);
+    std::fprintf(stderr, "unrosetta2: spawn ok path='%s' pid=%d host_pid=%d\n",
+                 path.c_str(), process.pid, getpid());
   if (std::getenv("UNROSETTA2_TRACE_SYSCALLS") || std::getenv("UNROSETTA2_TRACE_WAITS"))
     std::fprintf(stderr, "unrosetta2: posix_spawn ok '%s' pid=%d\n", path.c_str(), process.pid);
   return {.v0 = 0};
@@ -4718,6 +4718,7 @@ int run(int root_fd, std::span<char*> argv,
   const bool want_scheduler =
       scheduler_requested() ||
       (cli && cli->boot_mode == runner::BootMode::kLaunchd);
+  if (desktop && pid == 1) Guest::enable_file_snapshot_pool();
   const int status =
       run_machine(std::move(guest), services, process, &thread, want_scheduler);
   retire_gpu_client();
