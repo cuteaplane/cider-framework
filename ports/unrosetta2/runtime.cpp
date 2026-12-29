@@ -1152,7 +1152,7 @@ bsd::Result wait4_call(Guest& guest, const uint64_t* a) {
 bsd::Result exec_call(Guest& guest, const uint64_t* args);
 bsd::Result posix_spawn_call(Guest& guest, const uint64_t* args);
 bool scheduler_requested();
-bool poll_idle_workloops(Guest& guest, thread::State& state) {
+bool poll_idle_workloops(Guest& guest, thread::State& state, bool first_poll) {
   const auto named_pending = idroid::kevent::idle_workloops_pending();
   // Process-wide events are independent of named workloops. At idle no
   // runnable worker can be draining the manager queue.
@@ -1177,7 +1177,10 @@ bool poll_idle_workloops(Guest& guest, thread::State& state) {
     if (!worker.err) return true;
     std::fprintf(stderr, "unrosetta2: workqueue worker failed: errno=%d\n", worker.err);
   }
-  if (g_workloop_ids.empty()) return false;
+  // Publish drain locks on entry to idle. The watchdog checks a lock only
+  // for a ready queue. Refresh again before every collection, including
+  // events that arrived while parked, since the word may be shared.
+  if (g_workloop_ids.empty() || (!first_poll && !named_pending)) return false;
   thread::sync_workloop_mirrors(guest);
   if (!named_pending) return false;
   constexpr size_t kWqEventListLen = 16;
@@ -4409,6 +4412,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
     // Idle is not guest exit and has no selected CPU or thread host. Never
     // execute or synchronize the old parked continuation until a real wake,
     // timeout, or invalidation publishes a completed frame.
+    bool first_poll = true;
     uint64_t trim_at = 0;
     while (boundary.kind == thread::BoundaryKind::Idle) {
       const auto deadline = state.scheduler.next_deadline();
@@ -4439,7 +4443,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
         upstream::threads::WorkqueueWait wake;
         const uint64_t poll_at = now + kCounterHz / 500;
         const auto until = deadline ? std::min(*deadline, poll_at) : poll_at;
-        if (!poll_idle_workloops(*guest, state) &&
+        if (!poll_idle_workloops(*guest, state, std::exchange(first_poll, false)) &&
             !runtime_wait::idle_wait_until(until, [&](const timespec& ts) {
               const int err = wake.wait_until(ts);
               return err == 0 || err == ETIMEDOUT;
