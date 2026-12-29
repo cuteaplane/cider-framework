@@ -243,8 +243,8 @@ struct ProcessContext {
 };
 
 struct OrdinaryQueue {
-  // Conservatively retire ordinary polling permanently if this queue ever
-  // receives a change for anything other than USER/TIMER.
+  // Retire polling if any change would need descriptor or buffer translation
+  // beyond the ordinary event array, even when submitted through an alias.
   bool eligible = true;
 };
 struct OrdinaryQueueSlot {
@@ -257,14 +257,15 @@ struct RuntimeServices {
   thread::State* thread_state = nullptr;
   ProcessContext* process = nullptr;
   std::optional<thread::DeferredWait> deferred_wait{};
-  // Limit the new ordinary app path to the static runner. The dynamic
-  // loader, named workloops, workqueues and other service paths are unchanged.
-  bool ordinary_queue_waits = false;
+  // The scheduler owns deferred waits across both static and dyld entries.
+  bool ordinary_queue_waits() const {
+    return thread_state && thread_state->scheduler.deferred_waits_enabled();
+  }
   bool forked_child = false;
   std::array<OrdinaryQueueSlot, 512> ordinary_queues{};
   uint64_t ordinary_queue_sequence = 0;
   OrdinaryQueueSlot* queue_slot(int fd) {
-    if (!ordinary_queue_waits || fd < 0 || static_cast<size_t>(fd) >= ordinary_queues.size())
+    if (!ordinary_queue_waits() || fd < 0 || static_cast<size_t>(fd) >= ordinary_queues.size())
       return nullptr;
     return &ordinary_queues[fd];
   }
@@ -283,7 +284,6 @@ struct RuntimeServices {
   }
   void queue_reset() {
     ordinary_queues = {};
-    ordinary_queue_waits = false;
   }
 };
 thread_local RuntimeServices* g_services = nullptr;
@@ -489,6 +489,18 @@ size_t kevent_stride(uint64_t number) {
          number == gen::B_kevent64 ? 48 : 32;
 }
 
+// A descriptor watch can be installed through a dup while a different
+// thread is waiting. Both the initial poll and later polls return guest ids.
+void restore_event_fd(bsd::Vfs& vfs, uint8_t* slot) {
+  uint64_t ident = 0;
+  std::memcpy(&ident, slot, sizeof ident);
+  const int guest_fd = vfs.guest_fd_of_host(static_cast<int>(ident));
+  if (guest_fd >= 0) {
+    ident = static_cast<uint64_t>(guest_fd);
+    std::memcpy(slot, &ident, sizeof ident);
+  }
+}
+
 // Cider's direct kernel/kevent.cpp workloop engine reads ext[1] as a host
 // address. thread::sync_workloop_mirrors/workloop_mirror_word keep one
 // stable host word per guest queue-state address across syscalls.
@@ -529,7 +541,7 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
       ::close(host_fd);
       return {.err = installed.err};
     }
-    if (number == gen::B_kqueue && g_services->ordinary_queue_waits) {
+    if (number == gen::B_kqueue && g_services->ordinary_queue_waits()) {
       try {
         g_services->queue_bind(static_cast<int>(installed.v0), std::make_shared<OrdinaryQueue>());
       } catch (const std::bad_alloc&) {
@@ -562,6 +574,7 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
   const size_t stride = kevent_stride(number);
   OrdinaryQueueSlot* ordinary = !workq && !kevent_id ?
       g_services->queue_slot(static_cast<int>(a[0])) : nullptr;
+  bool retire_poll = false;
   if (nchanges && !a[1]) return {.err = d::EFAULT_};
   if (nevents && !a[3]) return {.err = d::EFAULT_};
   std::vector<uint8_t> changes(nchanges * stride);
@@ -672,8 +685,12 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
       thread::translate_kevent_timer(slot, stride);
       int16_t filter = 0;
       std::memcpy(&filter, slot + 8, sizeof filter);
-      if (ordinary && ordinary->queue && filter != -10 && filter != -7)
-        ordinary->queue->eligible = false;
+      if (trace_selected_image && ordinary && ordinary->queue)
+        std::fprintf(stderr, "unrosetta2: queue change pid=%lu fd=%d filter=%d\n",
+                     static_cast<unsigned long>(guest.pid), static_cast<int>(a[0]), filter);
+      if (ordinary && ordinary->queue && !kevent_fd_filter(filter) &&
+          filter != -10 /* USER */ && filter != -9 /* FS */ && filter != -7 /* TIMER */)
+        retire_poll = true;
       if (!kevent_fd_filter(filter)) continue;
       uint64_t ident = 0;
       std::memcpy(&ident, slot, sizeof ident);
@@ -730,8 +747,10 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
     hargs[5] = data_out.empty() ? 0 : reinterpret_cast<uint64_t>(data_out.data());
     hargs[6] = reinterpret_cast<uint64_t>(&data_available);
   }
-  // Only ordinary USER/TIMER descriptor queues in the static app runner
-  // can defer here. Apply a changelist exactly once with an immediate poll,
+  // Ordinary USER/FS/TIMER and fd-based events have self-contained outputs.
+  // Do not change shared queue state on an invalid fd or guest copy failure.
+  if (retire_poll) ordinary->queue->eligible = false;
+  // Apply a changelist exactly once with an immediate poll,
   // then retain a bounded continuation with validated buffer and queue identity.
   std::shared_ptr<thread::OrdinaryQueuePoll> ordinary_poll;
   uint64_t ordinary_deadline = 0, immediate_timeout[2]{};
@@ -794,11 +813,25 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
           const auto result = idroid::kevent::kevent(dummy, which, args);
           if (result.err) return upstream::threads::UlockResult{result.err, 0};
           if (!result.v0) return std::nullopt;
-          if (result.v0 > bytes.size() / stride ||
-              !copy_guest_out(guest, out, bytes.data(), result.v0 * stride))
+          if (result.v0 > bytes.size() / stride)
+            return upstream::threads::UlockResult{d::EFAULT_, 0};
+          for (size_t i = 0; i < result.v0; ++i) {
+            uint8_t* slot = bytes.data() + i * stride;
+            int16_t filter;
+            std::memcpy(&filter, slot + 8, sizeof filter);
+            if (kevent_fd_filter(filter)) restore_event_fd(*vfs, slot);
+          }
+          if (!copy_guest_out(guest, out, bytes.data(), result.v0 * stride))
             return upstream::threads::UlockResult{d::EFAULT_, 0};
           return upstream::threads::UlockResult{0, result.v0};
         };
+        // The scheduler can first observe timer readiness and the wait
+        // deadline on the same tick. Drain once without replaying changes.
+        if (timed) {
+          ordinary_poll->on_timeout = [poll = ordinary_poll->poll](Guest& g) {
+            return poll(g).value_or(upstream::threads::UlockResult{0, 0});
+          };
+        }
       } catch (const std::bad_alloc&) {
         return {.err = d::ENOMEM_};
       }
@@ -933,13 +966,7 @@ bsd::Result kqueue_call(Guest& guest, uint64_t number,
         }
         continue;
       }
-      uint64_t ident = 0;
-      std::memcpy(&ident, slot, sizeof ident);
-      const int guest_fd = vfs->guest_fd_of_host(static_cast<int>(ident));
-      if (guest_fd >= 0) {
-        ident = static_cast<uint64_t>(guest_fd);
-        std::memcpy(slot, &ident, sizeof ident);
-      }
+      restore_event_fd(*vfs, slot);
     }
     if (!copy_guest_out(guest, a[3], events.data(), nout * stride))
       return {.err = d::EFAULT_};
@@ -2806,7 +2833,7 @@ void dispatch(Guest& guest, Trap& trap) {
           (number == gen::B_read || number == gen::B_read_nocancel) &&
           defer_watcher_read(guest, *vfs, number, args)) return;
     }
-    if (!result.err && g_services->ordinary_queue_waits) {
+    if (!result.err && g_services->ordinary_queue_waits()) {
       const bool fcntl_dup = (number == gen::B_fcntl || number == gen::B_fcntl_nocancel) &&
           (static_cast<int>(args[1]) == 0 || static_cast<int>(args[1]) == 67);
       if (number == gen::B_dup || number == gen::B_dup2 || fcntl_dup)
@@ -3116,7 +3143,6 @@ int run_static(int root_fd, std::span<char*> argv) {
     thread_state.tid = static_cast<uint64_t>(pid);
   }
   RuntimeServices services{&bsd_service, &mach_state, &thread_state, &process};
-  services.ordinary_queue_waits = want_scheduler;
   g_services = &services;
   const int status =
       run_machine(std::move(guest), services, process, main_host, want_scheduler);

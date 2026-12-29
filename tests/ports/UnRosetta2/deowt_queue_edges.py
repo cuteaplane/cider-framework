@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Ordinary static app kqueue continuation edge checks; no firmware or external services."""
+"""Ordinary kqueue continuation checks in static and synthetic dyld images."""
 import argparse
 import os
 import pathlib
@@ -10,6 +10,7 @@ import tempfile
 import time
 
 import guest as g
+import bsd_fs
 from deowt_scheduler_stress import addr, call, str64, success, check_reg, wake, wait, snapshot
 from runtime_wait import wait as timed_wait
 from deowt_queue_lifecycle import (
@@ -72,7 +73,7 @@ def qos_timer(a):
     for offset,value in ((EVENT,IDENT),(EVENT+16,COOKIE),(EVENT+32,1),(CHANGE+32,1_920_000)):
         a.ldr64(6,19,offset); check_reg(a,6,value)
 
-def build_case(mode):
+def build_case(mode, *, dynamic=False):
     a=g.Arm64(); setup(a); which=369 if mode in ("abi64","mach_absolute") else 363
     if mode=="mach_qos":
         qos_timer(a)
@@ -91,13 +92,23 @@ def build_case(mode):
         read_ticks(a,25)
         a.cmp_reg(25,24); a.b_cond(g.COND_CC,"fail")
         event_call(a,Q,0,True,0,which); success(a,0)
-    elif mode=="timer":
-        for i,v in enumerate((IDENT,(17<<16)|0xfff9,20,COOKIE)):
+    elif mode in ("timer", "timer_edge"):
+        # A one-shot may become ready in the same scheduler tick as timeout.
+        interval, deadline = (1, 2) if mode == "timer_edge" else (20, 150)
+        for i,v in enumerate((IDENT,(17<<16)|0xfff9,interval,COOKIE)):
             a.mov_const(6,v); str64(a,6,19,CHANGE+i*8)
-        event_call(a,Q,CHANGE,True,150,which); success(a,1); verify_event(a)
+        event_call(a,Q,CHANGE,True,deadline,which); success(a,1); verify_event(a)
         event_call(a,Q,0,True,0,which); success(a,0)
     else:
-        change(a,CHANGE,1|32,0); event_call(a,Q,CHANGE,False,0,which); success(a)
+        if mode == "filesystem":
+            # EVFILT_FS has no descriptor to translate. A worker waiting
+            # forever must not prevent another thread from closing its fd.
+            for i, v in enumerate((0, (33 << 16) | 0xfff7, 0, COOKIE)):
+                a.mov_const(6, v)
+                str64(a, 6, 19, CHANGE + 8*i)
+        else:
+            change(a,CHANGE,1|32,0)
+        event_call(a,Q,CHANGE,False,0,which); success(a)
         if mode=="deadline":
             a.mov_const(6,0xdead); str64(a,6,19,EVENT)
             event_call(a,Q,0,True,40,which); success(a,0)
@@ -106,14 +117,23 @@ def build_case(mode):
             if mode=="remap":
                 new_mapping(a,0x4000); a.mov_reg(23,0); str64(a,23,19,0x80)
             create_child(a)
-            event_call(a,Q,0,True,None if mode=="indefinite" else 150,which,
+            closing = mode in ("close", "filesystem")
+            event_call(a,Q,0,True,None if mode in ("indefinite", "filesystem") else 150,which,
                        buffer=23 if mode=="remap" else None,
-                       error=9 if mode=="close" else 14 if mode=="remap" else None)
-            if mode not in ("close","remap"): success(a,1); verify_event(a)
+                       error=9 if closing else 14 if mode=="remap" else None)
+            if mode == "mixed":
+                success(a, 1)
+                a.ldr64(6, 19, EVENT)
+                a.ldr64(7, 19, 0x80)
+                a.cmp_reg(6, 7)
+                a.b_cond(g.COND_NE, "fail")
+                a.ldr64(6, 19, EVENT+24)
+                check_reg(a, 6, COOKIE)
+            elif not closing and mode!="remap": success(a,1); verify_event(a)
             addr(a,22,19,DONE); a.label("join")
             a.ldr64(6,22); a.cmp_imm(6,1); a.b_cond(g.COND_EQ,"joined"); wait(a,22); a.b("join")
             a.label("joined")
-            if mode=="close":
+            if closing:
                 # Worker reopened a fresh queue at the same numeric fd.
                 event_call(a,Q,0,True,0,which); success(a,0)
             elif mode=="remap":
@@ -125,12 +145,12 @@ def build_case(mode):
             else: event_call(a,Q,0,True,0,which); success(a,0)
     a.ldr64(0,19,Q); call(a,6); success(a)
     g.emit_write_imm(a,1,"ok",len(b"OK\n")); g.emit_exit(a,0)
-    if mode not in ("timer","mach_relative","mach_absolute","mach_qos","deadline"):
+    if mode not in ("timer","timer_edge","mach_relative","mach_absolute","mach_qos","deadline"):
         a.label("worker"); a.mov_reg(19,3)
         call(a,20); success(a,100)
         addr(a,22,19,TIMER); timed_wait(a,22,0,20_000)
         a.b_cond(g.COND_CC,"fail"); check_reg(a,0,60)
-        if mode=="close":
+        if mode in ("close", "filesystem"):
             a.ldr64(0,19,Q); call(a,6); success(a)
             call(a,362); a.b_cond(g.COND_CS,"fail")
             a.ldr64(6,19,Q); a.cmp_reg(0,6); a.b_cond(g.COND_NE,"fail")
@@ -138,14 +158,83 @@ def build_case(mode):
             a.ldr64(23,19,0x80); new_mapping(a,0x4000,23)
             a.cmp_reg(0,23); a.b_cond(g.COND_NE,"fail")
             a.mov_const(6,0xdad); str64(a,6,23)
-        change(a,WORKER_CHANGE,0,0x01000000)
-        event_call(a,ALIAS,WORKER_CHANGE,False,0,which); success(a)
+        if mode == "mixed":
+            # Invalid and then valid EVFILT_READ through dup while Q waits.
+            # The waiter must still receive the original guest pipe id.
+            for i, v in enumerate((500, (17 << 16) | 0xffff, 0, COOKIE)):
+                a.mov_const(6, v)
+                str64(a, 6, 19, CHANGE + 8*i)
+            event_call(a, ALIAS, CHANGE, False, 0, which, error=9)
+            call(a, 42)
+            a.b_cond(g.COND_CS, "fail")
+            a.mov_reg(24, 1)
+            str64(a, 0, 19, 0x80)
+            str64(a, 0, 19, CHANGE)
+            event_call(a, ALIAS, CHANGE, False, 0, which)
+            success(a)
+            a.mov_reg(0, 24)
+            addr(a, 1, 19, CHANGE)
+            a.movz(2, 1)
+            call(a, 4)
+            success(a, 1)
+        elif mode != "filesystem":
+            change(a,WORKER_CHANGE,0,0x01000000)
+            event_call(a,ALIAS,WORKER_CHANGE,False,0,which); success(a)
         a.ldr64(0,19,ALIAS); call(a,6); success(a)
         addr(a,22,19,DONE); a.movz(6,1); str64(a,6,22); wake(a,22,"done",allow_early=True)
         a.movz(0,0); a.movz(1,0); a.movz(2,0); a.movz(3,0); call(a,361); a.b("fail")
     a.label("fail"); g.emit_write_imm(a,1,"bad",len(b"FAIL\n")); g.emit_exit(a,91); a.b("fail")
     a.label("ok"); a.raw(b"OK\n"); a.label("bad"); a.raw(b"FAIL\n")
-    return g.build_padded_arm64(a.assemble())
+    return (bsd_fs.image if dynamic else g.build_padded_arm64)(a.assemble())
+
+def exec_queue():
+    # Start with an ordinary queue, then replace the image. The replacement
+    # must be able to park on a fresh queue even if it reuses the same fd.
+    a = g.Arm64()
+    call(a, 362)
+    success(a, 3)
+    bsd_fs.sub_imm(a, 31, 31, 16)
+    a.adr(0, "target")
+    a.emit(0xF90003E0)  # argv[0]
+    a.emit(0xF90007FF)  # argv[1] = NULL
+    a.add_imm(1, 31, 0)
+    a.movz(2, 0)
+    call(a, bsd_fs.SYS_EXECVE)
+    a.label("fail")
+    g.emit_exit(a, 92)
+    a.label("target")
+    a.raw(b"/bin/queue\0")
+    return bsd_fs.image(a.assemble())
+
+def check_dynamic(runner, entry, env):
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="queue-dyld-") as tmp:
+        root = pathlib.Path(tmp)
+        bsd_fs.build_root(root)
+        launch = root / "bin/launch"
+        launch.write_bytes(exec_queue())
+        launch.chmod(0o755)
+        app = root / "bin/queue"
+        cmd = [str(runner)] + (["--arch", "arm64e", "--dyld"] if entry == "cider" else [])
+        for start, mode in (("queue", "abi64"), ("launch", "indefinite"),
+                            ("launch", "close"), ("launch", "remap"),
+                            ("launch", "filesystem"), ("launch", "timer_edge"),
+                            ("launch", "mixed")):
+            app.write_bytes(build_case(mode, dynamic=True))
+            app.chmod(0o755)
+            try:
+                r = subprocess.run([*cmd, "--root", tmp, "--", "/bin/" + start], env=env,
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            except subprocess.TimeoutExpired:
+                print("FAIL dyld", start, mode, "watchdog", flush=True)
+                failures += 1
+                continue
+            ok = r.returncode == 0 and r.stdout == b"OK\n" and stderr_matches(entry, r.stderr)
+            print("PASS" if ok else "FAIL", "dyld", start, mode, r.returncode, r.stdout,
+                  "" if ok else r.stderr[-400:], flush=True)
+            failures += not ok
+    return failures
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--runner", type=pathlib.Path, required=True)
@@ -156,6 +245,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="deowt-queue-edge-runner-") as t:
         runner = pathlib.Path(t) / opts.runner.name
         print("runner sha256", snapshot(opts.runner.resolve(), runner), flush=True)
+        failures += check_dynamic(runner, opts.entry, env)
         for mode in ("timer","mach_relative","mach_absolute","mach_qos","deadline","abi64","indefinite","close","remap"):
             data=build_case(mode)
             with tempfile.TemporaryDirectory(prefix="cider-deowt-queue-edge-") as session:
