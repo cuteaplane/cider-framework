@@ -42,8 +42,10 @@ trap restore_profile EXIT
 echo "Requesting host performance mode for this session (previously $before)." >&2
 # Give the hold and desktop their own process group. The terminal can
 # interrupt this wrapper, or a supervisor can signal only its PID.
+# End option parsing before the child command. In particular, systemd-run
+# uses -p for scope properties while powerprofilesctl uses it for profiles.
 setsid powerprofilesctl launch --profile performance --appid org.cider.desktop \
-  --reason "Cider desktop" "$BASH" -c '
+  --reason "Cider desktop" -- "$BASH" -c '
     state=$1
     shift
     check_profile() {

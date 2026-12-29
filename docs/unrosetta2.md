@@ -104,6 +104,19 @@ CIDER_ARM64E_BUNDLE=/path/to/reims-graphics.bundle \
 
 这个可选脚本通过 `powerprofilesctl launch` 临时请求**整机**性能模式，可能增加耗电、发热和风扇噪声。其他应用已持有电源模式时，脚本不会发起新请求。若已经处于性能模式，脚本直接运行原命令。部分机器释放请求后会回到均衡模式。如果启动前是节能模式，退出时仍在使用性能模式，释放后回到均衡且没有其他请求，脚本会恢复节能。强制终止后请用 `powerprofilesctl get` 核对。
 
+做隔离测试时，如果宿主支持 systemd 用户作用域和 cgroup v2 内存控制，可以在上面
+两行脚本之间插入一行，限制整组测试进程。下面以 16 GiB 为例，实际值应给宿主和其他
+应用留出足够空间。普通启动不会自动设置这些限制。
+
+```bash
+    systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -p OOMPolicy=kill \
+```
+
+达到上限可能导致整组退出，只用于可丢弃的测试会话。检查该作用域的
+`memory.events` 和 `memory.pressure`，将发生持续回收或内存不足的轮次单独记录。
+反复运行 [NativeBridge 探针](../ports/arch/arm64/native_bridge/README.md) 时，
+可加 `--reports-only` 仅保留 JSON 报告，减少内存盘上的历史写层。
+
 测流畅度时，请记录宿主电源模式、分辨率、刷新率、执行后端、具体操作和日志。比较 Intel 和 ARM64e 时应保持这些条件一致。首次开窗和重复开窗分开计时。拖动时按住鼠标沿同一路径移动，记录窗口边缘实际移动的次数和最长停顿。宿主显示的帧率可能包含窗口位置没有改变的画面。
 
 更多测试与已知失败见[排查指南](../KNOWN-ISSUES.md#arm64e-回归测试)。
