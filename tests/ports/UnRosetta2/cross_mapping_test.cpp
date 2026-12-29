@@ -387,6 +387,77 @@ void load_pair() {
   }
 }
 
+// STP writes low first. If only the upper store fails, the first eight
+// bytes stay written but post-index writeback must not take place.
+void store_pair() {
+  constexpr uint64_t data = code + page;
+  constexpr uint64_t boundary = data + page;
+  constexpr std::array<uint32_t, 6> ops{
+      0xa8810801, svc,  // stp x1,x2,[x0],#16
+      0xa8817c1f, svc,  // stp xzr,xzr,[x0],#16
+      0xa9000000, svc};  // stp x0,x0,[x0]
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw},
+      {boundary, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  constexpr uint64_t lo = 0x1122334455667788ULL, hi = 0x99aabbccddeeff00ULL;
+  auto check = [&](unsigned denied, size_t left, uint64_t tag, unsigned variant) {
+    std::array<uint8_t, 48> expected, observed;
+    expected.fill(0x5a);
+    std::memcpy(guest.translate(boundary - 32, 32, Write), expected.data(), 32);
+    std::memcpy(guest.translate(boundary, 16, Write), expected.data() + 32, 16);
+    if (denied & 1) assert(guest.protect(data, page, Read) == 0);
+    if (denied & 2) assert(guest.protect(boundary, page, Read) == 0);
+    const auto address = tag | (boundary - left);
+    const auto pc = code + 8 * variant;
+    thread::CpuContext cpu{};
+    cpu.pc = pc;
+    cpu.x[0] = address;
+    cpu.x[1] = lo;
+    cpu.x[2] = hi;
+    cpu.nzcv = 0xa0000000;
+    const uint64_t values[][2] = {{lo, hi}, {0, 0}, {address, address}};
+    size_t written = 0;
+    for (const auto value : values[variant]) {
+      if (((denied & 1) && written < left) || ((denied & 2) && written + 8 > left)) break;
+      std::memcpy(expected.data() + 32 - left + written, &value, 8);
+      written += 8;
+    }
+    const auto run = engine->run(guest, cpu, 2);
+    assert(run.pc == cpu.pc && cpu.nzcv == 0xa0000000);
+    assert(cpu.x[1] == lo && cpu.x[2] == hi);
+    if (written == 16) {
+      assert(run.stop == api::ExecutionStop::Syscall && cpu.pc == pc + 8);
+      assert(cpu.x[0] == address + (variant == 2 ? 0 : 16));
+    } else {
+      assert(run.stop == api::ExecutionStop::Fault && cpu.pc == pc && cpu.x[0] == address);
+      char message[80];
+      std::snprintf(message, sizeof message, "write fault at %#llx (size 8)",
+                    static_cast<unsigned long long>(address + written));
+      assert(run.error && std::strstr(run.error, message));
+    }
+    std::memcpy(observed.data(), guest.translate(boundary - 32, 32, Read), 32);
+    std::memcpy(observed.data() + 32, guest.translate(boundary, 16, Read), 16);
+    assert(observed == expected);
+    if (denied & 1) assert(guest.protect(data, page, rw) == 0);
+    if (denied & 2) assert(guest.protect(boundary, page, rw) == 0);
+  };
+  for (unsigned denied : {0u, 1u, 2u, 3u, 0u}) {
+    for (size_t left = 0; left <= 32; ++left) {
+      for (unsigned variant = 0; variant < 3; ++variant) {
+        check(denied, left, 0, variant);
+        check(denied, left, 0xab00000000000000ULL, variant);
+      }
+    }
+  }
+}
+
 // Vary the number of live values before and after LDP. CASP's last use
 // of x0 must survive spilling those values for the 128-bit host callback.
 void casp_spills() {
@@ -514,6 +585,7 @@ void many_table_fallbacks() {
 int main() {
   casp_spills();
   load_pair();
+  store_pair();
   many_table_fallbacks();
   mixed_width_registers();
   table_atomics();

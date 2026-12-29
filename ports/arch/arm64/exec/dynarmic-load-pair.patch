@@ -7,30 +7,37 @@
 @@ -322,4 +322,5 @@
 
      // Memory access helpers
-+    bool EmitLoadPair64(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low);
++    bool EmitPair64(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low, IR::Inst* store_add);
      void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
      void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2);
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -448,5 +448,8 @@
+@@ -448,5 +448,13 @@
 
          // Call the relevant Emit* member function.
 -        switch (inst->GetOpcode()) {
 +        if (op == IR::Opcode::A64ReadMemory64 && std::next(iter) != block.end() &&
-+            EmitLoadPair64(ctx, inst, &*std::next(iter))) {
++            EmitPair64(ctx, inst, &*std::next(iter), nullptr)) {
 +            inst = &*++iter;
++        } else if (op == IR::Opcode::A64WriteMemory64 && std::next(iter) != block.end() &&
++                   std::next(iter, 2) != block.end() &&
++                   EmitPair64(ctx, &*std::next(iter, 2), inst, &*std::next(iter))) {
++            std::advance(iter, 2);
++            inst = &*iter;
 +        } else switch (inst->GetOpcode()) {
  #define OPCODE(name, type, ...)            \
      case IR::Opcode::name:                 \
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -435,4 +435,57 @@
+@@ -435,4 +435,73 @@
  }
 
-+// The A64 frontend emits a 64-bit LDP as high then low. Keep that order
-+// and use the same page bias only when all 16 bytes pass one table check.
-+bool A64EmitX64::EmitLoadPair64(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low) {
-+    if (low->GetOpcode() != IR::Opcode::A64ReadMemory64 ||
++// LDP emits high then low. STP emits low, Add64(base, 8), then high.
++// Only share the page bias within one instruction and one checked page.
++bool A64EmitX64::EmitPair64(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low, IR::Inst* store_add) {
++    const bool store = store_add != nullptr;
++    const size_t access = store ? 3 : 2;
++    if (high->GetOpcode() != low->GetOpcode() ||
 +        !conf.page_table || !conf.writable_page_table_offset || conf.fastmem_pointer ||
 +        conf.shared_translations || !conf.check_halt_on_memory_access ||
 +        !conf.absolute_offset_page_table || conf.silently_mirror_page_table ||
@@ -38,8 +45,8 @@
 +        !(conf.detect_misaligned_access_via_page_table & 128) ||
 +        !conf.only_detect_misalignment_via_page_table_on_page_boundary ||
 +        high->GetArg(0).GetU64() != low->GetArg(0).GetU64() ||
-+        high->GetArg(2).GetAccType() != IR::AccType::NORMAL ||
-+        low->GetArg(2).GetAccType() != IR::AccType::NORMAL ||
++        high->GetArg(access).GetAccType() != IR::AccType::NORMAL ||
++        low->GetArg(access).GetAccType() != IR::AccType::NORMAL ||
 +        high->GetArg(1).IsImmediate() || low->GetArg(1).IsImmediate()) {
 +        return false;
 +    }
@@ -51,32 +58,46 @@
 +        return false;
 +    }
 +
++    if (store) {
++        if (add != store_add || add->UseCount() != 1) {
++            return false;
++        }
++        // This address calculation has no other uses or flag outputs.
++        // Materialize it before either store for the scalar fallback.
++        EmitAdd64(ctx, store_add);
++        ctx.reg_alloc.EndOfAllocScope();
++    }
 +    auto hi_args = ctx.reg_alloc.GetArgumentInfo(high);
 +    auto lo_args = ctx.reg_alloc.GetArgumentInfo(low);
 +    const auto upper = ctx.reg_alloc.UseGpr(hi_args[1]);
 +    const auto base = ctx.reg_alloc.UseGpr(lo_args[1]);
-+    const auto hi = ctx.reg_alloc.ScratchGpr();
-+    const auto lo = ctx.reg_alloc.ScratchGpr();
-+    const auto read_hi = read_fallbacks.at(std::make_tuple(false, 64, upper.getIdx(), hi.getIdx()));
-+    const auto read_lo = read_fallbacks.at(std::make_tuple(false, 64, base.getIdx(), lo.getIdx()));
++    const auto hi = store ? ctx.reg_alloc.UseGpr(hi_args[2]) : ctx.reg_alloc.ScratchGpr();
++    const auto lo = store ? ctx.reg_alloc.UseGpr(lo_args[2]) : ctx.reg_alloc.ScratchGpr();
++    const auto& callbacks = store ? write_fallbacks : read_fallbacks;
++    const auto high_fn = callbacks.at(std::make_tuple(false, 64, upper.getIdx(), hi.getIdx()));
++    const auto low_fn = callbacks.at(std::make_tuple(false, 64, base.getIdx(), lo.getIdx()));
 +    const auto abort = GenSharedLabel(), end = GenSharedLabel();
-+    // Keep the optional boundary check and both scalar callbacks together.
-+    // Either half can fault before any destination or writeback is committed.
 +    ctx.deferred_emits.emplace_back([this] { code.BeginCold(160); });
-+    const auto address = EmitVAddrLookup(code, ctx, 128, *abort, base, true);
-+    code.mov(hi, qword[address + 8]);
-+    code.mov(lo, qword[address]);
++    const auto address = EmitVAddrLookup(code, ctx, 128, *abort, base, !store);
++    if (store) {
++        code.mov(qword[address], lo);
++        code.mov(qword[address + 8], hi);
++    } else {
++        code.mov(hi, qword[address + 8]);
++        code.mov(lo, qword[address]);
++        ctx.reg_alloc.DefineValue(high, hi);
++        ctx.reg_alloc.DefineValue(low, lo);
++    }
 +    code.L(*end);
++    // A fault on the second store must leave the first store visible.
 +    ctx.deferred_emits.emplace_back([=, this, &ctx] {
 +        code.L(*abort);
-+        code.call(read_hi);
-+        EmitCheckMemoryAbort(ctx, high);
-+        code.call(read_lo);
-+        EmitCheckMemoryAbort(ctx, low, end.get());
++        code.call(store ? low_fn : high_fn);
++        EmitCheckMemoryAbort(ctx, store ? low : high);
++        code.call(store ? high_fn : low_fn);
++        EmitCheckMemoryAbort(ctx, store ? high : low, end.get());
 +        code.EndCold();
 +    });
-+    ctx.reg_alloc.DefineValue(high, hi);
-+    ctx.reg_alloc.DefineValue(low, lo);
 +    return true;
 +}
 +
