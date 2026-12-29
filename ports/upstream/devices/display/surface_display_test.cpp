@@ -56,6 +56,7 @@
 
 #include "display_kernel_adapter.h"
 #include "api/guest_memory_provider.h"
+#include "upstream/machine/platform_clock.h"
 #ifdef CIDER_TRANSLATED_DISPLAY
 #include "arch/arm64/contract/guest_memory_provider.h"
 #include "arch/arm64/dispatch/mach_service.h"
@@ -731,15 +732,48 @@ std::vector<uint8_t> build_hid_registry() {
       Os::Field("id", Os::Num(0x900)),
       Os::Field("planes", Os::Num(1)),
   });
+  Os mobile = Os::Dict({
+      Os::Field("name", Os::Sym("IOMobileFramebufferShim")),
+      Os::Field("class", Os::Sym("IOMobileFramebufferShim")),
+      Os::Field("chain", Os::Arr({Os::Sym("IOMobileFramebufferShim"), Os::Sym("IOService")})),
+      Os::Field("id", Os::Num(0xa00)),
+      Os::Field("planes", Os::Num(1)),
+      Os::Field("props", Os::Dict({})),
+  });
   Os root = Os::Dict({
       Os::Field("name", Os::Sym("Root")),
       Os::Field("class", Os::Sym("IORegistryEntry")),
       Os::Field("chain", Os::Arr({Os::Sym("IORegistryEntry"), Os::Sym("OSObject")})),
       Os::Field("id", Os::Num(0)),
       Os::Field("planes", Os::Num(3)),
-      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler, agdc, surface, livefs})),
+      Os::Field("children", Os::Arr({kb, ptr, hidsys, pci, wrangler, agdc, surface, livefs, mobile})),
   });
   return serialize(root);
+}
+
+void test_refresh_property(uint64_t hz, uint64_t ticks) {
+  const int node = find_node_by_class("IOMobileFramebufferShim");
+  check(node >= 0, "registry has a mobile framebuffer");
+  if (node < 0) return;
+  InlineBuf body;
+  body.cstr("IOService");
+  body.cstr("IOMFBDisplayRefresh");
+  body.u32(0);
+  const auto kind = idroid::mig::Kobj::kIoObject;
+  const auto request = make_request(2879, kind, node, &body);
+  idroid::mig::ReplySpec reply;
+  const auto fixed = (uint64_t{1} << 32) / hz;
+  const auto expected = serialize(Os::Dict({
+      Os::Field("displayMinRefreshInterval", Os::Num(fixed)),
+      Os::Field("displayMaxRefreshInterval", Os::Num(fixed)),
+      Os::Field("displayMinRefreshIntervalMachTime", Os::Num(ticks)),
+      Os::Field("displayMaxRefreshIntervalMachTime", Os::Num(ticks)),
+      Os::Field("displayRefreshStep", Os::Num(0)),
+      Os::Field("displayRefreshStepMachTime", Os::Num(0)),
+  }));
+  check(idroid::iokit::serve(kind, request, reply) && reply.ret == 0 && reply.ool &&
+            reply.ool_len == expected.size() && !std::memcmp(reply.ool, expected.data(), expected.size()),
+        "IOMFB reports the same refresh interval in 32.32 seconds and guest Mach ticks");
 }
 
 void write_file(const char* path, const std::vector<uint8_t>& bytes) {
@@ -1955,7 +1989,15 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  // Bind before loading the registry, as in the translated desktop runner.
+  const bool fast = argc == 2 && !std::strcmp(argv[1], "--arm-refresh-120");
+  const bool arm = fast || (argc == 2 && !std::strcmp(argv[1], "--arm-refresh"));
+  if (arm) {
+    namespace clock = cider::upstream::platform_clock;
+    check(clock::bind(clock::arm64_provider), "bind translated clock");
+  }
+  idroid::hostlink::g_refresh_hz = fast ? 120 : 60;
   char dir_tmpl[] = "/tmp/cider-p2d-XXXXXX";
   char* tmpdir = mkdtemp(dir_tmpl);
   if (tmpdir == nullptr) {
@@ -1994,13 +2036,14 @@ int main() {
   idroid::memobj::init();
   idroid::iosurface::init();
   idroid::iokit::init_input();
+  test_refresh_property(idroid::hostlink::g_refresh_hz, arm ? (fast ? 200000 : 400000) : 16666666);
+  if (arm) return g_failures ? 1 : 0;
 
   char panel_path[160];
   std::snprintf(panel_path, sizeof panel_path, "/tmp/cider-p2d-panel-%ld.sock", static_cast<long>(getpid()));
   unlink(panel_path);
   idroid::hostlink::g_panel_socket = panel_path;
   idroid::hostlink::g_port = 0;
-  idroid::hostlink::g_refresh_hz = 60;
 
   ucontext_t uc{};
   idroid::trap::Ctx ctx{&uc, nullptr};

@@ -12,6 +12,13 @@
 
 #include <cstdint>
 
+#ifdef CIDER_TRANSLATED_DISPLAY
+namespace cider::devices::display {
+// Registry setup precedes the first guest request, so use the process clock.
+std::uint64_t guest_clock_frequency() noexcept;
+}  // namespace cider::devices::display
+#endif
+
 namespace idroid::trap {
 struct Ctx;
 }

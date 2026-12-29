@@ -4,6 +4,7 @@
 #include "iokit.h"
 #include "../ports/upstream/memory/device_guest_access.h"
 #ifdef CIDER_TRANSLATED_DISPLAY
+#include "../ports/upstream/devices/display/display_kernel_adapter.h"
 #include "../ports/upstream/devices/display/translated_gpu_wait.h"
 #endif
 
@@ -1383,7 +1384,11 @@ void sync_display_timing() {
       // panel has one boot-time beat; do not advertise an adaptive refresh range.
       Value refresh;
       const uint64_t fixed = (uint64_t{1} << 32) / hz;
+#ifdef CIDER_TRANSLATED_DISPLAY
+      const uint64_t ticks = cider::devices::display::guest_clock_frequency() / hz;
+#else
       const uint64_t ticks = commpage::kFrequency / hz;
+#endif
       set_prop(refresh, "displayMinRefreshInterval", make_num(fixed));
       set_prop(refresh, "displayMaxRefreshInterval", make_num(fixed));
       set_prop(refresh, "displayMinRefreshIntervalMachTime", make_num(ticks));

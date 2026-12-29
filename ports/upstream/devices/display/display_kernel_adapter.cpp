@@ -17,6 +17,7 @@
 
 #ifdef CIDER_TRANSLATED_DISPLAY
 #include "api/host_shared_buffer.h"
+#include "upstream/machine/platform_clock.h"
 #include "device_shared_buffer.h"
 #include "hid/hid_event_service.h"
 #include "mobile_display.h"
@@ -52,6 +53,15 @@
 #include "mig.h"
 #include "scanout_detector.h"
 #include "vm.h"
+
+#ifdef CIDER_TRANSLATED_DISPLAY
+namespace cider::devices::display {
+std::uint64_t guest_clock_frequency() noexcept {
+  const auto* provider = upstream::platform_clock::current();
+  return provider ? provider->guest.frequency_hz : idroid::commpage::kFrequency;
+}
+}  // namespace cider::devices::display
+#endif
 
 namespace dd = cider::devices::display;
 namespace dm = cider::upstream::device_memory;
@@ -265,7 +275,11 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
     idroid::ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
   }
 
-  uint64_t now_ticks() const override { return idroid::commpage::absolute_time(); }
+  uint64_t now_ticks() const override {
+    namespace clock = cider::upstream::platform_clock;
+    const auto* provider = clock::current();
+    return provider ? clock::guest_ticks(*provider) : idroid::commpage::absolute_time();
+  }
 
   // Caller holds g_scanout_mu exclusively and g_mu (service/shutdown).
   void clear_locked() {
@@ -863,7 +877,7 @@ void sync_mobile_config_locked() {
   cfg.refresh_hz = idroid::hostlink::g_refresh_hz > 0
                        ? static_cast<uint32_t>(idroid::hostlink::g_refresh_hz)
                        : static_cast<uint32_t>(dd::kIntelDisplayRefreshHz);
-  cfg.clock_frequency = idroid::commpage::kFrequency;
+  cfg.clock_frequency = dd::guest_clock_frequency();
   cfg.mac = idroid::identity::mac();
   cfg.panel_on = g_mobile.config().panel_on;
   g_mobile.configure(cfg);
