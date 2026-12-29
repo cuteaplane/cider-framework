@@ -411,6 +411,49 @@ struct Cases : Machine {
   }
 
 #ifdef CIDER_TEST_OBJC_WINDOW
+  void cache_hints() {
+    // Two selectors share the same prediction slot. Keep both classes
+    // and tables live, then revoke only the previously predicted table.
+    constexpr auto second = selector ^ (1ULL << 18);
+    constexpr auto other = buckets + kPageSize;
+    static_assert(index(selector, 255) == index(second, 255));
+    static_assert(index(selector, mask) != 0);
+    auto cpu = prepare();
+    cpu.fpcr = 0;
+    store(cls + 64 + 16, other | (mask << 48));
+    const auto alternate = other + index(second, mask) * 16;
+    store(alternate, imp + 4);
+    store(alternate + 8, second);
+    for (size_t budget = 1; budget <= 21; ++budget) {
+      for (bool changed : {false, true, true}) {
+        store(object, changed ? cls + 64 : cls);
+        cpu.x[1] = changed ? second : selector;
+        const auto result = run(cpu, budget);
+        if (budget == 20) assert(result.pc == (changed ? imp + 4 : imp));
+      }
+    }
+
+    protect(other, 0);
+    cpu.x[1] = selector;
+    store(object, cls);
+    assert(run(cpu, 20).pc == imp);
+    // Change only the high mask bits, then only the live method.
+    store(cls + 16, buckets);
+    store(buckets, imp + 8);
+    store(buckets + 8, selector);
+    assert(run(cpu, 20).pc == imp + 8);
+    store(buckets, imp + 12);
+    assert(run(cpu, 20).pc == imp + 12);
+    // Change only the base. A stale match would suppress this fault.
+    store(cls + 16, other);
+    const auto fault = run(cpu, 20);
+    assert(fault.stop == RunStop::Fault && fault.pc == entry + 0x38);
+    protect(other, rw);
+    store(other, imp + 16);
+    store(other + 8, selector);
+    assert(run(cpu, 20).pc == imp + 16);
+  }
+
   void replace_class() {
     if (!std::getenv("CIDER_TEST_FILE_CLASS")) return;
     const auto cpu = prepare();
@@ -492,6 +535,9 @@ std::vector<Result> exercise(Site site, const char* mode) {
   t.replace_class();
 #endif
   t.faults();
+#ifdef CIDER_TEST_OBJC_WINDOW
+  t.cache_hints();
+#endif
   t.invalidation();
   return std::move(t.results);
 }

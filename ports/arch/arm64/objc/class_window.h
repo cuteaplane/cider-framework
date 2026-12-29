@@ -8,14 +8,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace cider::unrosetta2::objc {
 
 // Second base of a private JIT's callbacks. The JIT is destroyed first.
-// Only a guest VA survives between runs. A hint gives no right to access
-// the mapping that previously occupied that VA.
+// No host mapping pointer survives between runs. Neither a guest VA nor a
+// prediction grants access to the mapping that previously occupied it.
 class ClassWindow {
  public:
+  struct CacheHints {
+    uint64_t words[256]{};
+    uint64_t matches = 0;
+    uint64_t misses = 0;
+  };
+
   struct State {
     uint64_t begin = 0;
     uint64_t starts = 0;
@@ -29,6 +37,13 @@ class ClassWindow {
     const char* mode = std::getenv("CIDER_OBJC_CLASS_WINDOW");
     trace_ = mode && std::strcmp(mode, "trace") == 0;
     enabled_ = trace_ || (mode && std::strcmp(mode, "1") == 0);
+    const char* hints = std::getenv("CIDER_OBJC_CACHE_HINTS");
+    trace_hints_ = hints && std::strcmp(hints, "trace") == 0;
+    if (trace_hints_ || (hints && std::strcmp(hints, "1") == 0)) {
+      const char* probe = std::getenv("CIDER_OBJC_FIRST_HIT");
+      if (probe && std::strcmp(probe, "1") == 0)
+        hints_.reset(new (std::nothrow) CacheHints);
+    }
   }
   ClassWindow(const ClassWindow&) = delete;
   ClassWindow& operator=(const ClassWindow&) = delete;
@@ -36,10 +51,17 @@ class ClassWindow {
     if (trace_ && (state_.hits || state_.misses))
       std::fprintf(stderr, "ur2class1 hits=%" PRIu64 " misses=%" PRIu64 "\n",
                    state_.hits, state_.misses);
+    if (trace_hints_ && hints_ && (hints_->matches || hints_->misses))
+      std::fprintf(stderr, "ur2hint1 matches=%" PRIu64 " misses=%" PRIu64 "\n",
+                   hints_->matches, hints_->misses);
   }
 
   State* state() noexcept { return enabled_ ? &state_ : nullptr; }
   bool tracing() const noexcept { return trace_; }
+
+  // Embedded only by verified private probes, stable for the life of the JIT.
+  CacheHints* cache_hints() noexcept { return hints_.get(); }
+  bool tracing_hints() const noexcept { return trace_hints_; }
 
   // Guest mapping changes are serialized outside Jit::Run, just as for
   // the existing callback read cache. Recheck even if the hint and epoch
@@ -58,7 +80,7 @@ class ClassWindow {
           (m->begin | m->end) % kPageSize || !m->host || !m->epoch ||
           m->object_id != m->epoch || m->protection != (Read | Write) ||
           m->shared || m->local_alias) return;
-      // Includes MAP_PRIVATE file mappings. Never retain the cache word.
+      // Includes MAP_PRIVATE file mappings. This lease only covers translation.
       state_->begin = m->begin;
       state_->bias = reinterpret_cast<uintptr_t>(m->host) - m->begin;
       state_->starts = m->end - m->begin - 7;
@@ -74,8 +96,9 @@ class ClassWindow {
   };
 
  private:
+  std::unique_ptr<CacheHints> hints_;
   State state_;
-  bool enabled_, trace_;
+  bool enabled_, trace_, trace_hints_;
 };
 
 }  // namespace cider::unrosetta2::objc

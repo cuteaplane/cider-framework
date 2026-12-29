@@ -440,6 +440,11 @@ if(CIDER_BUILD_TESTS)
           set_tests_properties(unrosetta2_objc_class_window PROPERTIES
             ENVIRONMENT "CIDER_OBJC_CLASS_WINDOW=trace;CIDER_TEST_FILE_CLASS=1"
             LABELS "firmware" SKIP_RETURN_CODE 77 TIMEOUT 90)
+          add_test(NAME unrosetta2_objc_cache_hints
+            COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/execution_profile.py"
+                    --objc-cache-hints "$<TARGET_FILE:unrosetta2_objc_first_hit_test>")
+          set_tests_properties(unrosetta2_objc_cache_hints PROPERTIES
+            LABELS "firmware" SKIP_RETURN_CODE 77 TIMEOUT 90)
         endif()
         if(CIDER_UNROSETTA2_PROFILE)
           target_compile_definitions(unrosetta2_objc_first_hit_test PRIVATE CIDER_TEST_OBJC_SITES=1)

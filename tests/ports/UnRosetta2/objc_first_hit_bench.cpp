@@ -21,6 +21,7 @@ uint64_t thread_ns() {
 
 struct Workload {
   unsigned selectors, targets, collisions;
+  unsigned tables = 1;
 
   uint64_t key(unsigned i) const {
     if (selectors == 1) return selector + (collisions > 2 ? 8 : 0);
@@ -46,9 +47,11 @@ struct Bench : Machine {
     auto* stream = page(sequence);
     assert(w.selectors && w.selectors <= 128 && w.targets && w.targets <= w.selectors);
     assert(!w.collisions || w.selectors == 1 || (w.selectors == 16 && w.collisions <= 2));
+    constexpr size_t table_bytes = 128 * 16;
+    assert(w.tables && w.tables <= kPageSize / table_bytes);
     for (unsigned i = 0; i < 128; ++i) {
       put(objects + 64 * i, cls + 64 * i);
-      put(classes + 64 * i + 16, buckets | (127ULL << 48));
+      put(classes + 64 * i + 16, (buckets + (i % w.tables) * table_bytes) | (127ULL << 48));
     }
     for (unsigned i = 0; i < w.selectors; ++i) {
       const auto sel = w.key(i);
@@ -61,6 +64,9 @@ struct Bench : Machine {
       put(slot, imp + 32 * (i % w.targets));
       put(slot + 8, sel);
     }
+    // Vary the class cache address independently of the selector and IMP.
+    for (unsigned i = 1; i < w.tables; ++i)
+      std::memcpy(table + i * table_bytes, table, table_bytes);
     std::mt19937_64 rng(0x26b131);
     size_t misses = 0;
     for (unsigned i = 0; i < 1024; ++i) {
@@ -122,16 +128,17 @@ void measure(Workload w) {
     std::sort(values.begin(), values.end());
     return (values[half - 1] + values[half]) * 0.5;
   };
-  const char* kind = !w.collisions ? "first " : w.selectors > 1 ? "mixed " :
+  const char* kind = w.tables > 1 ? "poly  " : !w.collisions ? "first " : w.selectors > 1 ? "mixed " :
                      w.collisions == 1 ? "second" : "chain ";
-  std::printf("%s sel=%3u imp=%2u off=%.3f on=%.3f ns/send paired=%.3f collisions=%u\n",
+  std::printf("%s sel=%3u imp=%2u off=%.3f on=%.3f ns/send paired=%.3f collisions=%u tables=%u\n",
               kind, w.selectors, w.targets,
-              median(off), median(on), median(ratios), w.collisions);
+              median(off), median(on), median(ratios), w.collisions, w.tables);
 }
 }  // namespace
 
 int main() {
   for (Workload w : {Workload{1, 1, 0}, {16, 1, 0}, {16, 4, 0},
-                     {16, 16, 0}, {128, 64, 0}, {1, 1, 1}, {1, 1, 8}, {16, 4, 2}})
+                     {16, 16, 0}, {128, 64, 0}, {1, 1, 1}, {1, 1, 8}, {16, 4, 2},
+                     {16, 4, 0, 2}, {16, 4, 0, 8}})
     measure(w);
 }

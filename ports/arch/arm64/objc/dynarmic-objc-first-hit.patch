@@ -15,7 +15,7 @@
 +#endif
  #include <optional>
  #include <tuple>
-@@ -435,4 +441,356 @@
+@@ -435,4 +441,384 @@
  #undef Axx
 
 +// 26B131, slide zero. Only use the executing address space's code reader.
@@ -234,6 +234,24 @@
 +    code.mov(index, key);
 +    code.shr(index, 7);
 +    code.xor_(index, key);
++#ifdef CIDER_DYNARMIC_OBJC_WINDOW
++    // Predict only the packed cache word. The real class load above
++    // (including its fault path) is mandatory. Only a full 64-bit match
++    // lets bucket arithmetic use the independent selector-indexed load.
++    using Hints = ClassWindow::CacheHints;
++    Xbyak::Label retrain, use_cache;
++    auto* hints = window ? window->cache_hints() : nullptr;
++    if (hints) {
++        code.movzx(mask.cvt32(), index.cvt8());
++        code.mov(bias, reinterpret_cast<u64>(hints));
++        code.mov(sel, qword[bias + mask * 8 + offsetof(Hints, words)]);
++        code.cmp(sel, table);
++        code.jne(retrain, code.T_NEAR);
++        if (window->tracing_hints()) code.inc(qword[bias + offsetof(Hints, matches)]);
++        code.mov(table, sel);
++        code.L(use_cache);
++    }
++#endif
 +    code.shl(index.cvt32(), 4);
 +    code.mov(mask, table);
 +    code.shr(mask, 44);
@@ -304,6 +322,16 @@
 +        code.jmp(matched, code.T_NEAR);
 +    }
 +
++#ifdef CIDER_DYNARMIC_OBJC_WINDOW
++    if (hints) {
++        code.L(retrain);
++        // R9 still holds the word we actually read. Do not reload it
++        // or retain a selector, IMP, host page bias or branch target.
++        code.mov(qword[bias + mask * 8 + offsetof(Hints, words)], table);
++        if (window->tracing_hints()) code.inc(qword[bias + offsetof(Hints, misses)]);
++        code.jmp(use_cache, code.T_NEAR);
++    }
++#endif
 +    // An unaligned access can still use the checked page unless its
 +    // first byte lies in that page's last naturally aligned slot.
 +    code.L(object_check);

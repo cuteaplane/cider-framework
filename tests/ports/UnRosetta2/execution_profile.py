@@ -353,6 +353,25 @@ def main():
         check_fork_exec(sys.argv[1], session)
 
 
+def check_cache_hints(runner):
+    if "sse4_2" not in Path("/proc/cpuinfo").read_text().split():
+        return 77
+    for window in ("0", "1"):
+        env = dict(os.environ, CIDER_OBJC_CLASS_WINDOW=window, CIDER_TEST_FILE_CLASS="1",
+                   CIDER_OBJC_CACHE_HINTS="trace")
+        p = subprocess.run([runner], env=env, capture_output=True, text=True, timeout=30)
+        if p.returncode == 77:
+            return 77
+        assert p.returncode == 0, (p.returncode, p.stderr[-1000:])
+        rows = [line for line in p.stderr.splitlines() if line.startswith("ur2hint1 ")]
+        assert len(rows) == 4, rows
+        for row in rows:
+            fields = dict(field.split("=") for field in row.split()[1:])
+            assert int(fields["matches"]) and int(fields["misses"]), row
+        print(window, p.stdout.strip(), *rows)
+    return 0
+
+
 def check_sites(runner):
     if "sse4_2" not in Path("/proc/cpuinfo").read_text().split():
         return 77
@@ -373,6 +392,8 @@ def check_sites(runner):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--objc-cache-hints"]:
+        sys.exit(check_cache_hints(sys.argv[2]))
     if sys.argv[1:2] == ["--objc-sites"]:
         sys.exit(check_sites(sys.argv[2]))
     main()
