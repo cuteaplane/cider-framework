@@ -1,20 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Synthetic programs only. The runtime keeps the private counted JIT.
+// Test-owned images only. The runtime keeps the private counted JIT.
+#ifdef NDEBUG
+#error "This test requires assertions (-UNDEBUG)"
+#endif
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 
+#include <fcntl.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef CIDER_AOT_TEST_DSC
+#include <openssl/sha.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 using Dynarmic::A64::Jit;
@@ -25,9 +40,13 @@ constexpr uint64_t base = 0x40000;
 constexpr uint32_t svc = 0xd4001001, b = 0x14000002, bl = 0x94000002;
 constexpr uint32_t add = 0x91000400, ret = 0xd65f03c0, br = 0xd61f0040, blr = 0xd63f0040;
 constexpr unsigned entries[] = {0, 4, 8, 12, 16, 24, 28, 36, 40, 44, 48, 52};
+constexpr uint64_t text = 0x180600000, batch_base = 0x50000;
+using Page = std::array<uint32_t, 4096>;
 
 struct Callbacks final : Dynarmic::A64::UserCallbacks {
   std::array<uint32_t, 64> code{};
+  const Page* page = nullptr;
+  uint64_t page_base = 0;
   Jit* running = nullptr;
   unsigned fetches = 0;
   uint64_t budget = 0;
@@ -57,6 +76,7 @@ struct Callbacks final : Dynarmic::A64::UserCallbacks {
   uint32_t MemoryRead32(uint64_t p) override {
     assert(p >= base && (p - base) % 4 == 0);
     ++fetches;
+    if (page) return page->at((p - page_base) / 4);
     return code.at((p - base) / 4);
   }
   uint64_t MemoryRead64(uint64_t p) override {
@@ -282,6 +302,324 @@ void round_trip() {
   }
 }
 
+// This experiment deliberately supports only the address-independent subset
+// of Dynarmic A64JC06. No embedded host calls, fixups, fastmem sites or links.
+struct Fixture {
+  Page page{};
+  std::array<uint8_t, 16> uuid{0x43, 0x49, 0x44, 0x45, 0x52};
+  uint64_t lo = base, hi = base + 256;
+  std::vector<uint64_t> pcs{base + 16, base + 24, base + 160, base + 168};
+
+  const char* name() const {
+    return lo == text ? "26B131" : lo == base ? "synthetic" : "batch";
+  }
+  void make_batch() {
+    // Distinct descriptors and immediates, two guest instructions per block.
+    uuid[5] = 1;
+    lo = batch_base;
+    hi = lo + sizeof(Page);
+    pcs.clear();
+    for (unsigned i = 0; i < 256; ++i) {
+      page[2 * i] = add + (i << 10);  // add x0,x0,#(i+1)
+      page[2 * i + 1] = ret;
+      pcs.push_back(lo + 8 * i);
+    }
+  }
+  void install(Engine& e) const {
+    if (lo != base) {
+      e.cb.page = &page;
+      e.cb.page_base = lo;
+    }
+  }
+  void translate(Engine& e) const {
+    for (auto pc : pcs) e.jit->Pretranslate(pc);
+    assert(e.cb.fetches == (lo == text ? 38 : lo == base ? 6 : 512));
+  }
+  void check(Engine& e, Engine& ref) const {
+    auto run = [&](unsigned ticks) {
+      assert(!e.run(ticks) && !ref.run(ticks));
+      assert(e.cb.result.charged == ticks && !e.cb.fetches);
+      e.match(ref);
+    };
+    if (lo == base) {
+      for (unsigned i : {4, 40}) {
+        e.seed(i);
+        ref.seed(i);
+        run(3);
+        assert(e.jit->GetPC() == base + 4 * (i + 1));
+        assert(e.jit->GetRegister(0) == (i == 4 ? 1 : e.tls));
+      }
+      return;
+    }
+    if (lo == batch_base) {
+      for (size_t i = 0; i < pcs.size(); ++i) {
+        e.seed(0);
+        ref.seed(0);
+        e.jit->SetPC(pcs[i]);
+        ref.jit->SetPC(pcs[i]);
+        run(2);
+        assert(e.jit->GetPC() == base + 4 && e.jit->GetRegister(0) == i + 1);
+      }
+      return;
+    }
+    // Three straight-line integer leaves in 26B131 libsystem_c. Stop at
+    // RET, before fetching the caller. Exercise different select outcomes.
+    for (auto pc : pcs) {
+      for (uint32_t x : {0u, 1u, 0xffffu, 0xaabbccddu, 0xffffffffu}) {
+        for (auto* engine : {&e, &ref}) {
+          engine->seed(0);
+          engine->jit->SetPC(pc);
+          engine->jit->SetRegister(0, x);
+          engine->jit->SetRegister(1, ~x);
+        }
+        run(pc == text + 0x2150 ? 16 : 11);
+        assert(e.jit->GetPC() == base + 4);
+      }
+    }
+  }
+};
+
+#ifdef CIDER_AOT_TEST_DSC
+bool firmware(Fixture& f) {
+  const char* path = std::getenv("CIDER_AOT_ARM_DSC");
+  if (!path || !*path) return false;
+  auto read_at = [](const std::string& file, off_t offset, void* buf, size_t size) {
+    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st{};
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && pread(fd, buf, size, offset) == ssize_t(size);
+    close(fd);
+    return ok;
+  };
+  f.uuid = {0xc2, 0x08, 0xf2, 0xeb, 0x29, 0xb0, 0x3d, 0x9e,
+            0xba, 0x56, 0x45, 0xfd, 0x90, 0xe3, 0x7b, 0x16};
+  std::array<uint8_t, 16> uuid{};
+  if (!read_at(path, 88, uuid.data(), uuid.size()) || uuid != f.uuid ||
+      !read_at(std::string(path) + ".01", 0x200000, f.page.data(), sizeof(Page))) return false;
+  constexpr std::array<uint8_t, 32> expected{
+      0x7c, 0x87, 0x9f, 0x1c, 0x47, 0x09, 0xfe, 0x1a, 0xb5, 0x34, 0xe4, 0x90, 0x1d, 0x9e, 0x03, 0x18,
+      0x8d, 0x7e, 0x86, 0x2b, 0xdd, 0x10, 0x9f, 0x48, 0x93, 0x88, 0xa5, 0x22, 0xf8, 0xfb, 0xf6, 0xeb};
+  std::array<uint8_t, 32> hash{};
+  if (!SHA256(reinterpret_cast<const uint8_t*>(f.page.data()), sizeof(Page), hash.data()) ||
+      hash != expected) return false;
+  f.lo = text;
+  f.hi = text + sizeof(Page);
+  f.pcs = {text + 0x2124, text + 0x2150, text + 0x2e8c};
+  return true;
+}
+#endif
+
+using Bytes = std::vector<uint8_t>;
+Bytes snapshot(Engine& e, const Fixture& f) {
+  // The writer requires O_CREAT|O_EXCL. Never reopen a name in a shared
+  // directory. Only the anonymous sealed copy survives until fork.
+  auto dir = (std::filesystem::temp_directory_path() / "cider-aot-XXXXXX").string();
+  assert(mkdtemp(dir.data()));
+  const auto path = dir + "/blocks";
+  const auto size = Jit::SavePersistentCache(*e.cache, path, f.uuid.data(), Jit::HostFeatures(), f.lo, f.hi);
+  struct Header {
+    char magic[8];
+    uint8_t uuid[16];
+    uint64_t build, bytes, blocks, prelude, relocs, fastmem, bases[9], pool, links;
+  } h;
+  static_assert(sizeof(h) == 160);
+  assert(size > sizeof(h) && size < 65536);
+  int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  assert(fd >= 0 && !unlink(path.c_str()) && !rmdir(dir.c_str()));
+  Bytes image(size);
+  assert(read(fd, image.data(), size) == ssize_t(size));
+  close(fd);
+  std::memcpy(&h, image.data(), sizeof(h));
+  assert(!std::memcmp(h.magic, "A64JC06", 8) && h.blocks == f.pcs.size());
+  assert(!h.relocs && !h.fastmem && !h.links && !h.pool && size == sizeof(h) + h.blocks * 24 + h.bytes);
+  assert(!std::memcmp(h.uuid, f.uuid.data(), sizeof(h.uuid)) && h.build == Jit::HostFeatures());
+  // With zero relocation records the loader only compares nullness.
+  // Never forward producer addresses, even in non-executable metadata.
+  for (auto& addr : h.bases) addr = addr != 0;
+  std::memcpy(image.data(), &h, sizeof(h));
+  return image;
+}
+
+constexpr int image_fd = 3, request_fd = 4, response_fd = 5;
+constexpr int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+
+bool sealed(int fd) {
+  struct stat st{};
+  int flags = fcntl(fd, F_GET_SEALS);
+  return flags >= 0 && (flags & seals) == seals && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+         st.st_uid == geteuid() && !st.st_nlink && st.st_size > 0 && st.st_size < 65536;
+}
+
+// A UUID, seals or a command-line marker alone cannot establish provenance.
+// Require a live parent running this exact executable. After exec challenge
+// it to take a process-owned POSIX record lock at a fresh random offset on
+// this very inode. A lock held before exec or on another inode is insufficient.
+bool same_parent(pid_t pid) {
+  struct stat self{}, parent{};
+  auto path = "/proc/" + std::to_string(pid) + "/exe";
+  return pid > 0 && getppid() == pid && !stat("/proc/self/exe", &self) && !stat(path.c_str(), &parent) &&
+         self.st_dev == parent.st_dev && self.st_ino == parent.st_ino;
+}
+
+struct flock challenge(off_t offset) {
+  struct flock lock{};
+  lock.l_type = F_WRLCK;
+  lock.l_whence = SEEK_SET;
+  lock.l_start = offset;
+  lock.l_len = 1;
+  return lock;
+}
+
+struct Origin {
+  // Observations sent separately over the pipe. Never dereferenced.
+  uintptr_t vdso, dispatcher, tls;
+  uint64_t guest_base, bench;
+};
+
+bool authenticate(Origin& source) {
+  auto pid = getppid();
+  if (!same_parent(pid) || !sealed(image_fd)) return false;
+  for (int fd : {request_fd, response_fd}) {
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISFIFO(st.st_mode)) return false;
+  }
+  uint64_t nonce;
+  if (getrandom(&nonce, sizeof(nonce), 0) != sizeof(nonce)) return false;
+  off_t offset = (nonce >> 2) + 65536;
+  auto lock = challenge(offset);
+  if (fcntl(image_fd, F_GETLK, &lock) || lock.l_type != F_UNLCK ||
+      write(request_fd, &offset, sizeof(offset)) != sizeof(offset) ||
+      read(response_fd, &source, sizeof(source)) != sizeof(source)) return false;
+  lock = challenge(offset);
+  return !fcntl(image_fd, F_GETLK, &lock) && lock.l_type == F_WRLCK && lock.l_pid == pid &&
+         lock.l_start == offset && lock.l_len == 1 && same_parent(pid);
+}
+
+uint64_t cpu_ns() {
+  timespec t{};
+  assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
+  return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+}
+
+void consume(const Fixture& f, Origin source) {
+  const auto path = "/proc/self/fd/" + std::to_string(image_fd);
+  const auto id = Jit::HostFeatures();
+  std::vector<uint64_t> loads, compiles;
+  for (int i = 0; i < (source.bench ? 15 : 1); ++i) {
+    Engine loaded(true), fresh(true);
+    f.install(loaded);
+    f.install(fresh);
+    loaded.tls = fresh.tls = 0x9898;
+    assert(reinterpret_cast<uintptr_t>(loaded.jit->ForceReturnAddress()) != source.dispatcher);
+    assert(reinterpret_cast<uintptr_t>(&loaded.tls) != source.tls);
+    auto load = [&] {
+      auto start = cpu_ns();
+      auto n = Jit::LoadPersistentCache(*loaded.cache, path, f.uuid.data(), id, f.lo, f.hi);
+      loads.push_back(cpu_ns() - start);
+      assert(n == f.pcs.size() && !loaded.cb.fetches);
+    };
+    auto compile = [&] {
+      auto start = cpu_ns();
+      f.translate(fresh);
+      compiles.push_back(cpu_ns() - start);
+    };
+    if (!i) {
+      // First execution in this process must come from the sealed cache,
+      // before even the reference JIT has read an ARM instruction.
+      load();
+      if (f.lo == base) {
+        loaded.seed(40);
+        assert(!loaded.run(3) && loaded.jit->GetRegister(0) == loaded.tls);
+      } else {
+        loaded.seed(0);
+        loaded.jit->SetPC(f.pcs.front());
+        assert(!loaded.run(f.lo == text ? 11 : 2) && loaded.jit->GetPC() == base + 4);
+      }
+      assert(!loaded.cb.fetches && !fresh.cb.fetches);
+      compile();
+      // An unrecorded absolute address in the emitted code would differ.
+      auto expected = snapshot(fresh, f);
+      Bytes actual(expected.size());
+      assert(lseek(image_fd, 0, SEEK_END) == off_t(actual.size()));
+      assert(pread(image_fd, actual.data(), actual.size(), 0) == ssize_t(actual.size()) && actual == expected);
+    } else if (i % 2) {
+      compile();
+      load();
+    } else {
+      load();
+      compile();
+    }
+    f.check(loaded, fresh);
+  }
+  Engine reject(true);
+  auto wrong = f.uuid;
+  wrong[0] ^= 1;
+  assert(!Jit::LoadPersistentCache(*reject.cache, path, wrong.data(), id, f.lo, f.hi));
+  assert(!Jit::LoadPersistentCache(*reject.cache, path, f.uuid.data(), id ^ 1, f.lo, f.hi));
+  auto median = [](auto v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+  std::printf("exec %s blocks=%zu ASLR=distinct normalized=identical fetches=0 pairs=%zu "
+              "load_cpu_ns=%lu translate_cpu_ns=%lu first_load_cpu_ns=%lu first_translate_cpu_ns=%lu\n",
+              f.name(), f.pcs.size(), loads.size(),
+              median(loads), median(compiles), loads.front(), compiles.front());
+}
+
+void spawn_consumer(int fd, const Origin& source, bool authorize) {
+  int request[2], response[2];
+  assert(!pipe2(request, O_CLOEXEC) && !pipe2(response, O_CLOEXEC));
+  auto pid = fork();
+  if (!pid) {
+    // Duplicate upwards first so the three fixed slots can never alias a
+    // descriptor still needed for a subsequent dup2.
+    int slots[]{fd, request[1], response[0]};
+    for (int& slot : slots) {
+      slot = fcntl(slot, F_DUPFD_CLOEXEC, response_fd + 1);
+      if (slot < 0) _exit(126);
+    }
+    for (int i = 0; i < 3; ++i)
+      if (dup2(slots[i], image_fd + i) < 0) _exit(126);
+    execl("/proc/self/exe", "unrosetta2_aot_shared", "--exec-child", nullptr);
+    _exit(127);
+  }
+  assert(pid > 0);
+  close(request[1]);
+  close(response[0]);
+  off_t offset;
+  assert(read(request[0], &offset, sizeof(offset)) == sizeof(offset));
+  auto lock = challenge(offset);
+  if (authorize) assert(!fcntl(fd, F_SETLK, &lock));
+  assert(write(response[1], &source, sizeof(source)) == sizeof(source));
+  close(request[0]);
+  close(response[1]);
+  int status;
+  assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+  if (authorize && WEXITSTATUS(status) == 77) {
+    std::fprintf(stderr, "Skipping cross-exec comparison without distinct vDSO addresses\n");
+    return;
+  }
+  assert(WEXITSTATUS(status) == (authorize ? 0 : 1));
+}
+
+void exec_round_trip(const Fixture& f, bool bench) {
+  Engine producer(true);
+  f.install(producer);
+  f.translate(producer);
+  const auto image = snapshot(producer, f);
+  int fd = memfd_create("cider-aot-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  assert(fd >= 0 && write(fd, image.data(), image.size()) == ssize_t(image.size()));
+  assert(!sealed(fd) && !fcntl(fd, F_ADD_SEALS, seals) && sealed(fd));
+  assert(pwrite(fd, image.data(), 1, 0) == -1 && errno == EPERM);
+  const Origin source{getauxval(AT_SYSINFO_EHDR), reinterpret_cast<uintptr_t>(producer.jit->ForceReturnAddress()),
+                      reinterpret_cast<uintptr_t>(&producer.tls), f.lo, bench};
+  // Even the correct image, sealed and inherited from this test, must
+  // fail if the live producer does not answer the child's challenge.
+  if (f.lo == base) spawn_consumer(fd, source, false);
+  spawn_consumer(fd, source, true);
+  close(fd);
+}
+
 void inherited() {
   // Only fork this single-threaded test with the JIT quiescent. Its
   // anonymous mappings retain identical virtual addresses, with COW.
@@ -313,11 +651,45 @@ void inherited() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && !std::strcmp(argv[1], "--exec-child")) {
+    Origin source{};
+    if (!authenticate(source)) return 1;
+    // Different stack frames alone do not establish independent ASLR.
+    const auto vdso = getauxval(AT_SYSINFO_EHDR);
+    if (!vdso || !source.vdso || vdso == source.vdso) return 77;
+    Fixture f;
+    if (source.guest_base == batch_base) f.make_batch();
+#ifdef CIDER_AOT_TEST_DSC
+    if (source.guest_base == text && !firmware(f)) return 2;
+#endif
+    assert(f.lo == source.guest_base);
+    consume(f, source);
+    return 0;
+  }
+  const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
+  if (argc > 1 && !bench) return 2;
   compare();
   isolation();
   inherited();
   round_trip();
+  exec_round_trip(Fixture{}, bench);
+  Fixture batch;
+  batch.make_batch();
+  exec_round_trip(batch, bench);
+  if (const char* path = std::getenv("CIDER_AOT_ARM_DSC"); path && *path) {
+#ifdef CIDER_AOT_TEST_DSC
+    Fixture f;
+    if (!firmware(f)) {
+      std::fprintf(stderr, "Expected the 26B131 arm64e DSC and verified libsystem_c page in .01\n");
+      return 2;
+    }
+    exec_round_trip(f, bench);
+#else
+    std::fprintf(stderr, "CIDER_AOT_ARM_DSC requires CIDER_AOT_TEST_DSC and OpenSSL::Crypto\n");
+    return 2;
+#endif
+  }
 
   Engine ref(false, false), shared(true, false);
   ref.seed(36);
