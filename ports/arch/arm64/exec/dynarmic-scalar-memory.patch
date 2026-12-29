@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2022 MerryMage
+# Apply after dynarmic-constant-slots.patch in the private Linux x64 stage.
+
+--- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -43,8 +43,10 @@
+     if constexpr (std::is_same_v<Context, A64EmitContext>) {
+         const auto& conf = ctx.conf;
+-        if (code.PrivateBlockIndex() && !ordered && conf.absolute_offset_page_table &&
++        const bool private_bias = code.PrivateBlockIndex() && !ordered && conf.absolute_offset_page_table &&
+             conf.page_table_address_space_bits == 39 && !conf.silently_mirror_page_table &&
+             conf.only_detect_misalignment_via_page_table_on_page_boundary &&
+-            !conf.page_table_pointer_mask_bits && inst->GetArg(1).IsImmediate()) {
++            !conf.page_table_pointer_mask_bits;
++        const bool immediate = inst->GetArg(1).IsImmediate();
++        if (private_bias && immediate) {
+             const u64 va = inst->GetArg(1).GetU64();
+             if ((va >> 39) == 0 && (va & page_mask) <= page_size - bitsize / 8) {
+@@ -59,4 +61,41 @@
+                 }
+             }
++        }
++
++        // A naturally aligned scalar cannot span two pages. Test that and
++        // the full 39-bit range in one branch, using the lookup scratch.
++        if (private_bias && !immediate && !conf.fastmem_pointer && conf.check_halt_on_memory_access &&
++            !ctx.IsSingleStep() && !conf.very_verbose_debugging_output &&
++            (bitsize == 16 || bitsize == 32 || bitsize == 64) &&
++            (conf.detect_misaligned_access_via_page_table & bitsize)) {
++            const u32 align_mask = u32(bitsize / 8 - 1);
++            const auto bias = ctx.reg_alloc.ScratchGpr();
++            const auto check = GenSharedLabel(), lookup = GenSharedLabel();
++            code.mov(bias, (~u64(0) << 39) | align_mask);
++            code.and_(bias, vaddr);
++            code.jnz(*check, code.T_NEAR);
++            code.L(*lookup);
++            code.mov(bias, vaddr);
++            code.shr(bias, int(page_bits));
++            code.mov(bias, qword[r14 + bias * sizeof(void*) + (store ? conf.writable_page_table_offset : 0)]);
++            code.test(bias, bias);
++            code.jz(abort, code.T_NEAR);
++
++            // BeginTableFallback keeps this fragment immediately before the
++            // callback. A high bit (including a tag) always takes the original
++            // VA there. Otherwise the address is unaligned and crosses only
++            // in the final naturally aligned slot of the page.
++            ctx.deferred_emits.emplace_back([=, &code] {
++                Xbyak::Label callback;
++                code.L(*check);
++                code.cmp(bias, align_mask);
++                code.ja(callback, code.T_SHORT);
++                code.mov(bias.cvt32(), vaddr.cvt32());
++                code.not_(bias.cvt32());
++                code.test(bias.cvt32(), u32(page_mask) & ~align_mask);
++                code.jnz(*lookup, code.T_NEAR);
++                code.L(callback);
++            });
++            return bias + vaddr;
+         }
+     }
