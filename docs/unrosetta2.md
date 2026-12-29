@@ -108,6 +108,42 @@ CIDER_ARM64E_BUNDLE=/path/to/reims-graphics.bundle \
 
 更多测试与已知失败见[排查指南](../KNOWN-ISSUES.md#arm64e-回归测试)。
 
+### 采集 ARM64 执行线程的 CPU 样本
+
+在 Linux x86_64 上按前面的 Dynarmic 配置另建一个 Release 构建目录，加上 `-DCIDER_UNROSETTA2_PROFILE=ON`。默认构建完全排除采样器和对应的 JIT 补丁。诊断构建还需要用环境变量指定要测的可执行文件名，区分大小写。先运行一次只采样的测试。
+
+```bash
+umask 077
+state=$(mktemp -d /tmp/cider-profile-XXXXXXXX)
+UNROSETTA2_PROFILE=Finder,WindowServer,Dock,ControlCenter \
+  scripts/run-macos27-arm64e-desktop.sh --root "$root" --state "$state" \
+    --cider "$out/upstream/cider" --gpu "$gpu_host" --gpu-direct --timeout 300
+python3 scripts/unrosetta2-profile.py "$state/logs/boot.log" --dsc "$dsc" --top 10
+```
+
+`$root` 指向只读系统根，`$gpu_host` 和 `$out` 分别指向本机 GPU host 和诊断构建目录，`$dsc` 是同一固件的主缓存文件或所在目录。也可以用命令行程序的文件名采样，直接将运行器的标准错误重定向到私有日志。日志可能包含地址、进程名和其他调试信息，请留在本机。
+
+采样器用执行线程的 CPU 时钟，每 1 ms 尝试采样一次。只在实际调度的线程上安装定时器。若 `SIGRTMIN+8` 已占用或被阻塞，就报告错误并放弃本次采样。用 `--start-us` 和 `--end-us` 按宿主单调时钟微秒截取左闭右开时间窗。用 `--name Finder`、`--pid` 或 `--thread` 筛选进程和客体线程。PID 来自运行器所在的 Linux 命名空间，线程号是客体 Mach 端口，0 代表未归属。
+
+| 分类 | 范围 |
+| --- | --- |
+| `jit` | 落在已发射的热代码区间，记录块入口 PC 和宿主偏移 |
+| `compile` | 编译缺失块，包括发射和诊断登记 |
+| `bridge` | 原生循环请求、验证和状态交接，包括拒绝的请求 |
+| `engine` | 其余引擎时间，包括分派、回调和冷代码 |
+| `outside` | 执行线程在引擎外的 CPU 时间 |
+
+`dropped` 包含定时器溢出和缓冲区丢样。线程睡眠、其他宿主线程和 GPU 执行不在采样范围内。脚本按零偏移 DSC 的可执行区、镜像和函数起点做近似归属。候选函数样本可以用来安排优化优先级，无法直接推算可节省的时间。
+
+需要逐块数据时，再加 `UNROSETTA2_PROFILE_BLOCKS=1` 重跑。该模式会写入大量日志，单独评估其开销。报告按客体 PC 和 FPCR 统计跨进程重复编译。编译耗时是墙钟时间，不与 CPU 样本相加。不同进程内的相同 PC 仍需校验代码页和重定位。带有缓存身份的记录若与所给 DSC 的 UUID 不符，脚本会拒绝分析。
+
+```bash
+python3 scripts/unrosetta2-profile.py "$state/logs/boot.log" --guest-pc "$pc" --at-us "$time_us"
+python3 scripts/unrosetta2-profile.py "$state/logs/boot.log" --pid "$pid" --host-pc "$ip" --at-us "$time_us"
+```
+
+查询地址使用十六进制，`--at-us` 包含该时刻。地址表反映发射历史，整次清空缓存或成功换入新映像时重置。单独失效的块在重新使用空间之前仍可查到。子进程可以采到继承的块，报告不推断父进程的地址映射。
+
 ## 想动手调试，从哪里看起？
 
 | 调试阶段 | 代码入口 | 建议先检查 |

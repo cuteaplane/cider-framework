@@ -5,6 +5,9 @@
 
 #include "backend.h"
 #include "arch/arm64/threads/thread_scheduler.h"
+#ifdef CIDER_UNROSETTA2_PROFILE
+#include "arch/arm64/profile/execution_profile.h"
+#endif
 #ifdef CIDER_DYNARMIC_NATIVE_LOOPS
 #include "arch/arm64/native_bridge/loop_runtime.h"
 #endif
@@ -607,6 +610,9 @@ class DynarmicEngine final : public Engine {
       if (reason == kInterpreted) continue;
 #ifdef CIDER_DYNARMIC_NATIVE_LOOPS
       if (loops_ && reason == HaltReason::UserDefined4) {
+#ifdef CIDER_UNROSETTA2_PROFILE
+        profile::Scope bridge(profile::Phase::Bridge);
+#endif
         // Run() already charged all preceding blocks. This internal exit
         // neither consumes a syscall nor hands control to the scheduler.
         save(context);

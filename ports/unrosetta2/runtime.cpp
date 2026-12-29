@@ -8,6 +8,9 @@
 #include "upstream/devices/display/translated_gpu_wait.h"
 #include "iosurface.h"
 #include "arch/arm64/exec/backend.h"
+#ifdef CIDER_UNROSETTA2_PROFILE
+#include "arch/arm64/profile/execution_profile.h"
+#endif
 #include "bsd.h"
 #include "arch/arm64/vm/bsd_memory.h"
 #include "cache.h"
@@ -990,6 +993,9 @@ int copy_guest_string_array(Guest& guest, uint64_t address,
 // child's task and process slots. Rebind the ARM64e runtime's per-process
 // bookkeeping when the child resumes at the syscall return.
 void rebind_child_after_fork(Guest& guest, int child_pid) {
+#ifdef CIDER_UNROSETTA2_PROFILE
+  profile::after_fork();
+#endif
   // proc::fork switched IPC spaces and allocated a thread right for
   // the bound caller. Never reuse a numeric port from the parent task.
   const int child_task = idroid::proc::task_of_pid(child_pid);
@@ -3627,6 +3633,13 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
   };
   thread::CpuContext cpu{};
   if (!enter(cpu)) return execution_error("invalid guest entry context", guest->pc);
+#ifdef CIDER_UNROSETTA2_PROFILE
+  const auto* vfs = services.bsd_service ? services.bsd_service->vfs_for_exec() : nullptr;
+  auto profile_uuid = [&]() -> std::string_view {
+    return process.cache && guest->cache_size ? process.cache->uuid : std::string_view{};
+  };
+  profile::Session recording(vfs ? vfs->main_executable() : std::string_view{}, profile_uuid());
+#endif
   std::unique_ptr<Engine> engine = create_engine(*guest);
   if (!engine) return execution_error("cannot initialize guest engine", cpu.pc);
   if (const char* reason = engine->prepare_context(cpu)) return execution_error(reason, cpu.pc);
@@ -3683,7 +3696,13 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
       idroid::memobj::sync_remote_maps(remote_generation);
     }
     const size_t budget = sched ? size_t{1'000'000} : guest->budget;
+#ifdef CIDER_UNROSETTA2_PROFILE
+    recording.enter(services.thread_state ? services.thread_state->thread_port : 0);
+#endif
     const api::ExecutionQuantumResult run = engine->run(*guest, cpu, budget);
+#ifdef CIDER_UNROSETTA2_PROFILE
+    recording.leave();
+#endif
     if (trace_parked && sched && counter_ticks() >= next_park_trace &&
         (trace_selected_image || trace_pid_enabled(process.pid))) {
       auto& state = *services.thread_state;
@@ -4269,6 +4288,9 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
         cred.svgid = cred.egid;
         cred.sugid = false;
         services.bsd_service->set_main_executable(process.pending_path);
+#ifdef CIDER_UNROSETTA2_PROFILE
+        recording.replace(process.pending_path, profile_uuid());
+#endif
         if (process.kernel_exec_images)
           record_sandbox_image(services.bsd_service->vfs_for_exec()->main_executable());
         // launchd waits for xpcproxy's SETEXEC, not the initial spawn of

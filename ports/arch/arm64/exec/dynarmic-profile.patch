@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/a64_interface.cpp
++++ b/dynarmic/backend/x64/a64_interface.cpp
+@@ -37,4 +37,6 @@
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/opt/passes.h"
++#include "dynarmic/cider_profile.h"
++namespace cider_profile = cider::unrosetta2::profile;
+
+ namespace Dynarmic::A64 {
+@@ -804,4 +806,5 @@
+             _mm_setcsr(0x1f80);  // masked exceptions, round to nearest
+             SCOPE_EXIT { _mm_setcsr(saved_mxcsr); };
++            cider_profile::Scope compiling(cider_profile::Phase::Compile);
+
+             const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
+@@ -927,5 +930,6 @@
+             const auto start_code = block_of_code.getCurr<const u8*>();
+             // Emit may re-enter GetBlock via LookupBlock (block linking); recursive_mutex allows that.
+-            const CodePtr entrypoint = emitter.Emit(ir_block).entrypoint;
++            size_t hot_size = 0;
++            const CodePtr entrypoint = emitter.Emit(ir_block, &hot_size).entrypoint;
+             timespec t1;
+             clock_gettime(CLOCK_MONOTONIC, &t1);
+@@ -942,4 +946,9 @@
+             }
++            if (!conf.shared_translations) {
++                const A64::LocationDescriptor location{current_location};
++                cider_profile::block(location.PC(), location.FPCR().Value(), entrypoint,
++                                     hot_size, Ns(t1), Ns(t1) - Ns(t0));
++            }
+             LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
+             return entrypoint;
+         }
+@@ -958,4 +967,6 @@
+             jit_state.ResetRSB();
+             if (invalidate_entire_cache) {
++                if (!conf.shared_translations)
++                    cider_profile::reset_cache();
+                 block_of_code.ClearCache();
+                 emitter.ClearCache();
+
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -72,5 +72,5 @@
+      * @note block is modified.
+      */
+-    BlockDescriptor Emit(IR::Block& block);
++    BlockDescriptor Emit(IR::Block& block, size_t* hot_size = nullptr);
+
+     /// x86Sim: emit a hand-written x86 objc_msgSend cache probe for conf.inline_objc_*.
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -267,5 +267,5 @@
+ }
+
+-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
++A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, size_t* hot_size) {
+     if (conf.very_verbose_debugging_output) {
+         std::puts(IR::DumpBlock(block).c_str());
+@@ -537,4 +537,9 @@
+     code.int3();
+
++    // A deferred fragment can allocate a cold slab whose remaining
++    // slots will belong to unrelated blocks. Do not attribute any of
++    // that slab to the first block that allocated it.
++    if (hot_size)
++        *hot_size = static_cast<size_t>(code.getCurr() - entrypoint);
+     for (auto& deferred_emit : ctx.deferred_emits) {
+         deferred_emit();

@@ -7,6 +7,11 @@ include("${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cmake")
 set(CIDER_UNROSETTA2_BACKEND "unicorn" CACHE STRING "ARM64 execution engine")
 set_property(CACHE CIDER_UNROSETTA2_BACKEND PROPERTY STRINGS unicorn dynarmic)
 option(CIDER_UNROSETTA2_NATIVE_BRIDGE "Build verified ARM64 bulk loop acceleration and probes" OFF)
+option(CIDER_UNROSETTA2_PROFILE "Build Linux x64 Dynarmic block mapping and CPU sampling" OFF)
+if(CIDER_UNROSETTA2_PROFILE AND NOT (CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic" AND
+   CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
+  message(FATAL_ERROR "CIDER_UNROSETTA2_PROFILE requires Dynarmic on Linux x86_64")
+endif()
 set(CIDER_UNROSETTA2_COMPARE_RUNNER "" CACHE FILEPATH
     "Optional runner of the other backend for cross-backend platform probes")
 
@@ -99,6 +104,13 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     list(APPEND _files ${_x64_sources} backend/x64/block_of_code.h)
     set(_stage "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-stage")
     set(_include "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-include")
+    if(CIDER_UNROSETTA2_PROFILE)
+      list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-profile.patch")
+      configure_file("../arch/arm64/profile/execution_profile.h"
+                     "${_include}/dynarmic/cider_profile.h" COPYONLY)
+      target_sources(dynarmic PRIVATE ../arch/arm64/profile/execution_profile.cpp)
+      target_compile_definitions(cider_unrosetta2_core PRIVATE CIDER_UNROSETTA2_PROFILE=1)
+    endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
     foreach(_file IN LISTS _files)
       configure_file("${dynarmic_SOURCE_DIR}/src/dynarmic/${_file}"
@@ -147,6 +159,13 @@ target_link_libraries(unrosetta2 PRIVATE cider_unrosetta2_core cider_kernel_adap
 target_include_directories(unrosetta2 PRIVATE "${CIDER_REPO_ROOT}/kernel" "${CIDER_PORTS_DIR}")
 if(CIDER_BUILD_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  if(CIDER_UNROSETTA2_PROFILE)
+    add_test(NAME unrosetta2_execution_profile
+      COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/execution_profile.py"
+              $<TARGET_FILE:unrosetta2>)
+  endif()
+  add_test(NAME unrosetta2_profile_report
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/profile_report.py")
   add_test(NAME unrosetta2_static_guest
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/guest.py"
             --runner $<TARGET_FILE:unrosetta2>)
