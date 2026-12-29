@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2022 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -696,2 +696,49 @@
+
++// HostCall has allocated the fallback arguments and the RAX result.
++// Never clobber those arguments before the last branch to the callback.
++enum class TableOp { Add, Swap, Compare };
++
++void EmitTableAtomic(BlockOfCode& code, const A64::UserConfig& conf,
++                     size_t log2, TableOp op, Xbyak::Label& done) {
++    if (!conf.page_table || !conf.absolute_offset_page_table || !conf.writable_page_table_offset ||
++        conf.page_table_pointer_mask_bits || conf.page_table_address_space_bits != 39)
++        return;
++
++    const auto page = code.ABI_PARAM1;
++    const auto addr = code.ABI_PARAM2;
++    const auto value = code.ABI_PARAM3;
++    Xbyak::Label slow;
++    // Natural alignment proves the operand fits a single 4 KiB table entry.
++    if (log2) {
++        code.test(addr.cvt8(), (1u << log2) - 1);
++        code.jnz(slow);
++    }
++    code.mov(page, addr);
++    code.shr(page, 12);
++    // 39 address bits minus 12 page bits. TEST r64 sign extends imm32.
++    code.test(page, 0xf8000000u);
++    code.jnz(slow);
++    code.mov(page, qword[r14 + page * 8 + conf.writable_page_table_offset]);
++    code.test(page, page);
++    code.jz(slow);
++    const auto mem = SizedPtr(code, log2, page + addr);
++    code.mov(rax, value);
++    switch (op) {
++    case TableOp::Add:
++        code.lock();
++        code.xadd(mem, SizedReg(rax, log2));
++        break;
++    case TableOp::Swap:
++        code.xchg(mem, SizedReg(rax, log2));
++        break;
++    case TableOp::Compare:
++        code.lock();
++        code.cmpxchg(mem, SizedReg(code.ABI_PARAM4, log2));
++        break;
++    }
++    Extend(code, rax, rax, log2, false);
++    code.jmp(done, code.T_NEAR);
++    code.L(slow);
++}
++
+ }  // namespace
+@@ -706,2 +753,5 @@
+         ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
++        Xbyak::Label done;
++        if (op == 0 || op == 8)
++            EmitTableAtomic(code, conf, log2, op == 0 ? TableOp::Add : TableOp::Swap, done);
+         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
+@@ -709,2 +759,3 @@
+         EmitCheckMemoryAbort(ctx, inst);
++        code.L(done);
+         return;
+@@ -799,2 +850,4 @@
+         ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
++        Xbyak::Label done;
++        EmitTableAtomic(code, conf, log2, TableOp::Compare, done);
+         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
+@@ -805,2 +858,3 @@
+         EmitCheckMemoryAbort(ctx, inst);
++        code.L(done);
+         return;

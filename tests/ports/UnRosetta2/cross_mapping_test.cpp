@@ -85,6 +85,70 @@ void fault_registers(uint32_t access, bool tagged) {
   }
 }
 
+// Acquire-release LSE operations with X0 as address, X2 as operand and
+// X4 as old value (also expected value for CAS). Cover all scalar widths.
+void table_atomics() {
+  constexpr uint64_t data = 0x7480000000;
+  constexpr uint64_t original = 0x9876543210abcdefULL;
+  constexpr uint64_t operand = 0xfedcba9876543211ULL;
+  constexpr std::array<uint32_t, 3> opcodes{0x38e20004, 0x38e28004, 0x08e4fc02};
+  std::vector<uint32_t> ops;
+  for (unsigned width = 0; width < 4; ++width) {
+    for (uint32_t opcode : opcodes) {
+      ops.push_back(opcode | (width << 30));
+      ops.push_back(svc);
+    }
+  }
+  // Populate the readable table on a protected mapping before retrying.
+  const auto load_pc = code + ops.size() * 4;
+  ops.insert(ops.end(), {0xf9400004u, svc});  // ldr x4,[x0]
+  Guest guest;
+  std::string error;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw}};
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (unsigned width = 0; width < 4; ++width) {
+    const uint64_t mask = UINT64_MAX >> (64 - (8u << width));
+    for (unsigned op = 0; op < opcodes.size(); ++op) {
+      const auto pc = code + (width * opcodes.size() + op) * 8;
+      for (auto offset : {page - 8, uint64_t{1}}) {
+        auto* bytes = guest.translate(data + offset, 8, rw);
+        assert(bytes);
+        for (bool mismatch : {false, true}) {
+          std::memcpy(bytes, &original, 8);
+          thread::CpuContext cpu{};
+          cpu.pc = pc;
+          cpu.x[0] = data + offset;
+          cpu.x[2] = operand;
+          cpu.x[4] = original ^ uint64_t{mismatch};
+          auto result = engine->run(guest, cpu, 16);
+          assert(result.stop == api::ExecutionStop::Syscall && cpu.pc == pc + 8);
+          assert(cpu.x[4] == (original & mask) && cpu.x[2] == operand);
+          uint64_t actual;
+          std::memcpy(&actual, bytes, 8);
+          const auto next = op == 0 ? original + operand : op == 2 && mismatch ? original : operand;
+          assert(actual == ((original & ~mask) | (next & mask)));
+        }
+      }
+      assert(guest.protect(data, page, Read) == 0);
+      thread::CpuContext cpu{};
+      cpu.pc = load_pc;
+      cpu.x[0] = data;
+      assert(engine->run(guest, cpu, 16).stop == api::ExecutionStop::Syscall);
+      const auto saved = cpu.x[4];
+      cpu.pc = pc;
+      cpu.x[2] = operand;
+      const auto result = engine->run(guest, cpu, 16);
+      assert(result.stop == api::ExecutionStop::Fault && cpu.pc == pc && cpu.x[4] == saved);
+      assert(guest.protect(data, page, rw) == 0);
+    }
+  }
+}
+
 void exercise(uint64_t boundary) {
   // LDR/STR W1, X1 and Q1, then LDRH/STRH W1 at [X0], each followed by SVC.
   constexpr std::array<uint32_t, 19> ops{
@@ -222,6 +286,7 @@ void exercise(uint64_t boundary) {
 }  // namespace
 
 int main() {
+  table_atomics();
   for (bool tagged : {false, true})
     for (uint32_t op : {ldr_zero, str_q3, ldxr, ldadd, cas}) fault_registers(op, tagged);
   exercise(0x300004000);
