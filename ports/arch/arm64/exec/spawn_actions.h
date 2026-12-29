@@ -55,6 +55,8 @@ struct Plan {
   std::vector<uint32_t> registered_ports{};
   std::vector<uint32_t> audit_ports{};
   std::vector<uint32_t> validate_ports{};
+  // Match the selected main executable slice before applying child actions.
+  uint32_t requested_platform = 0;
   bool sandbox_requested = false;
   // macOS 27 posix_spawnattr_set_conclave_id_np label. Cider reports
   // kern.exclaves_status=NOT_SUPPORTED, so retain the validated label without

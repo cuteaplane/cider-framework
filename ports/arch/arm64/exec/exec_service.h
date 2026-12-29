@@ -38,7 +38,8 @@ int prepare(const Guest& old, bsd::Vfs& vfs, uint64_t path, uint64_t argv,
 // validated the guest path/argv/envp before forking the child.
 int prepare_host(bsd::Vfs& vfs, const std::string& path,
                  std::vector<std::string> argv, std::vector<std::string> envp,
-                 std::unique_ptr<Prepared>& out, std::string& why);
+                 uint32_t requested_platform, std::unique_ptr<Prepared>& out,
+                 std::string& why);
 
 // Write [mh?], argc, argv/NULL, envp/NULL, apple/NULL to an already mapped
 // stack in the NEW Guest. sp is changed only after all ranges are checked.

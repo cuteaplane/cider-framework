@@ -100,6 +100,7 @@ struct Memory {
 };
 
 bool same(const Plan& a, const Plan& b) {
+  if (a.requested_platform != b.requested_platform) return false;
   if (a.attrs.pgroup != b.attrs.pgroup || a.attrs.sigdefault != b.attrs.sigdefault ||
       a.attrs.sigmask != b.attrs.sigmask || a.attrs.cloexec_default != b.attrs.cloexec_default ||
       a.actions.size() != b.actions.size()) return false;
@@ -112,6 +113,7 @@ bool same(const Plan& a, const Plan& b) {
 }
 Plan sentinel() {
   Plan p;
+  p.requested_platform = 6;
   p.attrs.pgroup = 13;
   FileAction a;
   a.kind=FileActionKind::Inherit;
@@ -304,6 +306,17 @@ bool launchd_setexec() {
             action.flags == (fd ? 0x20002u : 0x20000u) && action.path == "/dev/null");
     }
   }
+  for (uint32_t platform : {1u, 6u, 0u}) {
+    m.put(Attr + 108, platform, 4);
+    Plan plan = sentinel();
+    CHECK(parse(m.reader(), Desc, plan) == 0);
+    CHECK(plan.requested_platform == platform && plan.attrs.setexec);
+  }
+  for (uint32_t platform : {2u, 0x101u, 0x10006u, 0x80000000u, 0xffffffffu}) {
+    m.put(Attr + 108, platform, 4);
+    CHECK(rejects(m, d::ENOTSUP_));
+  }
+  m.put(Attr + 108, 0, 4);
   m.put(Attr + 208, mac + 8, 8);
   CHECK(rejects(m, d::EINVAL_));
   return true;

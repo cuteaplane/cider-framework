@@ -160,7 +160,8 @@ int file_actions(const GuestRead& read, uint64_t address, uint64_t size, Plan& p
   return 0;
 }
 
-int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Attributes& out) {
+int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Plan& plan) {
+  auto& out = plan.attrs;
   const uint64_t size = le<uint64_t>(descriptor, 0);
   const uint64_t address = le<uint64_t>(descriptor, 8);
   if (!size) return 0;
@@ -197,7 +198,7 @@ int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Attri
   // libsyscall initializes the obsolete coalition ID to 1 and unset limits/
   // subtypes to -1. A zero-initialized descriptor is also valid.
   if (!all(bytes, 16, 20) || le<uint64_t>(bytes, 56) > 1 ||
-      !all(bytes, 92, 14) || !all(bytes, 108, 4) || !all(bytes, 128, 20) ||
+      !all(bytes, 92, 14) || !all(bytes, 128, 20) ||
       !all(bytes, 152, 4))
     return d::ENOTSUP_;
   // macOS 27 libsystem_kernel setters use +106 for CSM, +172 (u32) for
@@ -205,7 +206,12 @@ int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Attri
   // has a u16 security word at +170. Do not interpret padding as policy.
   if (size == kAttrSize27) {
     if (bytes[106] || !all(bytes, 172, 5)) return d::ENOTSUP_;
-  } else if (le<uint16_t>(bytes, 170)) {
+    // 26B131 posix_spawnattr_set_platform_np stores a u32 at +108.
+    // Only macOS and Mac Catalyst are supported on this desktop.
+    plan.requested_platform = le<uint32_t>(bytes, 108);
+    if (plan.requested_platform && plan.requested_platform != 1 && plan.requested_platform != 6)
+      return d::ENOTSUP_;
+  } else if (le<uint32_t>(bytes, 108) || le<uint16_t>(bytes, 170)) {
     return d::ENOTSUP_;
   }
   // set_crash_count_np writes two advisory u32s (count, throttle timeout)
@@ -353,7 +359,7 @@ int parse(const GuestRead& read, uint64_t desc, Plan& out) {
           return d::ENOTSUP_;
         }
       }
-      if (int e = attributes(read, descriptor, staged.attrs)) return e;
+      if (int e = attributes(read, descriptor, staged)) return e;
       if (int e = file_actions(read, le<uint64_t>(descriptor, 24),
                                le<uint64_t>(descriptor, 16), staged))
         return e;

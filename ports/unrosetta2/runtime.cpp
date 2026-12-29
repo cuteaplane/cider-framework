@@ -3522,7 +3522,7 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
   std::unique_ptr<exec::Prepared> prepared;
   std::string why;
   int err = exec::prepare_host(*vfs, path, std::move(argv), std::move(envp),
-                               prepared, why);
+                               spawn_plan.requested_platform, prepared, why);
   if (err) {
     if (trace_spawn)
       std::fprintf(stderr, "unrosetta2: spawn prepare fail path='%s' err=%d why='%s'\n",

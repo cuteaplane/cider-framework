@@ -84,23 +84,49 @@ uint32_t word(const std::byte* p) {
 
 // parse_image also understands FAT files; inspect the selected header, not a
 // different slice. Do not stage protected segments or active encryption.
-bool ordinary_image(const Image& image) {
+int check_image(const Image& image, uint32_t requested_platform = 0) {
+  bool matched = !requested_platform;
   auto it = std::find_if(image.segments.begin(), image.segments.end(),
                          [&](const Segment& s) { return s.address == image.header; });
-  if (it == image.segments.end() || it->data.size() < 32) return false;
+  if (it == image.segments.end() || it->data.size() < 32) return d::EACCES_;
   const auto data = it->data;
   const size_t size = word(data.data() + 20);
-  if (size > data.size() - 32) return false;
+  if (size > data.size() - 32) return d::EACCES_;
   auto cmds = data.subspan(32, size);
   while (!cmds.empty()) {
-    if (cmds.size() < 8) return false;
+    if (cmds.size() < 8) return d::EACCES_;
     const uint32_t type = word(cmds.data()), length = word(cmds.data() + 4);
-    if (length < 8 || length > cmds.size()) return false;
-    if ((type == 0x21 || type == 0x2c) && (length < 20 || word(cmds.data() + 16))) return false;
-    if (type == 0x19 && (length < 72 || (word(cmds.data() + 68) & 8))) return false;
+    if (length < 8 || length > cmds.size()) return d::EACCES_;
+    if ((type == 0x21 || type == 0x2c) && (length < 20 || word(cmds.data() + 16))) return d::EACCES_;
+    if (type == 0x19 && (length < 72 || (word(cmds.data() + 68) & 8))) return d::EACCES_;
+    if (requested_platform && type == 0x32) {  // LC_BUILD_VERSION
+      // Each build_tool_version is eight bytes. A zippered image may
+      // declare multiple platforms, any one of which may match.
+      if (length < 24 || (length - 24) % 8 || word(cmds.data() + 20) != (length - 24) / 8)
+        return kBadImage;
+      if (word(cmds.data() + 8) == requested_platform) matched = true;
+    }
     cmds = cmds.subspan(length);
   }
-  return true;
+  return matched ? 0 : kBadImage;
+}
+
+int prepare_images(bsd::Vfs& vfs, const std::string& name, Prepared& req,
+                   uint32_t requested_platform, std::string& why) {
+  if (int e = snapshot(vfs, name, req.main_file, &req.path)) return e;
+  req.dynamic = parse_image(req.main_file, Role::Main, req.main, why);
+  if (!req.dynamic) {
+    std::string static_error;
+    if (!parse_image(req.main_file, Role::Static, req.main, static_error)) return kBadImage;
+  }
+  if (int e = check_image(req.main, requested_platform)) {
+    if (e == kBadImage) why = "missing, invalid or mismatched LC_BUILD_VERSION";
+    return e;
+  }
+  if (!req.dynamic) return 0;
+  if (int e = snapshot(vfs, "/usr/lib/dyld", req.dyld_file, nullptr)) return e;
+  if (!parse_image(req.dyld_file, Role::Dyld, req.dyld, why)) return kBadImage;
+  return check_image(req.dyld);
 }
 }  // namespace
 
@@ -122,18 +148,7 @@ int prepare(const Guest& old, bsd::Vfs& vfs, uint64_t path, uint64_t argv,
       case api::ExecArgsStatus::too_large: return kTooBig;
       case api::ExecArgsStatus::ok: break;
     }
-    if (int e = snapshot(vfs, name, req->main_file, &req->path)) return e;
-    if (parse_image(req->main_file, Role::Main, req->main, why)) {
-      req->dynamic = true;
-      if (!ordinary_image(req->main)) return d::EACCES_;
-      if (int e = snapshot(vfs, "/usr/lib/dyld", req->dyld_file, nullptr)) return e;
-      if (!parse_image(req->dyld_file, Role::Dyld, req->dyld, why)) return kBadImage;
-      if (!ordinary_image(req->dyld)) return d::EACCES_;
-    } else {
-      std::string static_error;
-      if (!parse_image(req->main_file, Role::Static, req->main, static_error)) return kBadImage;
-      if (!ordinary_image(req->main)) return d::EACCES_;
-    }
+    if (int e = prepare_images(vfs, name, *req, 0, why)) return e;
     why.clear();
     out.swap(req);
     return 0;
@@ -144,7 +159,8 @@ int prepare(const Guest& old, bsd::Vfs& vfs, uint64_t path, uint64_t argv,
 
 int prepare_host(bsd::Vfs& vfs, const std::string& name,
                  std::vector<std::string> argv, std::vector<std::string> envp,
-                 std::unique_ptr<Prepared>& out, std::string& why) {
+                 uint32_t requested_platform, std::unique_ptr<Prepared>& out,
+                 std::string& why) {
   try {
     why.clear();
     if (name.empty()) return d::ENOENT_;
@@ -160,18 +176,7 @@ int prepare_host(bsd::Vfs& vfs, const std::string& name,
     auto req = std::make_unique<Prepared>();
     req->argv = std::move(argv);
     req->envp = std::move(envp);
-    if (int e = snapshot(vfs, name, req->main_file, &req->path)) return e;
-    if (parse_image(req->main_file, Role::Main, req->main, why)) {
-      req->dynamic = true;
-      if (!ordinary_image(req->main)) return d::EACCES_;
-      if (int e = snapshot(vfs, "/usr/lib/dyld", req->dyld_file, nullptr)) return e;
-      if (!parse_image(req->dyld_file, Role::Dyld, req->dyld, why)) return kBadImage;
-      if (!ordinary_image(req->dyld)) return d::EACCES_;
-    } else {
-      std::string static_error;
-      if (!parse_image(req->main_file, Role::Static, req->main, static_error)) return kBadImage;
-      if (!ordinary_image(req->main)) return d::EACCES_;
-    }
+    if (int e = prepare_images(vfs, name, *req, requested_platform, why)) return e;
     why.clear();
     out.swap(req);
     return 0;

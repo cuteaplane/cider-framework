@@ -121,6 +121,21 @@ int main(int argc, char** argv) {
   CHECK(!req->main.segments.empty() && !req->dyld.segments.empty());
   CHECK(req->main_file.fd == -1 && req->dyld_file.fd == -1);
   auto* saved=req.get();
+  auto spawn=[&](const char* name, uint32_t platform, int expected) {
+    std::unique_ptr<exec::Prepared> staged;
+    if (expected) staged=std::make_unique<exec::Prepared>();
+    auto* before=staged.get();
+    int error=exec::prepare_host(v,name,{name},{},platform,staged,why);
+    return error==expected && (error ? staged.get()==before : staged && staged->dynamic);
+  };
+  CHECK(spawn("/bin/tool",0,0) && spawn("/bin/tool",1,8));
+  CHECK(spawn("/bin/static",6,8));
+  CHECK(spawn("/bin/mac",1,0) && spawn("/bin/mac",6,8));
+  CHECK(spawn("/bin/catalyst",6,0) && spawn("/bin/catalyst",1,8));
+  CHECK(spawn("/bin/fat",1,8) && spawn("/bin/fat",6,0));
+  CHECK(spawn("/bin/zippered",1,0) && spawn("/bin/zippered",6,0));
+  CHECK(spawn("/bin/badtools",1,8) && spawn("/bin/short",1,8));
+  CHECK(spawn("/bin/protected",1,13));
   auto bad=[&](const char* name, int expect){str(path,name); return prep()==expect && req.get()==saved;};
   CHECK(bad("/bin/noexec",13)); CHECK(bad("/bin/setid",45));
   CHECK(bad("/bin/missing",2)); CHECK(bad("/bin/format",8));
@@ -318,7 +333,20 @@ def main():
             dynamic.build_dyld_code(("/bin/tool",)),
             [dynamic._lc_unixthread(dynamic.CODE_OFF), dynamic._lc_dylinker(dynamic.LC_ID_DYLINKER), data],
             filetype=dynamic.MH_DYLINKER, base=0, subtype=dynamic.CPU_SUBTYPE_ARM64E)
+        mac = struct.pack("<6I", 0x32, 24, 1, 0, 0, 0)
+        catalyst = struct.pack("<8I", 0x32, 32, 6, 0, 0, 1, 3, 0)
+        def platform_image(*commands, subtype=dynamic.CPU_SUBTYPE_ARM64E):
+            return dynamic.build_main_macho(b"ok", 1, subtype=subtype, extra_commands=commands)
         fixtures = {"bin/tool": sample, "bin/noexec": sample, "bin/setid": sample,
+                    "bin/mac": platform_image(mac),
+                    "bin/catalyst": platform_image(catalyst),
+                    "bin/zippered": platform_image(mac, catalyst),
+                    "bin/badtools": platform_image(mac, struct.pack("<6I", 0x32, 24, 1, 0, 0, 1)),
+                    "bin/short": platform_image(struct.pack("<4I", 0x32, 16, 1, 0)),
+                    "bin/fat": dynamic.build_fat([
+                        (dynamic.CPU_TYPE_ARM64, dynamic.CPU_SUBTYPE_ARM64_ALL,
+                         platform_image(mac, subtype=dynamic.CPU_SUBTYPE_ARM64_ALL)),
+                        (dynamic.CPU_TYPE_ARM64, dynamic.CPU_SUBTYPE_ARM64E, platform_image(catalyst))]),
                     "bin/format": b"not an executable",
                     "bin/generic": dynamic.build_main_macho(
                         b"ok", 1, subtype=dynamic.CPU_SUBTYPE_ARM64_ALL),
