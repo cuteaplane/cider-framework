@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@ inline const bool enabled = [] {
 
 // Optional executor-side snapshot. Never access a scheduler from a worker.
 inline thread_local int (*runnable_peers)() noexcept = nullptr;
+inline thread_local void (*engine_counters)(std::array<int64_t, 4>&) noexcept = nullptr;
 
 // The GPU ledger uses this host clock. Guest Mach ticks and SwapEnd's
 // requested presentation time are different domains.

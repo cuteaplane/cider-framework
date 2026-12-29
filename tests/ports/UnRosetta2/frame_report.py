@@ -34,6 +34,11 @@ def adapter(swap_id, surface=4, offset=0):
             f"entry_ns={offset+MS} call_ns={offset+9*MS} return_ns={offset+45*MS}")
 
 
+def lane(entry, returned, engine=-1, cpu=-1, compile_ns=-1, runs=-1, pid=11, tid=22):
+    return (f" lane_pid={pid} lane_tid={tid} entry_cpu_ns={entry} return_cpu_ns={returned}"
+            f" engine_ns={engine} engine_cpu_ns={cpu} compile_ns={compile_ns} runs={runs}")
+
+
 def invoke(lines, *args):
     return subprocess.run([sys.executable, "-B", str(SCRIPT), "-", *args], text=True,
                           input="\n".join(lines), capture_output=True, timeout=10)
@@ -134,6 +139,101 @@ class FrameReport(unittest.TestCase):
             self.assertEqual(data["counts"]["unordered_or_overlapping"], 1)
             self.assertEqual(data["all"]["pairs"], 1)
             self.assertEqual(data["all"]["previous"]["complete"]["unknown"], 1)
+
+    def test_lane_gap_totals_and_clock_skew(self):
+        lines = [frame(1) + " swap_id=1", reply(1, "idcp", 20),
+                 frame(2, offset=50*MS) + " swap_id=2", reply(2, "idcp", 70),
+                 frame(5, surface=9, offset=105*MS) + " swap_id=3", reply(5, "idcp", 125)]
+        base = 10**16
+        boot = [adapter(1) + lane(base, base+MS, 0, 0, 0, 0),
+                adapter(2, offset=50*MS) + lane(base+7*MS+1, base+8*MS, 4*MS, 4*MS+2, MS, 3),
+                adapter(3, 9, 105*MS) + lane(base+10*MS, base+11*MS, 5*MS, 5*MS, MS, 4)]
+        report = self.combined(lines[::-1], boot[::-1], "--adjacent")
+        data = report["adjacent"]
+        both = data["all"]["lane"]
+        self.assertEqual(both["pairs"], 2)
+        self.assertEqual(both["cpu"]["total_ns"], dict(return_to_entry=17*MS, thread_cpu=8*MS+1))
+        self.assertEqual(both["engine"]["total_ns"], dict(
+            return_to_entry=17*MS, engine=5*MS, engine_cpu=5*MS, compile=MS,
+            outside_engine=12*MS, engine_no_compile=4*MS))
+        self.assertEqual(both["engine"]["total_runs"], 4)
+        self.assertEqual(both["engine"]["runs"]["p50"], 2)
+        same, changed = data["same_surface"]["lane"], data["changed_surface"]["lane"]
+        self.assertEqual(same["cpu"]["ms"]["thread_cpu"]["max"], 6.000001)
+        self.assertEqual(same["engine"]["total_ns"]["engine_cpu"], 4*MS+2)
+        self.assertEqual(changed["engine"]["ms"]["outside_engine"]["min"], 10)
+        self.assertEqual(changed["engine"]["total_runs"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "boot.log"
+            path.write_text("\n".join(boot))
+            text = invoke(lines, "--boot-log", str(path), "--adjacent")
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("gap_cpu pairs=2", text.stdout)
+            self.assertIn("total_runs 4", text.stdout)
+            self.assertIn("engine_no_compile", text.stdout)
+
+    def test_lane_optional_suffix_and_independent_denominators(self):
+        lines, boot = [], []
+        for i, t in enumerate((0, 50, 105, 165), 1):
+            lines.extend([frame(i, offset=t*MS) + f" swap_id={i}", reply(i, "idcp", t+20)])
+            boot.append(adapter(i, offset=t*MS))
+        legacy = self.combined(lines, boot, "--adjacent")
+        self.assertNotIn("lane", legacy["adjacent"]["all"])
+        suffixes = [lane(1, 2), lane(3, 0, 1, 1, 0, 1), lane(5, 6, 2, 2, 0, 2), lane(5, 8)]
+        rows = [a + b for a, b in zip(boot, suffixes)]
+        data = self.combined(lines, rows, "--adjacent")["adjacent"]["all"]["lane"]
+        self.assertEqual(data["pairs"], 3)
+        self.assertEqual(data["cpu"]["total_ns"], dict(return_to_entry=6*MS, thread_cpu=1))
+        self.assertEqual(data["engine"]["total_ns"]["return_to_entry"], 11*MS)
+        self.assertEqual(data["engine"]["total_runs"], 1)
+        for suffix in (" lane_pi", " lane_pid=2", " lane_pid=2 lane_tid", lane(1, 2)[:-2],
+                       lane(1, 2) + " runs=1", lane(1, 2, "bad"), lane(1, 2, pid=0)):
+            with self.subTest(suffix=suffix):
+                report = self.combined(lines, [s + suffix for s in boot], "--adjacent")
+                self.assertEqual(report, legacy)
+
+    def test_lane_breaks_and_counter_resets(self):
+        lines = [frame(1) + " swap_id=1", reply(1, "idcp", 20),
+                 frame(2, offset=100*MS) + " swap_id=2", reply(2, "idcp", 120)]
+        a = adapter(1) + lane(1, 2, 10, 8, 4, 5)
+        b = adapter(2, offset=100*MS)
+        for counters in [(9, 9, 4, 6), (12, 7, 4, 6), (12, 9, 3, 6), (12, 9, 4, 4),
+                         (12, 9, 7, 6), (12, 9, 4, 5), (57*MS, 9, 4, 6), (-1, -1, -1, -1)]:
+            with self.subTest(counters=counters):
+                boot = [a, b + lane(3, 4, *counters)]
+                gap = self.combined(lines, boot, "--adjacent")["adjacent"]["all"]["lane"]
+                self.assertEqual(gap["engine"]["pairs"], 0)
+                self.assertEqual(gap["cpu"]["pairs"], 1)
+        mid = adapter(0, offset=50*MS)
+        for suffix, extra in [(lane(3, 4, pid=12), []), (lane(3, 4, tid=23), []),
+                              (lane(3, 4), [mid + lane(2, 3)]), (lane(3, 4), [mid])]:
+            data = self.combined(lines, [a, b + suffix] + extra, "--adjacent")["adjacent"]["all"]
+            self.assertEqual(data["pairs"], 1)
+            self.assertEqual(data["lane"]["pairs"], 0)
+
+    def test_lane_never_skips_an_intervening_end(self):
+        lines, boot = [], []
+        for seq, tid in enumerate((22, 23, 22), 1):
+            t = seq * 50
+            lines.extend([frame(seq, offset=t*MS) + f" swap_id={seq}", reply(seq, "idcp", t+20)])
+            boot.append(adapter(seq, offset=t*MS) + lane(t, t+1, 0, 0, 0, 0, tid=tid))
+        data = self.combined(lines, boot, "--adjacent")["adjacent"]["all"]
+        self.assertEqual(data["pairs"], 2)
+        self.assertEqual(data["lane"]["pairs"], 0)
+
+    def test_lane_zero_deltas_and_missing_cpu(self):
+        lines = [frame(1) + " swap_id=1", reply(1, "idcp", 20),
+                 frame(2, offset=44*MS) + " swap_id=2", reply(2, "idcp", 64)]
+        for start, end, valid in [(2, 2, 1), (0, 3, 0), (2, 0, 0), (3, 2, 0)]:
+            boot = [adapter(1) + lane(1, start, 0, 0, 0, 0),
+                    adapter(2, offset=44*MS) + lane(end, 4, 0, 0, 0, 0)]
+            data = self.combined(lines, boot, "--adjacent")["adjacent"]["all"]["lane"]
+            self.assertEqual(data["cpu"]["pairs"], valid)
+            if valid:
+                self.assertEqual(data["cpu"]["total_ns"]["thread_cpu"], 0)
+            self.assertEqual(data["engine"]["pairs"], 1)
+            self.assertEqual(data["engine"]["total_runs"], 0)
+            self.assertEqual(data["engine"]["ms"]["outside_engine"]["max"], 0)
 
     def test_adjacent_zero_wait_and_text(self):
         lines = [frame(1) + " swap_id=1", reply(1, "idcp", 16),
@@ -276,6 +376,15 @@ class FrameReport(unittest.TestCase):
             path.write_text("down 7\n")
             self.assertEqual(invoke([], "--drag", str(path)).returncode, 2)
 
+    def test_completion_tail_includes_stalls_beyond_p99(self):
+        # 101 intervals, slowest two span 100 + 300 ms. A reciprocal
+        # percentile would miss the 300 ms stall.
+        offsets = [50*i for i in range(100)] + [5050, 5350]
+        lines = [frame(i, offset=t*MS) for i, t in enumerate(offsets, 1)]
+        data = json.loads(invoke(lines, "--json").stdout)
+        self.assertEqual(data["confirmed_ms"]["completion_interval"]["p95"], 50)
+        self.assertEqual(data["host_completion_1pct_low_hz"], 5)
+
     def test_disjoint_drags_skip_gaps_and_keep_late_replies(self):
         with tempfile.TemporaryDirectory() as tmp:
             first, second = Path(tmp) / "a", Path(tmp) / "b"
@@ -285,13 +394,14 @@ class FrameReport(unittest.TestCase):
             offsets = [0, 50, 100, 1000, 1050]
             lines = [frame(i, offset=t*MS) + f" swap_id={i}" for i, t in enumerate(offsets, 1)]
             lines.append(reply(2, "complete", 350))
-            boot = [adapter(i, offset=t*MS) for i, t in enumerate(offsets, 1)]
+            boot = [adapter(i, offset=t*MS) + lane(t+1, t+2) for i, t in enumerate(offsets, 1)]
             for t in offsets:
                 ns = (t + 41)*MS
                 boot.append(f"frame-hid: sample_ns=0 queued=1 nonempty=0 enter_ns={ns} locked_ns={ns} done_ns={ns}")
             d = self.combined(lines, boot, *args)
             self.assertEqual(d["active_ns"], 200*MS)
             self.assertEqual(d["host_completion_hz"], 20)
+            self.assertIsNone(d["host_completion_1pct_low_hz"])
             self.assertEqual(d["counts"]["confirmed"], 4)
             self.assertEqual(d["input_counts"]["hid"], 4)
             self.assertEqual([r["drag_index"] for r in d["timeline"]], [0, 0, 1, 1])
@@ -305,6 +415,7 @@ class FrameReport(unittest.TestCase):
             self.assertEqual([f.get("previous_seq") for f in report["timeline"]], [None, 1, None, 4])
             adj = report["adjacent"]
             self.assertEqual(adj["counts"]["candidates"], 2)
+            self.assertEqual(adj["all"]["lane"]["cpu"]["pairs"], 2)
             self.assertEqual(adj["all"]["ms"]["return_to_entry"]["max"], 6)
             self.assertEqual(adj["all"]["previous"]["complete"]["unknown"], 2)
             second.write_text("down 0.140\nup 0.200\n")

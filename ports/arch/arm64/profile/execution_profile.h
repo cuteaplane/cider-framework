@@ -24,6 +24,9 @@ class Session final {
 };
 
 void after_fork();
+// Opt in on the display executor's first swap. Cumulative wall time, thread
+// CPU time, compilation wall time (inside run), and completed engine calls.
+void frame_counters(std::array<int64_t, 4>& totals) noexcept;
 void reset_cache();
 void block(uint64_t pc, uint32_t fpcr, const void* entry, size_t size,
            uint64_t end_ns, uint64_t elapsed_ns);
@@ -82,6 +85,7 @@ class Scope final {
 
  private:
   Phase previous_;
+  bool timed_compile_ = false;
 };
 
 }  // namespace cider::unrosetta2::profile

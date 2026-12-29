@@ -35,6 +35,8 @@ STAMPS = ("start_ns", "ready_ns", "locked_ns", "posted_ns", "observed_ns", "retu
 REPLY_KIND = {"drawn": "idcp", "shown": "complete", "refused": "refused"}
 STATES = (*REPLY_KIND, "pending", "none")
 ADJACENT_GROUPS = ("all", "same_surface", "changed_surface")
+ENGINE_COUNTERS = ("engine_ns", "engine_cpu_ns", "compile_ns", "runs")
+LANE_FIELDS = ("lane_pid", "lane_tid", "entry_cpu_ns", "return_cpu_ns", *ENGINE_COUNTERS)
 MARKER = re.compile(r"(?:^|\s)(frame(?:-reply|-pointer|-pointer-loss)?):\s*")
 BOOT_MARKER = re.compile(r"(?:^|\s)(frame-(?:swap|hid)):\s*")
 NOTES = [
@@ -111,11 +113,21 @@ def parse_frame(fields):
     return frame
 
 
-def fields_of(line, marker):
-    parts = line[marker.end():].split()
-    fields = dict(item.split("=", 1) for item in parts)
-    if len(fields) != len(parts):
-        raise ValueError("duplicate key")
+def fields_of(line, marker, *, is_swap=False):
+    fields, lane = {}, {}
+    for item in line[marker.end():].split():
+        key, sep, value = item.partition("=")
+        # A truncated or duplicate optional suffix must not invalidate the RPC.
+        if is_swap and key in LANE_FIELDS:
+            lane[key] = value if key not in lane else ""
+        elif not sep and (lane or (is_swap and "lane_pid".startswith(key))):
+            return fields
+        elif not sep or key in fields:
+            raise ValueError("invalid or duplicate key")
+        else:
+            fields[key] = value
+    if len(lane) == len(LANE_FIELDS):
+        fields.update(lane)
     return fields
 
 
@@ -141,6 +153,15 @@ def parse_event(kind, fields):
                        copied=uint(fields["copied"], 1))
             if row["peers"] > 63 or not row["waits"] <= row["raw_waits"] <= 5 or row["raw_signals"] > 5:
                 raise ValueError("invalid SwapEnd snapshot")
+        if "lane_pid" in fields:
+            try:
+                lane = {k: -1 if k in ENGINE_COUNTERS and fields[k] == "-1" else uint(fields[k])
+                        for k in LANE_FIELDS}
+            except (KeyError, ValueError):
+                pass
+            else:
+                if all(0 < lane[k] < 1 << 31 for k in ("lane_pid", "lane_tid")):
+                    row.update(lane)
     elif kind == "frame-pointer":
         row.update(merged=uint(fields["merged"], 1), depth=uint(fields["depth"], 32))
     else:
@@ -149,9 +170,10 @@ def parse_event(kind, fields):
     return row
 
 
-def read_log(lines, start, end, boot=()):
+def read_log(lines, start, end, boot=(), *, adjacent=False):
     frames, replies = [], defaultdict(dict)
     inputs, calls = [], defaultdict(list)
+    swaps = []
     sequences = Counter()
     records = dict(requests=0, replies=0, malformed=0, first_malformed_lines=[], pointer_overflow=0,
                    adapter_calls=0, malformed_boot=0, ambiguous_links=0)
@@ -166,17 +188,31 @@ def read_log(lines, start, end, boot=()):
         if not marker:
             continue
         try:
-            event = parse_event(marker[1], fields_of(line, marker))
+            event = parse_event(marker[1], fields_of(line, marker, is_swap=marker[1] == "frame-swap"))
         except (ValueError, KeyError):
             records["malformed_boot"] += 1
             continue
         if marker[1] == "frame-swap":
             records["adapter_calls"] += 1
             event["boot_line"] = number
+            if adjacent:
+                swaps.append(event)
             if event["swap_id"] and event["surface"]:
                 calls[event["swap_id"], event["surface"]].append(event)
         elif selected(event["enter_ns"]):
             inputs.append(event)
+
+    # Even an unlinked SwapEnd can interrupt a lane. Unknown lanes are
+    # barriers. Use entry order because the trace is written after return.
+    if any("lane_pid" in s for s in swaps):
+        previous = {}
+        for swap in sorted(swaps, key=lambda s: s["entry_ns"]):
+            if "lane_pid" not in swap:
+                previous.clear()
+                continue
+            lane = swap["lane_pid"], swap["lane_tid"]
+            swap["previous_lane_line"] = previous.get(lane)
+            previous[lane] = swap["boot_line"]
 
     # Check uniqueness against the full session, even across a window edge.
     matches = Counter()
@@ -236,20 +272,21 @@ def read_log(lines, start, end, boot=()):
     return sorted(frames, key=lambda f: f["end_ns"]), records, inputs
 
 
-def distribution(samples, *, include_min=False):
+def distribution(samples, *, include_min=False, divisor=1_000_000):
     values = sorted(samples)
     n = len(values)
     if not n:
         return {"n": 0}
 
-    def ms(t):
-        return round(t / 1_000_000, 6)
+    def scaled(t):
+        return round(t / divisor, 6)
 
-    result = dict(n=n, mean=ms(sum(values) / n), p50=ms(median(values)),
-                  p90=ms(values[(90 * n - 1) // 100]), p99=ms(values[(99 * n - 1) // 100]),
-                  max=ms(values[-1]))
+    result = dict(n=n, mean=scaled(sum(values) / n), p50=scaled(median(values)),
+                  p90=scaled(values[(90 * n - 1) // 100]), p95=scaled(values[(95 * n - 1) // 100]),
+                  p99=scaled(values[(99 * n - 1) // 100]),
+                  max=scaled(values[-1]))
     if include_min:
-        result["min"] = ms(values[0])
+        result["min"] = scaled(values[0])
     return result
 
 
@@ -277,6 +314,46 @@ def previous_phase(frame, name, next_entry):
     return "in_gap" if reply["seen_ns"] <= next_entry else "after_entry"
 
 
+def lane_gap(a, b):
+    """Measure only adjacent swaps on the same Linux process and thread."""
+    if b.get("previous_lane_line") != a["boot_line"]:
+        return None
+    wall = b["entry_ns"] - a["return_ns"]
+    gap = {}
+    start, end = a["return_cpu_ns"], b["entry_cpu_ns"]
+    if (0 < start <= end and a["entry_cpu_ns"] <= start
+            and (not b["return_cpu_ns"] or end <= b["return_cpu_ns"])):
+        gap["cpu"] = dict(return_to_entry=wall, thread_cpu=end - start)
+
+    # Entry snapshots span whole Engine::run calls. CPU and wall clocks
+    # have different sampling boundaries, so never clamp one to the other.
+    if a["compile_ns"] <= a["engine_ns"] and all(0 <= a[k] <= b[k] for k in ENGINE_COUNTERS):
+        engine, cpu, compile_ns, runs = (b[k] - a[k] for k in ENGINE_COUNTERS)
+        if compile_ns <= engine <= wall and (runs or not (engine or cpu)):
+            gap["engine"] = dict(return_to_entry=wall, engine=engine, engine_cpu=cpu,
+                                 compile=compile_ns, outside_engine=wall - engine,
+                                 engine_no_compile=engine - compile_ns, runs=runs)
+    return gap
+
+
+def lane_stats(gaps):
+    # Each table carries the wall denominator for exactly its own samples.
+    result = dict(pairs=len(gaps))
+    for kind in ("cpu", "engine"):
+        times = defaultdict(list)
+        for gap in gaps:
+            for key, value in gap.get(kind, {}).items():
+                times[key].append(value)
+        runs = times.pop("runs", [])
+        table = dict(pairs=len(times.get("return_to_entry", ())),
+                     total_ns={k: sum(v) for k, v in times.items()},
+                     ms={k: distribution(v, include_min=True) for k, v in times.items()})
+        if runs:
+            table.update(total_runs=sum(runs), runs=distribution(runs, include_min=True, divisor=1))
+        result[kind] = table
+    return result
+
+
 def adjacent_stats(frames, timeline=False):
     """Compare consecutive recorded Ends A, B. Never join across an excluded row."""
     counts = Counter(candidates=0, unmatched_or_unconfirmed=0, invalid_reply=0,
@@ -284,6 +361,7 @@ def adjacent_stats(frames, timeline=False):
     metrics = ("prev_post_to_seen", "return_to_entry", "entry_to_post", "post_to_seen",
                "post_to_idcp", "post_to_complete", "seen_to_rpc_return", "entry_to_rpc_return")
     samples = {g: {k: [] for k in metrics} for g in ADJACENT_GROUPS}
+    lanes = {g: [] for g in ADJACENT_GROUPS}
     consecutive = Counter()
     previous = {g: {k: Counter(by_return=0, in_gap=0, after_entry=0, unknown=0)
                     for k in ("idcp", "complete")} for g in ADJACENT_GROUPS}
@@ -306,6 +384,7 @@ def adjacent_stats(frames, timeline=False):
             counts["unordered_or_overlapping"] += 1
             continue
         counts["pairs"] += 1
+        gap = lane_gap(a["adapter"], b["adapter"])
         if timeline:
             b["previous_seq"] = a["seq"]
         # Both replies can arrive, in either order. Only the state observed
@@ -313,6 +392,8 @@ def adjacent_stats(frames, timeline=False):
         phases = {name: previous_phase(a, name, entry) for name in ("idcp", "complete")}
         wait = new["seen_ns"] - b["posted_ns"]
         for group in ("all", "same_surface" if a["surface"] == b["surface"] else "changed_surface"):
+            if gap is not None:
+                lanes[group].append(gap)
             consecutive[group] += b["seq"] == a["seq"] + 1
             for name, phase in phases.items():
                 previous[group][name][phase] += 1
@@ -327,6 +408,7 @@ def adjacent_stats(frames, timeline=False):
 
     result = dict(counts=dict(counts))
     total = sum(samples["all"]["post_to_seen"])
+    has_lane = any("lane_pid" in f.get("adapter", {}) for f in frames)
     for group, times in samples.items():
         sums = {key: sum(values) for key, values in times.items()}
         result[group] = dict(
@@ -334,6 +416,8 @@ def adjacent_stats(frames, timeline=False):
             previous=previous[group], total_ns=sums,
             wait_share_pct=round(100 * sums["post_to_seen"] / total, 3) if total else None,
             ms={key: distribution(values, include_min=True) for key, values in times.items()})
+        if has_lane:
+            result[group]["lane"] = lane_stats(lanes[group])
     return result
 
 
@@ -532,10 +616,16 @@ def summarize(frames, records, start, end, inputs=(), windows=()):
     elif bounded and (start < records["first_end_ns"] or end > records["last_end_ns"]):
         notes.insert(0, "Window extends beyond the recorded Ends. Rate uses the entire requested window.")
     input_counts, input_ms = input_stats(inputs)
+    # Use actual intervals within gestures. Inverting p99 would discard
+    # the long stalls that this statistic is intended to capture.
+    intervals = times["completion_interval"]
+    slow = sorted(intervals, reverse=True)[:(len(intervals) + 99) // 100] if len(intervals) >= 100 else []
+    slow_ns = sum(slow)
     report = dict(
         clock="CLOCK_MONOTONIC", start_ns=start, end_ns=end, selection="start <= End < end",
         log=records, counts=dict(counts), outcomes=dict(sorted(outcomes.items())),
         host_completion_hz=round(hz, 6) if hz is not None else None,
+        host_completion_1pct_low_hz=round(len(slow) * 1e9 / slow_ns, 6) if slow_ns else None,
         rate_basis="count / window" if bounded else "intervals / first-to-last completion span",
         confirmed_ms={key: distribution(values) for key, values in times.items()},
         wait_by_state_ms={key: distribution(values) for key, values in sorted(waits.items())},
@@ -546,6 +636,15 @@ def summarize(frames, records, start, end, inputs=(), windows=()):
         report.update(drag_windows_ns=windows, active_ns=span, rate_basis="count / summed drag duration",
                       selection="down <= End < up in any selected drag")
     return report
+
+
+def print_adjacent_times(group):
+    print(f"{'ms':<23} {'n':>7} {'sum':>13} {'min':>11} {'p50':>11} {'p90':>11} {'max':>11}")
+    for label, stats in group["ms"].items():
+        if not stats["n"]:
+            continue
+        values = " ".join(f"{stats[k]:11.6f}" for k in ("min", "p50", "p90", "max"))
+        print(f"{label:<23} {stats['n']:7} {group['total_ns'][label] / 1e6:13.6f} {values}")
 
 
 def print_summary(report):
@@ -560,14 +659,16 @@ def print_summary(report):
         print(key, " ".join(f"{k}={v}" for k, v in report[key].items()))
     hz = report["host_completion_hz"]
     print("Host completions/s", hz if hz is not None else "unavailable", f"({report['rate_basis']})")
+    low = report["host_completion_1pct_low_hz"]
+    print("Host completions/s (1% low)", low if low is not None else "unavailable")
     for key in ("confirmed_ms", "wait_by_state_ms", "async_ms", "adapter_ms", "input_ms"):
         if not report[key]:
             continue
-        print(f"\n{key:<23} {'n':>7} {'mean':>11} {'p50':>11} {'p90':>11} {'p99':>11} {'max':>11}")
+        print(f"\n{key:<23} {'n':>7} {'mean':>11} {'p50':>11} {'p90':>11} {'p95':>11} {'p99':>11} {'max':>11}")
         for label, stats in report[key].items():
             values = "  unavailable"
             if stats["n"]:
-                values = " ".join(f"{stats[k]:11.6f}" for k in ("mean", "p50", "p90", "p99", "max"))
+                values = " ".join(f"{stats[k]:11.6f}" for k in ("mean", "p50", "p90", "p95", "p99", "max"))
             print(f"{label:<23} {stats['n']:7} {values}")
     if "adjacent" in report:
         pairs = report["adjacent"]
@@ -578,12 +679,18 @@ def print_summary(report):
                   f" wait_share_pct={group['wait_share_pct']}")
             for kind, phases in group["previous"].items():
                 print("previous_" + kind, " ".join(f"{k}={v}" for k, v in phases.items()))
-            print(f"{'ms':<23} {'n':>7} {'sum':>13} {'min':>11} {'p50':>11} {'p90':>11} {'max':>11}")
-            for label, stats in group["ms"].items():
-                if not stats["n"]:
-                    continue
-                values = " ".join(f"{stats[k]:11.6f}" for k in ("min", "p50", "p90", "max"))
-                print(f"{label:<23} {stats['n']:7} {group['total_ns'][label] / 1e6:13.6f} {values}")
+            print_adjacent_times(group)
+            if "lane" in group:
+                lane = group["lane"]
+                print(f"same_thread pairs={lane['pairs']}")
+                for kind in ("cpu", "engine"):
+                    table = lane[kind]
+                    print(f"gap_{kind} pairs={table['pairs']}")
+                    if "runs" in table:
+                        print("total_runs", table["total_runs"], "runs_per_pair",
+                              " ".join(f"{k}={v}" for k, v in table["runs"].items()))
+                    if table["pairs"]:
+                        print_adjacent_times(table)
     print()
     print(*report["notes"], sep="\n")
 
@@ -598,7 +705,7 @@ def main():
         group.add_argument("--" + name + "-ns", type=uint, dest=name, help="absolute monotonic nanoseconds")
     parser.add_argument("--drag", type=Path, action="append", help="select down/up seconds, repeat for disjoint drags")
     parser.add_argument("--adjacent", action="store_true",
-                        help="compare adjacent SwapEnd waits by surface ID (requires --boot-log)")
+                        help="compare adjacent SwapEnd waits and same-thread gaps by surface ID (requires --boot-log)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable summary")
     parser.add_argument("--timeline", action="store_true", help="include ordered requests and replies in JSON")
     args = parser.parse_args()
@@ -623,7 +730,7 @@ def main():
                 return stack.enter_context(path.open(encoding="utf-8", errors="replace"))
             stream = sys.stdin if str(args.log) == "-" else opened(args.log)
             boot = opened(args.boot_log) if args.boot_log else ()
-            frames, records, inputs = read_log(stream, start, end, boot)
+            frames, records, inputs = read_log(stream, start, end, boot, adjacent=args.adjacent)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if not records["requests"] and not inputs:
@@ -641,6 +748,12 @@ def main():
             "Seen matches the observed reply. Wait share uses summed B post to seen across eligible pairs.",
             "Surface IDs and consecutive host sequence numbers do not establish content changes or GPU work.",
         ])
+        if "lane" in report["adjacent"]["all"]:
+            report["notes"].extend([
+                "Lane gaps require adjacent SwapEnds with matching Linux PID and TID. Each table sums its own gaps.",
+                "Thread CPU uses CLOCK_THREAD_CPUTIME_ID from A return to B entry. Wall and CPU samples can skew.",
+                "Engine counters use entry snapshots. Engine wall includes compilation. Residuals do not isolate waits.",
+            ])
     if args.timeline:
         report["timeline"] = frames
         report["input_timeline"] = inputs

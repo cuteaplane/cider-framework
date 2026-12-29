@@ -49,6 +49,25 @@ uint64_t monotonic_us() {
   return uint64_t(ts.tv_sec) * 1'000'000 + ts.tv_nsec / 1'000;
 }
 
+// Independent of the signal sampler. Only the thread issuing SwapEnd
+// takes clocks and only after the first explicit timeline snapshot.
+struct FrameClock {
+  bool enabled = false, failed = false;
+  unsigned depth = 0;
+  int64_t start = 0, cpu = 0, compiling = 0;
+  std::array<int64_t, 4> totals{};
+
+  int64_t read(clockid_t which = CLOCK_MONOTONIC) {
+    timespec ts{};
+    if (clock_gettime(which, &ts)) {
+      failed = true;
+      return 0;
+    }
+    return int64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+  }
+};
+thread_local FrameClock frame;
+
 struct Range {
   uintptr_t entry;
   size_t size;
@@ -290,10 +309,12 @@ Session::Session(std::string_view path, std::string_view cache_uuid) {
 }
 
 Session::~Session() {
+  frame = {};
   stop();
 }
 
 void Session::replace(std::string_view path, std::string_view cache_uuid) {
+  frame = {};
   stop();
   const auto name = path.substr(path.rfind('/') + 1);
   if (!selected(name)) return;
@@ -328,6 +349,7 @@ void Session::replace(std::string_view path, std::string_view cache_uuid) {
 }
 
 void after_fork() {
+  frame = {};
   auto* r = active.load();
   if (!r) return;
   // Private JIT pages are inherited. POSIX timers and pending samples
@@ -348,6 +370,12 @@ void after_fork() {
   }
 }
 
+void frame_counters(std::array<int64_t, 4>& totals) noexcept {
+  frame.enabled = true;
+  if (frame.failed || frame.start) totals.fill(-1);
+  else totals = frame.totals;
+}
+
 void Session::enter(uint32_t port) {
   if (auto* r = active.load(std::memory_order_relaxed)) {
     r->in_quantum = true;
@@ -355,9 +383,19 @@ void Session::enter(uint32_t port) {
     r->port.store(port, std::memory_order_relaxed);
     r->phase.store(Phase::Engine, std::memory_order_relaxed);
   }
+  if (frame.enabled) {
+    frame.cpu = frame.read(CLOCK_THREAD_CPUTIME_ID);
+    frame.start = frame.read();
+  }
 }
 
 void Session::leave() {
+  if (frame.start) {
+    frame.totals[0] += frame.read() - frame.start;
+    frame.totals[1] += frame.read(CLOCK_THREAD_CPUTIME_ID) - frame.cpu;
+    ++frame.totals[3];
+    frame.start = 0;
+  }
   if (auto* r = active.load(std::memory_order_relaxed)) {
     r->phase.store(Phase::Outside, std::memory_order_relaxed);
     r->in_quantum = false;
@@ -391,6 +429,12 @@ void retire_counts(std::shared_ptr<Counts>& counts) {
 }
 
 Scope::Scope(Phase phase) : previous_(Phase::Outside) {
+  // Link resolution can recursively enter the compiler. Count only the
+  // outer interval and exclude all pretranslation outside an engine call.
+  if (phase == Phase::Compile && frame.start) {
+    timed_compile_ = true;
+    if (!frame.depth++) frame.compiling = frame.read();
+  }
   if (auto* r = active.load(std::memory_order_relaxed)) {
     previous_ = r->phase.load(std::memory_order_relaxed);
     r->phase.store(phase, std::memory_order_relaxed);
@@ -398,6 +442,8 @@ Scope::Scope(Phase phase) : previous_(Phase::Outside) {
 }
 
 Scope::~Scope() {
+  if (timed_compile_ && !--frame.depth)
+    frame.totals[2] += frame.read() - frame.compiling;
   if (auto* r = active.load(std::memory_order_relaxed))
     r->phase.store(previous_, std::memory_order_relaxed);
 }

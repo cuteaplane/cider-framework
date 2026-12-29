@@ -3657,6 +3657,9 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
                 ProcessContext& process, idroid::ThreadHost* main_host,
                 bool enable_scheduler) {
   if (devices::display::trace::enabled) {
+#ifdef CIDER_UNROSETTA2_PROFILE
+    devices::display::trace::engine_counters = profile::frame_counters;
+#endif
     // No retained Guest or scheduler pointer across exec, fork or teardown.
     devices::display::trace::runnable_peers = []() noexcept -> int {
       const auto* state = g_services ? g_services->thread_state : nullptr;

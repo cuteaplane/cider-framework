@@ -23,6 +23,7 @@
 #include "hid/hid_event_service.h"
 #include "mobile_display.h"
 #include "translated_surface.h"
+#include <cerrno>
 #include <deque>
 #include <span>
 #include <string_view>
@@ -145,7 +146,11 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
     if (rq.id != 2865 || !rq.data || rq.data_size < sizeof(uint32_t)) return;
     uint32_t selector;
     std::memcpy(&selector, rq.data, sizeof selector);
-    if (selector == dd::mobile::kSelSwapEnd) timing_.entry_ns = dd::trace::now_ns();
+    if (selector == dd::mobile::kSelSwapEnd) {
+      timing_.entry_ns = dd::trace::now_ns();
+      timing_.entry_cpu_ns = dd::trace::now_ns(CLOCK_THREAD_CPUTIME_ID);
+      if (dd::trace::engine_counters) dd::trace::engine_counters(timing_.engine);
+    }
   }
 
   struct PendingSignal {
@@ -236,13 +241,29 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
         const uint64_t returned = dd::trace::now_ns();
         const uint64_t cpu_end = dd::trace::now_ns(CLOCK_THREAD_CPUTIME_ID);
         const long long cpu_ns = cpu && cpu_end >= cpu ? static_cast<long long>(cpu_end - cpu) : -1;
-        std::fprintf(stderr, "frame-swap: swap_id=%u surface=%u host=%d waits=%u wait_ns=%llu "
-                             "entry_ns=%llu call_ns=%llu return_ns=%llu peers=%d rpc_cpu_ns=%lld "
-                             "raw_waits=%zu raw_signals=%zu copied=%d\n",
+        // All desktop processes write to the same log. Keep this record in
+        // one write, including the optional per-executor cumulative samples.
+        const int saved_errno = errno;
+        char line[768];
+        const auto& t = timing_.engine;
+        const int n = std::snprintf(line, sizeof(line),
+                     "frame-swap: swap_id=%u surface=%u host=%d waits=%u wait_ns=%llu "
+                     "entry_ns=%llu call_ns=%llu return_ns=%llu peers=%d rpc_cpu_ns=%lld "
+                     "raw_waits=%zu raw_signals=%zu copied=%d lane_pid=%d lane_tid=%d "
+                     "entry_cpu_ns=%llu return_cpu_ns=%llu engine_ns=%lld engine_cpu_ns=%lld "
+                     "compile_ns=%lld runs=%lld\n",
                      swap.id, surface, on_host, timing_.waits, static_cast<unsigned long long>(timing_.wait_ns),
                      static_cast<unsigned long long>(timing_.entry_ns), static_cast<unsigned long long>(call),
                      static_cast<unsigned long long>(returned), peers, cpu_ns,
-                     swap.waits.size(), swap.signals.size(), copied);
+                     swap.waits.size(), swap.signals.size(), copied, getpid(), gettid(),
+                     static_cast<unsigned long long>(timing_.entry_cpu_ns),
+                     static_cast<unsigned long long>(cpu_end),
+                     static_cast<long long>(t[0]), static_cast<long long>(t[1]),
+                     static_cast<long long>(t[2]), static_cast<long long>(t[3]));
+        if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
+          while (write(STDERR_FILENO, line, static_cast<size_t>(n)) < 0 && errno == EINTR) {}
+        }
+        errno = saved_errno;
       }
     }
     if (g_trace_mobile)
@@ -356,6 +377,8 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
   std::vector<PendingSignal> signals_;
   struct {
     uint64_t entry_ns = 0, wait_ns = 0;
+    uint64_t entry_cpu_ns = 0;
+    std::array<int64_t, 4> engine{-1, -1, -1, -1};
     unsigned waits = 0;
   } timing_;
 };
