@@ -105,6 +105,7 @@
 #include "display_events.hpp"
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#include "frame_ring_trace.hpp"
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
@@ -1131,6 +1132,8 @@ class Host {
     // Its own lock, held around no call into the device: the library raises inside a
     // register write too.
     std::lock_guard<std::mutex> hold(h->irq_lock_);
+    if (h->ring_trace_)
+      h->ring_trace_->raised(load64(h->ring0_complete() + kProducer), record_now_ns);
     h->raised_++;
     h->irq_changed_.notify_all();
   }
@@ -1149,10 +1152,15 @@ class Host {
     FrameReplyTrace* const trace = reply ? &*reply : nullptr;
     uint64_t serviced = 0;
     for (;;) {
+      FrameRingTrace::Batch batch;
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
+        // Device creation can already call raise(). Publish permission to
+        // sample the ring only once region_ is ready, under its callback lock.
+        if (trace && !ring_trace_) ring_trace_.emplace();
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
+        if (trace) batch = ring_trace_->servicing(consumed_, record_now_ns);
       }
       struct PendingReply {
         uint64_t seqno;
@@ -1209,6 +1217,7 @@ class Host {
       };
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
+        const uint64_t read_ns = trace && consumed_ != produced ? record_now_ns() : 0;
         while (consumed_ != produced) {
           volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
           RgfxMsgHeader h = {};
@@ -1237,13 +1246,24 @@ class Host {
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           if (h.type == kPresentCopied) {
+            const uint64_t dispatch_ns = trace ? record_now_ns() : 0;
             if (present_copied(h.seqno, trace)) copied = true;
             if (copied) flush_control();
-            if (trace) trace->finish(h.seqno, "idcp");
+            if (trace) {
+              trace->finish(h.seqno, "idcp");
+              batch.log(say, h.seqno, "idcp", consumed_, read_ns, dispatch_ns);
+            }
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE) {
-            if (present_answered(h.seqno, plain ? complete.status : status_of(bytes), trace)) continue;
+            const uint32_t status = plain ? complete.status : status_of(bytes);
+            const uint64_t dispatch_ns = trace ? record_now_ns() : 0;
+            if (present_answered(h.seqno, status, trace)) {
+              if (trace)
+                batch.log(say, h.seqno, status == RGFX_STATUS_OK ? "complete" : "refused",
+                          consumed_, read_ns, dispatch_ns);
+              continue;
+            }
             if (plain) {
               bytes.resize(sizeof complete);
               memcpy(bytes.data(), &complete, sizeof complete);
@@ -4223,6 +4243,7 @@ class Host {
   uint32_t features_ext_ = 0;
 
   std::mutex irq_lock_;  // raised_
+  std::optional<FrameRingTrace> ring_trace_;  // under irq_lock_, --trace-frames only
   std::condition_variable irq_changed_;
   uint64_t raised_ = 0;
   std::vector<uint8_t> posted_scratch_;  // reused by service_loop's note_posted()

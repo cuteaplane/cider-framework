@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""CPU-only regression for the GPU host control ring and its offline report."""
+
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+REPORT = runpy.run_path(str(Path(__file__).with_name("gpu_frame_wait.py")))["report"]
+SEQ = (1 << 63) + 7
+FRAME = ("frame: op=present surface=4 swap_ns=0 wait=0:0 release=0:0 "
+         f"seq={SEQ} state=drawn result=0 ns=10,11,12,15,60,70,80 swap_id=7")
+REPLY = f"frame-reply: seq={SEQ} kind=idcp seen_ns=50 notify_ns=52"
+RING = f"frame-ring: seq={SEQ} kind=idcp irq_ns=30 service_ns=35 read_ns=40 dispatch_ns=45"
+BOOT = "frame-swap: swap_id=7 surface=4 host=1 waits=0 wait_ns=0 entry_ns=1 call_ns=9 return_ns=101"
+DEVICE = [f"14 1 r0take 6 {SEQ} {4 << 32}", f"17 2 r0job 6 {SEQ}", f"19 2 r0jobdone {SEQ}",
+          f"29 3 r0post {0x49444350} {SEQ} 1", f"90 4 r0post 256 {SEQ} 1"]
+
+
+class FrameWaitTest(unittest.TestCase):
+    def test_reordered_full_path_and_post_race(self):
+        data = REPORT([RING, FRAME, REPLY], [BOOT], reversed(DEVICE), [(80, 81)], True)
+        row, = data["timeline"]
+        self.assertEqual(row["seq"], SEQ)
+        self.assertEqual(data["counts"]["take_before_post_stamp"], 1)
+        d = row["intervals_ns"]
+        self.assertEqual([d[k] for k in ("post_to_take", "take_to_job", "job",
+                                         "job_done_to_answer", "answer_to_seen")], [0, 2, 2, 10, 21])
+        self.assertEqual(sum(d[k] for k in ("post_to_irq", "irq_to_service", "service_to_read",
+                                             "read_to_dispatch", "dispatch_to_seen", "seen_to_observed")), 45)
+        self.assertEqual(data["entry_shares"]["all"]["job_done_to_answer"]["percent"], 10)
+        self.assertEqual(data["wait_ms"]["idcp"]["dispatch_to_seen"]["p50"], 0.000005)
+        self.assertFalse(REPORT([FRAME, REPLY], windows=[(1, 80)])["wait_ms"])
+
+    def test_complete_wins_without_covering_irq(self):
+        host = [FRAME.replace("drawn", "shown"), REPLY.replace("idcp", "complete"),
+                RING.replace("idcp", "complete").replace("30", "0").replace("35", "0"),
+                REPLY.replace("50 notify_ns=52", "90 notify_ns=0"), RING]
+        device = DEVICE[:-1] + [f"25 4 r0post 256 {SEQ} 0"]
+        data = REPORT(host, device=device, timeline=True)
+        row, = data["timeline"]
+        self.assertEqual(row["kind"], "complete")
+        self.assertEqual(row["intervals_ns"]["job_done_to_answer"], 6)
+        self.assertNotIn("post_to_irq", row["intervals_ns"])
+        self.assertEqual(data["counts"]["no_covering_irq"], 1)
+
+    def test_no_guessed_links(self):
+        for extra in (FRAME, REPLY):
+            data = REPORT([FRAME, REPLY, extra, RING], device=DEVICE)
+            self.assertEqual(data["wait_ms"], {})
+        data = REPORT([FRAME, REPLY, RING, RING, "frame-ring: truncated"], [BOOT, BOOT], DEVICE * 2)
+        self.assertEqual(data["counts"]["duplicate_ring"], 1)
+        self.assertEqual(data["counts"]["malformed_ring"], 1)
+        self.assertEqual(data["counts"]["incomplete_device"], 1)
+        self.assertNotIn("entry_shares", data)
+        self.assertNotIn("post_to_read", data["wait_ms"]["idcp"])
+        self.assertNotIn("job", data["wait_ms"]["idcp"])
+        self.assertEqual(REPORT([FRAME.replace("drawn", "pending"), REPLY, RING])["wait_ms"], {})
+
+    def test_reject_wrong_surface_worker_or_clock(self):
+        for index, old, new in [(0, str(4 << 32), str(5 << 32)), (2, "19 2", "19 3"),
+                                (3, "29 ", "18 "), (3, "29 ", "51 ")]:
+            device = DEVICE.copy()
+            device[index] = device[index].replace(old, new)
+            data = REPORT([FRAME, REPLY, RING.replace("45", "55")], device=device)
+            self.assertNotIn("answer_to_seen", data["wait_ms"]["idcp"])
+            self.assertEqual(data["counts"]["invalid_ring_order"], 1)
+
+    def test_tail_and_stage_denominators_use_paired_frames(self):
+        # Same IOSurface, two calls. Only the faster one has a ring record.
+        later = FRAME.replace(str(SEQ), "9").replace("swap_id=7", "swap_id=8")
+        later = later.replace("10,11,12,15,60,70,80", "120,121,122,125,170,180,190")
+        boot = BOOT.replace("swap_id=7", "swap_id=8").replace(
+            "entry_ns=1 call_ns=9 return_ns=101", "entry_ns=110 call_ns=119 return_ns=310")
+        reply = "frame-reply: seq=9 kind=idcp seen_ns=165 notify_ns=168"
+        data = REPORT([FRAME, REPLY, RING, later, reply], [boot, BOOT])
+        shares = data["entry_shares"]
+        self.assertEqual(shares["all"]["post_to_seen"]["percent"], 25)
+        self.assertEqual(shares["all"]["post_to_irq"]["percent"], 15)
+        self.assertEqual(shares["slowest_tenth"]["post_to_seen"]["percent"], 20)
+        self.assertNotIn("post_to_irq", shares["slowest_tenth"])
+
+
+# Run one iteration of the actual service loop against a memory ring. Leave
+# device startup, placement, queue scans and the desktop out of this fixture.
+DRIVER = r"""
+#include <cassert>
+int main() {
+  for (bool enabled : {false, true}) {
+    g_trace_frames = enabled;
+    Host h;
+    Host::raise(&h, RGFX_CONTROL_VECTOR);  // even before the region exists
+    std::vector<uint64_t> region(RGFX_DEVICE_INFO_OFFSET / 8);
+    h.region_ = reinterpret_cast<uint8_t*>(region.data());
+    auto* ring = const_cast<uint8_t*>(h.ring0_complete());
+    constexpr uint64_t size = RGFX_CONTROL_RING_DATA_SIZE;
+    h.consumed_ = size - 8;
+    store64(ring + kProducer, h.consumed_);
+    h.service_loop();  // no work, establishes the callback's watch
+    assert(ticks == 0);
+    auto* data = ring + RGFX_RING_HEADER_SIZE;
+    uint32_t pad[] = {RGFX_MSG_PAD, 8};
+    memcpy(data + h.consumed_, pad, sizeof pad);
+    const uint64_t seq = (uint64_t{1} << 63) + 7;
+    RgfxMsgHeader copy{Host::kPresentCopied, sizeof copy, seq};
+    memcpy(data, &copy, sizeof copy);
+    store64(ring + kProducer, size + sizeof copy);
+    Host::raise(&h, RGFX_CONTROL_VECTOR);
+    RgfxComplete done{};
+    done.header = {RGFX_EVT_COMPLETE, sizeof done, 9};
+    done.status = RGFX_STATUS_OK;
+    memcpy(data + sizeof copy, &done, sizeof done);
+    store64(ring + kProducer, size + sizeof copy + sizeof done);
+    Host::raise(&h, RGFX_CONTROL_VECTOR);
+    h.copies_[seq] = h.copies_[9] = Host::CopyState::kPending;
+    h.presents_[9] = Host::Presented{4, 7};
+    h.service_loop();
+    assert(h.copies_[seq] == Host::CopyState::kDrawn && h.copies_[9] == Host::CopyState::kShown);
+    assert(load64(ring + kConsumer) == load64(ring + kProducer));
+    assert(enabled ? ticks > 0 : ticks == 0);
+  }
+}
+"""
+
+
+class RingServiceTest(unittest.TestCase):
+    def test_production_dispatch_and_disabled_clocks(self):
+        rvg = Path(os.environ.get("GPU_HOST_RVG", ROOT / "work/src/reims-vgpu"))
+        includes = [ROOT / "gpu/host", ROOT / "kernel", rvg / "guest/kext/src",
+                    rvg / "crates/reims-vgpu-c/include", rvg / "crates/reims-vgpu-graphics/include"]
+        cxx = os.environ.get("CXX", "c++")
+        if not shutil.which(cxx) or not all(p.is_dir() for p in includes):
+            self.skipTest("requires a C++17 compiler and local reims-vgpu headers")
+        src = (ROOT / "gpu/host/gpu-host.cpp").read_text()
+        src = src[:src.index("}  // namespace", src.index("class Host {"))] + "}\n"
+        src = src.replace(" private:", " public:", 1)
+        start = src.index("static uint64_t record_now_ns()")
+        clock = "static uint64_t ticks; static uint64_t record_now_ns() { return ++ticks; }"
+        src = src[:start] + clock + src[src.index("\n}", start) + 2:]
+        start = src.index("  void service_loop() {")
+        src = (src[:start] + "  void service_loop() {\n" + src[src.index("    const uint64_t data =", start):])
+        src = src.replace("      take_display_ring();", "      return;", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "ring"
+            subprocess.run([cxx, "-std=c++17", "-pthread", "-O1", "-ffunction-sections",
+                            "-Wl,--gc-sections", *["-I" + str(p) for p in includes],
+                            "-x", "c++", "-", "-o", str(binary)], check=True, input=src + DRIVER,
+                           text=True, timeout=60)
+            run = subprocess.run([binary], capture_output=True, text=True, check=True, timeout=5)
+            lines = run.stderr.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn(f"frame-ring: seq={SEQ} kind=idcp irq_ns=1 service_ns=2 read_ns=3 dispatch_ns=4", lines[1])
+        self.assertIn("frame-ring: seq=9 kind=complete irq_ns=0 service_ns=0 read_ns=3 dispatch_ns=7", lines[3])
+
+
+if __name__ == "__main__":
+    unittest.main()

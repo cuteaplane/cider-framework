@@ -245,8 +245,10 @@ measure animation performance again with the switch off.
 
 Each `frame:` line names the request (`swap` or `present`), IOSurface ID, `swap_ns`
 (the kernel's SwapEnd timestamp), wait/release event names and values, and the
-control-ring present `seq`. Reused surface IDs do not identify a frame; use
-`swap_ns` and `seq`. `state` is `drawn`, `refused`, `pending` after a timeout, or
+control-ring present `seq`. Match replies by `seq` within one host run. The
+translated desktop leaves `swap_ns` at zero and reuses surface IDs. `state` is
+`drawn` (IDCP), `shown` (Linux COMPLETE without IDCP at observation),
+`refused`, `pending` after a timeout, or
 `none` when no copy was attempted (including a wait that failed). An individual present
 reports wait and release as 0:0. `result` is `gpulink::SwapResult` for a swap,
 or the IOReturn status for an individual present.
@@ -264,7 +266,7 @@ copy wait, so its Notified stamp is 0.
 The seven `ns` values use CLOCK_MONOTONIC, in this order:
 
 1. Request handling started, after validation and placement for its thread.
-2. Producer event wait returned (immediate for an individual present).
+2. Request ready. A combined swap can pass a producer event on to the device.
 3. The present mutex was acquired (for a clear, inside `present_none`).
 4. The present was posted to the control ring (for a clear, present 0).
 5. The copy wait returned and its state was observed, holding the mutex again.
@@ -274,13 +276,73 @@ The seven `ns` values use CLOCK_MONOTONIC, in this order:
    formatting the -v summary is not part of the release interval.
 
 Zero marks a stage that was never reached. Subtract adjacent nonzero stamps for
-producer wait, prechecks/lock contention, post work, window-copy wait, present
+request setup, prechecks/lock contention, post work, window-copy wait, present
 cleanup/hints, and release work. The copy interval includes scheduling and mutex
 reacquisition; it is not GPU execution time or physical panel presentation. The
 gap from `swap_ns` to the first stamp includes the kernel display queue and IPC.
 `--log frames` retains its existing aggregate and `a+b` format. Pair with the
 command-buffer trace or runtime pass sampling when investigating rendering
 before SwapEnd; this display ledger does not measure walk/begin CPU work.
+
+### Tracing the Linux direct window
+
+Rebuild the Linux host with `scripts/build-gpu-linux.sh` or use its final
+host-only clang++ command with the matching local reims headers and library.
+For a short diagnostic run from the repository root, give the ARM64e launcher
+a private wrapper. Use a fresh tmpfs state as usual. Put the optional, much
+larger reims trace on disk with enough space. Omit the wrapper's `--env` pair
+and the report's `--reims` for the lighter host-only measurement.
+
+```bash
+capture=$(mktemp -d "$PWD/work/gpu-wait.XXXXXXXX")
+state=$(mktemp -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cider-wait.XXXXXXXX")
+cat > "$capture/host" <<'EOF'
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+exec "$CIDER_GPU_HOST" --trace-frames --env "REIMS_VGPU_TRACE=$0.trace" "$@"
+EOF
+chmod 700 "$capture/host"
+CIDER_GPU_HOST="$PWD/build/gpu-linux/bin/gpu-host" UNROSETTA2_TRACE_TIMELINE=1 \
+  scripts/run-macos27-arm64e-desktop.sh --state "$state" --gpu "$capture/host" --gpu-direct --timeout 0
+
+python3 -B tests/host/gpu_frame_wait.py "$state/logs/gpu-host.log" \
+  --boot-log "$state/logs/boot.log" --reims "$capture/host.trace" --timeline > "$capture/wait.json"
+python3 -B tests/host/test_gpu_frame_wait.py
+```
+
+Repeat `--drag FILE` for disjoint [drag intervals](../docs/unrosetta2.md#比较多个拖动区间).
+Use complete logs from one run. The report selects by request End, confirms
+the reply matching the observed state, and links translated SwapEnd by
+`swap_id`, surface and containment within a unique synchronous RPC. It keeps
+IDCP and COMPLETE distributions separate. Clears, timeouts, refusals and
+ambiguous replies contribute no successful wait samples. Check `counts` and
+each distribution's `n`. Older logs can lack entire stages.
+
+* `--trace-frames` adds a `frame-ring:` line keyed by `seq` and reply kind.
+  `irq_ns` samples a control interrupt callback under the IRQ mutex only
+  when its producer count covers the record. `service_ns` is when the
+  service thread takes that batch under the same mutex. Both are zero for
+  uncovered records, including later replies drained without another wake.
+  `read_ns` follows the producer load for the drain. `dispatch_ns` precedes
+  taking the present lock. `frame-reply:` supplies `seen_ns` under that lock
+  and `notify_ns` before notification. The vector is shared. Coverage
+  establishes visibility, without identifying the cause of the interrupt.
+* The optional device breakdown follows the pinned Vulkan backend's
+  `r0take` → `r0job` → `r0jobdone` → matching `r0post` for display 0.
+  `take_to_job` includes queueing for the present worker. `job` covers its
+  synchronous work. `job_done_to_answer` can include pending surface writers,
+  window scheduling, copy or refresh waits. `answer_to_read` measures the
+  subsequent delivery when ordered. Publication can precede its trace stamp.
+  The report clips stages to the wait and omits unordered splits.
+* `entry_shares` divides summed stage time by summed adapter entry to RPC
+  return time on the same matched frames, for all and the slowest tenth by
+  that duration. Some stages overlap. Compare their sample counts before
+  drawing conclusions. `--timeline` includes individual timestamps.
+
+These are host wall times for IOSurface presents on the Vulkan swapchain
+and direct plane paths. Both can report IDCP. The report cannot distinguish
+them by that notice, measure GPU execution or physical scanout, or time CPU
+panel fallback. Recheck performance with both traces disabled.
 
 ### Capturing on a device
 
