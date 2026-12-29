@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <optional>
 
 namespace cider::unrosetta2 {
@@ -708,6 +709,17 @@ class DynarmicEngine final : public Engine {
 };
 
 std::unique_ptr<Engine> create_engine(Guest& guest) {
+#ifdef CIDER_DYNARMIC_SPLIT_TABLES
+  // Dynarmic takes the size from a process-wide setting when it creates
+  // each emitter. Set it once before any engine can construct its JIT.
+  // A live emitter embeds its mask and must keep the matching storage.
+  static std::once_flag dispatch_size;
+  std::call_once(dispatch_size, [] {
+    const char* compact = std::getenv("CIDER_COMPACT_DISPATCH");
+    if (compact && std::strcmp(compact, "1") == 0)
+      a64::Jit::SetFastDispatchEntries(64 * 1024);
+  });
+#endif
   return std::make_unique<DynarmicEngine>(guest);
 }
 

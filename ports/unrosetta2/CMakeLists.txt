@@ -348,6 +348,9 @@ if(CIDER_BUILD_TESTS)
     cider_add_arm_synthetic_test(unrosetta2_branch_budget
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/branch_budget_test.cpp")
     if(_x64_sources)
+      add_test(NAME unrosetta2_compact_dispatch COMMAND unrosetta2_branch_budget)
+      set_tests_properties(unrosetta2_compact_dispatch PROPERTIES
+        ENVIRONMENT "CIDER_COMPACT_DISPATCH=1" TIMEOUT 30)
       if(CIDER_UNROSETTA2_LEAN_CACHE)
         cider_add_arm_synthetic_test(unrosetta2_lean_cache
           "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/lean_cache.cpp")
