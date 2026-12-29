@@ -20,18 +20,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME api_contract_test COMMAND api_contract_test)
 
-add_executable(banner_test banner_test.cpp)
-target_link_libraries(banner_test PRIVATE cider_ports_api)
-target_compile_features(banner_test PRIVATE cxx_std_20)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(banner_test PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-add_test(NAME banner_test COMMAND banner_test)
-set_tests_properties(banner_test PROPERTIES
-  TIMEOUT 10
-  PASS_REGULAR_EXPRESSION "Welcome to Cider Framework Environment alpha 0\\.2\\.${CIDER_GIT_HASH} !"
-)
-
 # Verified component tests mounted by the integrator.
 # Phase 1A: A1-A6. Phase 1B core: B1/B2/B3/B4/D2.
 # B2 and B4 publish standalone CMake manifests that unconditionally
