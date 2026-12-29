@@ -741,6 +741,56 @@ void casp_spills() {
   }
 }
 
+void large_table_invalidation() {
+  constexpr uint64_t base = 0x7480000000;
+  constexpr uint64_t size = 64ULL << 20;
+  constexpr uint64_t first = base + page;
+  constexpr uint64_t length = size - 2 * page;
+  constexpr std::array<uint32_t, 3> ops{0xf9400001, 0xf9000002, svc};  // ldr x1,[x0]; str x2,[x0]
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  uint64_t out = 0;
+  assert(guest.map_anonymous(base, size, rw, true, &out) == 0 && out == base);
+  auto visit = [&](uint64_t address, uint32_t protection, uint64_t expected) {
+    thread::CpuContext cpu{};
+    cpu.pc = code;
+    cpu.x[0] = address;
+    cpu.x[1] = UINT64_MAX;
+    cpu.x[2] = expected + 1;
+    const auto run = engine->run(guest, cpu, 8);
+    assert(run.stop == (protection == rw ? api::ExecutionStop::Syscall : api::ExecutionStop::Fault));
+    assert(cpu.pc == code + (protection == rw ? 12 : protection == Read ? 4 : 0));
+    assert(cpu.x[1] == (protection ? expected : UINT64_MAX));
+  };
+  // Both unaligned edges share a host table page with a writable neighbor.
+  auto check = [&](uint32_t protection, uint64_t inside, uint64_t outside) {
+    visit(base, rw, outside);
+    visit(first, protection, inside);
+    visit(base + size / 2, protection, inside);
+    visit(first + length - 8, protection, inside);
+    visit(first + length, rw, outside);
+  };
+  check(rw, 0, 0);
+  assert(guest.protect(first, length, Read) == 0);
+  check(Read, 1, 1);
+  assert(guest.protect(first, length, 0) == 0);
+  check(0, 1, 2);
+  assert(guest.protect(first, length, rw) == 0);
+  check(rw, 1, 3);
+  assert(guest.deallocate(first, length) == 0);
+  check(0, 2, 4);
+  assert(guest.map_anonymous(first, length, 0, true, &out) == 0 && out == first);
+  check(0, 0, 5);
+  assert(guest.protect(first, length, rw) == 0);
+  check(rw, 0, 6);
+}
+
 // Fill several cold pages, then revisit each translated block with a different
 // path through its misalignment test, callback, abort and return branches.
 void many_table_fallbacks() {
@@ -796,6 +846,7 @@ int main() {
   offset_pairs();
   store_pair();
   many_table_fallbacks();
+  large_table_invalidation();
   mixed_width_registers();
   broadcast_lanes();
   exclusive_stores();

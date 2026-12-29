@@ -443,7 +443,10 @@ class FastTable final : public MemoryObserver {
 
   void write_range(uint64_t begin, uint64_t end, uint32_t protection, uint8_t* host) {
     if (!table_ || begin >= end) return;
-    const bool direct = (protection & (Read | Write)) == (Read | Write);
+    if ((protection & (Read | Write)) != (Read | Write)) {
+      clear_range(begin, end);
+      return;
+    }
     // In absolute-offset mode the JIT adds the entire guest address.
     // Compute the bias in unsigned arithmetic. A zero bias simply sends
     // identity mappings through the normal callback.
@@ -451,21 +454,39 @@ class FastTable final : public MemoryObserver {
     for (uint64_t address = begin; address < end; address += size_t{1} << kFastPageShift) {
       const uint64_t index = address >> kFastPageShift;
       if (index >= kFastEntries) break;
-      auto* entry = direct ? reinterpret_cast<void*>(kUsePageBias ? bias : bias + address)
-                           : nullptr;
+      auto* entry = reinterpret_cast<void*>(kUsePageBias ? bias : bias + address);
       table_[index] = entry;
       if constexpr (kWriteOffset != 0) table_[kWriteOffset + index] = entry;
     }
+  }
+
+  static void clear_entries(void** entries, size_t first, size_t last) {
+#if defined(__linux__) && defined(__x86_64__)
+    // A 24 GiB PROT_NONE reservation spans 48 MiB of each sparse table.
+    // Drop whole 4 KiB host pages of the private anonymous table only.
+    // Keep short invalidations in userspace and preserve adjacent entries.
+    constexpr size_t slots = 4096 / sizeof(void*);
+    if (last - first >= 16 * slots) {
+      const size_t lo = (first + slots - 1) & ~(slots - 1);
+      const size_t hi = last & ~(slots - 1);
+      if (madvise(entries + lo, (hi - lo) * sizeof(void*), MADV_DONTNEED) == 0) {
+        std::fill(entries + first, entries + lo, nullptr);
+        std::fill(entries + hi, entries + last, nullptr);
+        return;
+      }
+    }
+#endif
+    std::fill(entries + first, entries + last, nullptr);
   }
 
   void clear_range(uint64_t begin, uint64_t end) {
     if (!table_ || begin >= end) return;
     const uint64_t first = begin >> kFastPageShift;
     const uint64_t last = (end + ((uint64_t{1} << kFastPageShift) - 1)) >> kFastPageShift;
-    for (uint64_t i = first; i < std::min<uint64_t>(last, kFastEntries); ++i) {
-      table_[i] = nullptr;
-      if constexpr (kWriteOffset != 0) table_[kWriteOffset + i] = nullptr;
-    }
+    const auto limit = std::min<uint64_t>(last, kFastEntries);
+    if (first >= limit) return;
+    clear_entries(table_, first, limit);
+    if constexpr (kWriteOffset != 0) clear_entries(table_ + kWriteOffset, first, limit);
   }
 
   void invalidate(uint64_t address, uint64_t size) {
