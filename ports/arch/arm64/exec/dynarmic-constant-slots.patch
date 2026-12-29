@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2022 MerryMage
+
+--- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -32,6 +32,37 @@
+     return false;
+ }
+
++// A constant guest address fixes the table index, never the mapping.
++// Read the current bias and check for a missing translation on every access.
++template<class Context>
++Xbyak::RegExp TableOperand(BlockOfCode& code, Context& ctx, IR::Inst* inst,
++                           size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr,
++                           bool store, bool ordered) {
++    // Ordered 128-bit loads need a writable page for the locked compare-exchange.
++    const bool plain_load = !store && !(ordered && bitsize == 128);
++    if constexpr (std::is_same_v<Context, A64EmitContext>) {
++        const auto& conf = ctx.conf;
++        if (code.PrivateBlockIndex() && !ordered && conf.absolute_offset_page_table &&
++            conf.page_table_address_space_bits == 39 && !conf.silently_mirror_page_table &&
++            conf.only_detect_misalignment_via_page_table_on_page_boundary &&
++            !conf.page_table_pointer_mask_bits && inst->GetArg(1).IsImmediate()) {
++            const u64 va = inst->GetArg(1).GetU64();
++            if ((va >> 39) == 0 && (va & page_mask) <= page_size - bitsize / 8) {
++                const u64 offset = (va >> page_bits) * sizeof(void*) +
++                                   (store ? conf.writable_page_table_offset : 0);
++                if (offset <= 0x7fffffff) {
++                    const auto bias = ctx.reg_alloc.ScratchGpr();
++                    code.mov(bias, qword[r14 + static_cast<s32>(offset)]);
++                    code.test(bias, bias);
++                    code.jz(abort, code.T_NEAR);
++                    return bias + vaddr;
++                }
++            }
++        }
++    }
++    return EmitVAddrLookup(code, ctx, bitsize, abort, vaddr, plain_load);
++}
++
+ }
+
+ std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitContext& ctx, IR::Inst* inst) const {
+@@ -186,8 +217,7 @@
+         // Use page table
+         ASSERT(conf.page_table);
+         const bool cold = BeginTableFallback(code, ctx);
+-        // Ordered 128-bit loads use a locked compare-exchange, which needs write access.
+-        const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, !(ordered && bitsize == 128));
++        const auto src_ptr = TableOperand(code, ctx, inst, bitsize, *abort, vaddr, false, ordered);
+         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {
+@@ -303,7 +333,7 @@
+         // Use page table
+         ASSERT(conf.page_table);
+         const bool cold = BeginTableFallback(code, ctx);
+-        const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
++        const auto dest_ptr = TableOperand(code, ctx, inst, bitsize, *abort, vaddr, true, ordered);
+         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {

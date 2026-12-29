@@ -86,6 +86,62 @@ void fault_registers(uint32_t access, bool tagged) {
   }
 }
 
+// A fixed code-relative address must still see each replacement and permission
+// change. Include a load/store in the last slot of the 39-bit guest tables.
+void constant_table_slots(uint64_t data, uint32_t offset) {
+  const uint64_t base = data - page;
+  const uint64_t address = data + offset;
+  const uint32_t pages = (page + offset) >> 12;
+  const std::array<uint32_t, 5> ops{
+      0x90000011u | ((pages & 3) << 29) | ((pages >> 2) << 5),  // adrp x17, address@PAGE
+      0x91000231u | ((offset & 4095) << 10),                    // add x17,x17,#offset
+      0xf9400230u,  // ldr x16,[x17]
+      0xf9000222u,  // str x2,[x17]
+      svc};
+  Guest guest;
+  std::vector<Segment> segments{
+      {base, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = base;
+  auto engine = create_engine(guest);
+  assert(engine);
+  auto visit = [&](uint32_t access, uint64_t previous) {
+    thread::CpuContext cpu{};
+    cpu.pc = base;
+    cpu.x[2] = previous + 23;
+    cpu.x[16] = UINT64_MAX;
+    cpu.nzcv = 0x60000000;
+    const auto run = engine->run(guest, cpu, 16);
+    assert(run.stop == (access == rw ? api::ExecutionStop::Syscall : api::ExecutionStop::Fault));
+    assert(run.pc == cpu.pc && cpu.pc == base + (!access ? 8 : access == Read ? 12 : 20));
+    assert(cpu.x[17] == address && cpu.x[16] == (access ? previous : UINT64_MAX));
+    assert(cpu.x[2] == previous + 23 && cpu.nzcv == 0x60000000);
+    if (access != rw)
+      assert(run.error && std::strstr(run.error, access ? "write fault" : "read fault"));
+    if (access) {
+      auto* bytes = guest.translate(address, sizeof(previous), Read);
+      const auto expected = access == rw ? previous + 23 : previous;
+      assert(bytes && !std::memcmp(bytes, &expected, sizeof(expected)));
+    }
+  };
+  visit(rw, 0);
+  visit(rw, 23);
+  assert(!guest.protect(data, page, Read));
+  visit(Read, 46);
+  visit(Read, 46);
+  assert(!guest.protect(data, page, 0));
+  visit(0, 46);
+  assert(!guest.protect(data, page, rw));
+  visit(rw, 46);
+  uint64_t out = 0;
+  assert(!guest.map_anonymous_fixed_replace(data, page, rw, &out) && out == data);
+  visit(rw, 0);
+  assert(!guest.deallocate(data, page));
+  visit(0, 0);
+}
+
 // A W read leaves the high half of X intact. A W write clears it, even
 // when the next X read can reuse the result without a register reload.
 void mixed_width_registers() {
@@ -841,6 +897,9 @@ void many_table_fallbacks() {
 }  // namespace
 
 int main() {
+  constant_table_slots(arch::arm64::kGuestAddressLimit - page, page - 8);
+  constant_table_slots(code + page, 4093);  // across two host table slots
+  constant_table_slots(code + page, 13);    // unaligned, in one slot
   casp_spills();
   load_pair();
   offset_pairs();
