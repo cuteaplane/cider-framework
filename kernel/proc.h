@@ -349,7 +349,8 @@ struct MemoryPressure {
 
   MemoryPressure sample(long total_kb, long avail_kb) const {
     if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return {level, true};
-    return {static_cast<int16_t>(static_cast<__int128>(avail_kb) * 100 / total_kb), false};
+    __extension__ using i128 = __int128;
+    return {static_cast<int16_t>(static_cast<i128>(avail_kb) * 100 / total_kb), false};
   }
 };
 MemoryPressure memory_pressure();
