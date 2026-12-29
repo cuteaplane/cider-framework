@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2022 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -8,4 +8,6 @@
+ #include <initializer_list>
+ #include <map>
++#include <cstdlib>
++#include <openssl/sha.h>
+ #include <optional>
+ #include <tuple>
+@@ -435,4 +437,85 @@
+ #undef Axx
+
++// 26B131, slide zero. Only use the executing address space's code reader.
++// The hash covers the entry, the whole probe and the complete BR tail.
++static constexpr u64 objc_header = 0x180000000;
++
++static bool ObjCFirstBucket(A64EmitContext& ctx, const IR::Inst* high) {
++    const u64 pair_location = high->GetArg(0).GetU64();
++    if ((pair_location & 0x7ffffff) != 0x838) return false;
++    const u64 start = ctx.Location().PC();
++    if ((start & 0x7ffffff) != 0x808 || pair_location != ctx.Location().AdvancePC(0x30).UniqueHash() ||
++        !((start >= 0x188000808 && start <= 0x1e0000808) ||
++          (start >= 0x208000808 && start <= 0x268000808) ||
++          (start >= 0x288000808 && start <= 0x2d8000808))) {
++        return false;
++    }
++    const char* setting = std::getenv("CIDER_OBJC_FIRST_HIT");
++    if (!setting || std::strcmp(setting, "1") != 0 || ctx.IsSingleStep() ||
++        ctx.block.CycleCount() != 15 || A64::LocationDescriptor{ctx.block.EndLocation()}.PC() != start + 0x3c ||
++        !ctx.conf.enable_cycle_counting || ctx.conf.inline_objc_msgsend ||
++        !ctx.HasOptimization(OptimizationFlag::BlockLinking) || !ctx.HasOptimization(OptimizationFlag::FastDispatch)) {
++        return false;
++    }
++    for (const int pinned : ctx.conf.pinned_regs) {
++        if (pinned >= 0) return false;
++    }
++    // The fast exit consumes the published register file. Decline if a
++    // future pass starts deferring these writes beyond the faulting LDP.
++    constexpr std::array<unsigned, 8> writes{14, 16, 10, 15, 10, 11, 12, 13};
++    size_t count = 0;
++    for (const auto& inst : ctx.block) {
++        if (&inst == high) break;
++        const auto op = inst.GetOpcode();
++        if (op != IR::Opcode::A64SetX && op != IR::Opcode::A64SetW) continue;
++        if (count == writes.size() || static_cast<unsigned>(inst.GetArg(0).GetA64RegRef()) != writes[count]) {
++            return false;
++        }
++        ++count;
++    }
++    if (count != writes.size()) return false;
++    const auto* branch = boost::get<IR::Term::If>(&ctx.block.TerminalRef());
++    if (!branch || branch->if_ != IR::Cond::NE) return false;
++    const auto links = [&](const IR::Terminal& term, u64 target) {
++        const auto* link = boost::get<IR::Term::LinkBlock>(&term);
++        return link && link->next == ctx.Location().SetPC(target);
++    };
++    if (!links(branch->then_, start + 0x48) || !links(branch->else_, start + 0x3c)) return false;
++    // The native loop patch is optional. Never jump past another entry guard.
++    const auto guarded = [start]<class Config>(const Config& config) {
++        if constexpr (requires { config.bulk_loops; }) {
++            for (const auto& site : config.bulk_loops) {
++                if (site.pc >= start + 0x3c && site.pc < start + 0x48) return true;
++            }
++        }
++        return false;
++    };
++    if (guarded(ctx.conf)) return false;
++    // The main cache header is RX on this build. Missing code or any
++    // difference (including an alternate ARM64e tail) retains the normal IR.
++    const auto fetch = [&](u64 pc, auto& words) {
++        for (auto& word : words) {
++            const auto insn = ctx.conf.callbacks->MemoryReadCode(pc);
++            if (!insn) return false;
++            word = *insn;
++            pc += 4;
++        }
++        return true;
++    };
++    constexpr std::array<u8, 16> uuid{
++        0xc2, 0x08, 0xf2, 0xeb, 0x29, 0xb0, 0x3d, 0x9e, 0xba, 0x56, 0x45, 0xfd, 0x90, 0xe3, 0x7b, 0x16};
++    constexpr std::array<u8, SHA256_DIGEST_LENGTH> expected{
++        0x6b, 0xd9, 0xf8, 0xea, 0x89, 0x6c, 0xe9, 0xe2, 0xd9, 0x59, 0xdf, 0xc9, 0x68, 0xd4, 0xd8, 0x55,
++        0xc2, 0x09, 0x5f, 0xd7, 0x1a, 0x03, 0x27, 0x44, 0x35, 0xff, 0x1b, 0xcc, 0x66, 0x6a, 0x5f, 0x53};
++    std::array<u32, 4> words;
++    std::array<u32, 20> instructions;
++    std::array<u8, SHA256_DIGEST_LENGTH> digest;
++    return fetch(objc_header, words) && !std::memcmp(words.data(), "dyld_v1  arm64e", 16) &&
++           fetch(objc_header + 88, words) && !std::memcmp(words.data(), uuid.data(), 16) &&
++           fetch(start - 8, instructions) &&
++           SHA256(reinterpret_cast<const u8*>(instructions.data()), sizeof(instructions), digest.data()) &&
++           digest == expected;
++}
++
+ void A64EmitX64::EmitA64ReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
+     EmitMemoryRead<8, &A64::UserCallbacks::MemoryRead8>(ctx, inst);
+@@ -529,4 +612,54 @@
+         code.mov(Xbyak::Reg64{hi}, qword[address + 8]);
+         code.mov(Xbyak::Reg64{lo}, qword[address]);
++        // Only this checked, single-page LDP has both results available.
++        // The slow callbacks return to *end, never re-reading a bucket.
++        if (ObjCFirstBucket(ctx, high) && code.PrivateBlockIndex() &&
++            code.RegisterCycles() && !code.HostCallStack() && code.HasHostFeature(HostFeature::SSE42) &&
++            !pending_call && !aot_successors && !private_pc_in_rbx && block_sets_fpcr) {
++            const auto reg = [](int n) { return qword[r15 + GuestRegOffset(n)]; };
++            const Xbyak::Reg64 sel{hi}, imp{lo};
++            Xbyak::Label original;
++            // Keep the IR continuation's live host registers intact until
++            // every check passes. A short slice still publishes PC +0x44.
++            code.cmp(sel, reg(1));
++            code.jne(original, code.T_NEAR);
++            code.test(sel, sel);
++            code.jz(original, code.T_NEAR);
++            code.cmp(reg(0), 0);
++            code.jle(original, code.T_NEAR);
++            code.WithRemainingCycles([&](const auto& ticks) { code.cmp(ticks, 15); });
++            code.jle(original, code.T_NEAR);
++
++            // Complete the post-indexed LDP and the successful compare.
++            // All preceding SetX operations remain at their fault boundaries.
++            code.mov(reg(17), imp);
++            code.mov(reg(9), sel);
++            code.lea(base, ptr[base - 16]);
++            code.mov(reg(13), base);
++            code.mov(dword[r15 + JSO(cpsr_nzcv)], NZCV::ToX64(0x60000000));
++
++            // The three-instruction tail updates X10 and branches to X17.
++            // Use the unmodified guest PC and the ordinary private dispatch.
++            code.xor_(sel, reg(10));
++            code.xor_(sel, reg(16));
++            code.mov(reg(10), sel);
++            code.mov(qword[r15 + JSO(pc)], imp);
++            if (imp != rbx) code.mov(rbx, imp);
++            EmitAddCycles(15 + 3);
++            code.jle(code.GetForceReturnFromRunCodeAddress());
++            private_pc_in_rbx = true;
++            block_sets_fpcr = false;
++            EmitTerminalImpl(IR::Term::FastDispatchHint{}, ctx.Location(), false);
++            block_sets_fpcr = true;
++            private_pc_in_rbx = false;
++            code.L(original);
++
++            // Emit() registers extra code ranges from this list. Invalidate
++            // on changes to either the header or any part of the fused span.
++            const u64 entry = ctx.Location().PC() - 8;
++            flag_lookahead.emplace_back(entry, entry + 80);
++            flag_lookahead.emplace_back(objc_header, objc_header + 104);
++            ctx.has_host_call = true;  // Private experiment: no persistence.
++        }
+         ctx.reg_alloc.DefineValue(high, Xbyak::Reg64{hi});
+         ctx.reg_alloc.DefineValue(low, Xbyak::Reg64{lo});

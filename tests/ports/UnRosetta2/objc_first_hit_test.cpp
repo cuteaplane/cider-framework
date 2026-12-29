@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "objc_fixture.h"
+
+#include <random>
+#include <vector>
+
+using namespace cider::unrosetta2;
+using namespace cider::unrosetta2::objc_test;
+
+namespace {
+constexpr uint64_t selector = 0x192018108;
+constexpr uint64_t isa = cls | 0x8100000000000005ULL;
+constexpr uint64_t mask = 127;
+constexpr uint64_t slot = buckets + index(selector, mask) * 16;
+
+struct Result {
+  Cpu cpu;
+  RunStop stop;
+  uint64_t pc;
+  std::string reason;
+};
+
+bool same(const Cpu& a, const Cpu& b) {
+  return a.x == b.x && a.q == b.q && a.pc == b.pc && a.sp == b.sp &&
+         a.tsd == b.tsd && a.tpidr_el0 == b.tpidr_el0 && a.tpidrro_el0 == b.tpidrro_el0 &&
+         a.nzcv == b.nzcv && a.fpcr == b.fpcr && a.fpsr == b.fpsr;
+}
+
+struct Cases : Machine {
+  uint64_t entry;
+  std::mt19937_64 random{0x26b131};
+  std::vector<Result> results;
+
+  Cases(Site site) : Machine(site), entry(site.entry) {
+    page(object);
+    page(cls);
+    page(buckets);
+    auto* target = page(imp);
+    for (unsigned n = 0; n < 16; ++n) std::memcpy(target + 4 * n, &svc, 4);
+    constexpr uint32_t probes[]{
+        0xc85f7eb4, 0xd61f0260,  // ldxr x20,[x21]; br x19
+        0xc8167eb4, svc,         // stxr w22,x20,[x21]; svc
+        0xd63f0260, svc,         // blr x19; svc
+        0xd65f03c0};             // ret
+    std::memcpy(target + 0x100, probes, sizeof(probes));
+    protect(imp, rx);
+    start();
+  }
+
+  void store(uint64_t address, uint64_t word) {
+    auto* p = guest.translate(address, 8, Write);
+    assert(p);
+    put(p, word);
+  }
+
+  Cpu prepare(uint64_t sel = selector, uint64_t target = imp, uint64_t bits = mask) {
+    store(object, isa);
+    store(cls + 16, buckets | (bits << 48));
+    const auto at = buckets + index(sel, bits) * 16;
+    store(at, target);
+    store(at + 8, sel);
+    Cpu cpu{};
+    for (auto& x : cpu.x) x = random();
+    for (auto& q : cpu.q) q = {random(), random()};
+    cpu.pc = entry;
+    cpu.x[0] = object;
+    cpu.x[1] = sel;
+    cpu.x[30] = imp + 32;
+    cpu.sp = 0x370000000;
+    cpu.tpidr_el0 = random();
+    cpu.tsd = cpu.tpidrro_el0 = random();
+    cpu.nzcv = random() & 0xf0000000;
+    cpu.fpcr = random() & 0xc00000;
+    cpu.fpsr = random() & 0x800009f;
+    return cpu;
+  }
+
+  Result run(Cpu cpu, size_t budget) {
+    // No message send here writes guest memory. Snapshot each accessible
+    // data page including the bytes outside the probed bucket.
+    constexpr uint64_t pages[]{object, cls, buckets, buckets + kPageSize};
+    std::array<std::array<uint8_t, kPageSize>, std::size(pages)> before;
+    for (size_t i = 0; i < std::size(pages); ++i)
+      if (auto* p = guest.translate(pages[i], kPageSize, Read))
+        std::memcpy(before[i].data(), p, kPageSize);
+    const auto r = engine->run(guest, cpu, budget);
+    for (size_t i = 0; i < std::size(pages); ++i)
+      if (auto* p = guest.translate(pages[i], kPageSize, Read))
+        assert(!std::memcmp(before[i].data(), p, kPageSize));
+    results.push_back({cpu, r.stop, r.pc, r.error ? r.error : ""});
+    return results.back();
+  }
+
+  void hits() {
+    for (unsigned n = 0; n < 512; ++n) {
+      const auto sel = random() | 1, target = imp + 4 * (n % 16);
+      const auto bits = (1ull << (n % 11)) - 1;
+      auto cpu = prepare(sel, target, bits);
+      if (n & 1) cpu.pc += 8;  // resumed probe
+      const size_t prefix = n & 1 ? 0 : 2;
+      const size_t budget = (n / 2) % 23;
+      const auto r = run(cpu, budget);
+      if (prefix && budget) {
+        cpu.nzcv = 0x20000000;
+        cpu.pc = entry + 8;
+      }
+      if (budget > prefix) {
+        cpu.x[9] = sel;
+        cpu.x[10] = buckets;
+        cpu.x[11] = bits;
+        cpu.x[12] = index(sel, bits);
+        cpu.x[13] = buckets + 16 * cpu.x[12] - 16;
+        cpu.x[14] = isa;
+        cpu.x[15] = cpu.x[16] = cls;
+        cpu.x[17] = target;
+        cpu.nzcv = 0x60000000;
+        cpu.pc = entry + 0x44;
+      }
+      if (budget > prefix + 15) {
+        cpu.x[10] ^= sel ^ cls;
+        cpu.pc = target;
+      }
+      const bool svc_taken = budget > prefix + 18;
+      if (svc_taken) cpu.pc += 4;
+      assert(same(cpu, r.cpu) && cpu.pc == r.pc && r.reason.empty());
+      assert(r.stop == (svc_taken ? RunStop::Syscall : RunStop::Budget));
+    }
+  }
+
+  void fallback() {
+    // Never intercept nil, tagged, empty, collision or wrap paths. The
+    // last two both find an IMP after the first bucket rejected the key.
+    for (size_t budget = 0; budget <= 32; ++budget) {
+      auto cpu = prepare();
+      cpu.x[0] = 0;
+      run(cpu, budget);
+      cpu.x[0] = UINT64_MAX;
+      run(cpu, budget);
+      cpu.x[0] = object | (1ull << 56);  // top-byte callback
+      run(cpu, budget);
+      cpu.x[0] = object;
+      store(slot + 8, 0);
+      if (budget <= 18) run(cpu, budget);  // stop before uncached helper
+      store(slot + 8, selector + 1);
+      store(slot - 16, imp + 4);
+      store(slot - 8, selector);
+      const auto collision = run(cpu, budget);
+      constexpr uint64_t first = 0x10000;
+      static_assert(index(first, mask) == 0);
+      cpu = prepare(first);
+      store(buckets + 8, first + 1);
+      store(buckets + 16 * mask, imp + 8);
+      store(buckets + 16 * mask + 8, first);
+      const auto wrap = run(cpu, budget);
+      if (budget == 32) {
+        assert(collision.stop == RunStop::Syscall && collision.pc == imp + 8);
+        assert(wrap.stop == RunStop::Syscall && wrap.pc == imp + 12);
+      }
+    }
+    auto cpu = prepare(0);
+    assert(run(cpu, 21).stop == RunStop::Syscall);
+    cpu = prepare();
+    auto next = run(cpu, 17).cpu;
+    assert(next.pc == entry + 0x44);
+    store(slot, imp + 4);  // partial slice must retain the previously loaded IMP
+    assert(run(next, 4).pc == imp + 4);
+    assert(run(cpu, 21).pc == imp + 8);
+  }
+
+  void callers() {
+    // Preserve the live exclusive reservation across the lookup. STXR
+    // writes back the same value so every data page can still be compared.
+    auto cpu = prepare(selector, imp + 0x108);
+    cpu.pc = imp + 0x100;
+    cpu.x[19] = entry;
+    cpu.x[21] = object;
+    const auto exclusive = run(cpu, 24);
+    assert(exclusive.stop == RunStop::Syscall && exclusive.cpu.x[22] == 0);
+    assert(exclusive.cpu.x[20] == isa);
+    cpu = prepare(selector, imp + 0x118);
+    cpu.pc = imp + 0x110;
+    cpu.x[19] = entry;
+    for (size_t budget = 1; budget <= 23; ++budget) {
+      const auto r = run(cpu, budget);
+      assert(r.cpu.x[30] == imp + 0x114);
+      if (budget == 23) assert(r.stop == RunStop::Syscall && r.pc == imp + 0x118);
+    }
+  }
+
+  void faults() {
+    auto cpu = prepare();
+    assert(run(cpu, 21).stop == RunStop::Syscall);
+    for (const auto va : {object, cls, buckets}) {
+      protect(va, 0);
+      const auto r = run(cpu, 21);
+      const auto pc = entry + (va == object ? 8 : va == cls ? 0x20 : 0x38);
+      assert(r.stop == RunStop::Fault && r.pc == pc && r.cpu.pc == pc);
+      const auto addr = va == object ? object : va == cls ? cls + 16 : slot + 8;
+      char message[100];
+      std::snprintf(message, sizeof(message), "guest read fault at %#llx (size 8)",
+                    static_cast<unsigned long long>(addr));
+      assert(r.reason == message);
+      protect(va, Read);
+      for (int repeat = 0; repeat < 2; ++repeat)
+        assert(run(cpu, 21).stop == RunStop::Syscall);
+      protect(va, rw);
+    }
+    // A split pair can fault on either half. No post-index or destination
+    // writeback on either fault, including a successful selector read.
+    constexpr auto boundary = buckets + kPageSize;
+    store(cls + 16, boundary - 8);
+    store(boundary - 8, imp);
+    auto r = run(cpu, 21);
+    assert(r.stop == RunStop::Fault && r.pc == entry + 0x38 && r.cpu.x[13] == boundary - 8);
+    assert(r.cpu.x[17] == cpu.x[17] && r.cpu.x[9] == cpu.x[9]);
+    page(boundary);
+    store(boundary, selector);
+    assert(run(cpu, 21).stop == RunStop::Syscall);
+    protect(buckets, 0);
+    r = run(cpu, 21);
+    assert(r.stop == RunStop::Fault && r.pc == entry + 0x38 && r.cpu.x[13] == boundary - 8);
+    assert(r.cpu.x[17] == cpu.x[17] && r.cpu.x[9] == cpu.x[9]);
+    protect(buckets, rw);
+
+    // Retain the guest branch even for a non-executable IMP.
+    cpu = prepare();
+    protect(imp, Read);
+    assert(run(cpu, 20).pc == imp);
+    assert(run(cpu, 21).stop == RunStop::Fault);
+    protect(imp, rx);
+    assert(run(cpu, 21).stop == RunStop::Syscall);
+    assert(!guest.deallocate(buckets, kPageSize));
+    assert(run(cpu, 21).stop == RunStop::Fault);
+    page(buckets);
+    store(slot, imp + 12);
+    store(slot + 8, selector);
+    assert(run(cpu, 21).pc == imp + 16);
+  }
+
+  void invalidation() {
+    const auto cpu = prepare();
+    protect(header, rw);
+    uint64_t saved;
+    std::memcpy(&saved, guest.translate(header + 88, 8, Read), sizeof(saved));
+    store(header + 88, 0);  // synthetic identity mismatch
+    protect(header, rx);
+    assert(run(cpu, 21).stop == RunStop::Syscall);
+    protect(header, rw);
+    store(header + 88, saved);
+    protect(header, rx);
+    assert(run(cpu, 21).stop == RunStop::Syscall);
+    const auto text = entry - 0x800;
+    protect(text, Read);
+    assert(run(cpu, 21).stop == RunStop::Fault);
+    protect(text, rx);
+    assert(run(cpu, 21).stop == RunStop::Syscall);
+    // Change only a successor instruction in our private Guest copy.
+    protect(text, rw);
+    const uint32_t move = 0xd280054a;  // mov x10,#42
+    auto* p = guest.translate(entry + 0x44, 4, Write);
+    assert(p);
+    std::memcpy(p, &move, 4);
+    protect(text, rx);
+    auto r = run(cpu, 21);
+    assert(r.stop == RunStop::Syscall && r.cpu.x[10] == (42 ^ cls));
+  }
+};
+
+std::vector<Result> exercise(Site site, const char* mode) {
+  assert(!setenv(setting, mode, 1));
+  Cases t(site);
+  t.hits();
+  t.fallback();
+  t.callers();
+  t.faults();
+  t.invalidation();
+  return std::move(t.results);
+}
+}  // namespace
+
+int main() {
+  size_t total = 0;
+  for (auto site : sites) {
+    const auto original = exercise(site, "0");
+    const auto candidate = exercise(site, "1");
+    assert(original.size() == candidate.size());
+    for (size_t i = 0; i < original.size(); ++i) {
+      const auto& a = original[i];
+      const auto& b = candidate[i];
+      if (a.stop != b.stop || a.pc != b.pc || a.reason != b.reason || !same(a.cpu, b.cpu)) {
+        std::fprintf(stderr, "objc differential failed at %#llx case %zu\n",
+                     static_cast<unsigned long long>(site.entry), i);
+        return 1;
+      }
+    }
+    total += original.size();
+  }
+  std::printf("objc first bucket: %zu compared runs across %zu sites\n", total, std::size(sites));
+}
