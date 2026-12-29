@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+# Stage backend/x64/emit_x64.h for all users of the private x64 emitter.
+
+--- a/dynarmic/backend/x64/emit_x64.h
++++ b/dynarmic/backend/x64/emit_x64.h
+@@ -267,25 +267,34 @@
+         }
+         // stub: REL32: where the unlinked site goes, from the site
+         void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site, s32 stub = 0) {
+-            u32& head = heads[target.Value()];
++            u32& head = heads[Target{target.Value()}];
++            // Private JG/JZ/JMP and RSB sites have no stub displacement. Keep
++            // indices identical even when a REL32 follows ordinary sites.
++            if (stub != 0 || !stubs.empty()) {
++                if (stubs.empty()) {
++                    stubs.resize(sites.size(), 0);
++                }
++                stubs.push_back(stub);
++            }
+             sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 61));
+             next.push_back(head);
+-            stubs.push_back(stub);
+             head = static_cast<u32>(sites.size());
+         }
+-        bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
++        bool count(const IR::LocationDescriptor& target) const { return heads.count(Target{target.Value()}) != 0; }
+         template<typename F>
+         void ForEachSite(const IR::LocationDescriptor& target, F&& f) const {
+-            const auto it = heads.find(target.Value());
++            const auto it = heads.find(Target{target.Value()});
+             for (u32 i = it == heads.end() ? 0 : it->second; i; i = next[i - 1]) {
+-                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), stubs[i - 1]);
++                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61),
++                  reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), Stub(i - 1));
+             }
+         }
+         template<typename F>
+         void ForEach(F&& f) const {
+             for (const auto& [target, head] : heads) {
+                 for (u32 i = head; i; i = next[i - 1]) {
+-                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), stubs[i - 1]);
++                    f(target.Value(), static_cast<PatchInformation::Kind>(sites[i - 1] >> 61),
++                      reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), Stub(i - 1));
+                 }
+             }
+         }
+@@ -296,10 +305,27 @@
+             stubs.clear();
+         }
+         size_t size() const { return heads.size(); }
+-        size_t MemoryBytes() const { return heads.bucket_count() * 24 + sites.capacity() * 8 + next.capacity() * 4; }
++        size_t MemoryBytes() const {
++            return heads.bucket_count() * 16 + sites.capacity() * 8 + (next.capacity() + stubs.capacity()) * 4;
++        }
+
+     private:
+-        tsl::robin_map<u64, u32, PcHash, std::equal_to<u64>, MetaAlloc<std::pair<u64, u32>, kMetaLinks>> heads;
++        s32 Stub(size_t index) const { return stubs.empty() ? 0 : stubs[index]; }
++
++        // Preserve the entire descriptor, including FPCR and single-step.
++        // Two words need only 4-byte alignment: with the u32 head and the
++        // robin_map control bytes this is a 16-byte bucket instead of 24.
++        struct Target {
++            explicit Target(u64 key) noexcept : lo(static_cast<u32>(key)), hi(static_cast<u32>(key >> 32)) {}
++            u64 Value() const noexcept { return (u64{hi} << 32) | lo; }
++            bool operator==(const Target&) const = default;
++            u32 lo, hi;
++        };
++        struct TargetHash {
++            size_t operator()(Target key) const noexcept { return PcHash{}(key.Value()); }
++        };
++        static_assert(sizeof(std::pair<Target, u32>) == 12);
++        tsl::robin_map<Target, u32, TargetHash, std::equal_to<Target>, MetaAlloc<std::pair<Target, u32>, kMetaLinks>> heads;
+         std::vector<u64, MetaAlloc<u64, kMetaLinks>> sites;
+         std::vector<u32, MetaAlloc<u32, kMetaLinks>> next;
+         std::vector<s32, MetaAlloc<s32, kMetaLinks>> stubs;

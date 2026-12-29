@@ -12,7 +12,8 @@ option(CIDER_UNROSETTA2_GROUP_MEMORY "Group checked A64 accesses in the private 
 option(CIDER_UNROSETTA2_SCALAR_MEMORY "Combine scalar alignment and address range guards" OFF)
 option(CIDER_UNROSETTA2_AOT "Pretranslate a verified DSC hotlist into each private JIT" OFF)
 option(CIDER_UNROSETTA2_OBJC "Experiment with verified ARM64e first-bucket dispatch" OFF)
-foreach(_feature PROFILE GROUP_MEMORY SCALAR_MEMORY AOT OBJC)
+option(CIDER_UNROSETTA2_LEAN_CACHE "Compact the private JIT link metadata" OFF)
+foreach(_feature PROFILE GROUP_MEMORY SCALAR_MEMORY AOT OBJC LEAN_CACHE)
   if(CIDER_UNROSETTA2_${_feature} AND NOT (CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic" AND
      CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
     message(FATAL_ERROR "CIDER_UNROSETTA2_${_feature} requires Dynarmic on Linux x86_64")
@@ -110,8 +111,14 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
       set(_native_loops ON)
     endif()
     set(_emitter backend/x64/a64_emit_x64.cpp)
-    set(_files backend/x64/a64_emit_x64.h interface/A64/config.h
+    set(_files backend/x64/a64_emit_x64.h backend/x64/emit_x64.h interface/A64/config.h
                backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
+    if(CIDER_UNROSETTA2_LEAN_CACHE)
+      list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-lean-cache.patch")
+      # In an existing build Ninja may still track the upstream emit_x64.h.
+      # Invalidate those objects on the first switch to the private layout.
+      target_compile_definitions(dynarmic PRIVATE CIDER_DYNARMIC_LEAN_CACHE=1)
+    endif()
     set(_memory_emitter backend/x64/a64_emit_x64_memory.cpp)
     set(_interface backend/x64/a64_interface.cpp)
     set(_x64_sources ${_emitter} ${_memory_emitter} ${_interface}
@@ -304,6 +311,10 @@ if(CIDER_BUILD_TESTS)
     cider_add_arm_synthetic_test(unrosetta2_branch_budget
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/branch_budget_test.cpp")
     if(_x64_sources)
+      if(CIDER_UNROSETTA2_LEAN_CACHE)
+        cider_add_arm_synthetic_test(unrosetta2_lean_cache
+          "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/lean_cache.cpp")
+      endif()
       if(CIDER_UNROSETTA2_OBJC)
         foreach(_mode test bench)
           set(_target "unrosetta2_objc_first_hit_${_mode}")
