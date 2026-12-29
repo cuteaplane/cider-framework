@@ -1374,14 +1374,22 @@ void test_self_allowed_ignores_main_thread_pin() {
   const std::vector<int> initial = GpuPerf::self_allowed();
   if (initial.size() < 2) return;
 
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(initial[0], &one);
+
   // Keep a sibling thread alive with the process's original affinity mask while pinning only
   // this thread (the thread-group leader) to one CPU.
   std::mutex m;
   std::condition_variable cv;
-  bool ready = false, stop = false;
+  bool ready = false, narrow = false, changed = false, sibling_pinned = false, stop = false;
   std::thread sibling([&] {
     std::unique_lock<std::mutex> lk(m);
     ready = true;
+    cv.notify_one();
+    cv.wait(lk, [&] { return narrow; });
+    sibling_pinned = sched_setaffinity(0, sizeof one, &one) == 0;
+    changed = true;
     cv.notify_one();
     cv.wait(lk, [&] { return stop; });
   });
@@ -1390,9 +1398,6 @@ void test_self_allowed_ignores_main_thread_pin() {
     cv.wait(lk, [&] { return ready; });
   }
 
-  cpu_set_t one;
-  CPU_ZERO(&one);
-  CPU_SET(initial[0], &one);
   const bool pinned = sched_setaffinity(0, sizeof one, &one) == 0;
   std::vector<int> status_cpus;
   std::vector<int> process_cpus;
@@ -1407,7 +1412,28 @@ void test_self_allowed_ignores_main_thread_pin() {
       fclose(f);
     }
     process_cpus = GpuPerf::self_allowed();
-    sched_setaffinity(0, sizeof orig_mask, &orig_mask);
+  }
+  // Observe both masks while both tasks are still live. A joined thread
+  // can briefly remain visible to a concurrent /proc/self/task scan.
+  {
+    std::unique_lock<std::mutex> lk(m);
+    narrow = true;
+    cv.notify_one();
+    cv.wait(lk, [&] { return changed; });
+  }
+
+  if (pinned) {
+    const auto both = GpuPerf::self_allowed();
+    const bool restored = sched_setaffinity(0, sizeof orig_mask, &orig_mask) == 0;
+    check(status_cpus.size() == 1 && status_cpus[0] == initial[0],
+          "/proc/self/status narrows to 1 CPU when only the main thread is pinned");
+    check(process_cpus == initial,
+          "GpuPerf::self_allowed() retains full process CPUs while main thread is pinned to 1 CPU");
+    if (sibling_pinned)
+      check(both == std::vector<int>{initial[0]},
+            "narrowing the last unrestricted sibling narrows the union");
+    check(restored && GpuPerf::self_allowed() == initial,
+          "the caller's original mask takes effect again without a stale pin");
   }
   {
     std::lock_guard<std::mutex> lk(m);
@@ -1415,13 +1441,6 @@ void test_self_allowed_ignores_main_thread_pin() {
   }
   cv.notify_one();
   sibling.join();
-
-  if (pinned) {
-    check(status_cpus.size() == 1 && status_cpus[0] == initial[0],
-          "/proc/self/status narrows to 1 CPU when only the main thread is pinned");
-    check(process_cpus == initial,
-          "GpuPerf::self_allowed() retains full process CPUs while main thread is pinned to 1 CPU");
-  }
 }
 
 }  // namespace

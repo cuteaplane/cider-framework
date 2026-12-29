@@ -428,6 +428,16 @@ class GpuPerf {
       CPU_SET(c, &online_mask);
     }
 
+    // Even the first readdir can enumerate a batch of hundreds of tasks.
+    // A single live mask covering every online CPU already proves the
+    // intersection. A narrower caller says nothing about its siblings.
+    if (all_online_fit) {
+      cpu_set_t caller;
+      CPU_ZERO(&caller);
+      if (sched_getaffinity(0, sizeof caller, &caller) == 0 && CPU_EQUAL(&caller, &online_mask))
+        return online;
+    }
+
     bool saw_mask = false;
     cpu_set_t union_mask;
     CPU_ZERO(&union_mask);
