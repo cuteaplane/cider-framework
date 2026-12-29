@@ -17,6 +17,48 @@ constexpr uint64_t page = arch::arm64::kPageSize;
 constexpr uint32_t rw = Read | Write;
 constexpr uint32_t svc = 0xd4001001;
 
+// Looking up a new target from running guest code can compile it under
+// guest MXCSR. Growing compiler tables must not raise guest FPSR.IXC.
+void lookup_fpsr() {
+  constexpr size_t blocks = 256;
+  constexpr uint32_t fdiv = 0x1e621820;  // fdiv d0,d1,d2
+  constexpr uint32_t ix = 1u << 4;
+  for (bool indirect : {false, true}) {
+    std::vector<uint32_t> ops;
+    for (size_t i = 0; i < blocks; ++i) {
+      ops.push_back(fdiv);
+      ops.push_back(indirect ? 0xd61f0080 : 0x14000002);  // br x4 or b +8
+      ops.push_back(svc);
+      ops.push_back(0xd53b4423);  // mrs x3,fpsr
+      ops.push_back(svc);
+    }
+    Guest guest;
+    std::vector<Segment> segments{
+        {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute}};
+    std::string error;
+    assert(guest.install(segments, error));
+    guest.pc = code;
+    auto engine = create_engine(guest);
+    assert(engine);
+    for (unsigned pass : {0, 1}) {
+      for (size_t i = 0; i < blocks; ++i) {
+        const bool inexact = (i + pass) % 3 == 0;
+        thread::CpuContext cpu{};
+        cpu.pc = code + 20 * i;
+        cpu.x[4] = cpu.pc + 12;
+        cpu.q[1][0] = 0x3ff0000000000000ULL;  // 1
+        cpu.q[2][0] = inexact ? 0x4008000000000000ULL : 0x4000000000000000ULL;  // 3 or 2
+        cpu.fpcr = (i % 4) << 22;
+        cpu.fpsr = 1u << 27;  // existing cumulative saturation flag
+        const uint32_t expected = cpu.fpsr | (inexact ? ix : 0);
+        const auto run = engine->run(guest, cpu, 4);
+        assert(run.stop == api::ExecutionStop::Syscall && run.pc == cpu.x[4] + 8);
+        assert(cpu.x[3] == expected && cpu.fpsr == expected && cpu.fpcr == (i % 4) << 22);
+      }
+    }
+  }
+}
+
 // A cold, linked or invalidated direct branch must finish at the same PC
 // when the slice ends. Only the next slice may execute the destination.
 void relink_after_write() {
@@ -184,6 +226,7 @@ void indirect_budget() {
 }  // namespace
 
 int main() {
+  lookup_fpsr();
   indirect_budget();
   relink_after_write();
   bit_loop();
