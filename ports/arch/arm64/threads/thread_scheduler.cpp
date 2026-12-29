@@ -771,6 +771,11 @@ Boundary Scheduler::resume_selected(Guest& guest, LocalState& local, SignalActio
   cpu = next.cpu;
   local = next.local;
   if (!valid_cpu(guest, cpu)) return {BoundaryKind::Error, d::EFAULT_};
+  // The selected entry already holds this exact context. Only a wait
+  // completion or signal delivery can change it before guest execution.
+  if (!next.deferred &&
+      !ss::deliverable(local.pending_signals, process_pending_, local.signal_mask))
+    return {BoundaryKind::Resume, 0, 0, previous != port};
   if (next.deferred) {
     auto completion = directory_.take_completion(directory_.identity(port));
     if (!completion || !complete_wait_)

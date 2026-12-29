@@ -367,6 +367,36 @@ void add_children(Fixture& f, size_t count) {
     CHECK(f.state.scheduler.create(f.guest,f.state,start,port)==0 && port==kChildPort+i);
   }
 }
+void resume_after_syscall() {
+  Fixture f;
+  f.enable(true);
+  add_children(f, 1);
+  f.action(kSig, 0);
+  f.sigmask(1, bit(kSig));  // only the parent blocks the process signal
+  CHECK(!f.call(B_kill, {100, kSig}).err);
+  CHECK(!f.call(B_bsdthread_ctl, {0x100, 0x4ff, 0, 1}).err);
+  const auto parent = f.cpu;
+  const auto stay = f.boundary();
+  CHECK(stay.kind == t::BoundaryKind::Resume && !stay.switched && !stay.delivered);
+  CHECK(equal(f.cpu, parent) && f.pending() == bit(kSig));
+  const auto child = f.boundary(true);
+  CHECK(child.kind == t::BoundaryKind::Resume && child.switched && child.delivered);
+  CHECK(f.state.thread_port == kChildPort && f.state.qos_priority == 0x8ff);
+  CHECK(f.cpu.pc == kTramp && f.cpu.x[2] == kSig);
+  const auto back = f.boundary(true);
+  CHECK(back.kind == t::BoundaryKind::Resume && back.switched && !back.delivered);
+  CHECK(equal(f.cpu, parent) && f.state.qos_priority == 0x4ff && !f.pending());
+
+  // Even with nothing to deliver, a completed syscall can revoke the
+  // selected thread's code or stack permissions.
+  f.guest.mappings[0].protection = Read;
+  const auto code = f.boundary();
+  CHECK(code.kind == t::BoundaryKind::Error && code.err == d::EFAULT_);
+  f.guest.mappings[0].protection = Read | Execute;
+  f.guest.mappings[1].protection = Read;
+  const auto stack = f.boundary(true);
+  CHECK(stack.kind == t::BoundaryKind::Error && stack.err == d::EFAULT_);
+}
 void bounded_threads() {
   Fixture f;
   f.enable();
@@ -872,6 +902,7 @@ int main(int argc, char** argv) {
   lifecycle_and_delivery(); std::cout<<"PASS virtual lifecycle, complete context switch, nested signal return\n";
   default_actions_and_atomic_frame(); std::cout<<"PASS virtual default actions and atomic frame failure\n";
   worker_reuse(); std::cout<<"PASS worker reuse and ordinary park isolation\n";
+  resume_after_syscall(); std::cout<<"PASS selected signal mask, QoS and resume permissions\n";
   bounded_threads(); std::cout<<"PASS bounded thread count and cleanup\n";
   virtual_waits(); std::cout<<"PASS bounded virtual wait, wake, idle and exact timeout restore\n";
   invalidated_wait_and_signal(); std::cout<<"PASS mapping lifetime invalidation and interrupt-before-signal restore\n";
