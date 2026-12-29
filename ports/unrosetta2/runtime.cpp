@@ -234,6 +234,7 @@ struct ProcessContext {
   std::string pending_path;
   int32_t pending_asid = 0;
   bool pending_spawn_child = false;
+  bool pending_start_suspended = false;
   bool preserve_exec_signal_state = false;
   bool main_exited = false;
   bool exit_via_runtime = false;
@@ -2695,12 +2696,16 @@ void dispatch(Guest& guest, Trap& trap) {
              number == gen::B_audit_session_self || number == gen::B_audit_session_port ||
              number == gen::B_audit_session_join || number == gen::B_auditon ||
              number == gen::B_setauid || number == gen::B_getauid || number == gen::B_ptrace ||
-             number == gen::B_gethostuuid ||
+             number == gen::B_gethostuuid || number == gen::B_pid_resume ||
+             (number == gen::B_kill && args[0] > 1 && args[0] <= INT32_MAX &&
+              args[0] != guest.pid && (args[1] == 0 || args[1] == 19 /* Darwin SIGCONT */)) ||
              ((number == gen::B_csops || number == gen::B_csops_audittoken) &&
               g_services && g_services->process && g_services->process->kernel_exec_images)) {
     // Mach audit trailers, session ports and BSD identity queries must all
     // refer to the same ikernel process, including across fork and SETEXEC.
     // gethostuuid likewise uses IOKit's per-installation device identity.
+    // Cross-process probes and SIGCONT need the virtual process table,
+    // including its permission checks and START_SUSPENDED resume sequence.
     contract::ArmGuestMemoryProvider memory(guest);
     api::ScopedGuestMemoryProvider scope(memory);
     idroid::trap::Ctx context{nullptr, guest.thread};
@@ -2810,6 +2815,12 @@ void dispatch(Guest& guest, Trap& trap) {
   } else {
     result = {.err = d::ENOSYS_};
   }
+  if ((number == gen::B_pid_resume || number == gen::B_kill) &&
+      std::getenv("UNROSETTA2_TRACE_SPAWN"))
+    std::fprintf(stderr, "unrosetta2: spawn control pid=%lu call=%lu target=%d signal=%d err=%d\n",
+                 static_cast<unsigned long>(guest.pid), static_cast<unsigned long>(number),
+                 static_cast<int32_t>(args[0]), number == gen::B_kill ? int(args[1]) : 0,
+                 result.err);
   const api::TrapResult completion = result.err ?
       api::TrapResult::fail(result.err) : api::TrapResult::ok(result.v0, result.v1);
   if (contract::encode_bsd_return(trap, completion) != api::ExecStatus::ok) {
@@ -3569,6 +3580,7 @@ bsd::Result posix_spawn_call(Guest& guest, const uint64_t* a) {
       return {.err = e};
     }
     process.pending_asid = spawn_asid;
+    process.pending_start_suspended = spawn_plan.attrs.start_suspended;
     if (trace_spawn)
       std::fprintf(stderr, "unrosetta2: spawn setexec ok path='%s' pid=%d\n",
                    path.c_str(), process.pid);
@@ -4287,6 +4299,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
           });
       const auto asid = std::exchange(process.pending_asid, 0);
       const bool spawn_child = std::exchange(process.pending_spawn_child, false);
+      const bool start_suspended = std::exchange(process.pending_start_suspended, false);
       if (!err) {
         if (asid) idroid::proc::set_asid(asid);
         // exec::prepare refuses set-ID images. A successful ordinary exec
@@ -4304,7 +4317,10 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
         // launchd waits for xpcproxy's SETEXEC, not the initial spawn of
         // xpcproxy. Publish only after the new image and credentials are live.
         const auto& info = process.active_image.dyld_info;
-        idroid::proc::publish_dyld(info.address, info.size, !spawn_child);
+        const bool trace_hold = start_suspended && std::getenv("UNROSETTA2_TRACE_SPAWN");
+        if (trace_hold) std::fprintf(stderr, "unrosetta2: spawn suspending pid=%d\n", process.pid);
+        idroid::proc::publish_dyld(info.address, info.size, !spawn_child, start_suspended);
+        if (trace_hold) std::fprintf(stderr, "unrosetta2: spawn resumed pid=%d\n", process.pid);
         process.pending_path.clear();
         continue;
       }

@@ -30,13 +30,14 @@ struct Attributes {
   std::optional<uint32_t> sigdefault, sigmask;  // Darwin signal sets
   bool cloexec_default = false;
   bool setexec = false;
+  bool start_suspended = false;
   // Resource and jetsam entries, each containing an ID and two ABI words.
   using Coalitions = std::array<std::array<uint64_t, 3>, 2>;
   std::optional<Coalitions> coalitions;
   uint16_t jetsam_flags = 0;
   int32_t jetsam_priority = -1;
   bool empty() const noexcept {
-    return !pgroup && !sigdefault && !sigmask && !cloexec_default && !setexec &&
+    return !pgroup && !sigdefault && !sigmask && !cloexec_default && !setexec && !start_suspended &&
            !coalitions && !jetsam_flags;
   }
 };

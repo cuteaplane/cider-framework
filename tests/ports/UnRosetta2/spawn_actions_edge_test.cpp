@@ -193,6 +193,7 @@ Memory make_wire(const std::vector<FileAction>& actions) {
 
 bool same(const Plan& a, const Plan& b) {
   if (a.attrs.pgroup != b.attrs.pgroup || a.attrs.sigdefault != b.attrs.sigdefault ||
+      a.attrs.start_suspended != b.attrs.start_suspended || a.attrs.setexec != b.attrs.setexec ||
       a.attrs.sigmask != b.attrs.sigmask ||
       a.attrs.cloexec_default != b.attrs.cloexec_default ||
       a.actions.size() != b.actions.size())
@@ -690,6 +691,58 @@ bool field_ranges() {
   for (uint64_t clamp : {4ull, 0x100000000ull, ~0ull}) {
     auto m = Memory::valid();
     m.put64(Attr + 80, clamp);
+    REJECTS(m, d::ENOTSUP_);
+  }
+  // 26B131 xpcproxy -> desktop application. No executable name is needed
+  // to select the ABI. Keep validation of the adjacent limits and mirrors.
+  {
+    constexpr auto ports = Attr + 0x200, policy = Attr + 0x300;
+    Memory m;
+    m.default_attr(Attr, AttrSize27);
+    m.put16(Attr, 0x40c2);
+    m.put64(Attr + 40, 0xfe);
+    m.put16(Attr + 64, 0x8000);
+    m.put32(Attr + 68, 30);
+    m.put32(Attr + 88, 2);
+    m.put32(Attr + 108, 1);
+    m.put32(Attr + 128, 5);
+    m.put32(Attr + 152, 6);
+    m.put(Attr + 168, 3, 1);
+    m.put32(Attr + 184, 0x7fffffff);
+    m.put64(Attr + 200, ports);
+    m.put64(Attr + 208, policy);
+    m.pair(1, Header + 3 * Record, Files);
+    m.file_count(4, 3);
+    for (int fd = 0; fd < 3; ++fd)
+      write_action(m, fd, make_action(FileActionKind::Open, fd, -1,
+                                      fd ? 0x20002 : 0x20000, 0, "/dev/null"));
+    m.pair(2, 56, ports);
+    m.put32(ports, 2);
+    m.put32(ports + 4, 2);
+    m.put32(ports + 8, 2);
+    m.put32(ports + 16, 0x6403);
+    m.put32(ports + 32, 3);
+    m.put32(ports + 40, 0x6503);
+    m.pair(3, 296, policy);
+    m.put32(policy, 2);
+    m.put32(policy + 4, 2);
+    Plan p;
+    if (PARSES(m, p)) {
+      CHECK(p.attrs.start_suspended && p.attrs.setexec && p.attrs.cloexec_default);
+      CHECK(p.attrs.pgroup == 0 && p.requested_platform == 1 && p.actions.size() == 3);
+      CHECK(p.attrs.jetsam_priority == 30 && p.audit_ports.size() == 1 && p.watch_ports.size() == 1);
+    }
+    for (size_t offset : {128u, 132u, 136u, 140u, 144u, 152u, 168u, 172u, 176u}) {
+      auto bad = m;
+      bad.put(Attr + offset, 0xff, 1);
+      REJECTS(bad, d::ENOTSUP_);
+    }
+    m.put32(Attr + 128, 1);
+    REJECTS(m, d::ENOTSUP_);
+    m.put32(Attr + 152, 0);
+    m.put16(Attr, 0x40);
+    if (PARSES(m, p)) CHECK(!p.attrs.start_suspended);
+    m.put16(Attr, 0x80);
     REJECTS(m, d::ENOTSUP_);
   }
   // launchd -> xpcproxy for UI processes: PRIO_DARWIN_ROLE_UI is a

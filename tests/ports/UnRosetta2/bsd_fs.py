@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ SYS_OPEN = 5
 SYS_CLOSE = 6
 SYS_WAIT4 = 7
 SYS_GETPID = 20
+SYS_KILL = 37
 SYS_DUP = 41
 SYS_PIPE = 42
 SYS_READLINK = 58
@@ -41,11 +43,15 @@ SYS_SEM_WAIT, SYS_SEM_TRYWAIT, SYS_SEM_POST = 271, 272, 273
 SYS_STAT64 = 338
 SYS_FSTAT64 = 339
 SYS_KQUEUE, SYS_KEVENT = 362, 363
+SYS_PID_RESUME = 434
 SYS_GUARDED_OPEN, SYS_GUARDED_CLOSE, SYS_GUARDED_KQUEUE = 441, 442, 443
 SYS_FACCESSAT = 466
 SYS_PERSONA = 494
 SYS_GETENTROPY = 500
 SYS_PROC_INFO_EXTENDED_ID = 545
+
+SUSPENDED_APP = "/bin/watch-setexec-suspended"
+CONTINUED_APP = "/bin/watch-setexec-sigcont"
 
 
 def sub_imm(a: guest.Arm64, rd: int, rn: int, imm: int) -> None:
@@ -548,8 +554,11 @@ def inherited_app() -> bytes:
     return a.assemble()
 
 
-def exec_watch(setexec: bool) -> bytes:
-    """Hold the child on a pipe before and after replacement, so only EXEC can wake us."""
+def exec_watch(setexec: bool, *, resume: int | None = None) -> bytes:
+    """Register before replacement, then test the pipe or START_SUSPENDED gate."""
+    suspended = resume is not None
+    if suspended and not setexec:
+        raise ValueError("START_SUSPENDED requires posix_spawn")
     a = guest.Arm64()
     sub_imm(a, 31, 31, 512)
     call(a, SYS_PIPE)
@@ -577,7 +586,7 @@ def exec_watch(setexec: bool) -> bytes:
         vm.store(a, 31, 256, 16)
         a.add_imm(9, 31, 160)
         a.emit(0xF9000FE9)  # str x9,[sp,#24]
-        vm.store(a, 31, 0x40, 160)  # POSIX_SPAWN_SETEXEC
+        vm.store(a, 31, 0xC0 if suspended else 0x40, 160)  # SETEXEC [+ START_SUSPENDED]
         a.mov_reg(1, 0)
         a.movz(0, 0)
         a.add_imm(2, 31, 16)
@@ -593,7 +602,8 @@ def exec_watch(setexec: bool) -> bytes:
     a.label("parent")
     a.mov_reg(19, 0)
     a.emit(0xF90003E0)  # kevent.ident = child pid
-    vm.store(a, 31, (0x20000000 << 32) | 0x21FFFB, 8)  # NOTE_EXEC, ADD|CLEAR, PROC
+    notes = 0x20000000 | (0x80000000 if suspended else 0)  # NOTE_EXEC [+ NOTE_EXIT]
+    vm.store(a, 31, (notes << 32) | 0x21FFFB, 8)  # ADD|CLEAR, PROC
     vm.store(a, 31, 0, 16)
     vm.store(a, 31, 0x5637, 24)
     call(a, SYS_KQUEUE)
@@ -605,29 +615,63 @@ def exec_watch(setexec: bool) -> bytes:
         a.movz(reg, 0)
     call(a, SYS_KEVENT)
     vm.success(a, "register")
-    for phase in (0, 1):
+
+    def send_bytes(count: int) -> None:
         a.movz(0, 4)
         a.add_imm(1, 31, 0)
-        a.movz(2, 1)
+        a.movz(2, count)
         call(a, SYS_WRITE)
-        vm.success(a, "pipe", 1)
-        if not phase:
-            vm.store(a, 31, 3, 64)
-            vm.store(a, 31, 0, 72)
-            a.movz(0, 5)
+        vm.success(a, "pipe", count)
+
+    def wait_event(seconds: int, nanoseconds: int) -> None:
+        vm.store(a, 31, seconds, 64)
+        vm.store(a, 31, nanoseconds, 72)
+        a.movz(0, 5)
+        a.movz(1, 0)
+        a.movz(2, 0)
+        a.add_imm(3, 31, 32)
+        a.movz(4, 1)
+        a.add_imm(5, 31, 64)
+        call(a, SYS_KEVENT)
+
+    # Each image reads one byte. Preload both for START_SUSPENDED so the
+    # replacement can exit immediately if the kernel ignores the flag.
+    send_bytes(2 if suspended else 1)
+    wait_event(3, 0)
+    vm.success(a, "event", 1)
+    a.ldr64(9, 31, 32)
+    a.cmp_reg(9, 19)
+    a.b_cond(guest.COND_NE, "event")
+    a.emit(0xB9402FE9)  # ldr w9,[sp,#44]: fflags
+    vm.equals(a, 9, 0x20000000, "event")  # reject coalesced NOTE_EXIT
+    vm.check_word(a, 31, 56, 0x5637, "event")
+    if suspended:
+        if resume == SYS_KILL:
+            # Existence probes must find a suspended process without waking it.
+            a.mov_reg(0, 19)
             a.movz(1, 0)
-            a.movz(2, 0)
-            a.add_imm(3, 31, 32)
-            a.movz(4, 1)
-            a.add_imm(5, 31, 64)
-            call(a, SYS_KEVENT)
-            vm.success(a, "event", 1)
-            a.ldr64(9, 31, 32)
-            a.cmp_reg(9, 19)
-            a.b_cond(guest.COND_NE, "event")
-            a.emit(0xB9402FE9)  # ldr w9,[sp,#44]: fflags
-            vm.equals(a, 9, 0x20000000, "event")
-            vm.check_word(a, 31, 56, 0x5637, "event")
+            a.movz(2, 1)
+            call(a, SYS_KILL)
+            vm.success(a, "resume")
+        # A single WNOHANG immediately after NOTE_EXEC could win the race
+        # against an unsuspended child. Give it time to run, then check again
+        # via wait4 in case an exit notification was missed.
+        wait_event(0, 500_000_000)
+        vm.success(a, "early_exit", 0)
+        a.mov_reg(0, 19)
+        a.movz(1, 0)
+        a.movz(2, 1)  # WNOHANG
+        a.movz(3, 0)
+        call(a, SYS_WAIT4)
+        vm.success(a, "early_exit", 0)
+        a.mov_reg(0, 19)
+        if resume == SYS_KILL:
+            a.movz(1, 19)  # Darwin SIGCONT
+            a.movz(2, 1)
+        call(a, resume)
+        vm.success(a, "resume")
+    else:
+        send_bytes(1)
     a.mov_reg(0, 19)
     a.add_imm(1, 31, 80)
     vm.store(a, 31, 0, 80)
@@ -635,11 +679,19 @@ def exec_watch(setexec: bool) -> bytes:
     a.movz(3, 0)
     call(a, SYS_WAIT4)
     vm.success(a, "wait", None)
+    if suspended:
+        a.cmp_reg(0, 19)
+        a.b_cond(guest.COND_NE, "wait")
     vm.check_word(a, 31, 80, 23 << 8, "wait")
     guest.emit_exit(a, 0)
     for status, label in enumerate(("pipe", "fork", "register", "event", "wait"), 73):
         a.label(label)
         guest.emit_exit(a, status)
+    if suspended:
+        a.label("early_exit")
+        guest.emit_exit(a, 80)
+        a.label("resume")
+        guest.emit_exit(a, 81)
     a.label("target")
     a.raw(b"/bin/exec-child\0")
     return a.assemble()
@@ -681,6 +733,8 @@ def build_root(root: Path) -> None:
         ("bin/inherited", image(inherited_app())),
         ("bin/watch-exec", image(exec_watch(False))),
         ("bin/watch-setexec", image(exec_watch(True))),
+        (SUSPENDED_APP.lstrip("/"), image(exec_watch(True, resume=SYS_PID_RESUME))),
+        (CONTINUED_APP.lstrip("/"), image(exec_watch(True, resume=SYS_KILL))),
         ("bin/exec-child", image(exec_child())),
         ("usr/lib/dyld", dyld),
         ("test.txt", b"vfs-ok!\n"),
@@ -694,6 +748,21 @@ def build_root(root: Path) -> None:
     os.symlink("missing", root / "dangling")
 
 
+def run_suspended(command: list[str], *, timeout: float, **options) -> subprocess.CompletedProcess:
+    # If NOTE_EXEC or resume fails, the suspended child can outlive the
+    # runner and keep its output pipes open. Isolate just this test's group.
+    with subprocess.Popen(command, start_new_session=True, **options) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, required=True)
@@ -703,16 +772,17 @@ def main(argv: list[str] | None = None) -> int:
         root = Path(tmp)
         build_root(root)
         for app, writable in (("/bin/app", "0"), ("/bin/maps", "1"), ("/bin/guarded", "0"),
-                              ("/bin/watch-exec", "0"), ("/bin/watch-setexec", "0")):
+                              ("/bin/watch-exec", "0"), ("/bin/watch-setexec", "0"),
+                              (SUSPENDED_APP, "0"), (CONTINUED_APP, "0")):
+            run = run_suspended if app in (SUSPENDED_APP, CONTINUED_APP) else subprocess.run
             try:
-                proc = subprocess.run(
+                proc = run(
                     [str(args.runner), "--root", str(root), "--", app],
                     env={**os.environ, "CIDER_ARM64E_WRITABLE_ROOT": writable},
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     timeout=args.timeout,
-                    check=False,
                 )
             except subprocess.TimeoutExpired:
                 print(f"FAIL bsd_fs {app}: timed out")
@@ -728,7 +798,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print("PASS bsd_fs: proc_info_extended_id/open locks/fcntl/read/fstat64/lseek/close/EROFS/"
               "stat64/readlink/O_SEARCH/faccessat/getentropy/shm/sem/mmap/guarded fd/kqueue/fork/wait4/"
-              "NOTE_EXEC on execve and SETEXEC")
+              "NOTE_EXEC on execve and SETEXEC/START_SUSPENDED + pid_resume and SIGCONT")
         return 0
 
 

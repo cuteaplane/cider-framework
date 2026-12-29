@@ -699,7 +699,9 @@ bool is_bootstrap_tool(const char* path);
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 // Publish the new standalone dyld range at image commit. Only execve and
 // SETEXEC notify existing process watchers; initial spawn is not an exec.
-void publish_dyld(uint64_t addr, uint64_t size, bool notify_exec);
+// A translated SETEXEC may also need to acquire a launch hold before
+// NOTE_EXEC. In that case return only after a matching resume.
+void publish_dyld(uint64_t addr, uint64_t size, bool notify_exec, bool start_suspended = false);
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.

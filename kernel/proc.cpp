@@ -1392,12 +1392,23 @@ static void* resume_warm_main(void*) {
   return nullptr;
 }
 
-void publish_dyld(uint64_t addr, uint64_t size, bool notify_exec) {
+static void wait_spawn_resume() {
+  while (true) {
+    uint32_t seq = self().suspend_seq.load();
+    if (__atomic_load_n(&self().suspend_count, __ATOMIC_ACQUIRE) <= 0) break;
+    shm::wait(&self().suspend_seq, seq, -1);
+  }
+}
+
+void publish_dyld(uint64_t addr, uint64_t size, bool notify_exec, bool start_suspended) {
   // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
   // execve/SETEXEC) visible before waking a START_SUSPENDED parent or entering guest code.
   Wakes w;
   {
     shm::Hold h(g->lock);
+    // Install the hold under the same lock as NOTE_EXEC publication.
+    // A watcher can resume us as soon as the notification becomes visible.
+    if (start_suspended) __atomic_add_fetch(&self().suspend_count, 1, __ATOMIC_RELEASE);
     self().dyld = {addr, size, false};
     if (notify_exec) {
       // XNU resets requested suppression policy on exec while keeping task_role inherited
@@ -1412,6 +1423,7 @@ void publish_dyld(uint64_t addr, uint64_t size, bool notify_exec) {
   }
   w.send();
   shm::futex_wake_all(&self().spawn_state);
+  if (start_suspended) wait_spawn_resume();
 }
 
 static void set_assumed_identity(const Cred& cr);
@@ -1848,11 +1860,7 @@ static void clear_assumed_identity();
   }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
-  while (true) {
-    uint32_t seq = self().suspend_seq.load();
-    if (__atomic_load_n(&self().suspend_count, __ATOMIC_ACQUIRE) <= 0) break;
-    shm::wait(&self().suspend_seq, seq, -1);
-  }
+  wait_spawn_resume();
 
   // hdiutil's output supplies the shell arguments. Neither the spawn deadline nor
   // the suspended interval should include extracting or ejecting an image.

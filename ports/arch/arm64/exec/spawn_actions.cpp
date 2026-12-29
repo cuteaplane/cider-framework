@@ -32,7 +32,8 @@ constexpr size_t kFileHeader = 8, kFileRecord = 1040, kPathMax = 1024;
 constexpr size_t kMaxActions = 256;
 constexpr int32_t kFdLimit = 512;  // current guest VFS slot capacity
 constexpr uint16_t kSetPgroup = 0x2, kSetSigDefault = 0x4, kSetSigMask = 0x8;
-constexpr uint16_t kSetExec = 0x40, kCloexecDefault = 0x4000;
+constexpr uint16_t kSetExec = 0x40, kStartSuspended = 0x80, kCloexecDefault = 0x4000;
+constexpr uint32_t kPluginHost = 1, kDatalessPolicy = 4;
 constexpr uint64_t kCpuMonitorDefaults = 0xfe;  // PROC_POLICY_CPUMON_DEFAULTS
 constexpr uint32_t kDarwinRoleUserInit = 7;  // last PRIO_DARWIN_ROLE in sys/resource_private.h
 constexpr uint16_t kJetsamSet = 0x8000, kJetsamUseEffectivePriority = 0x1;
@@ -172,8 +173,13 @@ int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Plan&
     return d::EFAULT_;
   const uint16_t flags = le<uint16_t>(bytes, 0);
   if (flags & ~(kSetPgroup | kSetSigDefault | kSetSigMask | kSetExec |
-                kCloexecDefault))
+                kStartSuspended | kCloexecDefault))
     return d::ENOTSUP_;
+  // The SETEXEC publication point can install the hold before NOTE_EXEC.
+  // A creating spawn would also need a parent/child publication handshake.
+  const bool replace27 = size == kAttrSize27 && (flags & kSetExec);
+  if ((flags & kStartSuspended) && !replace27) return d::ENOTSUP_;
+  out.start_suspended = flags & kStartSuspended;
 
   // libsyscall mirrors descriptor pairs 2..8 in the attr tail. Only the
   // descriptor supplies addresses to follow. Never trust an extra pointer
@@ -198,8 +204,16 @@ int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Plan&
   // libsyscall initializes the obsolete coalition ID to 1 and unset limits/
   // subtypes to -1. A zero-initialized descriptor is also valid.
   if (!all(bytes, 16, 20) || le<uint64_t>(bytes, 56) > 1 ||
-      !all(bytes, 92, 14) || !all(bytes, 128, 20) ||
-      !all(bytes, 152, 4))
+      !all(bytes, 92, 14) || !all(bytes, 132, 16))
+    return d::ENOTSUP_;
+  // 26B131 xpcproxy passes psa_options and psa_dataless_iopolicy when
+  // starting an app. The plugin-host hint already matches the translated
+  // CPU configuration. The local VFS has no dataless file provider.
+  // Preserve the existing CPU policy and reject unknown option bits.
+  const uint32_t options = le<uint32_t>(bytes, 128);
+  const uint32_t dataless = le<uint32_t>(bytes, 152);
+  if ((!replace27 && options) || (options & ~(kPluginHost | kDatalessPolicy)) ||
+      dataless != ((options & kDatalessPolicy) ? 6u : 0u))
     return d::ENOTSUP_;
   // macOS 27 libsystem_kernel setters use +106 for CSM, +172 (u32) for
   // task security and +176 (u8) for sanitizers. The 248-byte ABI instead
@@ -222,7 +236,8 @@ int attributes(const GuestRead& read, std::span<const uint8_t> descriptor, Plan&
   // in the guest. +88 encodes PRIO_DARWIN_ROLE, not a Mach task_role_t.
   if (le<uint32_t>(bytes, 36) > 0x700 || le<uint64_t>(bytes, 80) > 3 ||
       le<uint32_t>(bytes, 88) > kDarwinRoleUserInit ||
-      le<uint32_t>(bytes, 148) > 0xf || bytes[168] > 1)
+      le<uint32_t>(bytes, 148) > 0xf ||
+      (bytes[168] > 1 && !(replace27 && bytes[168] == 3)))
     return d::ENOTSUP_;
 
   const uint16_t jetsam = le<uint16_t>(bytes, 64);
