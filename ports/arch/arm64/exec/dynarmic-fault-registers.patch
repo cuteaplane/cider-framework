@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/backend/x64/a64_interface.cpp
++++ b/dynarmic/backend/x64/a64_interface.cpp
+@@ -840,4 +840,8 @@
+             Optimization::NamingPass(ir_block);
+-            if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
++            // In this fork A64GetSetElimination keeps every register write
++            // visible at an intervening memory access. Forwarding later reads
++            // is still legal on the non-faulting path. Keep all abort checks.
++            if (conf.HasOptimization(OptimizationFlag::GetSetElimination) &&
++                (!conf.check_halt_on_memory_access || conf.page_table)) {
+                 Optimization::A64GetSetElimination(ir_block);
+                 Optimization::DeadCodeElimination(ir_block);

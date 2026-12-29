@@ -85,6 +85,44 @@ void fault_registers(uint32_t access, bool tagged) {
   }
 }
 
+// A W read leaves the high half of X intact. A W write clears it, even
+// when the next X read can reuse the result without a register reload.
+void mixed_width_registers() {
+  constexpr uint64_t data = code + page;
+  constexpr std::array<uint32_t, 8> ops{
+      0x2a0103e2, 0xaa0103e3,  // mov w2,w1; mov x3,x1
+      0x11000464, 0x91000485,  // add w4,w3,#1; add x5,x4,#1
+      0xf9400006,              // ldr x6,[x0]
+      0x110004c7, 0x910004c8,  // add w7,w6,#1; add x8,x6,#1
+      svc};
+  constexpr std::array<uint64_t, 1> value{0x11223344ffffffffULL};
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, Read, std::as_bytes(std::span(value)), -1, 0, Read}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (bool fault : {false, true, false}) {
+    assert(guest.protect(data, page, fault ? 0 : Read) == 0);
+    thread::CpuContext cpu{};
+    cpu.pc = code;
+    cpu.x.fill(UINT64_MAX);
+    cpu.x[0] = data;
+    cpu.x[1] = 0x87654321fffffffeULL;
+    const auto run = engine->run(guest, cpu, 32);
+    assert(run.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+    assert(cpu.pc == code + (fault ? 4 * sizeof(uint32_t) : sizeof(ops)));
+    assert(cpu.x[2] == 0xfffffffe && cpu.x[3] == cpu.x[1]);
+    assert(cpu.x[4] == 0xffffffff && cpu.x[5] == 0x100000000ULL);
+    assert(cpu.x[6] == (fault ? UINT64_MAX : value[0]));
+    assert(cpu.x[7] == (fault ? UINT64_MAX : 0));
+    assert(cpu.x[8] == (fault ? UINT64_MAX : value[0] + 1));
+  }
+}
+
 // Acquire-release LSE operations with X0 as address, X2 as operand and
 // X4 as old value (also expected value for CAS). Cover all scalar widths.
 void table_atomics() {
@@ -286,6 +324,7 @@ void exercise(uint64_t boundary) {
 }  // namespace
 
 int main() {
+  mixed_width_registers();
   table_atomics();
   for (bool tagged : {false, true})
     for (uint32_t op : {ldr_zero, str_q3, ldxr, ldadd, cas}) fault_registers(op, tagged);

@@ -68,13 +68,15 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     find_package(Git REQUIRED)
     set(_patches
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-page-tables.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-fault-registers.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-atomics.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch")
     set(_emitter backend/x64/a64_emit_x64.cpp)
     set(_files ${_emitter} backend/x64/a64_emit_x64.h interface/A64/config.h
                backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
     set(_memory_emitter backend/x64/a64_emit_x64_memory.cpp)
-    list(APPEND _files ${_memory_emitter})
+    set(_interface backend/x64/a64_interface.cpp)
+    list(APPEND _files ${_memory_emitter} ${_interface})
     set(_stage "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-stage")
     set(_include "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-include")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
@@ -88,8 +90,8 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     foreach(_file IN LISTS _files)
       configure_file("${_stage}/dynarmic/${_file}" "${_include}/dynarmic/${_file}" COPYONLY)
     endforeach()
-    # Compile the private emitters in place of the upstream translation units.
-    foreach(_source IN ITEMS ${_emitter} ${_memory_emitter})
+    # Compile the private copies in place of the upstream translation units.
+    foreach(_source IN ITEMS ${_emitter} ${_memory_emitter} ${_interface})
       set_source_files_properties("${dynarmic_SOURCE_DIR}/src/dynarmic/${_source}"
         TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY TRUE)
       target_sources(dynarmic PRIVATE "${_include}/dynarmic/${_source}")
