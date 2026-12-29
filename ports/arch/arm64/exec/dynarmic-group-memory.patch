@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016, 2022 MerryMage
+
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -326,4 +326,5 @@
+
+     // Memory access helpers
++    IR::Inst* EmitMemoryGroup(A64EmitContext& ctx, IR::Inst* first);
+     bool EmitPair(A64EmitContext& ctx, IR::Inst* high, IR::Inst* low, IR::Inst* address_add);
+     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -428,5 +428,14 @@
+
+         // Call the relevant Emit* member function.
+-        if (op == IR::Opcode::A64ReadMemory64 && std::next(iter) != block.end() &&
++        IR::Inst* last = nullptr;
++        if (op == IR::Opcode::A64ReadMemory64 || op == IR::Opcode::A64WriteMemory64 ||
++            op == IR::Opcode::A64ReadMemory32 || op == IR::Opcode::A64WriteMemory32 ||
++            op == IR::Opcode::A64ReadMemory128 || op == IR::Opcode::A64WriteMemory128) {
++            last = EmitMemoryGroup(ctx, inst);
++        }
++        if (last) {
++            iter = IR::Block::iterator{last};
++            inst = last;
++        } else if (op == IR::Opcode::A64ReadMemory64 && std::next(iter) != block.end() &&
+             EmitPair(ctx, inst, &*std::next(iter), nullptr)) {
+             inst = &*++iter;
+--- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -4,4 +4,5 @@
+  */
+
++#include <algorithm>
+ #include <array>
+ #include <cstring>
+@@ -20,4 +21,5 @@
+ #include <Zydis/Zydis.h>
+
++#include "dynarmic/frontend/A64/a64_types.h"
+ #include "dynarmic/ir/opcodes.h"
+ #include "dynarmic/ir/basic_block.h"
+@@ -447,4 +449,270 @@
+ }
+
++namespace {
++
++struct MemoryGroup {
++    static constexpr size_t max_accesses = 8;
++    struct Action {
++        IR::Inst* inst;
++        int disp;
++        int reg;  // For a Set, the source action until registers are assigned.
++    };
++    std::array<Action, 2 * max_accesses> actions{};
++    size_t count = 0, accesses = 0;
++    int lo = 0, hi = 0;  // Half-open span relative to the first access.
++
++    bool Match(IR::Block& block, IR::Inst* first, bool store, size_t bits);
++};
++
++bool MemoryGroup::Match(IR::Block& block, IR::Inst* first, bool store, size_t bits) {
++    using Op = IR::Opcode;
++    const auto op = first->GetOpcode();
++    const bool vec = bits == 128, word = bits == 32;
++    const auto bytes = static_cast<int>(bits / 8);
++    const auto get = vec ? Op::A64GetQ : word ? Op::A64GetW : Op::A64GetX;
++    const auto set = vec ? Op::A64SetQ : word ? Op::A64SetW : Op::A64SetX;
++    const auto plain_add = [](IR::Inst* i) {
++        return i->GetOpcode() == Op::Add64 && !i->GetArg(0).IsImmediate() &&
++               i->GetArg(1).IsImmediate() && i->GetArg(2).IsImmediate() && !i->GetArg(2).GetU1();
++    };
++    const auto origin = first->GetArg(1).GetInst();
++    const auto base = plain_add(origin) ? origin->GetArg(0).GetInst() : origin;
++    const u64 offset = base == origin ? 0 : origin->GetArg(1).GetU64();
++
++    // Up to eight values, the first address and two temporaries fit in
++    // the unpinned private allocator. Keep the original IR order, including
++    // intermediate writes to the register file on the callback path.
++    constexpr int max_span = 64;
++    size_t n = 0, scanned = 0;
++    for (auto it = IR::Block::iterator{first}; it != block.end() && scanned < 32; ++it, ++scanned) {
++        if (accesses == max_accesses || n == actions.size()) break;
++        auto* i = &*it;
++        const auto kind = i->GetOpcode();
++        if (kind == op) {
++            if (i->GetArg(store ? 3 : 2).GetAccType() != (vec ? IR::AccType::VEC : IR::AccType::NORMAL) ||
++                i->GetArg(1).IsImmediate()) break;
++            const auto addr = i->GetArg(1).GetInst();
++            if (addr != base && (!plain_add(addr) || addr->GetArg(0).GetInst() != base)) break;
++            const auto diff = static_cast<s64>((addr == base ? 0 : addr->GetArg(1).GetU64()) - offset);
++            // Differences wrap like A64 adds. A common residue modulo
++            // the access size lets one alignment test cover the whole run.
++            if (diff <= -max_span || diff >= max_span || diff % bytes) break;
++            const int lower = std::min(lo, static_cast<int>(diff));
++            const int upper = std::max(hi, static_cast<int>(diff) + bytes);
++            if (upper - lower > max_span) break;
++            lo = lower;
++            hi = upper;
++            actions[n++] = {i, static_cast<int>(diff), 0};
++            count = n;
++            ++accesses;
++        } else if (kind == Op::Add64 && plain_add(i) && i->GetArg(0).GetInst() == base &&
++                   i->UseCount() == 1 && !i->HasAssociatedPseudoOperation()) {
++            continue;  // Check its only use before folding below.
++        } else if (store && kind == get) {
++            continue;
++        } else if (store && kind == Op::A64SetSP && !i->GetArg(0).IsImmediate() &&
++                   i->GetArg(0).GetInst() == origin) {
++            actions[n++] = {i, 0, 0};
++        } else if (!store && kind == set && !i->GetArg(1).IsImmediate()) {
++            size_t source = 0;
++            while (source < n && actions[source].inst != i->GetArg(1).GetInst()) ++source;
++            if (source == n) break;
++            actions[n++] = {i, 0, static_cast<int>(source)};
++        } else {
++            break;
++        }
++    }
++    if (accesses < 2) return false;
++    const auto last = actions[count - 1].inst;
++    if (accesses == 2 && !word && first->GetArg(0).GetU64() == last->GetArg(0).GetU64()) {
++        return false;  // Keep EmitPair for single X/Q pairs.
++    }
++
++    // An add that looks like an address might be used as store data or
++    // escape this group. Only alias it if its sole use is a matched address.
++    for (auto it = IR::Block::iterator{first}; &*it != last; ++it) {
++        if (it->GetOpcode() == Op::Add64 &&
++            std::none_of(actions.begin(), actions.begin() + count, [&](const Action& a) {
++                return a.inst->GetOpcode() == op && a.inst->GetArg(1).GetInst() == &*it;
++            })) return false;
++    }
++    return true;
++}
++
++}  // namespace
++
++// Mapping changes in Cider happen between quanta. Share one translation
++// for a bounded run of accesses, retaining each load/store and its width.
++IR::Inst* A64EmitX64::EmitMemoryGroup(A64EmitContext& ctx, IR::Inst* first) {
++    using Op = IR::Opcode;
++    using Iter = IR::Block::iterator;
++    // PrivateBlockIndex requires a private JIT with split read/write tables.
++    if (!code.PrivateBlockIndex() || conf.fastmem_pointer || !conf.check_halt_on_memory_access ||
++        !conf.absolute_offset_page_table || conf.silently_mirror_page_table ||
++        conf.page_table_address_space_bits != 39 || conf.page_table_pointer_mask_bits ||
++        !conf.only_detect_misalignment_via_page_table_on_page_boundary ||
++        conf.very_verbose_debugging_output || ctx.IsSingleStep() || code.HostCallStack() ||
++        first->GetArg(1).IsImmediate()) {
++        return nullptr;
++    }
++    for (const auto reg : conf.pinned_regs) {
++        if (reg >= 0) return nullptr;
++    }
++    const auto op = first->GetOpcode();
++    const bool store = op == Op::A64WriteMemory64 || op == Op::A64WriteMemory32 || op == Op::A64WriteMemory128;
++    const bool vec = op == Op::A64ReadMemory128 || op == Op::A64WriteMemory128;
++    const bool word = op == Op::A64ReadMemory32 || op == Op::A64WriteMemory32;
++    const size_t bits = vec ? 128 : word ? 32 : 64;
++    if (!(conf.detect_misaligned_access_via_page_table & bits)) return nullptr;
++    MemoryGroup group;
++    if (!group.Match(ctx.block, first, store, bits)) return nullptr;
++    const auto last = group.actions[group.count - 1].inst;
++
++    // The only hoisted reads are of the JIT's X/W/Q file in a store run
++    // (no writes to these registers). Fold single-use address adds as
++    // aliases so the allocator still sees every use, including spills.
++    auto& alloc = ctx.reg_alloc;
++    const auto get = vec ? Op::A64GetQ : word ? Op::A64GetW : Op::A64GetX;
++    for (auto it = Iter{first}; &*it != last; ++it) {
++        if (it->GetOpcode() == Op::Add64) {
++            auto args = alloc.GetArgumentInfo(&*it);
++            alloc.DefineValue(&*it, args[0]);
++        } else if (it->GetOpcode() == get) {
++            if (vec) EmitA64GetQ(ctx, &*it);
++            else if (word) EmitA64GetW(ctx, &*it);
++            else EmitA64GetX(ctx, &*it);
++        } else {
++            continue;
++        }
++        alloc.EndOfAllocScope();
++    }
++    // Only the first effective address needs to stay live across the
++    // group. Retire the remaining read addresses before allocating outputs.
++    if (!store) {
++        for (size_t k = 1; k < group.count; ++k) {
++            if (group.actions[k].inst->GetOpcode() == op) alloc.GetArgumentInfo(group.actions[k].inst);
++        }
++        alloc.EndOfAllocScope();
++    }
++    Xbyak::Reg64 va;
++    for (size_t k = 0; k < group.count; ++k) {
++        auto& a = group.actions[k];
++        if (a.inst->GetOpcode() != op) {
++            alloc.GetArgumentInfo(a.inst);
++            if (!store) {
++                a.reg = group.actions[a.reg].reg;
++                if (!vec && a.inst->GetArg(0).GetA64RegRef() == A64::Reg::R30) x30_stored.reset();
++            }
++            continue;
++        }
++        if (!k || store) {
++            auto args = alloc.GetArgumentInfo(a.inst);
++            if (!k) va = alloc.UseGpr(args[1]);
++            if (store) {
++                a.reg = vec ? alloc.UseXmm(args[2]).getIdx() : alloc.UseGpr(args[2]).getIdx();
++                continue;
++            }
++        }
++        if (vec) {
++            const auto value = alloc.ScratchXmm();
++            a.reg = value.getIdx();
++            alloc.DefineValue(a.inst, value);
++        } else {
++            const auto value = alloc.ScratchGpr();
++            a.reg = value.getIdx();
++            alloc.DefineValue(a.inst, value);
++        }
++    }
++
++    // Allocate everything before the first branch, including any spills.
++    const auto abort = GenSharedLabel(), done = GenSharedLabel();
++    const auto cross = GenSharedLabel(), ready = GenSharedLabel();
++    const auto tmp = alloc.ScratchGpr(), bias = alloc.ScratchGpr();
++    const auto slot = [this, abort, store](Xbyak::Reg64 addr) {
++        code.shr(addr, int(page_bits));
++        code.test(addr, 0xf8000000u);  // Sign-extended mask for a 27-bit page index.
++        code.jnz(*abort, code.T_NEAR);
++        return qword[r14 + addr * sizeof(void*) + (store ? conf.writable_page_table_offset : 0)];
++    };
++    code.mov(bias, va);
++    code.mov(bias, slot(bias));
++    code.test(bias, bias);
++    code.jz(*abort, code.T_NEAR);
++    const auto host = bias + va;
++
++    // Unsigned (page offset + lo) <= page size - span rejects both
++    // underflow and overflow. No guest data has been touched yet.
++    code.mov(tmp.cvt32(), va.cvt32());
++    code.and_(tmp.cvt32(), u32(page_mask));
++    if (group.lo) code.add(tmp.cvt32(), group.lo);
++    code.cmp(tmp.cvt32(), u32(page_size - (group.hi - group.lo)));
++    code.ja(*cross, code.T_NEAR);
++    code.L(*ready);
++
++    // Walk the same IR actions on both paths. In particular, integer LDP
++    // reads high first and STP updates SP only after both stores succeed.
++    const auto emit = [=, this, &ctx](bool slow) {
++        for (size_t k = 0; k < group.count; ++k) {
++            const auto& a = group.actions[k];
++            if (a.inst->GetOpcode() != op) {
++                if (store) {
++                    code.mov(qword[r15 + JSO(sp)], va);
++                } else if (vec) {
++                    const auto reg = static_cast<size_t>(a.inst->GetArg(0).GetA64VecRef());
++                    code.movaps(xword[r15 + JSO(vec) + 16 * reg], Xbyak::Xmm{a.reg});
++                } else {
++                    const auto reg = static_cast<size_t>(a.inst->GetArg(0).GetA64RegRef());
++                    code.mov(qword[r15 + JSO(reg) + 8 * reg], Xbyak::Reg64{a.reg});
++                }
++            } else if (slow) {
++                const auto& callbacks = store ? write_fallbacks : read_fallbacks;
++                if (a.disp) code.lea(tmp, ptr[va + a.disp]);
++                code.call(callbacks.at(std::make_tuple(false, bits, (a.disp ? tmp : va).getIdx(), a.reg)));
++                EmitCheckMemoryAbort(ctx, a.inst, k + 1 == group.count ? done.get() : nullptr);
++            } else if (store) {
++                if (vec) code.movups(xword[host + a.disp], Xbyak::Xmm{a.reg});
++                else if (word) code.mov(dword[host + a.disp], Xbyak::Reg32{a.reg});
++                else code.mov(qword[host + a.disp], Xbyak::Reg64{a.reg});
++            } else {
++                if (vec) code.movups(Xbyak::Xmm{a.reg}, xword[host + a.disp]);
++                else if (word) code.mov(Xbyak::Reg32{a.reg}, dword[host + a.disp]);
++                else code.mov(Xbyak::Reg64{a.reg}, qword[host + a.disp]);
++            }
++        }
++    };
++    emit(false);
++    code.L(*done);
++    const size_t cold_bytes = 80 + 64 * group.accesses + 12 * (group.count - group.accesses);
++    const auto lo = group.lo, hi = group.hi;
++    ctx.deferred_emits.emplace_back([=, this] {
++        code.BeginCold(cold_bytes);
++        code.L(*cross);
++        // At most two pages can be involved. An aligned run has no
++        // individual straddling access. Recheck the adjacent VA and its
++        // own read/write entry before using the common non-zero bias.
++        code.test(va.cvt8(), u32(bits / 8 - 1));
++        code.jnz(*abort, code.T_NEAR);
++        if (lo < 0) {
++            Xbyak::Label next;
++            // A negative adjusted offset selects the preceding page.
++            code.test(tmp.cvt32(), tmp.cvt32());
++            code.lea(tmp, ptr[va + hi - 1]);
++            code.jns(next);
++            code.lea(tmp, ptr[va + lo]);
++            code.L(next);
++        } else {
++            code.lea(tmp, ptr[va + hi - 1]);
++        }
++        code.cmp(bias, slot(tmp));
++        code.je(*ready, code.T_NEAR);
++        code.L(*abort);
++        // Rebuild each full guest VA, including any tag. Check for a
++        // memory abort after each callback, before the next IR action.
++        emit(true);
++        code.EndCold();
++    });
++    return last;
++}
++
+ // Integer LDP reads high first. Integer STP and SIMD pairs access low,
+ // compute the upper address, then access high. Preserve that order on faults.

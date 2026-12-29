@@ -8,9 +8,11 @@ set(CIDER_UNROSETTA2_BACKEND "unicorn" CACHE STRING "ARM64 execution engine")
 set_property(CACHE CIDER_UNROSETTA2_BACKEND PROPERTY STRINGS unicorn dynarmic)
 option(CIDER_UNROSETTA2_NATIVE_BRIDGE "Build verified ARM64 bulk loop acceleration and probes" OFF)
 option(CIDER_UNROSETTA2_PROFILE "Build Linux x64 Dynarmic block mapping and CPU sampling" OFF)
-if(CIDER_UNROSETTA2_PROFILE AND NOT (CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic" AND
+option(CIDER_UNROSETTA2_GROUP_MEMORY "Group checked A64 accesses in the private x64 JIT" OFF)
+if((CIDER_UNROSETTA2_PROFILE OR CIDER_UNROSETTA2_GROUP_MEMORY) AND
+   NOT (CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic" AND
    CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
-  message(FATAL_ERROR "CIDER_UNROSETTA2_PROFILE requires Dynarmic on Linux x86_64")
+  message(FATAL_ERROR "CIDER_UNROSETTA2_PROFILE and CIDER_UNROSETTA2_GROUP_MEMORY require Dynarmic on Linux x86_64")
 endif()
 set(CIDER_UNROSETTA2_COMPARE_RUNNER "" CACHE FILEPATH
     "Optional runner of the other backend for cross-backend platform probes")
@@ -89,6 +91,9 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-compact-exits.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-constant-slots.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-dispatch.patch")
+    if(CIDER_UNROSETTA2_GROUP_MEMORY)
+      list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-group-memory.patch")
+    endif()
     if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-native-loops.patch")
       set(_native_loops ON)
@@ -281,6 +286,14 @@ if(CIDER_BUILD_TESTS)
     cider_add_arm_synthetic_test(unrosetta2_branch_budget
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/branch_budget_test.cpp")
     if(_x64_sources)
+      if(CIDER_UNROSETTA2_GROUP_MEMORY)
+        add_executable(unrosetta2_group_memory
+          "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/group_memory.cpp")
+        target_link_libraries(unrosetta2_group_memory PRIVATE dynarmic merry::mcl)
+        target_compile_options(unrosetta2_group_memory PRIVATE -UNDEBUG)
+        add_test(NAME unrosetta2_group_memory COMMAND unrosetta2_group_memory)
+        set_tests_properties(unrosetta2_group_memory PROPERTIES TIMEOUT 45)
+      endif()
       add_executable(unrosetta2_cycle_counter
         "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/cycle_counter_test.cpp")
       target_link_libraries(unrosetta2_cycle_counter PRIVATE dynarmic merry::mcl)
