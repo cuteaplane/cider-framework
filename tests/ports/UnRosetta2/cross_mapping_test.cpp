@@ -16,15 +16,22 @@ constexpr uint64_t page = arch::arm64::kPageSize;
 constexpr uint32_t rw = Read | Write;
 constexpr uint32_t svc = 0xd4001001;
 
+constexpr uint32_t ldr_zero = 0xf940001fu;  // ldr xzr,[x0]
+constexpr uint32_t str_q3 = 0x3d800003u;    // str q3,[x0]
+constexpr uint32_t ldxr = 0xc85f7c04u;      // ldxr x4,[x0]
+constexpr uint32_t ldadd = 0xf8220004u;     // ldadd x2,x4,[x0]
+constexpr uint32_t cas = 0xc8a47c01u;       // cas x4,x1,[x0]
+
 // Every value before the potential abort is overwritten later in the same
 // block. Forwarding reads must not move the earlier writes past the fault.
 // Even an unused read into XZR must still take the fault.
-void fault_registers(bool store) {
+void fault_registers(uint32_t access, bool tagged) {
+  const bool store = access != ldr_zero && access != ldxr;
   const std::array<uint32_t, 12> ops{
       0x52824681, 0x9100cc22,  // mov w1,#0x1234; add x2,x1,#0x33
       0xd10083ff, 0x4f02e743,  // sub sp,sp,#32; movi v3.16b,#0x5a
       0xeb01003f,              // cmp x1,x1
-      store ? 0x3d800003u : 0xf940001fu,  // str q3,[x0] or ldr xzr,[x0]
+      access,
       0xd2800121, 0xd2800102,  // mov x1,#9; mov x2,#8
       0x910083ff, 0x4f00e563,  // add sp,sp,#32; movi v3.16b,#11
       0xeb02003f, svc};        // cmp x1,x2; svc
@@ -39,15 +46,34 @@ void fault_registers(bool store) {
   guest.sp = data + page - 16;
   auto engine = create_engine(guest);
   assert(engine);
+  uint64_t value = 0;
   for (bool fault : {false, true, false}) {
     assert(guest.protect(data, page, fault ? (store ? Read : 0) : rw) == 0);
     thread::CpuContext cpu{};
     cpu.pc = code;
     cpu.sp = guest.sp;
-    cpu.x[0] = data;
+    cpu.x[0] = tagged ? data | 0xab00000000000000ULL : data;
     cpu.x[1] = UINT64_MAX;
+    cpu.x[4] = access == cas ? 0 : UINT64_MAX;
+    const auto saved = cpu.x[4];
     const auto run = engine->run(guest, cpu, 32);
+    if (access == ldadd || access == cas) {
+      uint64_t observed;
+      const auto* bytes = guest.translate(data, sizeof(observed), Read);
+      assert(bytes);
+      std::memcpy(&observed, bytes, sizeof(observed));
+      if (!fault) {
+        assert(cpu.x[4] == value);
+        if (access == ldadd) value += 0x1267;
+        else if (value == saved) value = 0x1234;
+      }
+      assert(observed == value);
+    }
     assert(run.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+    if (fault) {
+      assert(cpu.x[4] == saved);
+      assert(run.error && std::strstr(run.error, tagged ? "0xab00000100004000" : "0x100004000"));
+    }
     assert(cpu.pc == code + (fault ? 5 * sizeof(uint32_t) : sizeof(ops)));
     assert(run.pc == cpu.pc);
     assert(cpu.sp == guest.sp - (fault ? 32 : 0));
@@ -196,8 +222,8 @@ void exercise(uint64_t boundary) {
 }  // namespace
 
 int main() {
-  fault_registers(false);
-  fault_registers(true);
+  for (bool tagged : {false, true})
+    for (uint32_t op : {ldr_zero, str_q3, ldxr, ldadd, cas}) fault_registers(op, tagged);
   exercise(0x300004000);
   exercise(0x74815e8000);
   exercise(arch::arm64::kGuestAddressLimit - page);

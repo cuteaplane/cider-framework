@@ -214,7 +214,12 @@ class Callbacks final : public a64::UserCallbacks {
   AtomicResult MemoryAtomicCompareExchange(uint64_t address, size_t size, void* expected,
                                            const void* desired) override {
     uint8_t* p = guest_.translate(address & kTopByteMask, size, Read | Write);
-    if (!p) return AtomicResult::Abort;
+    if (!p) {
+      // Abort ends the CAS retry loop. The JIT also needs MemoryAbort
+      // to stop before writing the result or executing the next instruction.
+      memory_fault(address, size, Write);
+      return AtomicResult::Abort;
+    }
     if (std::memcmp(p, expected, size) != 0) {
       std::memcpy(expected, p, size);
       return AtomicResult::Mismatch;
@@ -358,8 +363,12 @@ class Callbacks final : public a64::UserCallbacks {
         return;
       }
     }
+    memory_fault(address, size, Mode);
+  }
+
+  void memory_fault(uint64_t address, size_t size, uint32_t mode) {
     std::snprintf(fault_storage, sizeof fault_storage, "%s at %#llx (size %zu)",
-                  Mode == Write ? "guest write fault" : "guest read fault",
+                  mode == Write ? "guest write fault" : "guest read fault",
                   static_cast<unsigned long long>(address), size);
     fault = fault_storage;
     jit->HaltExecution(HaltReason::MemoryAbort);
