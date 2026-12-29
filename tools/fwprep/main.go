@@ -90,6 +90,7 @@ func usage() {
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin
+       fwprep registry -mac-apfs-media REGISTRY.bin NEW.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
        fwprep job -root DIR [-packages] [-island-fill yes|no]

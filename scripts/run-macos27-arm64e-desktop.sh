@@ -28,6 +28,7 @@ REFRESH_HZ="${CIDER_REFRESH_HZ:-}"
 BUNDLE="${CIDER_ARM64E_BUNDLE:-$REPO_ROOT/work/arm64e-root-extras/reims-graphics.bundle}"
 EXTRA_CIDER=()
 EXTRA_LOWERS=()
+APFS_FWPREP=""
 LAUNCHD_ARGS=()
 
 # Parses WxH or WxH@PPI (the same syntax as Cider's --panel option) and keeps
@@ -71,6 +72,8 @@ usage: run-macos27-arm64e-desktop.sh [options] [-- extra launchd args]
   --extra-lower DIR  additional read-only overlay lower layer, repeatable;
                    placed before the main root and searched for required files
                    (e.g. --extra-lower work/partial-extra)
+  --apfs-media FWPREP  use this fwprep to add missing synthesized APFS media
+                   to a legacy Mac registry in a private overlay layer
   --net            share host network (default: unshare-net)
   --trace          enable UNROSETTA2_TRACE_SYSCALLS=1 in boot log
   --timeout SEC    wall timeout for the boot (default 90; 0 disables)
@@ -96,6 +99,9 @@ while [[ $# -gt 0 ]]; do
     --extra-lower)
       [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --extra-lower requires a directory" >&2; exit 2; }
       EXTRA_LOWERS+=("$2"); shift 2 ;;
+    --apfs-media)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --apfs-media requires fwprep" >&2; exit 2; }
+      APFS_FWPREP="$2"; shift 2 ;;
     --net) ENABLE_NET=1; shift ;;
     --trace) TRACE=1; shift ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
@@ -166,6 +172,20 @@ chmod 0700 "$STATE"
 # The overlay root gets its attributes from upperdir; 0755 keeps the guest /
 # traversable and passes the ARM64e session root mode check (no group/other w).
 chmod 0755 "$STATE/upper"
+
+# StorageKit needs a separate whole medium for each APFS container. Keep the
+# prepared registry out of both the source root and the persistent upperdir.
+media_layer=""
+if [[ -n "$APFS_FWPREP" ]]; then
+  registry=System/Library/Caches/idroid/registry.bin
+  if [[ -e "$STATE/upper/$registry" || -L "$STATE/upper/$registry" ]]; then
+    echo "ERROR: existing upper registry would shadow --apfs-media, use a fresh --state" >&2
+    exit 2
+  fi
+  media_layer=$(mktemp -d "$STATE/apfs-media-XXXXXX")
+  mkdir -p "$media_layer/${registry%/*}"
+  "$APFS_FWPREP" registry -mac-apfs-media "$ROOT/$registry" "$media_layer/$registry"
+fi
 
 # With --gpu-direct, give Cider a prepared private session directory so it can
 # bind --panel-socket (which cli.cpp only accepts with --session-dir). When the
@@ -312,8 +332,11 @@ wrap+=(
 for layer in "${EXTRA_LOWERS[@]}"; do
   wrap+=(--overlay-src "$layer")
 done
+wrap+=(--overlay-src "$ROOT")
+if [[ -n "$media_layer" ]]; then
+  wrap+=(--overlay-src "$media_layer")
+fi
 wrap+=(
-  --overlay-src "$ROOT"
   --overlay "$STATE/upper" "$STATE/work" "$OVERLAY_ROOT"
   --setenv PATH /usr/bin:/bin:/usr/sbin:/sbin
   --setenv HOME /var/root

@@ -1130,9 +1130,16 @@ func writeFileAtomicWithXattrs(path string, data []byte, mode os.FileMode, xattr
 
 func registryCmd(args []string) error {
 	fl := flag.NewFlagSet("registry", flag.ExitOnError)
+	media := fl.Bool("mac-apfs-media", false, "add synthesized APFS media to a legacy Mac registry in a new overlay file")
 	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
 	camera := fl.Bool("camera", false, "include the experimental D27 camera and preview scaler in an output registry")
 	fl.Parse(args)
+	if *media {
+		if *root != "" || *camera || fl.NArg() != 2 {
+			usage()
+		}
+		return macAPFSMedia(fl.Arg(0), fl.Arg(1))
+	}
 	if *root != "" {
 		if *camera || fl.NArg() > 1 {
 			usage()
