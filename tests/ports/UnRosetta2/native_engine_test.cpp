@@ -44,8 +44,7 @@ struct Machine {
     }
     std::memcpy(code + 32, &br19, 4);
     std::memcpy(code + stop - entry, &svc, 4);
-    // AArch64 caller used only by --bench. Restore arguments, BLR x19,
-    // decrement x20 and branch back until all 32 calls have returned.
+    // Restore arguments, BLR x19, decrement x20 and branch back.
     constexpr uint32_t caller[]{
         0xaa1503e0, 0xaa1603e1, 0xaa1703e2, 0xd63f0260,
         0xf1000694, 0x54ffff61, svc};
@@ -162,6 +161,22 @@ int main(int argc, char** argv) {
     return 0;
   }
   const char* mode = argc > 1 ? "intel" : "libc";
+  // Timing probes need the effective backend and PID even in the off
+  // case. They must not turn on per-call timing or counter reports.
+  assert(!setenv("CIDER_NATIVE_LOOP_STATS", "identity", 1));
+  for (const auto* selected : {"off", mode}) {
+    Capture capture;
+    Machine m(selected);
+    auto x = context(sites[0], m.in, 48000);
+    const auto r = m.engine->run(m.guest, x, 1536);
+    assert(r.stop == Stop::Budget && x.x[2] == 48000 - 8192);
+    m.engine.reset();
+    const auto log = capture.finish();
+    const auto identity = "[native-engine] host=" + std::to_string(getpid()) +
+                          " pid=" + std::to_string(m.guest.pid) + " path=" + selected + "\n";
+    assert(log.find(identity) != std::string::npos);
+    assert(log.find("[native-loop]") == std::string::npos);
+  }
   assert(!setenv("CIDER_NATIVE_LOOP_STATS", "1", 1));
   Machine ref("off"), fast(mode);
   for (unsigned i = 0; i < std::size(sites); ++i) {
@@ -190,6 +205,41 @@ int main(int argc, char** argv) {
   c.x[1] = src + capacity - 16;
   compare(ref, fast, c, 100000);  // preload faults after a successful store
   assert(!std::memcmp(fast.out + 64, fast.in + 64, 32));
+
+  // Decline at the entry, then keep taking the checked self-link. Compare
+  // every budget remainder on both a cold and a previously linked block.
+  // A fresh dispatch must check the entry again, even at the same X2.
+  for (const auto& s : sites) {
+    Machine plain("off"), declined(mode);
+    auto x = context(s, plain.in, 48000);
+    if (s.kind == LoopKind::move) x.x[1] = dst + 128;  // overlapping
+    else x.q[0][1] ^= 1;  // not a repeated byte
+    x.x[30] = stop;
+    Capture capture;
+    for (unsigned i = 0; i < 2 * s.cost; ++i)
+      compare(plain, declined, x, 256 * s.cost + i % s.cost);
+    declined.engine.reset();
+    const auto log = capture.finish();
+    assert(log.find("requests=" + std::to_string(2 * s.cost) + " hits=0 ") != std::string::npos);
+    const auto reason = s.kind == LoopKind::move ? " overlap=" : " pattern=";
+    assert(log.find(reason + std::to_string(2 * s.cost) + " ") != std::string::npos);
+  }
+  // An indirect call made after the previous call's tail is a fresh
+  // entry, even though both calls run within the same scheduler quantum.
+  {
+    Machine plain("off"), repeated(mode);
+    thread::CpuContext x{};
+    x.pc = entry + 64;
+    x.sp = dst + capacity;
+    x.x[19] = text + 0x1d60;
+    x.x[20] = 2;
+    x.x[21] = dst;
+    x.x[22] = src;
+    x.x[23] = 16384;
+    Capture capture;
+    compare(plain, repeated, x, 100000);
+    assert(capture.finish().find("requests=2 hits=2 ") != std::string::npos);
+  }
 
   // Fork a warm engine, then replace it in the child as for a staged exec.
   const pid_t pid = fork();
@@ -241,7 +291,9 @@ int main(int argc, char** argv) {
     auto r = other.engine->run(other.guest, x, 1536);
     assert(r.stop == Stop::Budget && x.x[2] == 48000 - 8192);
     other.engine.reset();
-    assert(capture.finish().find("[native-loop]") == std::string::npos);
+    const auto log = capture.finish();
+    assert(log.find(" path=off\n") != std::string::npos);
+    assert(log.find("[native-loop]") == std::string::npos);
   }
   // Invalidate and replace the verified page at the same VA. An old
   // registration must never supersede the new code.

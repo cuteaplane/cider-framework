@@ -534,7 +534,7 @@ class DynarmicEngine final : public Engine {
     if (loops_) {
       for (size_t i = 0; i < loops_->guards.size(); ++i) {
         auto& guard = loops_->guards[i];
-        config.bulk_loops[i] = {guard.pc, &guard.bypass, guard.minimum, guard.stride};
+        config.bulk_loops[i] = {guard.pc, &guard.bypass, guard.minimum};
       }
     }
 #endif

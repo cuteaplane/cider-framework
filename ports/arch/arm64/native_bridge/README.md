@@ -27,6 +27,7 @@ selects the path at engine creation, including each exec.
 | `CIDER_NATIVE_SHARED_MOVES=1` | Also replay aligned host-shared forward moves in libc mode |
 | `CIDER_NATIVE_LOOPS=intel` | A1 calls to the verified Intel 24H241 SSE leaves |
 | `CIDER_NATIVE_INTEL_DSC` | Main x86_64 cache path, with its sibling .01 file |
+| `CIDER_NATIVE_LOOP_STATS=identity` | Emit host PID, guest PID and selected path at engine creation, including off and fallback |
 | `CIDER_NATIVE_LOOP_STATS=1` | Collect CPU time and cumulative counters for active engines |
 
 Unknown modes, absent or unsupported caches and a mismatched ARM page
@@ -47,8 +48,10 @@ The desktop launcher inherits the host variables. It needs no new flags.
 * A UserDefined4 exit returns to the same quantum. The host charges only
   completed, taken iterations and reloads the resulting CPU state. Any
   residual budget and the final iteration go to Dynarmic. A decline records
-  X2 so the original block and decreasing back edges can execute without
-  requesting the same batch again. Each new quantum clears that hint.
+  X2 for one resumption. A direct link back to the same block descriptor
+  enters the original body after its guard. It still charges each iteration
+  and takes the ordinary budget exit. Calls from other blocks, indirect
+  targets and subsequent quanta recheck the guard.
 * Calls into libc and Intel require checked, non-overlapping private data.
   The original move range includes the live vector pair, preload and tail.
   Executable and split data mappings fall back. A decline has no write
@@ -96,6 +99,9 @@ python3 tests/ports/UnRosetta2/native_desktop.py \
 python3 tests/ports/UnRosetta2/native_desktop.py \
   --cider build/native-loops/upstream/cider --gpu build/gpu-linux/bin/gpu-host \
   --memory-at 78 --seconds 85 off libc intel intel libc off
+CIDER_NATIVE_SHARED_MOVES=1 python3 tests/ports/UnRosetta2/native_desktop.py \
+  --cider build/native-loops/upstream/cider --gpu build/gpu-linux/bin/gpu-host \
+  --apfs-media /path/to/fwprep --memory-at 78 --seconds 84 off libc libc off
 ```
 
 Use stats runs for attribution and separate runs without stats for timing.
@@ -108,6 +114,17 @@ declines. Both include timing overhead and exclude context save and reload.
 The m0–m3 and f0–f3 counters group move and fill requests by residual X2
 with boundaries at 8, 16 and 64 KiB. They count guarded requests, so short
 calls are absent and a long call may span multiple quanta.
+
+Timing runs use identity records without per-call clocks. The probe joins
+the guest PID from setexec with the engine's host PID inside the launcher
+namespace and the innermost NSpid of the launcher's Cider descendants.
+`services.json` sums sampled CPU seconds for live instances of each
+executable name. `processes.json` keeps their individual time series keyed
+by the same namespace PID as `hosts.json`, with the last guest PID,
+executable name and backend. An exec retains earlier process CPU time.
+For interval comparisons, subtract samples of the same process and check
+for gaps or restarts. A newly started process has its own counter. The
+probe rejects an enabled run with no evidence of the requested backend.
 
 Service milestones record the first observed successful setexec at 50 ms
 polling intervals. The first shown GPU present does not identify the login
@@ -151,3 +168,29 @@ The integrated microbenchmark on the same host gave 1667, 323 and 700 ns
 per 16 KiB writable-source copy for off, libc and Intel. At 1 KiB the
 figures were 129, 151 and 143 ns. These are medians of three runs pinned
 to one performance core. Keep acceleration opt-in.
+
+## Direct self-link experiment
+
+On `c0a475a9` the engine benchmark ran before and after the self-link
+change on CPU 4, alternating in ABBA order three times. Each cell below
+is the median of six runs in thread CPU ns per guest call.
+
+| Operation | libc before | libc after | Intel before | Intel after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB writable-source copy | 129.8 | 116.6 | 127.5 | 110.6 |
+| 1 KiB fill | 66.6 | 53.5 | 67.0 | 52.5 |
+| 16 KiB writable-source copy | 321.3 | 321.6 | 677.2 | 678.0 |
+
+The 1 KiB cases stay below the native threshold. Their original ARM
+loops avoid repeated guards. The 16 KiB cases already spend most of
+their iterations in a single native batch. The 64-byte writable-source
+libc results varied from 19.1 to 30.5 ns before and 18.8 to 29.4 ns
+after, with medians of 20.4 and 23.9 ns.
+
+One completed pair used the same patched binary with APFS media, full
+launchd and a 1440×900 GPU window. Off and libc with shared moves both
+recorded 104 setexec events, a black window at 55 s and a login screen
+at 57 s. Sampled CPU by 76 s was 270.87 and 275.73 s respectively.
+WindowServer used 7.35 and 6.99 CPU seconds between 64 and 76 s. This
+pair compares runtime modes. It cannot isolate the self-link change or
+establish a desktop speedup. The reverse pair was interrupted.

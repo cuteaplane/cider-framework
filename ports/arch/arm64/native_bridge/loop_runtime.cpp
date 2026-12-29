@@ -16,11 +16,24 @@ namespace cider::unrosetta2::native {
 
 std::unique_ptr<LoopRuntime> LoopRuntime::create(const Guest& guest) {
   const char* mode = std::getenv("CIDER_NATIVE_LOOPS");
-  if (!mode || (std::strcmp(mode, "libc") && std::strcmp(mode, "intel"))) return {};
-  ArmLoopRegistry registry;
-  if (!registry.bind_cache(guest)) return {};
   const char* stats = std::getenv("CIDER_NATIVE_LOOP_STATS");
   const bool trace = stats && !std::strcmp(stats, "1");
+  // The desktop probe correlates guest service names with /proc CPU
+  // samples even in the control run, without clocks around every JIT call.
+  auto identify = [&](const char* path) {
+    if (trace || (stats && !std::strcmp(stats, "identity")))
+      std::fprintf(stderr, "[native-engine] host=%d pid=%" PRIu64 " path=%s\n",
+                   getpid(), guest.pid, path);
+  };
+  if (!mode || (std::strcmp(mode, "libc") && std::strcmp(mode, "intel"))) {
+    identify("off");
+    return {};
+  }
+  ArmLoopRegistry registry;
+  if (!registry.bind_cache(guest)) {
+    identify("off");
+    return {};
+  }
   const auto path = !std::strcmp(mode, "intel") ? LoopPath::intel : LoopPath::libc;
   std::shared_ptr<const IntelImage> image;
   if (path == LoopPath::intel) {
@@ -28,11 +41,13 @@ std::unique_ptr<LoopRuntime> LoopRuntime::create(const Guest& guest) {
     std::string error;
     if (file && *file) image = IntelImage::load(file, error);
     if (!image) {
+      identify("off");
       if (trace) std::fprintf(stderr, "[native-loop] Intel disabled: %s\n",
                               error.empty() ? "missing CIDER_NATIVE_INTEL_DSC" : error.c_str());
       return {};
     }
   }
+  identify(mode);
   return std::unique_ptr<LoopRuntime>(new LoopRuntime(registry, std::move(image), path, trace));
 }
 
@@ -87,9 +102,8 @@ LoopResult LoopRuntime::run(Guest& guest, thread::CpuContext& cpu, uint64_t budg
   const auto size = cpu.x[2];
   const auto start = trace_ ? thread_ns() : 0;
   const auto result = bridge_.run_loop(registry_, guest, cpu, budget, policy_);
-  // On rejection, resume at the exact original PC. The generated guard
-  // lets the decreasing X2 sequence through until it reaches the tail.
-  // The same applies if only a fractional iteration of budget remains.
+  // The guard consumes this hint once on resume. Only a direct self-link
+  // may return to the original loop body without another entry check.
   guard->bypass = cpu.x[2];
   if (trace_) {
     const auto elapsed = thread_ns() - start;

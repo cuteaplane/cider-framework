@@ -13,7 +13,10 @@ import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[3]
-EXEC = re.compile(rb"spawn setexec ok path='[^']*/(WindowServer|loginwindow|SecurityAgent|Dock|Finder)'")
+EXEC = re.compile(rb"spawn setexec ok path='[^']*/([^'/]+)' pid=(\d+)")
+MILESTONES = {"WindowServer", "loginwindow", "SecurityAgent", "Dock", "Finder",
+              "storagekitd", "diskarbitrationd"}
+ENGINE = re.compile(rb"\[native-engine\] host=(\d+) pid=(\d+) path=(off|intel|libc)\b")
 SHOWN = re.compile(rb"frame: op=present surface=[1-9]\d* .*state=shown result=0 ns=(\d+(?:,\d+){6})")
 
 
@@ -30,15 +33,35 @@ def cider_pids(parent):
                 yield pid
 
 
-def cpu_sample(parent, latest):
+def cpu_sample(parent, latest, identities, tracked):
+    processes = {}
     for pid in cider_pids(parent):
         try:
             fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
         except OSError:
             continue
         # PID and start time distinguish reused PIDs. Exclude child CPU.
-        latest[pid, fields[19]] = int(fields[11]) + int(fields[12])
-    return round(sum(latest.values()) / os.sysconf("SC_CLK_TCK"), 3)
+        key = pid, fields[19]
+        latest[key] = int(fields[11]) + int(fields[12])
+        if key not in identities:
+            try:
+                line = next(s for s in Path(f"/proc/{pid}/status").read_bytes().splitlines()
+                            if s.startswith(b"NSpid:"))
+                identities[key] = int(line.split()[-1])
+            except (OSError, StopIteration):
+                continue
+        host = identities[key]
+        if host in tracked:
+            processes[host] = latest[key]
+    hz = os.sysconf("SC_CLK_TCK")
+    # Multiple instances (e.g. UserEventAgent) must not overwrite one another.
+    services = {}
+    for host, ticks in processes.items():
+        name = tracked[host]
+        services[name] = services.get(name, 0) + ticks
+    return (round(sum(latest.values()) / hz, 3),
+            {k: v / hz for k, v in services.items()},
+            {k: v / hz for k, v in processes.items()})
 
 
 def memory_snapshot(parent, detailed):
@@ -87,17 +110,21 @@ def boot(args, mode):
     wrapper.write_text('#!/bin/sh\n# SPDX-License-Identifier: GPL-3.0-or-later\n'
                        'exec "$CIDER_GPU_HOST" --trace-frames "$@"\n')
     wrapper.chmod(0o700)
-    env = dict(os.environ, CIDER_NATIVE_LOOPS=mode, CIDER_NATIVE_LOOP_STATS=str(int(args.stats)),
+    env = dict(os.environ, CIDER_NATIVE_LOOPS=mode, CIDER_NATIVE_LOOP_STATS="1" if args.stats else "identity",
                CIDER_GPU_HOST=str(args.gpu.resolve()), CIDER_GPU_DRAG_HZ="6", UNROSETTA2_TRACE_SPAWN="1")
     for key in ("CIDER_ARM64E_LAUNCHD_PROFILE", "CIDER_STATE_DIR", "UNROSETTA2_TRACE_SYSCALLS"):
         env.pop(key, None)
     cmd = [str(REPO / "scripts/run-macos27-arm64e-desktop.sh"), "--state", str(state),
            "--gpu-direct", "--panel-size", "1440x900", "--gpu", str(wrapper),
            "--cider", str(args.cider.resolve()), "--timeout", str(args.seconds)]
+    if args.apfs_media:
+        cmd.extend(["--apfs-media", str(args.apfs_media.resolve())])
     log = state / "logs/boot.log"
     marks = {}
     memory = None
     cpu, samples = {}, {}
+    guests, engines, identities, service_samples = {}, {}, {}, {}
+    process_samples = {}
     next_sample = 2
     position = 0
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -113,13 +140,26 @@ def boot(args, mode):
                                 break
                             position += len(line)
                             found = EXEC.search(line)
-                            if found and found[1].decode() not in marks:
-                                marks[found[1].decode()] = round((time.monotonic_ns() - start) / 1e9, 3)
-                                print(marks, flush=True)
+                            if found:
+                                name = found[1].decode(errors="replace")
+                                guests[int(found[2])] = name
+                                if name in MILESTONES and name not in marks:
+                                    marks[name] = round((time.monotonic_ns() - start) / 1e9, 3)
+                                    print(marks, flush=True)
+                            identity = ENGINE.search(line)
+                            if identity:
+                                engines[int(identity[1])] = (int(identity[2]), identity[3].decode())
                 time.sleep(0.05)
                 elapsed = (time.monotonic_ns() - start) / 1e9
                 if elapsed >= next_sample:
-                    samples[round(elapsed, 2)] = cpu_sample(proc.pid, cpu)
+                    tracked = {host: guests[pid] for host, (pid, _) in engines.items() if pid in guests}
+                    at = round(elapsed, 2)
+                    samples[at], service_samples[at], processes = cpu_sample(proc.pid, cpu, identities, tracked)
+                    for host, seconds in processes.items():
+                        pid, path = engines[host]
+                        record = process_samples.setdefault(host, {"cpu_s": {}})
+                        record.update(pid=pid, path=path, name=tracked[host])
+                        record["cpu_s"][at] = seconds
                     next_sample += 2
                 if args.memory_at and memory is None and elapsed >= args.memory_at:
                     memory = dict(at_s=round(elapsed, 3), **memory_snapshot(proc.pid, args.stats))
@@ -145,8 +185,12 @@ def boot(args, mode):
     if latest:
         (state / "hosts.json").write_text(json.dumps(latest, indent=2) + "\n")
     (state / "cpu.json").write_text(json.dumps(samples, indent=2) + "\n")
+    (state / "services.json").write_text(json.dumps(service_samples, indent=2) + "\n")
+    (state / "processes.json").write_text(json.dumps(process_samples, indent=2) + "\n")
     result = dict(mode=mode, shared_moves_enabled=mode == "libc" and env.get("CIDER_NATIVE_SHARED_MOVES") == "1",
                   stats=args.stats, seconds=args.seconds, status=proc.returncode,
+                  apfs_media=bool(args.apfs_media),
+                  engines=sum(path == mode for _, path in engines.values()),
                   stages_s=marks, shown=len(frames), reporting_hosts=len(latest), counters=counters,
                   memory=memory, sampled_cpu_s=list(samples.values())[-1] if samples else None,
                   execs=sum(b"spawn setexec ok" in line for line in lines),
@@ -154,6 +198,8 @@ def boot(args, mode):
                   waited_system_s=round(after.ru_stime - before.ru_stime, 3))
     print(json.dumps(result), flush=True)
     (state / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    if mode != "off" and not result["engines"] and not counters["hits"]:
+        raise SystemExit(f"no {mode} engine enabled, see {log}")
     if args.stats and mode != "off" and not counters["hits"]:
         raise SystemExit(f"no confirmed {mode} replacement, see {log}")
 
@@ -162,6 +208,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cider", required=True, type=Path)
     parser.add_argument("--gpu", required=True, type=Path)
+    parser.add_argument("--apfs-media", type=Path, help="fwprep binary for a private APFS registry layer")
     parser.add_argument("--output", type=Path, default=Path("/tmp"))
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--stats", action="store_true")

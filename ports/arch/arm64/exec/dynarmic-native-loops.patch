@@ -3,27 +3,35 @@
 # Copyright (c) 2016, 2018 MerryMage
 --- a/dynarmic/interface/A64/config.h
 +++ b/dynarmic/interface/A64/config.h
-@@ -380,4 +380,14 @@
+@@ -382,4 +382,13 @@
      std::uint64_t* inline_objc_miss_counter = nullptr;
 -
 +
 +    // Cider: private, nonpersistent A64 loop entry guards. A declined
-+    // batch runs the original block and its decreasing-count back edges.
++    // batch resumes once at the original block entry.
 +    struct BulkLoop {
 +        VAddr pc{};
 +        std::uint64_t* bypass{};
 +        std::uint32_t minimum{};
-+        std::uint32_t stride{};
 +    };
 +    std::array<BulkLoop, 4> bulk_loops{};
 +
      /// Internal use only
      bool very_verbose_debugging_output = false;
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -244,4 +244,5 @@
+     std::optional<IR::LocationDescriptor> pending_call;
+     std::optional<size_t> link_cycles;
++    const u8* bulk_loop_body = nullptr;
+     // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
+     std::vector<std::function<void()>> terminal_links, terminal_cold;
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -333,4 +333,32 @@
+@@ -336,4 +336,34 @@
      code.align(4);
      const u8* const entrypoint = code.getCurr();
++    bulk_loop_body = nullptr;
 +    // Guard the compiled entry itself so patched direct links, the
 +    // dispatcher and indirect branches all see the same boundary. The
 +    // original block remains intact for tails and rejected operations.
@@ -40,7 +48,7 @@
 +            code.mov(rax, reinterpret_cast<u64>(site.bypass));
 +            code.cmp(qword[rax], rcx);
 +            code.jne(request);
-+            code.sub(qword[rax], site.stride);
++            code.mov(qword[rax], 0);  // Consume only this resumption.
 +            code.jmp(original);
 +            code.L(request);
 +            code.mov(rax, site.pc);
@@ -49,8 +57,32 @@
 +            code.or_(dword[r15 + JSO(halt_reason)], static_cast<u32>(HaltReason::UserDefined4));
 +            code.ForceReturnFromRunCode();
 +            code.L(original);
++            bulk_loop_body = code.getCurr();
 +            break;
 +        }
 +    }
      if (g_bc_on && !ctx.IsSingleStep()) {
          if (!g_bc_counts) {
+@@ -3615,9 +3645,17 @@
+         }
+-
++
+-        patch_information.Add(terminal.next, PatchInformation::JG, code.getCurr());
+-        if (const auto next_bb = GetBasicBlock(terminal.next)) {
+-            EmitPatchJg(terminal.next, next_bb->entrypoint);
++        // Only this block's direct self-edge may skip its entry guard.
++        // X2 decreases on each taken iteration. A decline stays on ARM
++        // until the tail or the next dispatch. Use the very same signed
++        // budget test as the ordinary link, including its exhausted path.
++        if (bulk_loop_body && terminal.next == initial_location) {
++            code.jg(bulk_loop_body);
+         } else {
+-            EmitPatchJg(terminal.next);
++            patch_information.Add(terminal.next, PatchInformation::JG, code.getCurr());
++            if (const auto next_bb = GetBasicBlock(terminal.next)) {
++                EmitPatchJg(terminal.next, next_bb->entrypoint);
++            } else {
++                EmitPatchJg(terminal.next);
++            }
+         }
+     } else if (code.HostCallStack()) {
