@@ -68,5 +68,29 @@ int main() {
   CHECK(mem::prepare(out, guest, 0, 4, mem::Mode::write) == idroid::darwin::EFAULT_);
   uint32_t value = 0;
   CHECK(!out.copy_out(&value, sizeof(value)) && !mem::accessible(guest, UINT64_MAX - 1, 4, Read));
+  CHECK(!mem::read(guest, 0, nullptr, 0) && !mem::write(guest, 0, nullptr, 0));
+  CHECK(mem::read(guest, base + 4, nullptr, 4) == idroid::darwin::EFAULT_);
+  CHECK(mem::write(guest, base + 4, nullptr, 4) == idroid::darwin::EFAULT_);
+
+  // A warmed wait word must follow current permissions and backing. Across
+  // a guest page boundary, a denied suffix cannot publish even the prefix.
+  constexpr uint64_t edge = 2 * kPageSize;
+  std::array<uint8_t, 4> left{1, 2, 3, 4}, right{5, 6, 7, 8};
+  guest.mappings = {{edge - 4, edge, Read | Write, Read | Write, left.data()},
+                    {edge, edge + 4, Read, Read | Write, right.data()}};
+  std::array<uint8_t, 8> word{};
+  CHECK(!mem::read(guest, edge - 4, word.data(), word.size()));
+  CHECK((word == std::array<uint8_t, 8>{1, 2, 3, 4, 5, 6, 7, 8}));
+  word.fill(9);
+  CHECK(mem::write(guest, edge - 4, word.data(), word.size()) == idroid::darwin::EFAULT_);
+  CHECK((left == std::array<uint8_t, 4>{1, 2, 3, 4}));
+  CHECK(!mem::read(guest, edge, word.data(), 4) && word[0] == 5);
+  guest.mappings[1].protection = Write;
+  CHECK(mem::read(guest, edge, word.data(), 4) == idroid::darwin::EFAULT_);
+  CHECK(!mem::write(guest, edge - 4, word.data(), word.size()));
+  CHECK(left[0] == 5 && right[0] == 9);
+  guest.mappings[1].host = left.data();
+  guest.mappings[1].protection = Read;
+  CHECK(!mem::read(guest, edge, word.data(), 4) && word[0] == 5);
   std::puts("PASS: split X-only fetch, 560 permission/range cases, failed copies leave both sides unchanged");
 }

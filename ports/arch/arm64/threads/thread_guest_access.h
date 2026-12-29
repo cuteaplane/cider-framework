@@ -4,6 +4,7 @@
 #include "arch/arm64/vm/guest_memory_view.h"
 #include "darwin.h"
 
+#include <cstring>
 #include <new>
 
 namespace cider::unrosetta2::thread::memory {
@@ -44,12 +45,32 @@ inline int prepare(api::GuestCopyRange& out, const Guest& guest, uint64_t addr,
   }
   return 0;
 }
+
+// Workloop mirrors and wait words usually fit one page. Borrow the entire
+// checked range only for this copy. A page can still contain split mappings,
+// so a failed translation must fall back to validating all spans first.
 inline int read(const Guest& guest, uint64_t addr, void* dst, size_t size) {
+  if (!size) return 0;
+  if (!addr || !dst) return idroid::darwin::EFAULT_;
+  if (size <= kPageSize - addr % kPageSize) {
+    if (const auto* host = guest.translate(addr, size, Read)) {
+      std::memcpy(dst, host, size);
+      return 0;
+    }
+  }
   api::GuestCopyRange range;
   if (int err = prepare(range, guest, addr, size, Mode::read)) return err;
   return range.copy_in(dst, size) ? 0 : idroid::darwin::EFAULT_;
 }
 inline int write(const Guest& guest, uint64_t addr, const void* src, size_t size) {
+  if (!size) return 0;
+  if (!addr || !src) return idroid::darwin::EFAULT_;
+  if (size <= kPageSize - addr % kPageSize) {
+    if (auto* host = guest.translate(addr, size, Write)) {
+      std::memcpy(host, src, size);
+      return 0;
+    }
+  }
   api::GuestCopyRange range;
   if (int err = prepare(range, guest, addr, size, Mode::write)) return err;
   return range.copy_out(src, size) ? 0 : idroid::darwin::EFAULT_;
