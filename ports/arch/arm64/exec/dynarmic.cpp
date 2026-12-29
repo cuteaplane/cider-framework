@@ -5,6 +5,9 @@
 
 #include "backend.h"
 #include "arch/arm64/threads/thread_scheduler.h"
+#ifdef CIDER_DYNARMIC_NATIVE_LOOPS
+#include "arch/arm64/native_bridge/loop_runtime.h"
+#endif
 
 #include <dynarmic/common/fp/fpcr.h>
 #include <dynarmic/common/fp/fpsr.h>
@@ -526,6 +529,15 @@ class DynarmicEngine final : public Engine {
       config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
       config.only_detect_misalignment_via_page_table_on_page_boundary = true;
     }
+#ifdef CIDER_DYNARMIC_NATIVE_LOOPS
+    loops_ = native::LoopRuntime::create(guest);
+    if (loops_) {
+      for (size_t i = 0; i < loops_->guards.size(); ++i) {
+        auto& guard = loops_->guards[i];
+        config.bulk_loops[i] = {guard.pc, &guard.bypass, guard.minimum, guard.stride};
+      }
+    }
+#endif
     jit_ = std::make_unique<a64::Jit>(config);
     callbacks_.jit = jit_.get();
     fast_table_.set_jit(jit_.get());
@@ -556,8 +568,12 @@ class DynarmicEngine final : public Engine {
     callbacks_.fault_storage[0] = '\0';
     callbacks_.begin_quantum();
     callbacks_.ticks = budget;
+#ifdef CIDER_DYNARMIC_NATIVE_LOOPS
+    if (loops_)
+      for (auto& guard : loops_->guards) guard.bypass = 0;
+#endif
     while (callbacks_.ticks > 0) {
-      const auto reason = jit_->Run();
+      const auto reason = run_jit();
       if (callbacks_.fault) {
         save(context);
         return {api::ExecutionStop::Fault, callbacks_.fault,
@@ -568,6 +584,21 @@ class DynarmicEngine final : public Engine {
         return {api::ExecutionStop::Syscall, nullptr, context.pc};
       }
       if (reason == kInterpreted) continue;
+#ifdef CIDER_DYNARMIC_NATIVE_LOOPS
+      if (loops_ && reason == HaltReason::UserDefined4) {
+        // Run() already charged all preceding blocks. This internal exit
+        // neither consumes a syscall nor hands control to the scheduler.
+        save(context);
+        const auto batch = loops_->run(guest, context, callbacks_.ticks);
+        if (batch.status == native::Status::invalid_return || batch.ticks > callbacks_.ticks)
+          return {api::ExecutionStop::Fault, "invalid native loop return", context.pc};
+        if (batch.status == native::Status::completed) {
+          callbacks_.ticks -= batch.ticks;
+          load(context);
+        }
+        continue;
+      }
+#endif
       if (!!reason && !Dynarmic::Has(reason, HaltReason::CacheInvalidation)) {
         save(context);
         return {api::ExecutionStop::Fault, "unexpected Dynarmic halt", jit_->GetPC()};
@@ -579,6 +610,18 @@ class DynarmicEngine final : public Engine {
   }
 
  private:
+  HaltReason run_jit() {
+#ifdef CIDER_DYNARMIC_NATIVE_LOOPS
+    if (loops_ && loops_->tracing()) {
+      const auto start = native::LoopRuntime::thread_ns();
+      const auto reason = jit_->Run();
+      loops_->record_jit(guest_, native::LoopRuntime::thread_ns() - start);
+      return reason;
+    }
+#endif
+    return jit_->Run();
+  }
+
   void load(const thread::CpuContext& context) {
     jit_->SetRegisters(context.x);
     jit_->SetVectors(context.q);
@@ -610,6 +653,9 @@ class DynarmicEngine final : public Engine {
   FastTable fast_table_;
   Dynarmic::ExclusiveMonitor monitor_;
   uint64_t tpidr_el0_ = 0, tpidrro_el0_ = 0;
+#ifdef CIDER_DYNARMIC_NATIVE_LOOPS
+  std::unique_ptr<native::LoopRuntime> loops_;
+#endif
   std::unique_ptr<a64::Jit> jit_;
 };
 

@@ -17,6 +17,9 @@ enum class LoopKind { move, fill };
 class ArmLoopRegistry {
  public:
   bool bind(const Guest&, uint64_t page, std::string_view cache_uuid);
+  bool bind_cache(const Guest&);
+  struct Entry { uint64_t pc; LoopKind kind; };
+  std::array<Entry, 4> entries() const;
   bool match(const Guest&, uint64_t pc, LoopKind& kind) const;
 
  private:

@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016, 2018 MerryMage
+--- a/dynarmic/interface/A64/config.h
++++ b/dynarmic/interface/A64/config.h
+@@ -380,4 +380,14 @@
+     std::uint64_t* inline_objc_miss_counter = nullptr;
+-
++
++    // Cider: private, nonpersistent A64 loop entry guards. A declined
++    // batch runs the original block and its decreasing-count back edges.
++    struct BulkLoop {
++        VAddr pc{};
++        std::uint64_t* bypass{};
++        std::uint32_t minimum{};
++        std::uint32_t stride{};
++    };
++    std::array<BulkLoop, 4> bulk_loops{};
++
+     /// Internal use only
+     bool very_verbose_debugging_output = false;
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -333,4 +333,32 @@
+     code.align(4);
+     const u8* const entrypoint = code.getCurr();
++    // Guard the compiled entry itself so patched direct links, the
++    // dispatcher and indirect branches all see the same boundary. The
++    // original block remains intact for tails and rejected operations.
++    if (!ctx.IsSingleStep() && !conf.shared_translations && conf.enable_cycle_counting &&
++        !code.HostCallStack() && !PinnedHost(2)) {
++        for (const auto& site : conf.bulk_loops) {
++            if (!site.bypass || site.pc != ctx.Location().PC())
++                continue;
++            ctx.has_host_call = true;  // Engine-local pointer; never persist.
++            Xbyak::Label original, request;
++            code.mov(rcx, qword[r15 + JSO(reg) + 2 * sizeof(u64)]);
++            code.cmp(rcx, site.minimum);
++            code.jbe(original);
++            code.mov(rax, reinterpret_cast<u64>(site.bypass));
++            code.cmp(qword[rax], rcx);
++            code.jne(request);
++            code.sub(qword[rax], site.stride);
++            code.jmp(original);
++            code.L(request);
++            code.mov(rax, site.pc);
++            code.mov(qword[r15 + JSO(pc)], rax);
++            code.lock();
++            code.or_(dword[r15 + JSO(halt_reason)], static_cast<u32>(HaltReason::UserDefined4));
++            code.ForceReturnFromRunCode();
++            code.L(original);
++            break;
++        }
++    }
+     if (g_bc_on && !ctx.IsSingleStep()) {
+         if (!g_bc_counts) {

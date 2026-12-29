@@ -6,6 +6,7 @@ include("${CIDER_PORTS_DIR}/upstream/bsd/guest_bsd.cmake")
 include("${CIDER_PORTS_DIR}/host/linux/vm/host_shared_buffer.cmake")
 set(CIDER_UNROSETTA2_BACKEND "unicorn" CACHE STRING "ARM64 execution engine")
 set_property(CACHE CIDER_UNROSETTA2_BACKEND PROPERTY STRINGS unicorn dynarmic)
+option(CIDER_UNROSETTA2_NATIVE_BRIDGE "Build verified ARM64 bulk loop acceleration and probes" OFF)
 set(CIDER_UNROSETTA2_COMPARE_RUNNER "" CACHE FILEPATH
     "Optional runner of the other backend for cross-backend platform probes")
 
@@ -71,6 +72,10 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-fault-registers.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-atomics.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch")
+    if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
+      list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-native-loops.patch")
+      set(_native_loops ON)
+    endif()
     set(_emitter backend/x64/a64_emit_x64.cpp)
     set(_files ${_emitter} backend/x64/a64_emit_x64.h interface/A64/config.h
                backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
@@ -460,7 +465,10 @@ if(CIDER_BUILD_TESTS)
   endif()
 endif()
 
-option(CIDER_UNROSETTA2_NATIVE_BRIDGE "Build isolated Intel leaf calls and probes" OFF)
 if(CIDER_UNROSETTA2_NATIVE_BRIDGE)
   add_subdirectory(../arch/arm64/native_bridge native_bridge)
+  if(_native_loops)
+    target_compile_definitions(cider_unrosetta2_core PRIVATE CIDER_DYNARMIC_NATIVE_LOOPS=1)
+    target_link_libraries(cider_unrosetta2_core PRIVATE cider_arm64_native_bridge)
+  endif()
 endif()

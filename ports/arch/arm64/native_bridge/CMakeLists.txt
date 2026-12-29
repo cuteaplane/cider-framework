@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Standalone through P2. Only the differential probes link an ARM engine.
+# The bridge stays independent of Dynarmic. The engine owns each runtime.
 add_library(cider_arm64_native_bridge STATIC
-  arm_loop_registry.cpp arm_loop_state.cpp bulk_loop.cpp bulk_dispatch.cpp
+  arm_loop_registry.cpp arm_loop_state.cpp bulk_loop.cpp bulk_dispatch.cpp loop_runtime.cpp
   native_bridge.cpp native_abi.cpp native_memory.cpp bulk_memory.cpp
   intel_image.cpp export_trie.cpp replacement_registry.cpp)
 target_include_directories(cider_arm64_native_bridge PRIVATE "${CIDER_REPO_ROOT}/kernel")
@@ -37,6 +37,16 @@ set_tests_properties(unrosetta2_native_image_real unrosetta2_native_bulk_memory
   unrosetta2_native_bridge PROPERTIES LABELS "native;firmware" SKIP_RETURN_CODE 77)
 
 if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
+  if(_native_loops)
+    cider_add_arm_synthetic_test(unrosetta2_native_engine "${_src}/native_engine_test.cpp")
+    target_link_libraries(unrosetta2_native_engine PRIVATE cider_arm64_native_bridge)
+    add_test(NAME unrosetta2_native_engine_intel COMMAND unrosetta2_native_engine --intel)
+    add_test(NAME unrosetta2_native_engine_bench COMMAND unrosetta2_native_engine --bench)
+    set_tests_properties(unrosetta2_native_engine_bench PROPERTIES
+      LABELS "native;firmware;benchmark" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    set_tests_properties(unrosetta2_native_engine unrosetta2_native_engine_intel PROPERTIES
+      LABELS "native;firmware" SKIP_RETURN_CODE 77 TIMEOUT 30)
+  endif()
   foreach(_probe IN ITEMS bulk_bench loop_bench bulk_differential_test)
     set(_name unrosetta2_native_${_probe})
     cider_add_arm_kernel_test(${_name} cider_arm64_native_bridge
