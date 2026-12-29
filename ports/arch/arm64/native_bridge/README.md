@@ -24,6 +24,7 @@ selects the path at engine creation, including each exec.
 | --- | --- |
 | `CIDER_NATIVE_LOOPS=off` or unset | No runtime hooks |
 | `CIDER_NATIVE_LOOPS=libc` | Checked host memmove / memset |
+| `CIDER_NATIVE_SHARED_MOVES=1` | Also replay aligned host-shared forward moves in libc mode |
 | `CIDER_NATIVE_LOOPS=intel` | A1 calls to the verified Intel 24H241 SSE leaves |
 | `CIDER_NATIVE_INTEL_DSC` | Main x86_64 cache path, with its sibling .01 file |
 | `CIDER_NATIVE_LOOP_STATS=1` | Collect CPU time and cumulative counters for active engines |
@@ -48,10 +49,18 @@ The desktop launcher inherits the host variables. It needs no new flags.
   residual budget and the final iteration go to Dynarmic. A decline records
   X2 so the original block and decreasing back edges can execute without
   requesting the same batch again. Each new quantum clears that hint.
-* The original move range, including the live vector pair, preload and tail,
-  must fit checked non-overlapping private mappings. File-backed external,
-  shared, executable and split data mappings fall back. A decline has no
-  write effects. An invalid Intel return is a fault and must never be replayed.
+* Calls into libc and Intel require checked, non-overlapping private data.
+  The original move range includes the live vector pair, preload and tail.
+  Executable and split data mappings fall back. A decline has no write
+  effects. An invalid Intel return is a fault and must never be replayed.
+* Shared moves are disabled by default. When enabled, both spans must be
+  external shared mappings with valid identities, the required permissions
+  and 16-byte aligned loop addresses. Known overlaps still fall back.
+  Two independent views can alias even when their object IDs differ. A
+  dedicated SSE2 loop stores the live Q0 and Q1, then loads the next pair
+  in ARM order. It keeps the final preload for the next quantum. Shared
+  bytes never pass through either library. Shared fills stay on ARM.
+  The `shared_moves` and `shared_bytes` counters are subsets of the totals.
 * Fork inherits a private copy of the engine. Exec binds a fresh registry.
   A replaced code page invalidates the old match even at the same address.
   An unsupported image continues under the normal ARM engine.

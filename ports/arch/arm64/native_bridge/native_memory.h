@@ -23,7 +23,8 @@ struct MoveWindow {
   Borrow src, dst;
   uint64_t prefix = 0;
 };
+enum class Backing { private_memory, host_shared };
 MoveWindow move_window(const Guest&, uint64_t start, uint64_t dst,
-                       uint64_t next_src, uint64_t count);
+                       uint64_t next_src, uint64_t count, Backing = Backing::private_memory);
 
 }  // namespace cider::unrosetta2::native

@@ -49,4 +49,33 @@ int main() {
   assert(!std::memcmp(out + 64, in + 64, r.bytes));
   assert(c.x[1] == (0xcd00000000000000ULL | (src + 96 + 2048)));
   assert(c.x[3] == (0xaa00000000000000ULL | (dst + 64 + 2048)));
+
+  // Model the ledger flags independently of firmware. Neither mixed views
+  // nor ordinary anonymous shared mappings qualify for ordered replay.
+  auto ordered = force;
+  ordered.shared_moves = true;
+  auto& source = g.mappings.front();
+  auto& target = g.mappings.back();
+  std::memcpy(out, before.data(), kPageSize);
+  c = context(sites[0], in, 4096);
+  source.shared = source.external = true;
+  decline(c, Skip::mapping, ordered);
+  target.shared = true;
+  decline(c, Skip::mapping, ordered);
+  target.external = true;
+  decline(c, Skip::mapping, force);
+  decline(near, Skip::mapping, ordered);
+  auto partial = c;
+  partial.x[1] = src + kPageSize - 4096;
+  decline(partial, Skip::mapping, ordered);
+  decline(c, Skip::budget_or_tail, ordered, 5);
+  decline(f, Skip::pattern, ordered);
+  decline(context(sites[2], in, 4096), Skip::mapping, ordered);
+  c.q[0][0] ^= 0x1234;
+  const auto first = c.q[0];
+  r = execute_batch(bridge, LoopKind::move, g, c, 7, ordered);
+  assert(r.status == Status::completed && r.shared_move && r.bytes == 32 && r.ticks == 6);
+  assert(!std::memcmp(out + 64, first.data(), 16) && !std::memcmp(out + 80, in + 80, 16));
+  assert(!std::memcmp(c.q[0].data(), in + 96, 16) && !std::memcmp(c.q[1].data(), in + 112, 16));
+  assert(!std::memcmp(out + 96, before.data() + 96, kPageSize - 96));
 }

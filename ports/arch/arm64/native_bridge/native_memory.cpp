@@ -5,7 +5,8 @@
 
 namespace cider::unrosetta2::native {
 
-Borrow borrow(const Guest& guest, uint64_t tagged, uint64_t size, Access access) {
+static Borrow checked_span(const Guest& guest, uint64_t tagged, uint64_t size, Access access,
+                           Backing backing) {
   constexpr auto limit = arch::arm64::kGuestAddressLimit;
   const uint64_t va = tagged & 0x00ffffffffffffffULL;  // Same TBI as Dynarmic.
   if (!guest.memory_consistent() || !size || va >= limit || size > limit - va ||
@@ -16,8 +17,10 @@ Borrow borrow(const Guest& guest, uint64_t tagged, uint64_t size, Access access)
                              [](const Mapping& m, uint64_t v) { return m.end <= v; });
   // Check Guest::translate's single-mapping contract and the additional
   // backing restrictions from the same record, with just one lookup.
+  const bool shared = backing == Backing::host_shared;
   if (it == maps.end() || it->begin > va || size > it->end - va || !it->host ||
-      !(it->protection & access) || it->shared || it->external || !it->epoch || !it->object_id ||
+      !(it->protection & access) || it->shared != shared || it->external != shared ||
+      !it->epoch || !it->object_id ||
       (it->protection & Execute) || it->object_offset > UINT64_MAX - (va - it->begin))
     return {};
   const auto offset = it->object_offset + (va - it->begin);
@@ -26,16 +29,20 @@ Borrow borrow(const Guest& guest, uint64_t tagged, uint64_t size, Access access)
           bool(it->protection & Write)};
 }
 
+Borrow borrow(const Guest& guest, uint64_t tagged, uint64_t size, Access access) {
+  return checked_span(guest, tagged, size, access, Backing::private_memory);
+}
+
 MoveWindow move_window(const Guest& guest, uint64_t start, uint64_t dst,
-                       uint64_t next_src, uint64_t count) {
+                       uint64_t next_src, uint64_t count, Backing backing) {
   constexpr uint64_t limit = arch::arm64::kGuestAddressLimit;
   constexpr uint64_t mask = 0x00ffffffffffffffULL;
   if (dst < start || dst - start > limit - 64) return {};
   const uint64_t prefix = dst - start;
   if (count > limit - prefix - 64 || (next_src & mask) < prefix + 32) return {};
   const uint64_t length = prefix + count + 64;
-  return {borrow(guest, next_src - prefix - 32, length, Read),
-          borrow(guest, start, length, Write), prefix};
+  return {checked_span(guest, next_src - prefix - 32, length, Read, backing),
+          checked_span(guest, start, length, Write, backing), prefix};
 }
 
 bool Borrow::overlaps(const Borrow& other) const {

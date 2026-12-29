@@ -12,6 +12,7 @@ struct LoopResult {
   Status status;
   Skip skip;
   uint64_t bytes = 0, ticks = 0;
+  bool shared_move = false;
 };
 
 // Internal executor for an already matched site. Use NativeBridge::run_loop

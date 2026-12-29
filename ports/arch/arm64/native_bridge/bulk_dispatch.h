@@ -11,6 +11,7 @@ enum class LoopPath { libc, intel };
 struct LoopPolicy {
   LoopPath path = LoopPath::libc;
   uint64_t move_rw = 8192, move_ro = 2048, fill = 16384;
+  bool shared_moves = false;
 };
 
 struct Borrow;

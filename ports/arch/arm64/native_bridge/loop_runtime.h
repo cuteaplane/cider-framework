@@ -37,6 +37,7 @@ class LoopRuntime {
     int host = 0;
     uint64_t pid = 0, requests = 0, bytes = 0, ticks = 0;
     uint64_t jit_calls = 0, jit_ns = 0, bridge_ns = 0;
+    uint64_t shared_moves = 0, shared_bytes = 0;
     std::array<std::array<uint64_t, 4>, 2> sizes{};
     std::array<uint64_t, 4> hits{};
     std::array<uint64_t, 8> outcomes{};

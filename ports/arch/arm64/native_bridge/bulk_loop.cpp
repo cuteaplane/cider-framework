@@ -5,8 +5,32 @@
 #include "native_memory.h"
 
 #include <cstring>
+#include <emmintrin.h>
 
 namespace cider::unrosetta2::native {
+
+// Different host views can name the same physical bytes. Reproduce the two
+// vector stores followed by the two preloads of each ARM iteration, including
+// the last preload. Never compare, reread or reorder shared data via libc.
+static LoopResult shared_move(const MoveWindow& w, thread::CpuContext& cpu, LoopBatch batch) {
+  auto* out = w.dst.host + w.prefix;
+  const auto* next = w.src.host + w.prefix + 32;
+  __m128i q0, q1;
+  std::memcpy(&q0, cpu.q[0].data(), 16);
+  std::memcpy(&q1, cpu.q[1].data(), 16);
+  for (uint64_t i = 0; i < batch.bytes; i += 32) {
+    asm volatile("movdqu %0, (%2)\n\t"
+                 "movdqu %1, 16(%2)\n\t"
+                 "movdqu (%3), %0\n\t"
+                 "movdqu 16(%3), %1"
+                 : "+x"(q0), "+x"(q1) : "r"(out + i), "r"(next + i) : "memory");
+  }
+  uint8_t pair[32];
+  std::memcpy(pair, &q0, 16);
+  std::memcpy(pair + 16, &q1, 16);
+  commit_batch(cpu, batch, pair);
+  return {Status::completed, Skip::none, batch.bytes, batch.ticks, true};
+}
 
 LoopResult execute_batch(NativeBridge& bridge, LoopKind kind, Guest& guest,
                          thread::CpuContext& cpu, uint64_t budget, const LoopPolicy& policy) {
@@ -16,12 +40,17 @@ LoopResult execute_batch(NativeBridge& bridge, LoopKind kind, Guest& guest,
   const uint8_t* next_pair = nullptr;
   Status result;
   if (kind == LoopKind::move) {
-    const auto w = move_window(guest, x[0], x[3], x[1], x[2]);
+    auto w = move_window(guest, x[0], x[3], x[1], x[2]);
+    const bool shared = !w.src.host && !w.dst.host && policy.shared_moves &&
+                        policy.path == LoopPath::libc && !((x[1] | x[3]) & 15);
+    if (shared)
+      w = move_window(guest, x[0], x[3], x[1], x[2], Backing::host_shared);
     if (!w.src.host || !w.dst.host) return {Status::declined, Skip::mapping};
     if (w.src.overlaps(w.dst)) return {Status::declined, Skip::overlap};
     if (batch.bytes < (w.src.writable ? policy.move_rw : policy.move_ro))
       return {Status::declined, Skip::threshold};
 
+    if (shared) return shared_move(w, cpu, batch);
     const auto* in = w.src.host + w.prefix;
     auto* out = w.dst.host + w.prefix;
     next_pair = in + batch.bytes;

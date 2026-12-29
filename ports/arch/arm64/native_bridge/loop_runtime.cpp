@@ -44,6 +44,8 @@ LoopRuntime::LoopRuntime(ArmLoopRegistry registry, std::shared_ptr<const IntelIm
   // on the residual X2 after the original prologue, not the ABI size.
   policy_.move_ro = policy_.move_rw = path == LoopPath::intel ? 6144 : 3072;
   policy_.fill = path == LoopPath::intel ? 12288 : 7680;
+  const char* shared = std::getenv("CIDER_NATIVE_SHARED_MOVES");
+  policy_.shared_moves = path == LoopPath::libc && shared && !std::strcmp(shared, "1");
   const auto entries = registry_.entries();
   for (size_t i = 0; i < entries.size(); ++i) {
     const bool move = entries[i].kind == LoopKind::move;
@@ -99,6 +101,10 @@ LoopResult LoopRuntime::run(Guest& guest, thread::CpuContext& cpu, uint64_t budg
     ++stats_.outcomes[static_cast<size_t>(result.skip)];
     if (result.status == Status::completed) ++stats_.hits[guard - guards.begin()];
     stats_.bytes += result.bytes;
+    if (result.shared_move) {
+      ++stats_.shared_moves;
+      stats_.shared_bytes += result.bytes;
+    }
     stats_.ticks += result.ticks;
     if (std::has_single_bit(stats_.requests)) report();
   }
@@ -115,13 +121,15 @@ void LoopRuntime::report() const {
                " threshold=%" PRIu64 " backend=%" PRIu64
                " jit_ns=%" PRIu64 " bridge_ns=%" PRIu64
                " m0=%" PRIu64 " m1=%" PRIu64 " m2=%" PRIu64 " m3=%" PRIu64
-               " f0=%" PRIu64 " f1=%" PRIu64 " f2=%" PRIu64 " f3=%" PRIu64 "\n",
+               " f0=%" PRIu64 " f1=%" PRIu64 " f2=%" PRIu64 " f3=%" PRIu64
+               " shared_moves=%" PRIu64 " shared_bytes=%" PRIu64 "\n",
                s.host, s.pid, policy_.path == LoopPath::intel ? "intel" : "libc",
                s.requests, o[0], s.bytes, s.ticks, s.hits[0] + s.hits[1],
                s.hits[2] + s.hits[3], o[1], o[2], o[3], o[4], o[5], o[6], o[7],
                s.jit_ns, s.bridge_ns,
                s.sizes[0][0], s.sizes[0][1], s.sizes[0][2], s.sizes[0][3],
-               s.sizes[1][0], s.sizes[1][1], s.sizes[1][2], s.sizes[1][3]);
+               s.sizes[1][0], s.sizes[1][1], s.sizes[1][2], s.sizes[1][3],
+               s.shared_moves, s.shared_bytes);
 }
 
 }  // namespace cider::unrosetta2::native

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "native_arm_loop_fixture.h"
+#include "api/host_shared_buffer.h"
+#include "arch/arm64/native_bridge/native_memory.h"
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -86,11 +88,95 @@ struct Outcome {
   std::string error;
 };
 
+// Two distinct VM receipts may be aliases, even with disjoint virtual
+// addresses and different object IDs. Map real host views on both machines.
+void check_shared(NativeBridge& bridge, LoopPolicy policy, bool alias) {
+  using namespace cider::api;
+  using MP = MemoryProtection;
+  using Owner = std::unique_ptr<HostOwnedSharedBuffer>;
+  Guest g, baseline;
+  ArmLoopRegistry registry, original;
+  install(g, registry);
+  install(baseline, original);
+  VmError error;
+  auto create = [&] {
+    Owner owner;
+    assert(HostOwnedSharedBuffer::create(capacity, owner, error) == VmStatus::ok);
+    return owner;
+  };
+  auto map = [&](Guest& guest, Owner& input, Owner& output) {
+    uint64_t addr;
+    assert(guest.map_host_shared(*input, src, MP::read, true, addr, error) == VmStatus::ok);
+    assert(guest.map_host_shared(alias ? *input : *output, dst, MP::read | MP::write,
+                                 true, addr, error) == VmStatus::ok);
+    assert(!borrow(guest, src, capacity, Read).host && !borrow(guest, dst, capacity, Write).host);
+  };
+  auto in = create(), out = create(), ref_in = create(), ref_out = create();
+  map(g, in, out);
+  map(baseline, ref_in, ref_out);
+  auto oracle = create_engine(baseline);
+  auto equal = [&] {
+    return !std::memcmp(in->host_bytes().data(), ref_in->host_bytes().data(), capacity) &&
+           !std::memcmp(out->host_bytes().data(), ref_out->host_bytes().data(), capacity);
+  };
+  auto decline = [&](thread::CpuContext c, LoopPolicy p) {
+    auto before = c;
+    auto r = bridge.run_loop(registry, g, c, 600, p);
+    assert(r.status == Status::declined && r.skip == Skip::mapping && !r.ticks && !r.bytes);
+    assert(same(c, before) && equal());
+  };
+  auto c = context(sites[0], in->host_bytes().data(), 8192);
+  decline(c, policy);
+  policy.shared_moves = true;
+  if (policy.path == LoopPath::intel) {
+    decline(c, policy);
+    return;
+  }
+  auto bad = c;
+  ++bad.x[1];
+  decline(bad, policy);
+  bad = c;
+  bad.x[1] = src + capacity - 32;
+  decline(bad, policy);
+  bad = c;
+  bad.x[1] = UINT64_MAX - 15;
+  decline(bad, policy);
+  for (auto site : {sites[0], sites[1]}) {
+    for (int shift : {-64, -16, 0, 16, 32, 64}) {
+      for (size_t i = 0; i < capacity; ++i) {
+        in->host_bytes()[i] = ref_in->host_bytes()[i] = uint8_t(i * 17 + (i >> 7));
+        out->host_bytes()[i] = ref_out->host_bytes()[i] = 0xcc;
+      }
+      auto a = context(site, in->host_bytes().data(), 8192);
+      a.x[0] = dst + 128 + shift;
+      a.x[3] = a.x[0] + 64;
+      a.x[1] += 128;
+      a.q[0][0] ^= 0x12345678;  // The incoming pair is live, even if the source changed.
+      auto b = a;
+      for (unsigned budget : {6, 13, 599, 10000}) {
+        auto r = bridge.run_loop(registry, g, b, budget, policy);
+        assert(r.status == Status::completed && r.shared_move && r.ticks <= budget);
+        assert(r.ticks && r.ticks * 32 == r.bytes * site.cost);
+        assert(oracle->run(baseline, a, r.ticks).stop == Stop::Budget);
+        assert(same(a, b) && equal());
+      }
+      assert(a.x[2] == 32);
+    }
+  }
+  assert(!g.protect(dst, capacity, Read));
+  decline(c, policy);
+  assert(!g.protect(dst, capacity, Read | Write));
+  assert(!g.protect(src, kPageSize, 0));
+  decline(c, policy);
+}
+
 }  // namespace
 
 int main(int argc, char**) {
   const LoopPolicy force{argc > 1 ? LoopPath::intel : LoopPath::libc, 0, 0, 0};
   NativeBridge bridge(image(force.path));
+  check_shared(bridge, force, false);
+  check_shared(bridge, force, true);
   // Keep independent caches. Reusing the baseline JIT would warm the
   // epilogue for just one side, which can change guest FPSR on a cold link.
   Guest g, baseline;

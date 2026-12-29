@@ -141,11 +141,12 @@ def boot(args, mode):
     counters = {key: sum(x.get(key, 0) for x in latest.values()) for key in
                 ("requests", "hits", "bytes", "ticks", "move", "fill", "threshold",
                  "budget", "mapping", "overlap", "site", "pattern", "backend", "jit_ns", "bridge_ns",
-                 "m0", "m1", "m2", "m3", "f0", "f1", "f2", "f3")}
+                 "m0", "m1", "m2", "m3", "f0", "f1", "f2", "f3", "shared_moves", "shared_bytes")}
     if latest:
         (state / "hosts.json").write_text(json.dumps(latest, indent=2) + "\n")
     (state / "cpu.json").write_text(json.dumps(samples, indent=2) + "\n")
-    result = dict(mode=mode, stats=args.stats, seconds=args.seconds, status=proc.returncode,
+    result = dict(mode=mode, shared_moves_enabled=mode == "libc" and env.get("CIDER_NATIVE_SHARED_MOVES") == "1",
+                  stats=args.stats, seconds=args.seconds, status=proc.returncode,
                   stages_s=marks, shown=len(frames), reporting_hosts=len(latest), counters=counters,
                   memory=memory, sampled_cpu_s=list(samples.values())[-1] if samples else None,
                   execs=sum(b"spawn setexec ok" in line for line in lines),
