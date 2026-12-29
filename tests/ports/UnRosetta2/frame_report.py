@@ -376,6 +376,27 @@ class FrameReport(unittest.TestCase):
             path.write_text("down 7\n")
             self.assertEqual(invoke([], "--drag", str(path)).returncode, 2)
 
+    def test_window_edge_lags_submissions_and_keeps_motion_after_release(self):
+        # Upward movement. Two host completions occur before any sampled
+        # movement, and half of the distance is only seen after button up.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "drag.txt"
+            trace = ("edge 0 180 200\ndown 0.01\nedge 0.1 180 200\n"
+                     "edge 0.2 130 200\nedge 0.4 130 200\nup 0.41\n"
+                     "edge 0.5 130 200\nedge 0.6 80 200\nedge 0.7 80 200\n")
+            path.write_text(trace)
+            lines = [frame(1), frame(2, offset=40*MS)]
+            args = ("--drag", str(path), "--edge-travel", "100")
+            motion, = self.report(lines, *args)["edge_motion"]
+            self.assertEqual(motion["first_from_down_ms"], [90, 190])
+            self.assertEqual(motion["last_from_up_ms"], [90, 190])
+            self.assertEqual(motion["changes_per_drag_s"], 5)
+            self.assertEqual(motion["tracking_lag_ms"]["max"], 199)
+            # An occluded edge or truncated recording must not report fast motion.
+            for bad in (trace.replace("0.4 130", "0.4 160"), trace.split("edge 0.7")[0]):
+                path.write_text(bad)
+                self.assertEqual(invoke(lines, *args).returncode, 2)
+
     def test_completion_tail_includes_stalls_beyond_p99(self):
         # 101 intervals, slowest two span 100 + 300 ms. A reciprocal
         # percentile would miss the 300 ms stall.

@@ -270,6 +270,7 @@ Intel 这边也还有不少程序跑不起来。除了继续补齐 Darwin 接口
 
 - [iDroid](https://github.com/tiann/iDroid)：Cider 使用的 ikernel 及大量 Darwin 用户态实现。
 - [apfelkern](https://github.com/m1ga/apfelkern)：Cider 初期的 Intel macOS 桌面兼容及相关实现参考。
+- [WSM](https://github.com/teamCreating/wsm) 的桌面测试为菜单交互延迟的像素测量方法提供了参考。
 - reims-vgpu 和 metal2vulkan：图形虚拟化及 Metal 图形转译。
 - [dux-qml-common](https://github.com/duxlabs-dev/dux-qml-common)：启动器使用的 Material 3 Expressive 控件。
 

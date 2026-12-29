@@ -41,7 +41,7 @@ MARKER = re.compile(r"(?:^|\s)(frame(?:-reply|-pointer|-pointer-loss)?):\s*")
 BOOT_MARKER = re.compile(r"(?:^|\s)(frame-(?:swap|hid)):\s*")
 NOTES = [
     "Host completions count non-clear drawn (IDCP) or shown (COMPLETE) requests only.",
-    "No pixel changes, physical display timestamps or input-to-motion latency are measured.",
+    "Host completion timing alone does not measure pixel changes, scanout or input-to-motion latency.",
     "Swap intervals use wire swap_ns only. Adapter entry is after mobile connection lookup.",
     "Ready can be immediate. Post to observed includes scheduling and mutex reacquisition.",
     "IDCP permits source reuse. Its service timestamp measures neither GPU time nor scanout.",
@@ -77,6 +77,53 @@ def drag_bounds(path):
     if len(marks["down"]) != 1 or len(marks["up"]) != 1:
         raise ValueError("expected exactly one down and one up in drag file")
     return marks["down"][0], marks["up"][0]
+
+
+def edge_motion(path, bounds, travel):
+    """Sampled window position during a constant-speed, one-way drag."""
+    down, up = bounds
+    stamps, positions = [], []
+    height = None
+    with path.open() as stream:
+        for line in stream:
+            fields = line.split()
+            if fields[:1] != ["edge"]:
+                continue
+            if len(fields) != 4:
+                raise ValueError("expected edge <seconds> <y> <height>")
+            t, y, h = seconds(fields[1]), uint(fields[2]), uint(fields[3])
+            if y >= h or (stamps and (t <= stamps[-1] or height != h)):
+                raise ValueError("invalid edge order, position or height")
+            height = h
+            stamps.append(t)
+            positions.append(y)
+    if not stamps or stamps[0] > down or stamps[-1] <= up:
+        raise ValueError("edge samples must bracket the entire drag")
+    distance = positions[-1] - positions[0]
+    if not distance or abs(abs(distance) - travel) > max(2, travel // 100):
+        raise ValueError("edge did not reach the requested travel")
+    changes = [i for i in range(1, len(stamps)) if positions[i] != positions[i-1]]
+    if stamps[changes[0]] <= down or any((positions[i] - positions[i-1]) * distance < 0 for i in changes):
+        raise ValueError("edge moved before the drag or reversed")
+    if changes[-1] == len(stamps) - 1:
+        raise ValueError("need a steady final edge sample")
+
+    # Sample and hold at equal times over the final three quarters.
+    # Comparing against the commanded trajectory keeps stalls in the result.
+    span = up - down
+    lag = []
+    for step in range(100, 400):
+        elapsed = span * step // 400
+        index = bisect_right(stamps, down + elapsed) - 1
+        lag.append(elapsed - span * abs(positions[index] - positions[0]) / travel)
+
+    def bracket(i, origin):
+        return [(stamps[j] - origin) / 1e6 for j in (i-1, i)]
+
+    return dict(changes=len(changes), changes_per_drag_s=len(changes) * 1e9 / span,
+                first_from_down_ms=bracket(changes[0], down), last_from_up_ms=bracket(changes[-1], up),
+                sample_interval_ms=distribution(b-a for a, b in zip(stamps, stamps[1:])),
+                tracking_lag_ms=distribution(lag, include_min=True))
 
 
 def select_drags(rows, key, windows):
@@ -661,6 +708,8 @@ def print_summary(report):
     print("Host completions/s", hz if hz is not None else "unavailable", f"({report['rate_basis']})")
     low = report["host_completion_1pct_low_hz"]
     print("Host completions/s (1% low)", low if low is not None else "unavailable")
+    for index, motion in enumerate(report.get("edge_motion", [])):
+        print("Sampled window motion", index, json.dumps(motion))
     for key in ("confirmed_ms", "wait_by_state_ms", "async_ms", "adapter_ms", "input_ms"):
         if not report[key]:
             continue
@@ -704,6 +753,8 @@ def main():
         group.add_argument("--" + name, type=seconds, dest=name, help="absolute monotonic seconds")
         group.add_argument("--" + name + "-ns", type=uint, dest=name, help="absolute monotonic nanoseconds")
     parser.add_argument("--drag", type=Path, action="append", help="select down/up seconds, repeat for disjoint drags")
+    parser.add_argument("--edge-travel", type=uint, metavar="PX",
+                        help="commanded distance in captured pixels for constant-speed drags with edge samples")
     parser.add_argument("--adjacent", action="store_true",
                         help="compare adjacent SwapEnd waits and same-thread gaps by surface ID (requires --boot-log)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable summary")
@@ -711,18 +762,23 @@ def main():
     args = parser.parse_args()
     if args.adjacent and not args.boot_log:
         parser.error("--adjacent requires --boot-log")
+    if args.edge_travel is not None and (not args.drag or not args.edge_travel):
+        parser.error("--edge-travel requires --drag and positive travel")
     start, end = args.start, args.end
     windows = []
     try:
         if args.drag:
             if start is not None or end is not None:
                 parser.error("--drag cannot be combined with explicit bounds")
-            windows = sorted(drag_bounds(p) for p in args.drag)
+            drags = sorted((drag_bounds(p), p) for p in args.drag)
+            windows = [bounds for bounds, _ in drags]
             if any(a >= b for a, b in windows):
                 parser.error("each drag must end after it starts")
             if any(a < prev for (_, prev), (a, _) in zip(windows, windows[1:])):
                 parser.error("drag windows must not overlap")
             start, end = windows[0][0], windows[-1][1]
+            if args.edge_travel:
+                motion = [edge_motion(path, bounds, args.edge_travel) for bounds, path in drags]
         if start is not None and end is not None and end <= start:
             parser.error("end must be greater than start")
         with ExitStack() as stack:
@@ -739,6 +795,11 @@ def main():
         frames = select_drags(frames, "end_ns", windows)
         inputs = select_drags(inputs, "enter_ns", windows)
     report = summarize(frames, records, start, end, inputs, windows if len(windows) > 1 else ())
+    if args.edge_travel:
+        report["edge_motion"] = motion
+        report["notes"].append(
+            "Edge changes include the motion tail. Lag uses the last sampled position versus the commanded path. "
+            "Capture cadence limits precision. No association to individual requests or scanout is implied.")
     if args.adjacent:
         report["adjacent"] = adjacent_stats(frames, args.timeline)
         report["notes"].extend([
