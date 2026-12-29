@@ -91,7 +91,20 @@ CIDER_ARM64E_BUNDLE=/path/to/reims-graphics.bundle \
 
 脚本默认隔离网络，系统根目录保持只读，改动写到状态目录里的覆盖层。启动日志在状态目录的 `logs/boot.log` 里。想跟踪系统调用，可以加上 `--trace`。
 
-如果你愿意帮忙测一下流畅度，麻烦带上分辨率、刷新率、执行后端和具体的操作还有日志。比如拖动窗口时卡，还是打开应用时卡？这对我们排查问题很有帮助。
+### 对照桌面流畅度
+
+普通启动会沿用宿主的电源模式。在使用 `power-profiles-daemon` 的 Linux 机器上，可以接通外部电源，运行 `powerprofilesctl get` 记下当前模式。若机器支持 `performance`，可以在同一条启动命令前加上 [with-desktop-performance.sh](../scripts/with-desktop-performance.sh) 做一次对照。
+
+```bash
+CIDER_ARM64E_BUNDLE=/path/to/reims-graphics.bundle \
+    ./scripts/with-desktop-performance.sh \
+    ./scripts/run-macos27-arm64e-desktop.sh --root /path/to/arm64e-root \
+    --cider "$PWD/$out/upstream/cider" --gpu-direct --timeout 0
+```
+
+这个可选脚本通过 `powerprofilesctl launch` 临时请求**整机**性能模式，可能增加耗电、发热和风扇噪声。其他应用已持有电源模式时，脚本不会发起新请求。若已经处于性能模式，脚本直接运行原命令。部分机器释放请求后会回到均衡模式。如果启动前是节能模式，退出时仍在使用性能模式，释放后回到均衡且没有其他请求，脚本会恢复节能。强制终止后请用 `powerprofilesctl get` 核对。
+
+测流畅度时，请记录宿主电源模式、分辨率、刷新率、执行后端、具体操作和日志。比较 Intel 和 ARM64e 时应保持这些条件一致。首次开窗和重复开窗分开计时。拖动时按住鼠标沿同一路径移动，记录窗口边缘实际移动的次数和最长停顿。宿主显示的帧率可能包含窗口位置没有改变的画面。
 
 更多测试与已知失败见[排查指南](../KNOWN-ISSUES.md#arm64e-回归测试)。
 

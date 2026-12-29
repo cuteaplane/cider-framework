@@ -180,6 +180,9 @@ if(CIDER_BUILD_TESTS)
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/attr_bulk.py"
             --runner $<TARGET_FILE:unrosetta2>)
   set_tests_properties(unrosetta2_attr_bulk PROPERTIES TIMEOUT 30)
+  add_test(NAME unrosetta2_desktop_profile
+    COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/desktop_profile.py")
+  set_tests_properties(unrosetta2_desktop_profile PROPERTIES TIMEOUT 15)
   add_test(NAME unrosetta2_exec_service
     COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/exec_service.py"
             --cxx "${CMAKE_CXX_COMPILER}")
