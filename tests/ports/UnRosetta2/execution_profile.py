@@ -218,6 +218,15 @@ def check_counts(runner, session):
     summary = report(session, rows)
     assert "identified=28/29" in summary and "other=1" in summary
     assert ("hits=7/11" if sse42 else "hits=n/a") in summary
+    assert "LR shadow" not in summary
+
+    def with_sites(*values):
+        return [r + list(map(str, values)) if r is total else r for r in rows]
+
+    assert "LR shadow same=5/10" in report(session, with_sites(*([1, 1, 1, 1, 1, 5] * 2)))
+    assert "inconsistent totals" in report(session, with_sites(*([0, 0, 0, 0, 0, 31] * 2)), valid=False)
+    assert "observation totals" in report(session, with_sites(*([0] * 11 + [1])), valid=False)
+    assert "field count" in report(session, with_sites(1, 2, 3), valid=False)
     assert "Incomplete final batch" in report(session, [r for r in rows if r != total])
     bad = [r for r in rows if r != dispatch]
     assert "missing block rows" in report(session, bad, valid=False)
@@ -299,5 +308,26 @@ def main():
         check_fork_exec(sys.argv[1], session)
 
 
+def check_sites(runner):
+    if "sse4_2" not in Path("/proc/cpuinfo").read_text().split():
+        return 77
+    p = subprocess.run([runner, "--sites"], capture_output=True, text=True, timeout=20)
+    if p.returncode == 77:
+        return 77
+    assert p.returncode == 0, (p.returncode, p.stderr[-1000:])
+    rows = [x.split() for x in p.stderr.splitlines() if x.startswith("ur2c1 ")]
+    with tempfile.TemporaryDirectory() as root:
+        summary = report(Path(root), [r for r in rows if r[3] == "objc-sites"])
+        cases = report(Path(root), [r for r in rows if r[3] == "objc-cases"])
+    assert cases.count("LR+SEL shadow same=") == 4, cases
+    assert "LR shadow same=2/9" in summary, summary
+    assert "cold=1 collision=1 selector=3 class=1 changed_IMP=1" in summary, summary
+    assert "LR+SEL shadow same=4/9" in summary, summary
+    assert "cold=2 collision=1 selector=0 class=1 changed_IMP=1" in summary, summary
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--objc-sites"]:
+        sys.exit(check_sites(sys.argv[2]))
     main()

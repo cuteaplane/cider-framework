@@ -13,6 +13,10 @@ ur2c1 begin PID IMAGE US all|top128
 ur2c1 block PID IMAGE US PC FPCR entries PC0 FPCR0 edges0 PC1 FPCR1 edges1 other
 ur2c1 total PID IMAGE US reason active shown entries edges0 edges1 other
             reads slow_reads writes slow_writes probes hits
+            [cold collision selector class changed same] (twice or omitted)
+The optional suffix partitions the same successful fused ObjC first-bucket
+sends by first mismatch in two 4096-slot tables, indexed by LR and by LR
+mixed with selector bits. Neither table supplies a dispatch result.
 PC and FPCR are hexadecimal. Other numbers are decimal. US is the host
 monotonic timestamp of a batch, not an individual event time.
 """
@@ -27,6 +31,9 @@ import sys
 
 FIELDS = ("active", "shown", "entries", "first", "second", "other",
           "reads", "slow_reads", "writes", "slow_writes", "probes", "hits")
+OUTCOMES = ("cold", "collision", "selector", "class", "changed_IMP", "same")
+SITES = tuple("lr_" + name for name in OUTCOMES)
+MIXED = tuple("mixed_" + name for name in OUTCOMES)
 
 
 def ratio(part, total):
@@ -57,16 +64,21 @@ class Recording:
             self.pending.append((time, pc + b"/" + fp, n, p0 + b"/" + f0, e0,
                                  p1 + b"/" + f1, e1, other))
             return
-        if kind != "total" or len(values) != 1 + len(FIELDS):
+        fields = FIELDS if len(values) == 1 + len(FIELDS) else FIELDS + SITES + MIXED
+        if kind != "total" or len(values) != 1 + len(fields):
             raise ValueError("unknown record or incorrect field count")
         reason = values[0].decode("ascii")
         if reason not in ("period", "exit", "clear", "stop"):
             raise ValueError("unknown report reason")
-        t = dict(zip(FIELDS, map(int, values[1:])))
+        t = dict(zip(fields, map(int, values[1:])))
+        observed = sum(t.get(k, 0) for k in SITES)
+        if observed != sum(t.get(k, 0) for k in MIXED):
+            raise ValueError("different ObjC observation totals")
         shown = min(128, t["active"]) if self.mode == "top128" else t["active"]
         if (min(t.values()) < 0 or shown != t["shown"] or shown != len(self.pending)
                 or t["first"] + t["second"] + t["other"] > t["entries"]
                 or t["slow_reads"] > t["reads"] or t["slow_writes"] > t["writes"]
+                or observed > t["entries"]
                 or t["hits"] > t["probes"]):
             raise ValueError("inconsistent totals or missing block rows")
         for column, key in ((2, "entries"), (4, "first"), (6, "second"), (7, "other")):
@@ -101,6 +113,11 @@ class Recording:
               f"writes={ratio(t['slow_writes'], t['writes'])} "
               f"combined={ratio(t['slow_reads'] + t['slow_writes'], t['reads'] + t['writes'])}")
         print(f"  private BR/BLR hits={ratio(t['hits'], t['probes'])}")
+        if SITES[0] in t:
+            observed = sum(t[k] for k in SITES)
+            for label, fields in (("LR", SITES), ("LR+SEL", MIXED)):
+                counts = " ".join(f"{k}={t[f]}" for k, f in zip(OUTCOMES[:-1], fields))
+                print(f"  ObjC first-hit {label} shadow same={ratio(t[fields[-1]], observed)} {counts}")
         print(f"  detail coverage by entries={ratio(sum(self.blocks.values()), t['entries'])} "
               f"by edges={ratio(sum(self.edges.values()), edges)}")
         if t["shown"] < t["active"]:

@@ -136,6 +136,9 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     if(CIDER_UNROSETTA2_PROFILE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-profile.patch")
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-profile-counts.patch")
+      if(CIDER_UNROSETTA2_OBJC)
+        list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/objc/dynarmic-objc-sites.patch")
+      endif()
       configure_file("../arch/arm64/profile/execution_profile.h"
                      "${_include}/dynarmic/cider_profile.h" COPYONLY)
       target_sources(dynarmic PRIVATE ../arch/arm64/profile/execution_profile.cpp)
@@ -358,6 +361,13 @@ if(CIDER_BUILD_TESTS)
           set_tests_properties(${_target} PROPERTIES LABELS "firmware" SKIP_RETURN_CODE 77 TIMEOUT 90)
         endforeach()
         set_property(TEST unrosetta2_objc_first_hit_bench APPEND PROPERTY LABELS benchmark)
+        if(CIDER_UNROSETTA2_PROFILE)
+          target_compile_definitions(unrosetta2_objc_first_hit_test PRIVATE CIDER_TEST_OBJC_SITES=1)
+          add_test(NAME unrosetta2_objc_sites
+            COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/execution_profile.py"
+                    --objc-sites "$<TARGET_FILE:unrosetta2_objc_first_hit_test>")
+          set_tests_properties(unrosetta2_objc_sites PROPERTIES LABELS "firmware" SKIP_RETURN_CODE 77 TIMEOUT 30)
+        endif()
       endif()
       if(CIDER_UNROSETTA2_AOT)
         add_executable(unrosetta2_aot_shared

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "objc_fixture.h"
 
+#ifdef CIDER_TEST_OBJC_SITES
+#include "arch/arm64/profile/execution_profile.h"
+#include <optional>
+#endif
+
 #include <random>
 #include <vector>
 
@@ -276,13 +281,62 @@ std::vector<Result> exercise(Site site, const char* mode) {
   t.invalidation();
   return std::move(t.results);
 }
+
+#ifdef CIDER_TEST_OBJC_SITES
+void observe_sites() {
+  assert(!setenv(setting, "1", 1));
+  assert(!setenv("UNROSETTA2_PROFILE", "objc-sites,objc-cases", 1));
+  assert(!setenv("UNROSETTA2_PROFILE_COUNTS", "1", 1));
+  profile::Session session("objc-sites", "");
+  Cases t(sites[0]);
+  auto send = [&](uint64_t lr, uint64_t klass, uint64_t sel, uint64_t method, bool short_slice = false) {
+    auto cpu = t.prepare(sel, method);
+    cpu.x[30] = lr;
+    cpu.fpcr = 0;
+    t.store(object, klass);
+    t.store(klass + 16, buckets | (mask << 48));
+    session.enter(4099);
+    auto r = t.run(cpu, short_slice ? 17 : 20);
+    session.leave();
+    assert(r.stop == RunStop::Budget && r.cpu.x[30] == lr);
+    assert(r.cpu.pc == (short_slice ? t.entry + 0x44 : method));
+    assert(r.cpu.x[16] == klass && r.cpu.x[9] == sel && r.cpu.x[17] == method);
+  };
+  constexpr uint64_t a = imp + 32, b = a + (1ULL << 32);
+  send(a, cls, selector, imp);
+  send(a, cls, selector, imp + 4, true);  // not fused, must not replace the slot
+  send(a, cls, selector, imp);
+  send(a, cls, selector, imp + 4);        // same key, new implementation
+  send(a, cls, selector + 1, imp + 4);
+  send(a, cls, selector, imp + 4);
+  send(a, cls, selector + 1, imp + 4);
+  send(a, cls + 64, selector + 1, imp + 4);
+  send(b, cls + 64, selector + 1, imp + 4);
+  send(b, cls + 64, selector + 1, imp + 4);
+}
+#endif
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef CIDER_TEST_OBJC_SITES
+  const bool observe = argc == 2 && !std::strcmp(argv[1], "--sites");
+  assert(argc == 1 || observe);
+  if (observe) observe_sites();
+#else
+  (void)argv;
+  assert(argc == 1);
+#endif
   size_t total = 0;
   for (auto site : sites) {
     const auto original = exercise(site, "0");
+#ifdef CIDER_TEST_OBJC_SITES
+    std::optional<profile::Session> session;
+    if (observe) session.emplace("objc-cases", "").enter(4099);
+#endif
     const auto candidate = exercise(site, "1");
+#ifdef CIDER_TEST_OBJC_SITES
+    if (session) session->leave();
+#endif
     assert(original.size() == candidate.size());
     for (size_t i = 0; i < original.size(); ++i) {
       const auto& a = original[i];

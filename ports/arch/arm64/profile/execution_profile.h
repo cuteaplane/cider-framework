@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -39,11 +40,29 @@ struct BlockCounts {
   uint64_t other = 0;
 };
 
+// Shadow only. An O1 hit has already read the guest's class, selector and
+// IMP before the emitter observes them. No slot is ever used for dispatch.
+struct ObjcSites {
+  struct Slot {
+    uint64_t lr, cls, selector, imp;
+  };
+  struct Outcomes {
+    uint64_t cold, collision, selector, cls, changed, same;
+  };
+  static constexpr size_t capacity = 4096;
+  struct Table {
+    std::array<Slot, capacity> slots{};
+    Outcomes outcomes{};
+  };
+  Table caller, caller_selector;
+};
+
 struct Counts {
   std::deque<BlockCounts> blocks;
   BlockCounts* previous = nullptr;
   uint64_t reads = 0, slow_reads = 0, writes = 0, slow_writes = 0;
   uint64_t probes = 0, hits = 0;
+  std::unique_ptr<ObjcSites> objc;
   bool exit_requested = false;
 };
 

@@ -158,6 +158,12 @@ void clear_counts(Counts& c, bool child) {
   c.previous = nullptr;
   c.exit_requested = false;
   c.reads = c.slow_reads = c.writes = c.slow_writes = c.probes = c.hits = 0;
+  if (c.objc) {
+    for (auto* table : {&c.objc->caller, &c.objc->caller_selector}) {
+      table->outcomes = {};
+      if (child) table->slots.fill({});
+    }
+  }
   for (auto& b : c.blocks) {
     if (!child && !b.entries) continue;
     b.entries = b.edges[0] = b.edges[1] = b.other = 0;
@@ -205,10 +211,20 @@ void Recorder::report(const char* reason) {
   }
   if (!active_blocks) return;  // Already flushed at the exit SVC.
   for (size_t i = 0; i < used; ++i) emit(*hot[i]);
-  std::fprintf(stderr, "ur2c1 total %d %s %lu %s %zu %zu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
+  // Keep the summary atomic with the rest of the batch totals. Never log
+  // individual selectors, classes, return addresses or method pointers.
+  char sites[256]{};
+  if (c.objc) {
+    const auto& o = c.objc->caller.outcomes;
+    const auto& s = c.objc->caller_selector.outcomes;
+    std::snprintf(sites, sizeof(sites), " %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu",
+                  o.cold, o.collision, o.selector, o.cls, o.changed, o.same,
+                  s.cold, s.collision, s.selector, s.cls, s.changed, s.same);
+  }
+  std::fprintf(stderr, "ur2c1 total %d %s %lu %s %zu %zu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu%s\n",
                pid, name.c_str(), now, reason, active_blocks, blocks ? active_blocks : used,
                entries, first, second, other, c.reads, c.slow_reads, c.writes, c.slow_writes,
-               c.probes, c.hits);
+               c.probes, c.hits, sites);
   clear_counts(c, false);
 }
 
