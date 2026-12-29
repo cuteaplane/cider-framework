@@ -1049,6 +1049,7 @@ Result spawn_workloop_worker(Guest& guest, State& state, uint64_t id, uint64_t q
 }
 
 void sync_workloop_mirrors(Guest& guest) { sync_workloop_mirrors_impl(guest); }
+void reset_workloop_mirrors() { g_workloop_mirrors.clear(); }
 uint64_t* workloop_mirror_word(Guest& guest, uint64_t guest_addr) {
   return mirror_workloop_word_impl(guest, guest_addr);
 }

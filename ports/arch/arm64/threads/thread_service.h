@@ -66,5 +66,7 @@ Result spawn_workloop_worker(Guest& guest, State& state, uint64_t id, uint64_t q
 // return paths.
 void sync_workloop_mirrors(Guest& guest);
 uint64_t* workloop_mirror_word(Guest& guest, uint64_t guest_addr);
+// Only after kevent has discarded the previous task's queue-state pointers.
+void reset_workloop_mirrors();
 
 }  // namespace cider::unrosetta2::thread

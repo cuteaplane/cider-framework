@@ -1081,6 +1081,9 @@ void rebind_child_after_fork(Guest& guest, int child_pid) {
   if (g_services->thread_state) g_services->thread_state->pid = child_pid;
   live_watches.clear();
   closed_watches.clear();
+  // proc::fork already dropped the child's inherited kevent registrations.
+  g_workloop_ids.clear();
+  thread::reset_workloop_mirrors();
   g_services->queue_reset();
   if (auto* service = g_services->bsd_service) {
     service->vfs_for_exec()->forget_reset_kqueues();
@@ -4274,7 +4277,6 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
       state.workloop_threads.clear();
       state.mutex_grants.clear();
       state.identity_registered = false;
-      g_workloop_ids.clear();
     }
     if (process.pending_exec.pending()) {
       thread::State next_state{};
@@ -4348,6 +4350,8 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
             g_workloop_ids.clear();
             services.queue_reset();
             idroid::kevent::reset_after_exec();
+            // Old knotes held pointers into the mirror table until this reset.
+            thread::reset_workloop_mirrors();
             services.bsd_service->vfs_for_exec()->forget_reset_kqueues();
             services.bsd_service->close_on_exec();
           });
