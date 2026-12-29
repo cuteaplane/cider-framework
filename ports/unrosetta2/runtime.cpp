@@ -3755,6 +3755,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
   });
   const bool trace_parked = std::getenv("UNROSETTA2_TRACE_PARKED") != nullptr;
   uint64_t next_park_trace = 0;
+  bool trim_pending = guest->cache_size != 0;
   uint32_t remote_generation = 0;
   for (;;) {
     {
@@ -4397,11 +4398,23 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
     // Idle is not guest exit and has no selected CPU or thread host. Never
     // execute or synchronize the old parked continuation until a real wake,
     // timeout, or invalidation publishes a completed frame.
+    uint64_t trim_at = 0;
     while (boundary.kind == thread::BoundaryKind::Idle) {
       const auto deadline = state.scheduler.next_deadline();
       // Bound the host sleep, not the guest timeout. Even a long timed
       // wait must not prevent a Mach or workqueue event from waking its owner.
       const auto now = counter_ticks();
+      // Only one attempt per image. Even a single guest quantum breaks
+      // the idle interval. The scheduler still checks its original deadline.
+      if (trim_pending) {
+        if (!trim_at) trim_at = now + 60ULL * kCounterHz;
+        if (now >= trim_at) {
+          trim_pending = false;
+          const size_t released = engine->trim_idle_cache();
+          if (released && std::getenv("UNROSETTA2_TRACE_TIMELINE"))
+            std::fprintf(stderr, "unrosetta2: idle-cache pid=%d bytes=%zu\n", process.pid, released);
+        }
+      }
       if (trace_parked && now >= next_park_trace &&
           (trace_selected_image || trace_pid_enabled(process.pid))) {
         state.scheduler.trace_parked(*guest, process.pid);

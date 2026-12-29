@@ -42,6 +42,38 @@ void check_indirect_invalidation() {
   for (unsigned i : {1, 0, 0}) jump(i, 7);
 }
 
+void check_idle_trim() {
+  Comparison pair;
+  auto& m = pair.candidate;
+  auto& jit = *m.jit;
+  // Make the private cache span whole host pages. Hold a reservation
+  // across a stop and queue an unrelated invalidation before the trim.
+  for (unsigned i = 0; i != 256; ++i) {
+    const auto pc = 0x10000 + page * i;
+    m.install(pc, {add(0), svc});
+    jit.Pretranslate(pc);
+  }
+  // A syscall clears the reservation, so stop on a branch budget.
+  pair.install(a, {0xc85f7eb4, branch(a + 4, b)});  // ldxr x20,[x21]
+  pair.install(b, {0xc8167eb4, svc});               // stxr w22,x20,[x21]
+  pair.seed(a, 1);
+  for (auto* cpu : {&pair.reference, &m}) {
+    const auto bias = reinterpret_cast<uintptr_t>(cpu->memory.data()) - data;
+    cpu->slot(data, false) = cpu->slot(data, true) = reinterpret_cast<void*>(bias);
+    cpu->jit->SetRegister(21, data);
+    cpu->memory[0] = 41;
+  }
+  pair.compare(2);
+  assert(jit.GetPC() == b && jit.GetRegister(20) == 41);
+  jit.InvalidateCacheRange(0x10000, 4);
+  assert(!jit.TrimPrivateCache(0, 4095));
+  assert(jit.TrimPrivateCache(4096, 1U << 20) >= 4096);
+  assert(!jit.TrimPrivateCache(4096, 1U << 20));
+  for (auto* cpu : {&pair.reference, &m}) cpu->jit->SetRegister(20, 42);
+  pair.compare(8, HaltReason::UserDefined1);
+  assert(jit.GetRegister(22) == 0 && m.memory[0] == 42);
+}
+
 void check_shape() {
   // A short slice stops on the original boundary. A joined block has
   // already translated the second half but has not executed it.
@@ -347,6 +379,7 @@ int main(int argc, char** argv) {
   assert(argc == 1);
   check_hints();
   check_indirect_invalidation();
+  check_idle_trim();
   check_writeback_shape();
   assert(!setenv("CIDER_COUNTED_PATHS_WRITEBACK", "1", 1));
   check_shape();

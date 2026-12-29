@@ -609,6 +609,16 @@ class DynarmicEngine final : public Engine {
     return nullptr;
   }
 
+  size_t trim_idle_cache() override {
+#ifdef CIDER_DYNARMIC_SPLIT_TABLES
+    // Skip tiny caches and large working sets that are expensive to warm.
+    constexpr size_t mib = 1024 * 1024;
+    return jit_->TrimPrivateCache(8 * mib, 64 * mib);
+#else
+    return 0;
+#endif
+  }
+
   api::ExecutionQuantumResult run(Guest& guest, thread::CpuContext& context, size_t budget) override {
     if (&guest != &guest_) {
       return {api::ExecutionStop::Fault, "execution engine bound to a different guest", context.pc};

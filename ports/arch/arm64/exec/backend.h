@@ -141,6 +141,8 @@ class Engine {
   // instructions. A concrete error leaves the caller free to retire this
   // isolated backend and preserve the running image.
   virtual const char* prepare_context(const thread::CpuContext& context) = 0;
+  // Called outside run() when all guest threads are parked.
+  virtual size_t trim_idle_cache() { return 0; }
   virtual api::ExecutionQuantumResult run(Guest& guest, thread::CpuContext& context, size_t budget) = 0;
 };
 static_assert(api::ExecutionQuantum<Engine, Guest, thread::CpuContext>);

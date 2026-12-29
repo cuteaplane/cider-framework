@@ -112,7 +112,8 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-index.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-compact-exits.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-constant-slots.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-dispatch.patch")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-dispatch.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-idle.patch")
     if(CIDER_UNROSETTA2_GROUP_MEMORY)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-group-memory.patch")
     endif()
@@ -128,7 +129,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
       set(_native_loops ON)
     endif()
     set(_emitter backend/x64/a64_emit_x64.cpp)
-    set(_files backend/x64/a64_emit_x64.h backend/x64/emit_x64.h interface/A64/config.h
+    set(_files backend/x64/a64_emit_x64.h backend/x64/emit_x64.h interface/A64/config.h interface/A64/a64.h
                backend/x64/emit_x64_memory.h backend/x64/emit_x64_memory.cpp.inc)
     if(CIDER_UNROSETTA2_LEAN_CACHE)
       list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-lean-cache.patch")

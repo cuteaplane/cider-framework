@@ -156,6 +156,11 @@ struct Machine final : a64::UserCallbacks {
   }
   uint64_t MemoryRead64(uint64_t addr) override { return access(addr, false); }
   void MemoryWrite64(uint64_t addr, uint64_t value) override { access(addr, true, value); }
+  bool MemoryWriteExclusive64(uint64_t addr, uint64_t value, uint64_t expected) override {
+    if (access(addr, false) != expected || fault) return false;
+    access(addr, true, value);
+    return !fault;
+  }
   void AddTicks(uint64_t n) override { ticks += n; }
   uint64_t GetTicksRemaining() override { return limit > ticks ? limit - ticks : 0; }
   uint64_t GetCNTPCT() override { return ticks; }

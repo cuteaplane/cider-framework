@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2016 MerryMage
+
+--- a/dynarmic/interface/A64/a64.h
++++ b/dynarmic/interface/A64/a64.h
+@@ -140,4 +140,8 @@
+     HaltReason Step();
+
++    /// Quiescent private x64 JIT only. Returns the number of code bytes
++    /// discarded, or zero if the cache is ineligible or outside the bounds.
++    std::size_t TrimPrivateCache(std::size_t minimum, std::size_t maximum);
++
+     /**
+      * Clears the code cache of all compiled code.
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -111,4 +111,11 @@
+     size_t DropLiveTranslations(const std::vector<CodePtr>& pinned);
+
++    // ClearCache has removed all users of these two private indices.
++    void ReleaseEmptyIndices() {
++        decltype(block_descriptors){}.swap(block_descriptors);
++        block_descriptors.max_load_factor(0.9f);
++        patch_information.Release();
++    }
++
+     /// x86Sim: every link to its unlinked form, before a ClearCache while threads run translated code
+     void UnlinkAll();
+--- a/dynarmic/backend/x64/a64_interface.cpp
++++ b/dynarmic/backend/x64/a64_interface.cpp
+@@ -369,4 +369,27 @@
+
+         return hr;
++    }
++
++    size_t TrimPrivateCache(size_t minimum, size_t maximum) {
++        if (is_executing || run_depth || shared.use_count() != 1 ||
++            conf.shared_translations || conf.fastmem_pointer || conf.interpret_threshold ||
++            !block_of_code.PrivateBlockIndex() || block_of_code.InOverflow())
++            return 0;
++
++        // The prelude and the first mixed page contain callbacks needed
++        // by the next Run. The cursor includes reserved cold-code pages.
++        constexpr uintptr_t page = 4096;
++        const uintptr_t lo = (reinterpret_cast<uintptr_t>(block_of_code.GetCodeBegin()) + page - 1) & ~(page - 1);
++        const uintptr_t hi = reinterpret_cast<uintptr_t>(block_of_code.MainCodeEnd()) & ~(page - 1);
++        if (hi <= lo || hi - lo < minimum || hi - lo > maximum)
++            return 0;
++
++        // Consume the normal invalidation now, while no translated code is
++        // on the stack. This resets return predictions, dispatch, observers
++        // and pending ranges without replacing the CPU or its reservation.
++        ClearCache();
++        PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
++        emitter.ReleaseEmptyIndices();
++        return madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED) == 0 ? hi - lo : 0;
+     }
+
+@@ -1137,4 +1160,8 @@
+ }
+
++std::size_t Jit::TrimPrivateCache(std::size_t minimum, std::size_t maximum) {
++    return impl->TrimPrivateCache(minimum, maximum);
++}
++
+ void Jit::ClearCache() {
+     impl->ClearCache();

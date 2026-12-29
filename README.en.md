@@ -268,7 +268,7 @@ Cider wouldn't be here without these projects.
 
 - [iDroid](https://github.com/tiann/iDroid) provides ikernel and much of the Darwin user-space implementation.
 - [apfelkern](https://github.com/m1ga/apfelkern) helped us get the Intel macOS desktop off the ground in Cider's early days.
-- [WSM](https://github.com/teamCreating/wsm) inspired the way we measure menu latency from changes in displayed pixels.
+- [WSM](https://github.com/teamCreating/wsm) inspired our pixel-based menu latency measurements and the use of idle intervals to reclaim private JIT memory.
 - reims-vgpu and metal2vulkan provide GPU virtualization and Metal translation.
 - [dux-qml-common](https://github.com/duxlabs-dev/dux-qml-common) provides the launcher's Material 3 Expressive controls.
 
