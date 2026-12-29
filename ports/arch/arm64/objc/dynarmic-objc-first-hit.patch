@@ -4,21 +4,42 @@
 
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -8,4 +8,6 @@
+@@ -8,4 +8,7 @@
  #include <initializer_list>
  #include <map>
 +#include <cstdlib>
++#include <iterator>
 +#include <openssl/sha.h>
  #include <optional>
  #include <tuple>
-@@ -435,4 +437,85 @@
+@@ -435,4 +438,117 @@
  #undef Axx
 
 +// 26B131, slide zero. Only use the executing address space's code reader.
 +// The hash covers the entry, the whole probe and the complete BR tail.
 +static constexpr u64 objc_header = 0x180000000;
 +
-+static bool ObjCFirstBucket(A64EmitContext& ctx, const IR::Inst* high) {
++// On a collision the continuation must publish the current probe's X13,
++// even if a short slice stops just before the next branch. Require the
++// post-index add to consume the very same GPR as the pair's low address.
++static bool ObjCPostIndex(A64EmitContext& ctx, IR::Inst* low) {
++    const auto* base = low->GetArg(1).GetInst();
++    const IR::Inst* update = nullptr;
++    for (auto it = std::next(IR::Block::iterator{low}); it != ctx.block.end(); ++it) {
++        if (it->GetOpcode() == IR::Opcode::Add64 && !it->GetArg(0).IsImmediate() &&
++            it->GetArg(0).GetInst() == base && it->GetArg(1).IsImmediate() &&
++            it->GetArg(1).GetU64() == u64(-16) && it->GetArg(2).IsImmediate() &&
++            !it->GetArg(2).GetU1()) {
++            update = &*it;
++        }
++        if (it->GetOpcode() == IR::Opcode::A64SetX && static_cast<unsigned>(it->GetArg(0).GetA64RegRef()) == 13) {
++            return update && !it->GetArg(1).IsImmediate() && it->GetArg(1).GetInst() == update;
++        }
++    }
++    return false;
++}
++
++static bool ObjCFirstBucket(A64EmitContext& ctx, const IR::Inst* high, IR::Inst* low, bool& retry) {
 +    const u64 pair_location = high->GetArg(0).GetU64();
 +    if ((pair_location & 0x7ffffff) != 0x838) return false;
 +    const u64 start = ctx.Location().PC();
@@ -60,15 +81,15 @@
 +    };
 +    if (!links(branch->then_, start + 0x48) || !links(branch->else_, start + 0x3c)) return false;
 +    // The native loop patch is optional. Never jump past another entry guard.
-+    const auto guarded = [start]<class Config>(const Config& config) {
++    const auto guarded = [start]<class Config>(const Config& config, u64 begin, u64 end) {
 +        if constexpr (requires { config.bulk_loops; }) {
 +            for (const auto& site : config.bulk_loops) {
-+                if (site.pc >= start + 0x3c && site.pc < start + 0x48) return true;
++                if (site.pc >= start + begin && site.pc < start + end) return true;
 +            }
 +        }
 +        return false;
 +    };
-+    if (guarded(ctx.conf)) return false;
++    if (guarded(ctx.conf, 0x3c, 0x48)) return false;
 +    // The main cache header is RX on this build. Missing code or any
 +    // difference (including an alternate ARM64e tail) retains the normal IR.
 +    const auto fetch = [&](u64 pc, auto& words) {
@@ -88,34 +109,47 @@
 +    std::array<u32, 4> words;
 +    std::array<u32, 20> instructions;
 +    std::array<u8, SHA256_DIGEST_LENGTH> digest;
-+    return fetch(objc_header, words) && !std::memcmp(words.data(), "dyld_v1  arm64e", 16) &&
-+           fetch(objc_header + 88, words) && !std::memcmp(words.data(), uuid.data(), 16) &&
-+           fetch(start - 8, instructions) &&
-+           SHA256(reinterpret_cast<const u8*>(instructions.data()), sizeof(instructions), digest.data()) &&
-+           digest == expected;
++    if (!fetch(objc_header, words) || std::memcmp(words.data(), "dyld_v1  arm64e", 16) ||
++        !fetch(objc_header + 88, words) || std::memcmp(words.data(), uuid.data(), 16) ||
++        !fetch(start - 8, instructions) ||
++        !SHA256(reinterpret_cast<const u8*>(instructions.data()), sizeof(instructions), digest.data()) ||
++        digest != expected) return false;
++
++    // Validate the nonempty, non-wrapping back edge separately. A missing
++    // or modified successor never disables a valid first-hit exit.
++    constexpr std::array<u8, SHA256_DIGEST_LENGTH> back_edge{
++        0x28, 0x8f, 0x27, 0x9e, 0x28, 0x4d, 0xaa, 0xcc, 0x7d, 0x77, 0x64, 0xec, 0xf4, 0x86, 0x93, 0xaa,
++        0x6e, 0x45, 0xcf, 0x5e, 0x81, 0x77, 0x13, 0x69, 0xbd, 0x7e, 0x20, 0x8b, 0x31, 0x3e, 0xb8, 0x50};
++    std::array<u32, 3> tail;
++    retry = !guarded(ctx.conf, 0x30, 0x54) && ObjCPostIndex(ctx, low) &&
++            fetch(start + 0x48, tail) &&
++            SHA256(reinterpret_cast<const u8*>(tail.data()), sizeof(tail), digest.data()) &&
++            digest == back_edge;
++    return true;
 +}
 +
  void A64EmitX64::EmitA64ReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
      EmitMemoryRead<8, &A64::UserCallbacks::MemoryRead8>(ctx, inst);
-@@ -529,4 +612,54 @@
+@@ -529,4 +645,87 @@
          code.mov(Xbyak::Reg64{hi}, qword[address + 8]);
          code.mov(Xbyak::Reg64{lo}, qword[address]);
 +        // Only this checked, single-page LDP has both results available.
 +        // The slow callbacks return to *end, never re-reading a bucket.
-+        if (ObjCFirstBucket(ctx, high) && code.PrivateBlockIndex() &&
++        bool retry = false;
++        if (ObjCFirstBucket(ctx, high, low, retry) && code.PrivateBlockIndex() &&
 +            code.RegisterCycles() && !code.HostCallStack() && code.HasHostFeature(HostFeature::SSE42) &&
 +            !pending_call && !aot_successors && !private_pc_in_rbx && block_sets_fpcr) {
 +            const auto reg = [](int n) { return qword[r15 + GuestRegOffset(n)]; };
 +            const Xbyak::Reg64 sel{hi}, imp{lo};
-+            Xbyak::Label original;
-+            // Keep the IR continuation's live host registers intact until
-+            // every check passes. A short slice still publishes PC +0x44.
++            Xbyak::Label original, collision, matched;
++            // A short slice still publishes PC +0x44.
 +            code.cmp(sel, reg(1));
-+            code.jne(original, code.T_NEAR);
++            code.jne(retry ? collision : original, code.T_NEAR);
 +            code.test(sel, sel);
 +            code.jz(original, code.T_NEAR);
 +            code.cmp(reg(0), 0);
 +            code.jle(original, code.T_NEAR);
++            code.L(matched);
 +            code.WithRemainingCycles([&](const auto& ticks) { code.cmp(ticks, 15); });
 +            code.jle(original, code.T_NEAR);
 +
@@ -141,12 +175,44 @@
 +            EmitTerminalImpl(IR::Term::FastDispatchHint{}, ctx.Location(), false);
 +            block_sets_fpcr = true;
 +            private_pc_in_rbx = false;
++            if (retry) {
++                // Keep the first hit straight-line. No callbacks, dispatch
++                // or page changes between probes. Each new pair replaces
++                // only the live LDP results and their checked base.
++                Xbyak::Label again;
++                code.L(collision);
++                code.cmp(reg(0), 0);
++                code.jle(original);
++                code.cmp(reg(1), 0);
++                code.je(original);
++                code.L(again);
++                code.test(sel, sel);
++                code.jz(original);
++                // X13 = X10 + 16 * index, with a 48-bit table and a
++                // 16-bit index. Stop before wrap or leaving this 4 KiB page.
++                code.cmp(base, reg(10));
++                code.jbe(original);
++                code.test(base.cvt32(), u32(page_mask & ~size_t{15}));
++                code.jz(original);
++                // +08 costs 15, +50 costs 1, +54 costs 2. Only a positive
++                // remainder may start +38. Charge 1+2+3 per extra probe;
++                // the ordinary continuation still owns the original 15.
++                code.WithRemainingCycles([&](const auto& ticks) { code.cmp(ticks, 18); });
++                code.jle(original);
++                EmitAddCycles(6);
++                code.sub(base, 16);
++                code.mov(sel, qword[address + 8]);
++                code.mov(imp, qword[address]);
++                code.cmp(sel, reg(1));
++                code.jne(again);
++                code.jmp(matched, code.T_NEAR);
++            }
 +            code.L(original);
 +
 +            // Emit() registers extra code ranges from this list. Invalidate
 +            // on changes to either the header or any part of the fused span.
 +            const u64 entry = ctx.Location().PC() - 8;
-+            flag_lookahead.emplace_back(entry, entry + 80);
++            flag_lookahead.emplace_back(entry, entry + (retry ? 92 : 80));
 +            flag_lookahead.emplace_back(objc_header, objc_header + 104);
 +            ctx.has_host_call = true;  // Private experiment: no persistence.
 +        }

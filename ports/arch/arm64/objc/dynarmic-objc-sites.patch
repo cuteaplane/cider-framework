@@ -4,7 +4,15 @@
 
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -914,4 +914,71 @@
+@@ -920,4 +920,7 @@
+             !pending_call && !aot_successors && !private_pc_in_rbx && block_sets_fpcr) {
+             const auto reg = [](int n) { return qword[r15 + GuestRegOffset(n)]; };
++            // Preserve first-bucket-only observations and the original
++            // collision edges when collecting block counts.
++            if (ctx.counts) retry = false;
+             const Xbyak::Reg64 sel{hi}, imp{lo};
+             Xbyak::Label original, collision, matched;
+@@ -947,4 +950,71 @@
              code.mov(qword[r15 + JSO(pc)], imp);
              if (imp != rbx) code.mov(rbx, imp);
 +            // No IR continuation after a verified first hit. The only live

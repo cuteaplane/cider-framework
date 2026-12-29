@@ -133,8 +133,7 @@ struct Cases : Machine {
   }
 
   void fallback() {
-    // Never intercept nil, tagged, empty, collision or wrap paths. The
-    // last two both find an IMP after the first bucket rejected the key.
+    // Nil, tagged, empty and wrap exits must retain guest semantics.
     for (size_t budget = 0; budget <= 32; ++budget) {
       auto cpu = prepare();
       cpu.x[0] = 0;
@@ -170,6 +169,86 @@ struct Cases : Machine {
     store(slot, imp + 4);  // partial slice must retain the previously loaded IMP
     assert(run(next, 4).pc == imp + 4);
     assert(run(cpu, 21).pc == imp + 8);
+  }
+
+  void probe_chains() {
+    // Seven collisions end at index zero. Shift the table to force a
+    // transition between two JIT pages inside the same 16 KiB guest page.
+    constexpr uint64_t key = 0x10007;
+    static_assert(index(key, mask) == 7);
+    auto cpu = prepare(key);
+    for (const auto table : {buckets, buckets + 3, buckets + 4096 - 64, buckets + 4096 - 61}) {
+      store(cls + 16, table | (mask << 48));
+      for (unsigned i = 0; i <= 7; ++i) {
+        store(table + 16 * i, imp + 4 * i);
+        store(table + 16 * i + 8, i ? key + i : key);
+      }
+      for (size_t budget = 1; budget <= 63; ++budget) {
+        const auto r = run(cpu, budget);
+        if (budget >= 17 && budget <= 59 && (budget - 17) % 6 == 0) {
+          const auto i = 7 - (budget - 17) / 6;
+          assert(r.stop == RunStop::Budget && r.pc == entry + (i ? 0x50 : 0x44));
+          assert(r.cpu.x[13] == table + 16 * i - 16 && r.cpu.x[9] == key + i);
+          assert(r.cpu.x[17] == imp + 4 * i && r.cpu.x[12] == 7);
+        }
+        if (budget == 63) assert(r.stop == RunStop::Syscall && r.pc == imp + 4);
+      }
+    }
+
+    // A replacement before the next LDP must be observed. One after
+    // that LDP must not affect the saved X17 or cause a second read.
+    cpu = prepare();
+    store(slot + 8, selector + 1);
+    store(slot - 8, selector + 2);
+    store(slot - 24, selector);
+    const auto paused = run(cpu, 26);
+    assert(paused.stop == RunStop::Budget && paused.pc == entry + 0x38);
+    store(slot - 32, imp + 12);
+    const auto hit = run(cpu, 29);
+    assert(hit.stop == RunStop::Budget && hit.pc == entry + 0x44 && hit.cpu.x[17] == imp + 12);
+    store(slot - 32, imp + 20);
+    assert(run(paused.cpu, 7).pc == imp + 24);
+    assert(run(hit.cpu, 4).pc == imp + 16);
+    assert(run(cpu, 33).pc == imp + 24);
+    store(slot - 24, 0);  // empty after two same-page collisions
+    const auto empty = run(cpu, 29);
+    assert(empty.pc == entry + 0x50 && !empty.cpu.x[9] && empty.cpu.x[13] == slot - 48);
+
+    // Reach index zero after a retry, with another readable slot below
+    // the table. Take the guest wrap path instead of using that decoy.
+    constexpr auto table = buckets + 128;
+    cpu.x[1] = 0x10001;
+    assert(index(cpu.x[1], mask) == 1);
+    store(cls + 16, table | (mask << 48));
+    store(table + 24, selector + 1);
+    store(table + 8, selector + 2);
+    store(table - 16, imp);
+    store(table - 8, cpu.x[1]);
+    store(table + mask * 16, imp + 8);
+    store(table + mask * 16 + 8, cpu.x[1]);
+    const auto wrapped = run(cpu, 38);
+    assert(wrapped.stop == RunStop::Syscall && wrapped.pc == imp + 12);
+
+    // The next bucket is in an inaccessible guest page. The two previous
+    // LDPs are visible, but the faulting one must not write back.
+    constexpr auto boundary = buckets + kPageSize;
+    page(boundary);
+    store(cls + 16, (boundary - 16) | (mask << 48));
+    cpu.x[1] = 0x10002;
+    assert(index(cpu.x[1], mask) == 2);
+    store(boundary + 16, imp);
+    store(boundary + 24, selector);
+    store(boundary, imp + 12);
+    store(boundary + 8, selector + 1);
+    protect(buckets, 0);
+    const auto fault = run(cpu, 27);
+    assert(fault.stop == RunStop::Fault && fault.pc == entry + 0x38);
+    assert(fault.cpu.x[13] == boundary - 16 && fault.cpu.x[17] == imp + 12 && fault.cpu.x[9] == selector + 1);
+    protect(buckets, rw);
+    store(boundary - 16, imp + 8);
+    store(boundary - 8, cpu.x[1]);
+    assert(run(cpu, 33).pc == imp + 12);
+    assert(!guest.deallocate(boundary, kPageSize));
   }
 
   void callers() {
@@ -259,6 +338,28 @@ struct Cases : Machine {
     assert(run(cpu, 21).stop == RunStop::Fault);
     protect(text, rx);
     assert(run(cpu, 21).stop == RunStop::Syscall);
+    // Change just the conditional back edge, leaving the first 80 bytes
+    // intact. A cached collision loop must not bypass the new SVC.
+    store(slot + 8, selector + 1);
+    store(slot - 16, imp + 4);
+    store(slot - 8, selector);
+    assert(run(cpu, 27).pc == imp + 8);
+    protect(text, rw);
+    auto* edge = guest.translate(entry + 0x58, 4, Write);
+    assert(edge);
+    uint32_t saved_edge;
+    std::memcpy(&saved_edge, edge, 4);
+    std::memcpy(edge, &svc, 4);
+    protect(text, rx);
+    const auto changed = run(cpu, 27);
+    assert(changed.stop == RunStop::Syscall && changed.pc == entry + 0x5c);
+    protect(text, rw);
+    edge = guest.translate(entry + 0x58, 4, Write);
+    assert(edge);
+    std::memcpy(edge, &saved_edge, 4);
+    protect(text, rx);
+    assert(run(cpu, 27).pc == imp + 8);
+    store(slot + 8, selector);
     // Change only a successor instruction in our private Guest copy.
     protect(text, rw);
     const uint32_t move = 0xd280054a;  // mov x10,#42
@@ -276,6 +377,7 @@ std::vector<Result> exercise(Site site, const char* mode) {
   Cases t(site);
   t.hits();
   t.fallback();
+  t.probe_chains();
   t.callers();
   t.faults();
   t.invalidation();

@@ -20,13 +20,22 @@ uint64_t thread_ns() {
 }
 
 struct Workload {
-  unsigned selectors, targets;
-  bool collision;
+  unsigned selectors, targets, collisions;
+
+  uint64_t key(unsigned i) const {
+    if (selectors == 1) return selector + (collisions > 2 ? 8 : 0);
+    return selector + i * (collisions ? 8 : 1);
+  }
+
+  unsigned misses(unsigned i) const {
+    // Mixed runs use distinct eight-slot groups. One key in four collides.
+    return selectors == 1 || i % 4 == 0 ? collisions : 0;
+  }
 };
 
 struct Bench : Machine {
   Cpu cpu{};
-  unsigned cycles;
+  size_t ticks;
   const char* mode;
 
   Bench(Workload w, const char* enable) : Machine(sites[0]), mode(enable) {
@@ -36,25 +45,28 @@ struct Bench : Machine {
     auto* methods = page(imp);
     auto* stream = page(sequence);
     assert(w.selectors && w.selectors <= 128 && w.targets && w.targets <= w.selectors);
-    assert(!w.collision || w.selectors == 1);
+    assert(!w.collisions || w.selectors == 1 || (w.selectors == 16 && w.collisions <= 2));
     for (unsigned i = 0; i < 128; ++i) {
       put(objects + 64 * i, cls + 64 * i);
       put(classes + 64 * i + 16, buckets | (127ULL << 48));
     }
     for (unsigned i = 0; i < w.selectors; ++i) {
-      const auto sel = selector + i;
+      const auto sel = w.key(i);
       auto* slot = table + 16 * index(sel, 127);
-      if (w.collision) {
+      for (unsigned j = 0; j < w.misses(i); ++j) {
         assert(slot > table);
-        put(slot + 8, sel + 1);
+        put(slot + 8, sel + j + 1);
         slot -= 16;
       }
       put(slot, imp + 32 * (i % w.targets));
       put(slot + 8, sel);
     }
     std::mt19937_64 rng(0x26b131);
+    size_t misses = 0;
     for (unsigned i = 0; i < 1024; ++i) {
-      put(stream + i * 8, selector + rng() % w.selectors);
+      const unsigned key = rng() % w.selectors;
+      put(stream + i * 8, w.key(key));
+      misses += w.misses(key);
       put(stream + 8192 + i * 8, object + 64 * (rng() % 128));
     }
     // Synthetic guest IMP. The fixed receiver case uses just BR X2.
@@ -68,11 +80,14 @@ struct Bench : Machine {
     protect(imp, rx);
     cpu.pc = cpu.x[2] = sites[0].entry;
     cpu.x[0] = object;
-    cpu.x[1] = selector;
+    // The IMP advances X4 before loading a selector. Start at stream[0]
+    // so even the first batch has exactly the charged collision count.
+    std::memcpy(&cpu.x[1], stream, sizeof(cpu.x[1]));
     cpu.x[3] = sequence;
     cpu.x[5] = sequence + 8192;
     cpu.x[6] = 1023;
-    cycles = (w.collision ? 26 : 20) + body;
+    static_assert(batch % 1024 == 0);
+    ticks = batch * (20 + body) + (batch / 1024) * 6 * misses;
     assert(!setenv(setting, mode, 1));
     start();
     sample();  // compile and link before timing
@@ -81,7 +96,7 @@ struct Bench : Machine {
   double sample() {
     assert(!setenv(setting, mode, 1));
     const auto begin = thread_ns();
-    const auto r = engine->run(guest, cpu, batch * cycles);
+    const auto r = engine->run(guest, cpu, ticks);
     const auto elapsed = thread_ns() - begin;
     assert(r.stop == RunStop::Budget && cpu.pc == sites[0].entry && !cpu.x[4]);
     return static_cast<double>(elapsed) / batch;
@@ -107,14 +122,16 @@ void measure(Workload w) {
     std::sort(values.begin(), values.end());
     return (values[half - 1] + values[half]) * 0.5;
   };
-  std::printf("%s sel=%3u imp=%2u off=%.3f on=%.3f ns/send paired=%.3f\n",
-              w.collision ? "second" : "first ", w.selectors, w.targets,
-              median(off), median(on), median(ratios));
+  const char* kind = !w.collisions ? "first " : w.selectors > 1 ? "mixed " :
+                     w.collisions == 1 ? "second" : "chain ";
+  std::printf("%s sel=%3u imp=%2u off=%.3f on=%.3f ns/send paired=%.3f collisions=%u\n",
+              kind, w.selectors, w.targets,
+              median(off), median(on), median(ratios), w.collisions);
 }
 }  // namespace
 
 int main() {
-  for (Workload w : {Workload{1, 1, false}, {16, 1, false}, {16, 4, false},
-                     {16, 16, false}, {128, 64, false}, {1, 1, true}})
+  for (Workload w : {Workload{1, 1, 0}, {16, 1, 0}, {16, 4, 0},
+                     {16, 16, 0}, {128, 64, 0}, {1, 1, 1}, {1, 1, 8}, {16, 4, 2}})
     measure(w);
 }
