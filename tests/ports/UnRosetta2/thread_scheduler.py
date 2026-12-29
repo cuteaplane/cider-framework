@@ -7,6 +7,8 @@ guest-port allocator. No ARM backend, firmware, actual host signal or guest
 instruction execution is involved. Run before enabling runtime integration:
 
     python3 -B tests/ports/UnRosetta2/thread_scheduler.py --cxx clang++-21
+
+Use --benchmark to time rotating boundaries with a fixed guest clock.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ UNIT = r"""
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <vector>
 
@@ -351,10 +354,8 @@ void worker_reuse() {
   s.scheduler.shutdown();
   CHECK(f.retired.size() == 1 && f.retired.front() == port);
 }
-void bounded_threads() {
-  Fixture f;
-  f.enable();
-  for (size_t i=0; i<t::Scheduler::kMaxThreads-1; ++i) {
+void add_children(Fixture& f, size_t count) {
+  for (size_t i=0; i<count; ++i) {
     t::ThreadStart start{};
     start.cpu=f.cpu;
     start.pthread=kPthread+i*16;
@@ -365,6 +366,11 @@ void bounded_threads() {
     uint32_t port=0;
     CHECK(f.state.scheduler.create(f.guest,f.state,start,port)==0 && port==kChildPort+i);
   }
+}
+void bounded_threads() {
+  Fixture f;
+  f.enable();
+  add_children(f, t::Scheduler::kMaxThreads-1);
   t::ThreadStart extra{};
   uint32_t port=42;
   CHECK(f.state.scheduler.create(f.guest,f.state,extra,port)==d::EAGAIN_ && port==0);
@@ -442,6 +448,7 @@ void invalidated_wait_and_signal() {
   f.cpu.x[0]=1; f.cpu.x[1]=0xaabb; f.cpu.nzcv=0;
   CHECK(f.park(f.call(B_ulock_wait,{1,kMask,3,50})).switched);
   CHECK(!f.call(B___pthread_kill,{kMainPort,kSig}).err);
+  CHECK(!f.state.scheduler.next_deadline());
   auto delivered=f.boundary(true);
   CHECK(delivered.switched && delivered.delivered && f.cpu.pc==kTramp);
   const uint64_t uc=f.cpu.x[4], mc=f.get<uint64_t>(uc+48);
@@ -743,7 +750,107 @@ void snapshot_peers() {
   std::cout<<"PASS peer snapshot ignores suspended and parked threads without polling or rotating\n";
 }
 
+void mixed_waits() {
+  fake_counter = 100;
+  Fixture f;
+  f.enable(true);
+  add_children(f, 3);
+  auto& scheduler = f.state.scheduler;
+  auto poll = std::make_shared<t::OrdinaryQueuePoll>();
+  int polls = 0;
+  poll->poll = [&](Guest&) {
+    ++polls;
+    return std::nullopt;
+  };
+  poll->timeout_result = 42;
+  CHECK(f.park({.deferred=t::DeferredWait{{kMainPort,f.state.tid,t::kOrdinaryQueueDomain},
+                                         200,{},poll}}).switched);
+  auto word = f.call(B_ulock_wait,{1,kMask,0,0});
+  CHECK(word.deferred);
+  word.deferred->deadline = 200;
+  CHECK(f.park(word).switched);
+  CHECK(f.park({.deferred=t::DeferredWait{{7,1,t::kSemaphoreDomain},150}}).switched);
+  CHECK(f.park({.deferred=t::DeferredWait{{8,1,t::kSemaphoreDomain},250}}).kind ==
+        t::BoundaryKind::Idle);
+  t::Scheduler moved(std::move(scheduler));
+  scheduler = std::move(moved);
+  CHECK(scheduler.next_deadline() == 150);
+  // An early wake leaves a suspended completion, not an active deadline.
+  CHECK(!scheduler.change_suspend_count(kChildPort + 1, true));
+  CHECK(scheduler.wake_semaphore(7, false) == 1 && scheduler.next_deadline() == 200);
+  const int before = polls;
+  for (auto now : {149, 150, 199}) {
+    fake_counter = now;
+    CHECK(f.resume_idle().kind == t::BoundaryKind::Idle);
+  }
+  CHECK(polls == before + 3);
+  // At equal ticks, invalidation precedes expiry and expiry precedes I/O.
+  // Restore access before selecting the word waiter to test the saved result.
+  fake_counter = 200;
+  f.guest.mappings[1].protection = Write;
+  CHECK(f.resume_idle().kind == t::BoundaryKind::Resume && f.state.thread_port == kMainPort);
+  CHECK(f.cpu.x[0] == 42 && polls == before + 3 && scheduler.next_deadline() == 250);
+  f.guest.mappings[1].protection = Read | Write;
+  CHECK(f.boundary(true).switched && f.state.thread_port == kChildPort && f.cpu.x[0] == d::EFAULT_);
+  fake_counter = 250;
+  CHECK(!scheduler.wake_semaphore(8, false) && !scheduler.next_deadline());
+  CHECK(f.boundary(true).switched && f.state.thread_port == kChildPort + 2 && f.cpu.x[0] == 49);
+  CHECK(!scheduler.change_suspend_count(kChildPort + 1, false));
+  CHECK(f.boundary(true).switched && f.state.thread_port == kMainPort);
+  CHECK(f.boundary(true).switched && f.state.thread_port == kChildPort);
+  CHECK(f.boundary(true).switched && f.state.thread_port == kChildPort + 1 && !f.cpu.x[0]);
+}
+
+uint64_t cpu_ns() {
+  timespec ts{};
+  CHECK(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts));
+  return uint64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
+void benchmark() {
+  fake_counter = 100;
+  enum Mode { runnable, semaphore, timer, queue, mixed };
+  for (size_t count : {size_t{1}, size_t{16}, t::Scheduler::kMaxThreads}) {
+    for (auto mode : {runnable, semaphore, timer, queue, mixed}) {
+      if (count == 1 && mode != runnable) continue;
+      Fixture f;
+      f.enable(true);
+      add_children(f, count - 1);
+      // Keep one runnable CPU. Mixed includes a private word, an ordinary
+      // queue and timed semaphores. No host clock or actual I/O in the polls.
+      for (size_t i = 1; mode != runnable && i < count; ++i) {
+        const uint64_t deadline = mode == timer || mode == mixed ? 200 : 0;
+        t::Result wait{.deferred=t::DeferredWait{{42,1,t::kSemaphoreDomain},deadline}};
+        if ((mode == queue || mode == mixed) && i == 1) {
+          auto poll = std::make_shared<t::OrdinaryQueuePoll>();
+          poll->poll = [](Guest&) { return std::nullopt; };
+          wait.deferred = t::DeferredWait{{kMainPort,f.state.tid,t::kOrdinaryQueueDomain},0,{},poll};
+        } else if (mode == mixed && i == 2) {
+          wait = f.call(B_ulock_wait,{1,kMask,0,0});
+        }
+        CHECK(f.park(wait).switched);
+      }
+      constexpr size_t iterations = 30'000;
+      std::array<uint64_t,7> times{};
+      for (auto& elapsed : times) {
+        const auto start = cpu_ns();
+        for (size_t i = 0; i < iterations; ++i)
+          CHECK(f.boundary(true).kind == t::BoundaryKind::Resume);
+        elapsed = cpu_ns() - start;
+      }
+      std::sort(times.begin(), times.end());
+      constexpr const char* names[] = {"runnable","semaphore","timer","queue","mixed"};
+      std::cout << count << " threads " << names[mode] << " "
+                << double(times[times.size()/2]) / iterations << " ns/boundary\n";
+    }
+  }
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && !std::strcmp(argv[1],"--benchmark")) {
+    benchmark();
+    return 0;
+  }
   if (argc > 1 && !std::strcmp(argv[1],"--ulock-only")) {
     unfair_waits(); virtual_waits(); invalidated_wait_and_signal(); woken_then_remapped();
     std::cout<<"PASS private ulock, unfair contention, timeout, NO_ERRNO and invalidation\n";
@@ -755,6 +862,7 @@ int main(int argc, char** argv) {
   semaphore_waits(); std::cout<<"PASS Mach semaphore wait, wake and timeout\n";
   suspend_resume(); std::cout<<"PASS Mach thread self-suspend, nested holds and deferred wake\n";
   if (argc > 1) return 0;
+  mixed_waits(); std::cout<<"PASS mixed waits, move, early wake and simultaneous invalidation/expiry\n";
   workloop_waits(); std::cout<<"PASS workloop sync handoff and key isolation\n";
   workloop_sticky_wakes(); std::cout<<"PASS workloop sync sticky wake before wait\n";
   workloop_wake_lifecycle(); std::cout<<"PASS workloop sync wake thread lifecycle and port reuse\n";
@@ -778,6 +886,7 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--semaphore-only", action="store_true")
     group.add_argument("--ulock-only", action="store_true")
+    group.add_argument("--benchmark", action="store_true")
     args = parser.parse_args()
     sources = ROOT / "ports/arch/arm64/threads"
     with tempfile.TemporaryDirectory(prefix="unrosetta2-thread-unit-") as tmp:
@@ -786,7 +895,8 @@ def main() -> int:
         unit.write_text(UNIT, encoding="utf-8")
         try:
             subprocess.run(
-                [args.cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Wpedantic",
+                [args.cxx, "-std=c++20", *(["-O3"] if args.benchmark else ["-O1", "-g"]),
+                 "-Wall", "-Wextra", "-Wpedantic",
                  "-Werror", "-I", str(ROOT / "ports"), "-I", str(sources),
                  "-I", str(ROOT / "kernel"),
                  str(unit), str(sources / "thread_service.cpp"),
@@ -797,7 +907,10 @@ def main() -> int:
                  str(ROOT / "ports/host/linux/vm/host_shared_buffer.cpp"), "-o", str(output)],
                 check=True, timeout=120,
             )
-            subprocess.run([str(output)] + (["--semaphore-only"] if args.semaphore_only else ["--ulock-only"] if args.ulock_only else []), check=True, timeout=10)
+            mode = (["--semaphore-only"] if args.semaphore_only else
+                    ["--ulock-only"] if args.ulock_only else
+                    ["--benchmark"] if args.benchmark else [])
+            subprocess.run([str(output)] + mode, check=True, timeout=30 if args.benchmark else 10)
         except (OSError, subprocess.SubprocessError) as exc:
             print(exc, file=sys.stderr)
             return 1

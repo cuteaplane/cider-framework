@@ -153,10 +153,11 @@ class Scheduler {
         ++peers;
     return peers;
   }
-  std::optional<uint64_t> next_deadline() const { return directory_.next_deadline(); }
-  // Validate the exact current mapping epoch again before claiming a wake.
+  std::optional<uint64_t> next_deadline() const {
+    return waits_.deadline_floor ? directory_.next_deadline() : std::nullopt;
+  }
   size_t wake_semaphore(uint32_t name, bool all) {
-    directory_.expire(counter_ticks());
+    expire_waits();
     const auto key = directory_.key_from_validated_address({name, 1, kSemaphoreDomain});
     return directory_.wake(key, all ? SIZE_MAX : 1);
   }
@@ -178,6 +179,7 @@ class Scheduler {
       *wait_epoch = it->second.pending_wait->address.mapping_epoch;
     }
   }
+  // Validate the exact current mapping epoch again before claiming a wake.
   size_t wake_private(Guest& guest, upstream::threads::WaitAddress address,
                       size_t count = 1, uint32_t target = 0);
   bool has_thread(uint32_t port) const { return directory_.contains(port); }
@@ -253,11 +255,21 @@ class Scheduler {
     std::optional<DeferredWait> deferred{};
     std::vector<Delivery> active_frames;
   };
+  // Conservative hints for the three scans at a stopped guest boundary.
+  // Only park_wait can add a wait. Wake/cancel may leave stale positives,
+  // so the idle caller always gets its actual deadline from the directory.
+  struct WaitHints {
+    uint64_t deadline_floor = 0;  // zero rules out any pending deadline
+    bool private_words = false;
+    bool ordinary_queues = false;
+  };
 
   bool take_pending_workloop_wake(const upstream::threads::WaitAddress& address);
   void drop_workloop_wakes_for_thread(uint32_t port);
   Boundary deliver(Guest& guest, Entry& entry, LocalState& local,
                    SignalActions& actions, CpuContext& cpu, int guest_pid);
+  bool park_wait(uint32_t port, Entry& entry, const DeferredWait& wait);
+  void expire_waits();
   void poll_waits(Guest& guest);
   Boundary resume_selected(Guest& guest, LocalState& local, SignalActions& actions,
                            CpuContext& cpu, int guest_pid, uint32_t previous);
@@ -266,6 +278,7 @@ class Scheduler {
   uint32_t process_pending_ = 0;
   PortHooks hooks_;
   upstream::threads::GuestThreadDirectory<Entry, kMaxThreads> directory_;
+  WaitHints waits_;
   std::vector<upstream::threads::WaitAddress> pending_workloop_wakes_;
 };
 

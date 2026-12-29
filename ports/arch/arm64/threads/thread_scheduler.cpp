@@ -80,6 +80,7 @@ Scheduler& Scheduler::operator=(Scheduler&& other) noexcept {
   process_pending_ = std::exchange(other.process_pending_, 0);
   hooks_ = std::move(other.hooks_);
   directory_.move_from(other.directory_);  // empty after shutdown
+  waits_ = std::exchange(other.waits_, {});
   for (size_t i = 0; i < other.pending_workloop_wakes_.size(); ++i) {
     try {
       pending_workloop_wakes_.push_back(other.pending_workloop_wakes_[i]);
@@ -169,6 +170,7 @@ bool Scheduler::enable(Guest& guest, LocalState& main, const CpuContext& cpu,
 
 void Scheduler::shutdown() {
   directory_.clear([&](uint32_t port) { hooks_.retire_thread(port); });
+  waits_ = {};
   pending_workloop_wakes_.clear();
   enabled_ = false;
   complete_wait_ = nullptr;
@@ -514,6 +516,7 @@ bool Scheduler::rebind_main_thread(Guest& guest, LocalState& local, const CpuCon
   // Drop inherited records without retiring rights: they belong to the
   // parent's task, not the freshly created child task.
   directory_.clear([](uint32_t) {});
+  waits_ = {};
   pending_workloop_wakes_.clear();
   Entry entry{};
   entry.cpu = cpu;
@@ -600,20 +603,50 @@ void Scheduler::trace_parked(Guest& guest, int pid) const {
   }
 }
 
+bool Scheduler::park_wait(uint32_t port, Entry& entry, const DeferredWait& wait) {
+  const auto deadline = wait.deadline ? std::optional<uint64_t>(wait.deadline) : std::nullopt;
+  if (!directory_.park_current(directory_.identity(port),
+                               directory_.key_from_validated_address(wait.address), deadline))
+    return false;
+  entry.deferred = wait;
+  if (private_word_domain(wait.address.domain)) waits_.private_words = true;
+  if (wait.address.domain == kOrdinaryQueueDomain) waits_.ordinary_queues = true;
+  if (wait.deadline && (!waits_.deadline_floor || wait.deadline < waits_.deadline_floor))
+    waits_.deadline_floor = wait.deadline;
+  return true;
+}
+
+void Scheduler::expire_waits() {
+  if (!waits_.deadline_floor) return;
+  const uint64_t now = counter_ticks();
+  if (now < waits_.deadline_floor) return;
+  directory_.expire(now);
+  waits_.deadline_floor = directory_.next_deadline().value_or(0);
+}
+
 void Scheduler::poll_waits(Guest& guest) {
   if (!deferred_waits_enabled()) return;
-  directory_.cancel_invalidated([&](const threads::WaitAddress& address) {
-    if (address.domain == kSemaphoreDomain || address.domain == kWorkloopSyncDomain ||
-        address.domain == kOrdinaryQueueDomain || address.domain == kSleepDomain ||
-        address.domain == kMachWaitUntilDomain) return true;
-    return private_word_domain(address.domain) &&
-        guest.wait_identity(address.address, sizeof(uint32_t), Read) == address.mapping_epoch;
-  });
-  directory_.expire(counter_ticks());
+  if (waits_.private_words) {
+    waits_.private_words = false;
+    directory_.cancel_invalidated([&](const threads::WaitAddress& address) {
+      if (address.domain == kSemaphoreDomain || address.domain == kWorkloopSyncDomain ||
+          address.domain == kOrdinaryQueueDomain || address.domain == kSleepDomain ||
+          address.domain == kMachWaitUntilDomain) return true;
+      if (!private_word_domain(address.domain) ||
+          guest.wait_identity(address.address, sizeof(uint32_t), Read) != address.mapping_epoch)
+        return false;
+      waits_.private_words = true;
+      return true;
+    });
+  }
+  expire_waits();
+  if (!waits_.ordinary_queues) return;
+  waits_.ordinary_queues = false;
   for (auto& [port, record] : directory_) {
     if (record.state != threads::ThreadState::parked || !record.pending_wait ||
         record.pending_wait->address.domain != kOrdinaryQueueDomain ||
         !record.payload.deferred) continue;
+    waits_.ordinary_queues = true;
     const auto& pending = *record.payload.deferred;
     auto& poll = *pending.ordinary_poll;
     if (auto result = poll.poll(guest)) {
@@ -655,13 +688,7 @@ Boundary Scheduler::park_boundary(Guest& guest, LocalState& local, SignalActions
     }
     entry.cpu = cpu;
     entry.local = local;
-    entry.deferred = wait;
-    if (!directory_.park_current(directory_.identity(previous),
-          directory_.key_from_validated_address(wait.address),
-          wait.deadline ? std::optional<uint64_t>(wait.deadline) : std::nullopt)) {
-      entry.deferred.reset();
-      return {BoundaryKind::Error, d::EINVAL_};
-    }
+    if (!park_wait(previous, entry, wait)) return {BoundaryKind::Error, d::EINVAL_};
     poll_waits(guest);
     directory_.select_after(previous);
     return resume_selected(guest, local, actions, cpu, guest_pid, previous);
@@ -691,11 +718,7 @@ Boundary Scheduler::park_boundary(Guest& guest, LocalState& local, SignalActions
       return boundary(guest, local, actions, cpu, guest_pid, true);
     entry.cpu = cpu;
     entry.local = local;
-    const auto deadline = wait.deadline ? std::optional<uint64_t>(wait.deadline) : std::nullopt;
-    if (!directory_.park_current(directory_.identity(previous),
-                                 directory_.key_from_validated_address(wait.address), deadline))
-      return {BoundaryKind::Error, d::EINVAL_};
-    entry.deferred = wait;
+    if (!park_wait(previous, entry, wait)) return {BoundaryKind::Error, d::EINVAL_};
     poll_waits(guest);
     directory_.select_after(previous);
     return resume_selected(guest, local, actions, cpu, guest_pid, previous);
@@ -721,13 +744,7 @@ Boundary Scheduler::park_boundary(Guest& guest, LocalState& local, SignalActions
 
   entry.cpu = cpu;
   entry.local = local;
-  entry.deferred = wait;
-  if (!directory_.park_current(directory_.identity(previous),
-          directory_.key_from_validated_address(wait.address),
-          wait.deadline ? std::optional<uint64_t>(wait.deadline) : std::nullopt)) {
-    entry.deferred.reset();
-    return finish_now(d::EINVAL_);
-  }
+  if (!park_wait(previous, entry, wait)) return finish_now(d::EINVAL_);
   directory_.select_after(previous);
   return resume_selected(guest, local, actions, cpu, guest_pid, previous);
 }
