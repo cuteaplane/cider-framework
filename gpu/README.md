@@ -30,9 +30,9 @@ same thing as adb's shell user, for development.
 
 ## Linux direct window input
 
-On slow translated desktops, try `CIDER_GPU_DRAG_HZ=6` in the environment of a
+For a translated Finder desktop, try `CIDER_GPU_DRAG_HZ=30` in the environment of a
 rebuilt Linux `gpu-host`. For example, run
-`CIDER_GPU_DRAG_HZ=6 scripts/run-macos27-arm64e-desktop.sh --gpu-direct --timeout 0`.
+`CIDER_GPU_DRAG_HZ=30 scripts/run-macos27-arm64e-desktop.sh --gpu-direct --timeout 0`.
 The setting accepts 1 through 240 Hz. Leaving it unset, setting it to zero or
 supplying an invalid value keeps the default unfiltered path.
 
@@ -42,6 +42,13 @@ position at the deadline. A button change, scroll or key flushes it first.
 Hover and multi-button motion pass through. Leave this off for drawing or
 any other task that needs the complete path. It does not change display
 refresh or input from independent panel clients.
+
+In [paired Finder tests](../docs/unrosetta2.md#比较多个拖动区间) with 30 Hz
+input on ARM64e 26B131, the median rate of visible window position changes
+rose from 18.38/s at a 20 Hz cap to 24.00/s at 30 Hz. The test exercised
+the same input code in a separate producer connected to the panel socket.
+It did not compare against unfiltered input. Measure on your own hardware
+before choosing a cap.
 
 ## What is where
 
