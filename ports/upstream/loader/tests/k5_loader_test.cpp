@@ -16,6 +16,7 @@
 //   - codesign_parse.h x86_64 FAT slice selection consistency.
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -971,6 +972,13 @@ int main() {
   CHECK(!idroid::vm::is_free(kStackLo - kPage, kStackSize + kPage));
   CHECK(perms_of(kStackLo - kPage).empty());
   CHECK(perms_of(sp).rfind("rw", 0) == 0);
+  // Constructing a small argument frame must leave the bottom of the
+  // anonymous stack untouched. Check residency before reading its zeros.
+  unsigned char resident = 0;
+  CHECK_EQ(mincore(reinterpret_cast<void*>(lo), kPage, &resident), 0);
+  CHECK_EQ(resident & 1, 0);
+  CHECK_EQ(read_u64(lo), 0);
+  CHECK_EQ(read_u64(sp - 128), 0);
   check_stack_contents(img, sp, lo, hi);
 
   // --- Disk MH_DYLINKER: wrong slice rejected first ---

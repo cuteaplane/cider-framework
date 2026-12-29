@@ -224,7 +224,7 @@ void test_parse_dyld_and_slide() {
 void test_kernel_args_stack() {
   constexpr uint64_t kBase = 0x7ff000000000ull;
   constexpr uint64_t kSize = 0x2000ull;
-  std::vector<uint8_t> stack(kSize, 0);
+  std::vector<uint8_t> stack(kSize, 0xa5);
   const char* argv[] = {"/usr/bin/d1-main", "alpha", "-m"};
 
   cider::image::KernelArgsSpec spec{};
@@ -305,6 +305,16 @@ void test_kernel_args_stack() {
         "malloc_entropy=0x102030405060708,0x1112131415161718"));
   }
   CHECK_EQ(read_u64(stack, slot - kBase), 0u);
+
+  // Full-buffer comparison includes unused pages, alignment gaps and red zone.
+  std::vector<uint8_t> fresh(kSize, 0);
+  auto zeroed = spec;
+  zeroed.stack_backing = fresh.data();
+  zeroed.stack_already_zeroed = true;
+  ImageStack fresh_out{};
+  CHECK(cider::image::build_kernel_args_stack(zeroed, fresh_out) == ImageStatus::ok);
+  CHECK_EQ(fresh_out.initial_rsp, out.initial_rsp);
+  CHECK(fresh == stack);
 
   // Negative inputs.
   cider::image::KernelArgsSpec bad = spec;

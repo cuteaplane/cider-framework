@@ -538,6 +538,9 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc,
   spec.main_thread_port = main_thread_port;
   spec.stack_backing = static_cast<uint8_t*>(mem);
   spec.stack_backing_size = kMainStackSize;
+  // This exec just created a fresh private anonymous mapping. Leave unused
+  // pages demand-zero instead of faulting in the entire 8 MiB stack.
+  spec.stack_already_zeroed = true;
 
   cider::api::ImageStack stack{};
   cider::image::KernelArgsLayout layout{};

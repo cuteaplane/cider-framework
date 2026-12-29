@@ -61,6 +61,9 @@ struct KernelArgsSpec {
 
   uint8_t* stack_backing = nullptr;
   uint64_t stack_backing_size = 0;
+  // Only true for a backing whose entire guest stack already reads as zero.
+  // Reused buffers must keep the default so padding and unused bytes are cleared.
+  bool stack_already_zeroed = false;
 };
 
 // Addresses of the constructed KernelArgs table fields inside guest memory.

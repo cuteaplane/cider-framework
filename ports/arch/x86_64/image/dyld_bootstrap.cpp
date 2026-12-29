@@ -218,7 +218,9 @@ ImageStatus build_kernel_args_stack(const KernelArgsSpec& spec,
   const uint64_t table_addr = frame.sp;
   const uint64_t table_bytes = frame.table_bytes;
 
-  std::memset(spec.stack_backing, 0, static_cast<std::size_t>(spec.stack_size));
+  if (!spec.stack_already_zeroed) {
+    std::memset(spec.stack_backing, 0, static_cast<std::size_t>(spec.stack_size));
+  }
 
   uint64_t sp = top;
   auto push_string = [&](const char* text) -> uint64_t {
