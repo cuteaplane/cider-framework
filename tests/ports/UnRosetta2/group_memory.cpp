@@ -245,18 +245,33 @@ int main(int argc, char** argv) {
   const Block load{0xf9400100, 0xf9400501, 0xf9400902, 0xf9400d03};  // LDR x0..3,[x8,#0..24]
   const Block frame{0xa9bc7bfd, 0xa90173fb, 0xa9026bf9, 0xa90363f7};  // STP [sp,#-64]!, [sp,#16..48]
   const Block restore{0xa94363f7, 0xa9426bf9, 0xa94173fb, 0xa8c47bfd};  // LDP descending, [sp],#64
+  // STP d9,d8,[sp,#-64]! then x22,x21 / x20,x19 / x29,x30. The reverse
+  // sequence ends with LDP d9,d8,[sp],#64. D pairs visit the low half first.
+  const Block mixed_frame{0x6dbc23e9, 0xa90157f6, 0xa9024ff4, 0xa9037bfd};
+  const Block mixed_restore{0xa9437bfd, 0xa9424ff4, 0xa94157f6, 0x6cc423e9};
+  const Block load_d{0x6d400500}, store_d{0x6d000500};  // LDP/STP d0,d1,[x8]
   const Block vectors{0xad400500, 0xad410d02, 0xad000500, 0xad010d02};  // LDP/STP q0..3
   const Block store{0xf9000100, 0xf9000501, 0xf9000902, 0xf9000d03};  // STR x0..3
   const Block ldp{0xa9400500, 0xa9410d02, 0xa9421504, 0xa9431d06};  // LDP x0..7
   const Block stp{0xa9000500, 0xa9010d02, 0xa9021504, 0xa9031d06};  // STP x0..7
   Block roundtrip = frame;
   roundtrip.insert(roundtrip.end(), restore.begin(), restore.end());
+  Block mixed = mixed_frame;
+  mixed.insert(mixed.end(), mixed_restore.begin(), mixed_restore.end());
   if (argc == 2 && std::string_view(argv[1]) == "--bench") {
     bench("ldr4", load);
     bench("str4", store);
     bench("ldp4", ldp);
     bench("stp4", stp);
     bench("frame", roundtrip);
+    bench("mixed-frame", mixed);
+    for (const auto& ops : {mixed_frame, mixed_restore}) {
+      Block half{0x9100011f};  // mov sp,x8 before each save or restore
+      half.insert(half.end(), ops.begin(), ops.end());
+      bench(ops == mixed_frame ? "mixed-save" : "mixed-restore", half);
+    }
+    bench("ldp-d", load_d);
+    bench("stp-d", store_d);
     bench("qpairs", vectors);
     bench("slide-ldr4", load, true);
     bench("slide-ldp4", ldp, true);
@@ -273,6 +288,9 @@ int main(int argc, char** argv) {
   Comparison c;
   const std::vector<Block> cases{
       load, store, frame, restore, vectors, roundtrip, pressure, stp,
+      mixed_frame, mixed_restore, mixed, load_d, store_d,
+      {0x6dbc3bef, 0x6d0133ed, 0x6d022beb, 0x6d0323e9,  // STP d15..8
+       0x6d4323e9, 0x6d422beb, 0x6d4133ed, 0x6cc43bef},  // LDP d9,d8 ... d15,d14
       {0x3dc00100, 0x3dc00501, 0x3d800100, 0x3d800501},  // LDR/STR q0..1
       {0x29402d0a, 0x2941350c, 0x29423d0e, 0x29434510},  // LDP w10..17
       {0xb9400100, 0xb9400501, 0x29410d02, 0x29021504},  // W registers incl. pairs
@@ -310,11 +328,12 @@ int main(int argc, char** argv) {
   // Prove grouping is active without depending on a particular host
   // register assignment. A rejected span takes callbacks from the very
   // first element. Equal adjacent biases allow naturally aligned groups.
-  for (const auto& ops : {load, frame, restore, vectors, ldp, stp}) {
+  for (const auto& ops : {load, frame, restore, vectors, ldp, stp, mixed_restore, load_d, store_d}) {
     c.install(ops);
     c.run(data + 256);
     assert(c.fast.calls.empty());
-    const auto crossing = data + page - 16 + (ops == frame ? 64 : 0);
+    const auto split = ops == load_d || ops == store_d ? 8 : 16;
+    const auto crossing = data + page - split + (ops == frame ? 64 : 0);
     c.run(crossing);
     assert(!c.fast.calls.empty() && c.fast.calls == c.ref.calls);
     c.run(crossing, rw, rw, 1);
@@ -322,17 +341,50 @@ int main(int argc, char** argv) {
     c.run(crossing + 1, rw, rw, 1);
     assert(c.fast.calls == c.ref.calls);
   }
+  // The D store pair and the following X saves use independent lookups.
+  // A page boundary between them needs no fallback, even with unequal biases.
+  c.install(mixed_frame);
+  c.run(data + page - 16 + 64);
+  assert(c.fast.calls.empty());
   // Check exact progress independently of the reference. The second half
   // of pre-index STP faults before SP writeback. The next STP can instead
   // fail after the first pair and the writeback have both completed.
-  c.install(frame);
-  for (unsigned n : {8, 16, 24}) {
-    const uint64_t sp = data + page - n + 64;
-    c.run(sp, rw, ro, 1);
-    assert((c.fast.fault == Access{data + page, 8, true}));
-    assert(c.fast.jit->GetPC() == pc + (n >= 16 ? 4 : 0));
-    assert(c.fast.jit->GetSP() == sp - (n >= 16 ? 64 : 0));
-    assert(c.fast.calls.size() == n / 8 + 1);
+  for (const auto& ops : {frame, mixed_frame}) {
+    c.install(ops);
+    for (unsigned n : {8, 16, 24}) {
+      const uint64_t sp = data + page - n + 64;
+      c.run(sp, rw, ro, 1);
+      assert((c.fast.fault == Access{data + page, 8, true}));
+      assert(c.fast.jit->GetPC() == pc + (n >= 16 ? 4 : 0));
+      assert(c.fast.jit->GetSP() == sp - (n >= 16 ? 64 : 0));
+      const auto direct = ops == mixed_frame && n >= 16 ? 2 : 0;
+      assert(c.fast.calls.size() == n / 8 + 1 - direct);
+    }
+  }
+  // Earlier X pairs must be committed on a fault in the final D pair.
+  // A fault on either D load leaves both Q registers and SP intact.
+  c.install(mixed_restore);
+  c.run(data + page - 16, 0, rw);
+  assert(c.fast.calls == c.ref.calls && c.fast.calls.size() == 7);
+  assert(c.fast.jit->GetPC() == pc + 12 && c.fast.jit->GetSP() == data + page - 16);
+  c.install({mixed_restore.back()});
+  c.run(data + page - 8, rw, 0);
+  assert((c.fast.fault == Access{data + page, 8, false}));
+  assert(c.fast.calls == c.ref.calls && c.fast.calls.size() == 2);
+  assert(c.fast.jit->GetSP() == data + page - 8);
+  for (unsigned i : {8, 9})
+    assert((c.fast.jit->GetVector(i) == a64::Vector{0xfedcba98ull + i, 0x87654321ull - i}));
+
+  c.install(mixed);
+  for (size_t budget : {1u, 9u, 10u}) {
+    c.ref.setup(data + 256, rw, rw, 1);
+    c.fast.setup(data + 256, rw, rw, 1);
+    c.fast.budget = c.ref.budget = budget;
+    c.compare(false);
+    const auto block = c.fast.code.size();
+    assert(c.fast.ticks == ((budget + block - 1) / block) * block);
+    assert(c.fast.calls.empty() && c.fast.jit->GetPC() == pc && c.fast.jit->GetSP() == data + 256);
+    for (unsigned i : {8, 9}) assert((c.fast.jit->GetVector(i) == a64::Vector{0xfedcba98ull + i, 0}));
   }
   // An acquire or release must not join the preceding ordinary access.
   // Each address has an independent, valid bias.

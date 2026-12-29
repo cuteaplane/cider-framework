@@ -42,7 +42,7 @@
 +#include "dynarmic/frontend/A64/a64_types.h"
  #include "dynarmic/ir/opcodes.h"
  #include "dynarmic/ir/basic_block.h"
-@@ -447,4 +449,270 @@
+@@ -447,4 +449,281 @@
  }
 
 +namespace {
@@ -68,6 +68,9 @@
 +    const auto bytes = static_cast<int>(bits / 8);
 +    const auto get = vec ? Op::A64GetQ : word ? Op::A64GetW : Op::A64GetX;
 +    const auto set = vec ? Op::A64SetQ : word ? Op::A64SetW : Op::A64SetX;
++    const auto access = store ? 3 : 2;
++    const auto pair_type = vec ? IR::AccType::VEC : IR::AccType::NORMAL;
++    const auto first_type = first->GetArg(access).GetAccType();
 +    const auto plain_add = [](IR::Inst* i) {
 +        return i->GetOpcode() == Op::Add64 && !i->GetArg(0).IsImmediate() &&
 +               i->GetArg(1).IsImmediate() && i->GetArg(2).IsImmediate() && !i->GetArg(2).GetU1();
@@ -86,8 +89,15 @@
 +        auto* i = &*it;
 +        const auto kind = i->GetOpcode();
 +        if (kind == op) {
-+            if (i->GetArg(store ? 3 : 2).GetAccType() != (vec ? IR::AccType::VEC : IR::AccType::NORMAL) ||
-+                i->GetArg(1).IsImmediate()) break;
++            // D spills and fills use the same U64 values and callbacks as X.
++            // Leave lane extraction before the stores and zero extension
++            // after the loads in the IR. Neither can move across a fault.
++            const auto type = i->GetArg(access).GetAccType();
++            if (type != pair_type && !(bits == 64 && type == IR::AccType::VEC)) break;
++            // A final D pair can share the preceding X restores. Keep D and
++            // X stores separate as joining both slowed tight frame round trips.
++            if (store && type != first_type) break;
++            if (i->GetArg(1).IsImmediate()) break;
 +            const auto addr = i->GetArg(1).GetInst();
 +            if (addr != base && (!plain_add(addr) || addr->GetArg(0).GetInst() != base)) break;
 +            const auto diff = static_cast<s64>((addr == base ? 0 : addr->GetArg(1).GetU64()) - offset);
@@ -121,7 +131,8 @@
 +    }
 +    if (accesses < 2) return false;
 +    const auto last = actions[count - 1].inst;
-+    if (accesses == 2 && !word && first->GetArg(0).GetU64() == last->GetArg(0).GetU64()) {
++    if (accesses == 2 && !word && first_type == pair_type &&
++        first->GetArg(0).GetU64() == last->GetArg(0).GetU64()) {
 +        return false;  // Keep EmitPair for single X/Q pairs.
 +    }
 +
