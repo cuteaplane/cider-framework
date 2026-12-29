@@ -171,6 +171,57 @@ void broadcast_lanes() {
   }
 }
 
+// Split page tables use the monitor callbacks for exclusive stores, even
+// on a writable page. Check every width with and without a reservation.
+void exclusive_stores() {
+  constexpr uint64_t data = code + page;
+  constexpr uint32_t clrex = 0xd5033f5f;
+  constexpr uint32_t nop = 0xd503201f;
+  constexpr unsigned cases = 5 * 2 * 2;
+  std::array<uint32_t, cases * 4> ops{};
+  for (unsigned i = 0; i < cases; ++i) {
+    const unsigned size = i / 4;
+    const uint32_t order = (i & 2) ? 0x8000 : 0;
+    // LDXR and LDXP read into x3 and optionally x5. STXR and STXP set w4.
+    ops[4 * i] = order | (size == 4 ? 0xc87f1403u : 0x085f7c03u | (size << 30));
+    ops[4 * i + 1] = (i & 1) ? clrex : nop;
+    ops[4 * i + 2] = order | (size == 4 ? 0xc8240801u : 0x08047c01u | (size << 30));
+    ops[4 * i + 3] = svc;
+  }
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  constexpr std::array<uint64_t, 2> original{0x8877665544332211ULL, 0xffeeddccbbaa0099ULL};
+  constexpr std::array<uint64_t, 2> desired{0x1020304050607080ULL, 0xa1b2c3d4e5f60718ULL};
+  auto* bytes = guest.translate(data, sizeof(original), Write);
+  assert(bytes);
+  for (unsigned i = 0; i < cases; ++i) {
+    const unsigned width = 1u << (i / 4);
+    const bool clear = i & 1;
+    std::memcpy(bytes, original.data(), sizeof(original));
+    thread::CpuContext cpu{};
+    cpu.pc = code + i * 16;
+    cpu.x[0] = data;
+    cpu.x[1] = desired[0];
+    cpu.x[2] = desired[1];
+    cpu.x[4] = UINT64_MAX;
+    const auto run = engine->run(guest, cpu, 16);
+    assert(run.stop == api::ExecutionStop::Syscall && cpu.pc == code + (i + 1) * 16);
+    assert(cpu.x[3] == (width >= 8 ? original[0] : original[0] & ((1ULL << (8 * width)) - 1)));
+    if (width == 16) assert(cpu.x[5] == original[1]);
+    assert(cpu.x[4] == (clear ? 1 : 0));
+    auto expected = original;
+    if (!clear) std::memcpy(expected.data(), desired.data(), width);
+    assert(!std::memcmp(bytes, expected.data(), sizeof(expected)));
+  }
+}
+
 // Acquire-release LSE operations with X0 as address, X2 as operand and
 // X4 as old value (also expected value for CAS). Cover all scalar widths.
 void table_atomics() {
@@ -747,6 +798,7 @@ int main() {
   many_table_fallbacks();
   mixed_width_registers();
   broadcast_lanes();
+  exclusive_stores();
   table_atomics();
   for (bool tagged : {false, true})
     for (uint32_t op : {ldr_zero, str_q3, ldxr, ldadd, cas}) fault_registers(op, tagged);
