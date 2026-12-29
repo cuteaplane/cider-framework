@@ -55,7 +55,7 @@ cli="$BUILD/unrosetta2/unrosetta2_fastmem_survey"
 ```sh
 export UNROSETTA2_ENABLE_SCHEDULER=1
 export CIDER_NATIVE_LOOPS=libc CIDER_NATIVE_SHARED_MOVES=1 CIDER_OBJC_FIRST_HIT=1
-unset CIDER_P11_SAMPLE CIDER_P11_CONTROL
+unset CIDER_P11_SAMPLE CIDER_P11_CONTROL CIDER_P11_RANGES
 "$cli" --root "$view" -- /private/tmp/foundation > off.out 2> off.log
 CIDER_P11_SAMPLE=32 "$cli" --root "$view" -- /private/tmp/foundation > serial.out 2> serial.log
 CIDER_P11_SAMPLE=32 CIDER_P11_CONTROL=1 "$cli" --root "$view" -- /private/tmp/foundation > control.out 2> control.log
@@ -97,3 +97,101 @@ UUID、可执行页和指令，进入引擎时取 SP 及映射代际，每次进
 排序 42.53 → 42.53 ms。含启动的总时间 1.621 → 1.650 s，八对中每对
 都变慢，逐对耗时比中位数 1.010。未将这三个点或 SP 选票接入桌面。
 仓库中的诊断目标只统计覆盖率，未包含这次独立 CLI 的强制冷槽和计时驱动。
+
+### 旧记录能确定的地址范围
+
+26B131 的 `0x188000820` 是普通 `_objc_msgSend` 中读取类缓存字的位置。
+同版 IR 显示它依赖 `0x188000808` 读出的对象头，目标为取出的类地址加 16。
+从第一轮全量记录选出常见的 `raw_begin`，固定检查
+`[0x1ed844000, 0x1eda44000)`。用独立 CLI 留下的六份日志复算，表中为该
+2 MiB 范围内的读取次数界限，占各自全部采样读的比例。
+
+| Foundation 记录 | 采样读数 | 固定范围内至少 | 至多 | 占比区间 |
+| --- | ---: | ---: | ---: | ---: |
+| full3 | 107,110,764 | 79,992,628 | 82,681,316 | 74.68%–77.19% |
+| full4 | 106,708,174 | 79,860,240 | 82,324,312 | 74.84%–77.15% |
+| serial3 | 3,091,529 | 2,313,181 | 2,393,477 | 74.82%–77.42% |
+| serial4 | 3,105,383 | 2,336,860 | 2,413,376 | 75.25%–77.72% |
+| control3 | 6,711,006 | 11,527 | 612,942 | 0.17%–9.13% |
+| control4 | 6,852,788 | 11,671 | 627,196 | 0.17%–9.15% |
+
+`awk -v base=1ed844000 -f tests/ports/UnRosetta2/fastmem_report.awk full3.log`
+输出每个 PC 和整体的 `lower upper`。起点使用不带前缀的小写十六进制，按 16 KiB 对齐。
+若记录中最佳地址窗口正好是该范围，命中数等于 `raw`。否则只能保证落在
+0 到 `raw` 之间。两个窗口不相交时，上界还受 `reads - raw` 限制。每个量子
+将整量子的界限与各 PC 界限之和取交集，再跨量子累加。
+
+两次全量中，`0x188000820` 各有至少 40,377,111 / 40,242,917 次落在这里，
+`0x18097efa4` 的 14,025,088 次全部落在这里，`0x18482c35c` 的 10,137,998 次
+全部落在另一个范围 `[0x180444000, 0x180644000)`。三处私有匿名 RW 合格数均为零。
+旧记录无法区分只读页、可写的私有文件直映、可执行页、别名或多个相邻映射。
+不能据此认定命中了同一只读映射。
+
+### 只读查询 Guest 映射账本
+
+在独立 CLI 上同时设置 `CIDER_P11_SAMPLE=N` 和 `CIDER_P11_RANGES=1`。
+按上文准备 `cli` 和 `view`。若构建目录指向源码快照，需确认诊断目标编入了
+当前的 `fastmem_survey.cpp`，日志首行 `p11start` 应以 `ranges` 结尾。
+新版 P9 的整块发射会绕过普通标量探针，
+定位类缓存时先关闭首桶优化。开启 P9 后若样本消失，需先检查探针覆盖。
+
+```bash
+set -eo pipefail
+report=tests/ports/UnRosetta2/fastmem_report.awk
+python3 -B tests/ports/UnRosetta2/fastmem_survey_test.py
+mkdir -p work
+out=$(mktemp -d "$PWD/work/p11-XXXXXX")
+echo "$out"
+export UNROSETTA2_ENABLE_SCHEDULER=1 CIDER_NATIVE_LOOPS=libc CIDER_NATIVE_SHARED_MOVES=1
+export CIDER_OBJC_FIRST_HIT=0
+unset CIDER_P11_SAMPLE CIDER_P11_CONTROL CIDER_P11_RANGES
+"$cli" --root "$view" -- /private/tmp/foundation > "$out/off.out" 2> "$out/off.log"
+for control in 0 1; do
+  run="$out/r$control"
+  CIDER_P11_SAMPLE=32 CIDER_P11_RANGES=1 CIDER_P11_CONTROL=$control \
+    "$cli" --root "$view" -- /private/tmp/foundation 2>&1 > "$run.out" | gzip -1 > "$run.log.gz"
+  cmp "$out/off.out" "$run.out"
+  gzip -dc "$run.log.gz" | awk -v ranges=summary -f "$report" > "$run.summary"
+  gzip -dc "$run.log.gz" | awk -v ranges=detail -f "$report" > "$run.detail"
+  sort -k3,3nr "$run.summary" | sed -n '1,10p'
+  awk '/^(0x188000820|0x18097efa4|0x18482c35c|0x184752818|0x188000808) /' "$run.detail" |
+    sort -k3,3nr | sed -n '1,10p'
+done
+```
+
+- 每个 `p11q` / `p11pc` 后按当前单条映射输出 `p11map`。依次为 PID、量子、PC、读取数、
+  `same`、`best2m`、Guest 起止地址、代际、当前权限、最大权限、存储类型和地址范围类型。
+  只查询停止状态的账本，不借用窗口或读取映射内容。完整 8 字节必须在同一可读记录内。
+  标记、高地址、跨记录等按原因计入分母，区域标为 `none`，不产生局部性命中。
+- `detail` 按 PC、区间、代际、权限、存储和范围类型分开汇总。`direct` 是私有外部直映，
+  `anon` 含私有快照，另列共享、别名及身份不匹配的记录。`sp` 指含入口 SP 的记录，
+  `cache` / `partial` 仅说明记录位于或部分重叠 Guest 报告的共享缓存地址范围，
+  不能证明文件身份。`same` 计同量子内紧邻的上一次采样读也在本记录的次数。
+  PC 行只看该 PC 的子序列，整体行看所有采样读，拒绝项打断连续性。
+- `summary` 的 `private_r`、`private_rw`、`private_rx` 按 `anon` 或 `direct` 的
+  当前权限互斥计数，其余归 `other`。`one_r` 每量子只选一条私有 R-- 记录，`one_data`
+  可选一条私有 R-- 或 RW- 记录。`best2m_r` / `best2m_data` 还要求在记录内选一个
+  页对齐、最长 2 MiB 的窗口。各自取最大值后累加。仅 `total` 代表所有 PC 共用一个选择。
+  即使映射可写，也只统计读操作。权限和代际需在使用时重新验证，禁止据此缓存读取值。
+- 不带报告选项时仍输出原十列。带分类的日志会核对每条映射在各 PC 和整量子中的读数，
+  并用原私有匿名 RW 的合格数与最佳覆盖数交叉检查。离线测试使用合成日志。
+
+### 26B131 Foundation 权限复测
+
+Clang 21 Release，独立 CLI，关闭 P9 首桶，按上例做两轮。每次采集 2,446 个量子，
+没有因故障或容量丢弃的量子。四次运行均正常退出，标准输出与关闭采样时逐字节一致。
+下表固定统计一条真实映射，区间为 `[0x1ed580000, 0x1ef268000)`。两轮在各自进程
+中都标为 `rw- rw- direct cache`。代际是进程内的标识，不能用于跨进程复用。
+
+| 读类型 | 样本总数 | 落在该映射 | 其中每量子最佳 2 MiB 内 | 同量子的前一次采样读也在该映射 |
+| --- | ---: | ---: | ---: | ---: |
+| 依赖读 1 | 3,099,878 | 2,414,475 | 2,387,935 | 2,053,671 |
+| 依赖读 2 | 3,132,383 | 2,464,761 | 2,438,102 | 2,111,146 |
+| 对照 1 | 6,574,120 | 544,892 | 523,143 | 104,422 |
+| 对照 2 | 6,683,130 | 576,635 | 553,993 | 118,177 |
+
+`0x188000820` 的 1,310,259 和 1,321,602 次依赖读、`0x18097efa4` 的 415,119
+和 416,347 次依赖读全部落在该映射。这里的类缓存字可写，必须每次读当前值。
+现有匿名窗口会拒绝这条映射。私有只读数据映射即便每量子任选一个最佳 2 MiB
+窗口，也只能覆盖 45,718 和 45,443 次依赖读。上述数据只代表该负载中的采样读，
+每量子最佳区间由事后统计得出，不能推算真实执行时的命中率或桌面收益。
