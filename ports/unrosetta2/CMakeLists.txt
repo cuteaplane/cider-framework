@@ -80,6 +80,19 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
   set(DYNARMIC_USE_LLVM OFF)
   FetchContent_MakeAvailable(dynarmic)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    # Let the optimizer see the IR accessors, opcode tables and their hottest
+    # callers together. Keep the other units separate and honor an explicit
+    # CMAKE_UNITY_BUILD setting (OFF also restores per-file compile commands).
+    if(NOT DEFINED CMAKE_UNITY_BUILD)
+      set_target_properties(dynarmic PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
+      foreach(_unit basic_block ir_emitter microinstruction opcodes type value
+                    opt/constant_propagation_pass opt/dead_code_elimination_pass
+                    opt/identity_removal_pass opt/a64_get_set_elimination_pass)
+        set_source_files_properties("${dynarmic_SOURCE_DIR}/src/dynarmic/ir/${_unit}.cpp"
+          TARGET_DIRECTORY dynarmic PROPERTIES UNITY_GROUP cider_ir)
+      endforeach()
+    endif()
+
     # Never edit a caller's FETCHCONTENT_SOURCE_DIR_DYNARMIC checkout. Keep
     # the config header identical for Dynarmic and every consumer of its ABI.
     find_package(Git REQUIRED)
