@@ -9,24 +9,26 @@
 namespace cider::unrosetta2::native {
 
 LoopBatch plan_batch(LoopKind kind, uint64_t count, uint64_t budget) {
-  const uint64_t stride = kind == LoopKind::move ? 32 : 64;
-  const uint64_t cost = kind == LoopKind::move ? 6 : 5;
   if (!count || count > arch::arm64::kGuestAddressLimit) return {};
-  const auto iterations = std::min((count - 1) / stride, budget / cost);
-  return {iterations * stride, iterations * cost};
+  auto plan = [&](BulkShape shape) -> LoopBatch {
+    const auto iterations = std::min((count - 1) / shape.stride, budget / shape.ticks);
+    return {iterations * shape.stride, iterations * shape.ticks};
+  };
+  return kind == LoopKind::move ? plan(kMove) : plan(kFill);
 }
 
 void commit_batch(thread::CpuContext& cpu, LoopBatch batch, const uint8_t* next_pair) {
+  using R = BulkRegisters;
   if (next_pair) {
-    std::memcpy(cpu.q[0].data(), next_pair, 16);
-    std::memcpy(cpu.q[1].data(), next_pair + 16, 16);
-    cpu.x[1] += batch.bytes;
+    std::memcpy(cpu.q[R::first].data(), next_pair, 16);
+    std::memcpy(cpu.q[R::second].data(), next_pair + 16, 16);
+    cpu.x[R::next_src] += batch.bytes;
   }
-  cpu.x[3] += batch.bytes;
-  cpu.x[2] -= batch.bytes;
+  cpu.x[R::dst] += batch.bytes;
+  cpu.x[R::count] -= batch.bytes;
   // The bounded positive count remains strictly positive after SUBS.
   // C=1, N=Z=V=0. B.HI returns to the same PC.
-  cpu.nzcv = 0x20000000;
+  cpu.nzcv = R::taken_nzcv;
 }
 
 }  // namespace cider::unrosetta2::native

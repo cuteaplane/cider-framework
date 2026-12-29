@@ -3,7 +3,6 @@
 
 #include "arch/arm64/threads/thread_scheduler.h"
 
-#include <algorithm>
 #include <bit>
 #include <cinttypes>
 #include <cstdio>
@@ -13,6 +12,21 @@
 #include <unistd.h>
 
 namespace cider::unrosetta2::native {
+
+struct LoopRuntime::Stats {
+  struct Rule {
+    uint64_t requests = 0, bytes = 0, ticks = 0;
+    uint64_t shared_moves = 0, shared_bytes = 0;
+    uint64_t hit_ns = 0, decline_ns = 0, invalid_ns = 0, invalid = 0;
+    std::array<uint64_t, 4> sizes{};
+    std::array<uint64_t, static_cast<size_t>(Skip::backend) + 1> outcomes{};
+
+    uint64_t count(Skip reason) const { return outcomes[static_cast<size_t>(reason)]; }
+  };
+  int host = 0;
+  uint64_t pid = 0, requests = 0, jit_calls = 0, jit_ns = 0;
+  std::array<Rule, kRules.size()> rules{};
+};
 
 std::unique_ptr<LoopRuntime> LoopRuntime::create(const Guest& guest) {
   const char* mode = std::getenv("CIDER_NATIVE_LOOPS");
@@ -53,25 +67,17 @@ std::unique_ptr<LoopRuntime> LoopRuntime::create(const Guest& guest) {
 
 LoopRuntime::LoopRuntime(ArmLoopRegistry registry, std::shared_ptr<const IntelImage> image,
                          LoopPath path, bool trace)
-    : registry_(registry), bridge_(std::move(image)), policy_{path}, trace_(trace) {
-  // With lazy read translations, RO and RW reach similar steady-state
-  // throughput. Use the same threshold in the guard and executor, measured
-  // on the residual X2 after the original prologue, not the ABI size.
-  policy_.move_ro = policy_.move_rw = path == LoopPath::intel ? 6144 : 3072;
-  policy_.fill = path == LoopPath::intel ? 12288 : 7680;
+    : registry_(registry), bridge_(std::move(image)), policy_(LoopPolicy::automatic(path)) {
+  if (trace) stats_ = std::make_unique<Stats>();
   const char* shared = std::getenv("CIDER_NATIVE_SHARED_MOVES");
-  policy_.shared_moves = path == LoopPath::libc && shared && !std::strcmp(shared, "1");
-  const auto entries = registry_.entries();
-  for (size_t i = 0; i < entries.size(); ++i) {
-    const bool move = entries[i].kind == LoopKind::move;
-    const auto minimum = move ? std::min(policy_.move_rw, policy_.move_ro) : policy_.fill;
-    guards[i] = {entries[i].pc, 0, static_cast<uint32_t>(minimum), move ? 32u : 64u};
-  }
+  policy_.shared_moves = shared && !std::strcmp(shared, "1");
+  for (size_t i = 0; i < kRules.size(); ++i)
+    guards[i] = {registry_.pc(i), 0, policy_.guard_minimum(kRules[i].kind)};
 }
 
 LoopRuntime::~LoopRuntime() {
   // A child may exec before ever hitting a guard in its inherited JIT.
-  if (trace_ && stats_.jit_calls && stats_.host == getpid()) report();
+  if (stats_ && stats_->jit_calls && stats_->host == getpid()) report();
 }
 
 uint64_t LoopRuntime::thread_ns() {
@@ -82,52 +88,95 @@ uint64_t LoopRuntime::thread_ns() {
 
 void LoopRuntime::check_process(const Guest& guest) {
   const auto host = getpid();
-  if (stats_.pid != guest.pid || stats_.host != host) {
-    stats_ = {};
-    stats_.host = host;
-    stats_.pid = guest.pid;
+  if (stats_->pid != guest.pid || stats_->host != host) {
+    *stats_ = {};
+    stats_->host = host;
+    stats_->pid = guest.pid;
   }
 }
 
 void LoopRuntime::record_jit(const Guest& guest, uint64_t elapsed) {
   check_process(guest);
-  stats_.jit_ns += elapsed;
-  if (++stats_.jit_calls % 16384 == 0) report();
+  stats_->jit_ns += elapsed;
+  if (++stats_->jit_calls % 16384 == 0) report();
 }
 
 LoopResult LoopRuntime::run(Guest& guest, thread::CpuContext& cpu, uint64_t budget) {
-  auto guard = std::find_if(guards.begin(), guards.end(),
-                            [&](const Guard& g) { return g.pc == cpu.pc; });
-  if (guard == guards.end()) return {Status::invalid_return, Skip::site};
-  const auto size = cpu.x[2];
-  const auto start = trace_ ? thread_ns() : 0;
-  const auto result = bridge_.run_loop(registry_, guest, cpu, budget, policy_);
+  const auto size = cpu.x[BulkRegisters::count];
+  const auto start = stats_ ? thread_ns() : 0;
+  const auto match = registry_.match(guest, cpu.pc);
+  if (match.slot == kRules.size()) return {Status::invalid_return, Skip::site};
+  const auto result = execute_match(bridge_, match, guest, cpu, budget, policy_);
   // The guard consumes this hint once on resume. Only a direct self-link
   // may return to the original loop body without another entry check.
-  guard->bypass = cpu.x[2];
-  if (trace_) {
+  guards[match.slot].bypass = cpu.x[BulkRegisters::count];
+  if (stats_) {
     const auto elapsed = thread_ns() - start;
     check_process(guest);
-    stats_.bridge_ns += elapsed;
-    const size_t bin = size < 8192 ? 0 : size < 16384 ? 1 : size < 65536 ? 2 : 3;
-    ++stats_.sizes[guard->stride == 64][bin];
-    ++stats_.requests;
-    ++stats_.outcomes[static_cast<size_t>(result.skip)];
-    if (result.status == Status::completed) ++stats_.hits[guard - guards.begin()];
-    stats_.bytes += result.bytes;
-    if (result.shared_move) {
-      ++stats_.shared_moves;
-      stats_.shared_bytes += result.bytes;
+    auto& r = stats_->rules[match.slot];
+    ++r.requests;
+    ++r.sizes[size < 8192 ? 0 : size < 16384 ? 1 : size < 65536 ? 2 : 3];
+    ++r.outcomes[static_cast<size_t>(result.skip)];
+    switch (result.status) {
+      case Status::completed:
+        r.hit_ns += elapsed;
+        r.bytes += result.bytes;
+        r.ticks += result.ticks;
+        if (result.shared_move) {
+          ++r.shared_moves;
+          r.shared_bytes += result.bytes;
+        }
+        break;
+      case Status::declined:
+        r.decline_ns += elapsed;
+        break;
+      case Status::invalid_return:
+        ++r.invalid;
+        r.invalid_ns += elapsed;
+        break;
     }
-    stats_.ticks += result.ticks;
-    if (std::has_single_bit(stats_.requests)) report();
+    if (std::has_single_bit(++stats_->requests)) report();
   }
   return result;
 }
 
 void LoopRuntime::report() const {
-  const auto& s = stats_;
-  const auto& o = s.outcomes;
+  const auto& s = *stats_;
+  const char* path = policy_.path == LoopPath::intel ? "intel" : "libc";
+  Stats::Rule total;
+  uint64_t moves = 0, bridge_ns = 0;
+  std::array<uint64_t, 4> move_sizes{}, fill_sizes{};
+  for (size_t i = 0; i < kRules.size(); ++i) {
+    const auto& r = s.rules[i];
+    if (!r.requests) continue;
+    const auto& rule = kRules[i];
+    std::fprintf(stderr, "[native-rule] host=%d pid=%" PRIu64 " path=%s rule=%s"
+                 " requests=%" PRIu64 " hits=%" PRIu64 " bytes=%" PRIu64 " ticks=%" PRIu64
+                 " hit_ns=%" PRIu64 " decline_ns=%" PRIu64 " invalid_ns=%" PRIu64
+                 " invalid=%" PRIu64 " site=%" PRIu64 " budget=%" PRIu64 " pattern=%" PRIu64
+                 " mapping=%" PRIu64 " overlap=%" PRIu64 " threshold=%" PRIu64 " backend=%" PRIu64
+                 " n0=%" PRIu64 " n1=%" PRIu64 " n2=%" PRIu64 " n3=%" PRIu64
+                 " shared_moves=%" PRIu64 " shared_bytes=%" PRIu64 " snapshot=%" PRIu64 "\n",
+                 s.host, s.pid, path, rule.name, r.requests, r.count(Skip::none), r.bytes, r.ticks,
+                 r.hit_ns, r.decline_ns, r.invalid_ns, r.invalid, r.count(Skip::site),
+                 r.count(Skip::budget_or_tail), r.count(Skip::pattern), r.count(Skip::mapping),
+                 r.count(Skip::overlap), r.count(Skip::threshold), r.count(Skip::backend),
+                 r.sizes[0], r.sizes[1], r.sizes[2], r.sizes[3],
+                 r.shared_moves, r.shared_bytes, s.requests);
+
+    // Keep the original desktop counters as a projection of these same
+    // snapshots. A rule's position in the array has no semantic meaning.
+    const bool move = rule.kind == LoopKind::move;
+    if (move) moves += r.count(Skip::none);
+    auto& sizes = move ? move_sizes : fill_sizes;
+    for (size_t j = 0; j < sizes.size(); ++j) sizes[j] += r.sizes[j];
+    for (size_t j = 0; j < r.outcomes.size(); ++j) total.outcomes[j] += r.outcomes[j];
+    total.bytes += r.bytes;
+    total.ticks += r.ticks;
+    total.shared_moves += r.shared_moves;
+    total.shared_bytes += r.shared_bytes;
+    bridge_ns += r.hit_ns + r.decline_ns + r.invalid_ns;
+  }
   std::fprintf(stderr, "[native-loop] host=%d pid=%" PRIu64 " path=%s requests=%" PRIu64
                " hits=%" PRIu64 " bytes=%" PRIu64 " ticks=%" PRIu64
                " move=%" PRIu64 " fill=%" PRIu64 " site=%" PRIu64 " budget=%" PRIu64
@@ -137,13 +186,14 @@ void LoopRuntime::report() const {
                " m0=%" PRIu64 " m1=%" PRIu64 " m2=%" PRIu64 " m3=%" PRIu64
                " f0=%" PRIu64 " f1=%" PRIu64 " f2=%" PRIu64 " f3=%" PRIu64
                " shared_moves=%" PRIu64 " shared_bytes=%" PRIu64 "\n",
-               s.host, s.pid, policy_.path == LoopPath::intel ? "intel" : "libc",
-               s.requests, o[0], s.bytes, s.ticks, s.hits[0] + s.hits[1],
-               s.hits[2] + s.hits[3], o[1], o[2], o[3], o[4], o[5], o[6], o[7],
-               s.jit_ns, s.bridge_ns,
-               s.sizes[0][0], s.sizes[0][1], s.sizes[0][2], s.sizes[0][3],
-               s.sizes[1][0], s.sizes[1][1], s.sizes[1][2], s.sizes[1][3],
-               s.shared_moves, s.shared_bytes);
+               s.host, s.pid, path, s.requests, total.count(Skip::none), total.bytes, total.ticks,
+               moves, total.count(Skip::none) - moves, total.count(Skip::site),
+               total.count(Skip::budget_or_tail), total.count(Skip::pattern), total.count(Skip::mapping),
+               total.count(Skip::overlap), total.count(Skip::threshold), total.count(Skip::backend),
+               s.jit_ns, bridge_ns,
+               move_sizes[0], move_sizes[1], move_sizes[2], move_sizes[3],
+               fill_sizes[0], fill_sizes[1], fill_sizes[2], fill_sizes[3],
+               total.shared_moves, total.shared_bytes);
 }
 
 }  // namespace cider::unrosetta2::native

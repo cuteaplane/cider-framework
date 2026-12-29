@@ -137,6 +137,65 @@ included only in the process totals. GPU host memory is excluded.
 Timeout 124 is expected at the configured limit. Check the milestones, GPU
 log and guest errors before interpreting any result.
 
+## P7 rules and measurement
+
+[The rule table](native_rule.h) pins one 26B131 page and four distinct
+patterns. The constructor derives the checked instruction length from the
+tick count. Both automatic guards and stopped calls use the same register,
+memory and taken-branch contracts. The automatic thresholds above are
+unchanged. The standalone stopped-context API retains its original defaults
+of 8192 bytes for RW moves, 2048 for RO moves and 16384 for fills.
+
+| Rule | Offset in verified page | Bytes per taken iteration | Ticks |
+| --- | ---: | ---: | ---: |
+| `move_stnp` | `0x1db8` | 32 | 6 |
+| `move_stp` | `0x1e14` | 32 | 6 |
+| `fill_stnp` | `0x1ad8` | 64 | 5 |
+| `fill_stp` | `0x1b1c` | 64 | 5 |
+
+Only `CIDER_NATIVE_LOOP_STATS=1` allocates counters and times calls.
+Each active rule emits a cumulative `[native-rule]` line before the
+`[native-loop]` total. The desktop probe writes `rules.json` keyed by
+host PID and rule for snapshots that agree with the latest totals.
+`snapshot` is the engine request count. Compare successive reports from
+the same engine, never sum repeated snapshots.
+
+* `hit_ns`, `decline_ns` and `invalid_ns` divide measured bridge CPU by
+  outcome. Their sum over all rules is `bridge_ns`. A backend error can
+  be a pre-write decline or a fatal invalid return. `invalid` counts the
+  latter separately. No failed call contributes bytes or ticks.
+* `n0` through `n3` use the same residual X2 bins as the aggregate.
+  The bins count requests, including declined requests. `shared_moves`
+  and `shared_bytes` count ordered replay within the move totals.
+* The per-rule section of `unrosetta2_native_engine --bench` runs without
+  statistics. It starts at each real loop PC with X2 = 48000 and varies
+  the budget. The 1 KiB case triggers a threshold decline after the clamp.
+  The 16 KiB case qualifies on both paths. Off, libc and Intel execute the
+  same guest work, including any exit and resumption, with checks on the
+  resulting CPU state and memory. Each signed delta is the median of
+  **paired** off minus path CPU ns per quantum. Negative values mean a
+  slowdown. These isolated deltas do not estimate desktop savings.
+
+### Next candidate
+
+WindowServer drag samples on 26B131 point to `__platform_memcmp` at
+`0x185553170`. In the earlier four drag windows, 225 of 18454 samples
+fell in this function and 195 at its vector block `0x185553190`. A later
+profile had 484 of 18810 in the function, 431 at the vector block and
+18 at the subtraction and branch block `0x1855531a8`. All 484 samples
+belonged to guest thread 4099. The later file spans 46.35 seconds including
+gaps around 32 seconds of dragging. WindowServer reported 742 dropped
+samples. The two sessions used different configurations.
+
+Samples measure CPU occupancy. The final column of a JIT sample is the
+host instruction offset. Neither call lengths nor equal prefix lengths
+can be recovered from it. A diagnostic run needs the original entry X2,
+readable span eligibility and early mismatches. For N > 16 each equal
+main vector costs eight guest instructions in two blocks. The first
+unequal vector takes the mismatch branch after six. The overlapping final
+vector stays on the ARM path. The existing copy and fill model cannot
+represent that early exit. No comparison rule is enabled.
+
 ## First desktop comparison
 
 The initial 26B131 measurements used the same Clang 21 Release runner

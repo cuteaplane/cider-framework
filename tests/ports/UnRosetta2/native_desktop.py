@@ -103,6 +103,38 @@ def memory_snapshot(parent, detailed):
     return result
 
 
+def loop_snapshots(lines):
+    """Join each host's rule lines to the matching cumulative total."""
+    latest, rules, pending = {}, {}, {}
+    for line in lines:
+        if b"[native-rule] host=" in line:
+            m = re.search(rb"\[native-rule\] host=(\d+) pid=(\d+) path=(libc|intel) "
+                          rb"rule=(\w+) (.+) snapshot=(\d+)$", line)
+            if m:
+                fields = {k.decode(): int(v) for k, v in re.findall(rb"(\w+)=(\d+)", m[5])}
+                pending.setdefault(int(m[1]), {})[m[4].decode()] = dict(
+                    fields, pid=int(m[2]), path=m[3].decode(), snapshot=int(m[6]))
+        elif b"[native-loop] host=" in line:
+            sample = {k.decode(): int(v) for k, v in re.findall(rb"(\w+)=(\d+)", line)}
+            if "host" not in sample or "f3" not in sample:
+                continue
+            host = sample["host"]
+            latest[host] = sample
+            rules.pop(host, None)
+            rows = pending.pop(host, {})
+            # Do not carry partial or stale rule lines across execs or
+            # truncated reports. Older engines still supply usable totals.
+            if not rows or any(r["pid"] != sample.get("pid") or
+                               r["snapshot"] != sample.get("requests") or
+                               b" path=" + r["path"].encode() + b" " not in line
+                               for r in rows.values()):
+                continue
+            if all(sum(r.get(key, 0) for r in rows.values()) == sample.get(key)
+                   for key in ("requests", "hits", "bytes", "ticks")):
+                rules[host] = rows
+    return latest, rules
+
+
 def boot(args, mode):
     state = Path(tempfile.mkdtemp(prefix=f"cider-{mode}-", dir=args.output))
     print(state, flush=True)
@@ -170,13 +202,10 @@ def boot(args, mode):
     frames = [int(m[1].split(b",")[-1]) for m in SHOWN.finditer(gpu)]
     if frames:
         marks["first_present"] = round((frames[0] - start) / 1e9, 3)
-    latest = {}
     lines = log.read_bytes().splitlines()
-    for line in lines:
-        if b"[native-loop] host=" in line:
-            sample = {k.decode(): int(v) for k, v in re.findall(rb"(\w+)=(\d+)", line)}
-            if "host" in sample and "f3" in sample:
-                latest[sample["host"]] = sample
+    latest, rules = loop_snapshots(lines)
+    if rules:
+        (state / "rules.json").write_text(json.dumps(rules, indent=2) + "\n")
     # Sparse snapshots are lower bounds. A killed process may have no final report.
     counters = {key: sum(x.get(key, 0) for x in latest.values()) for key in
                 ("requests", "hits", "bytes", "ticks", "move", "fill", "threshold",

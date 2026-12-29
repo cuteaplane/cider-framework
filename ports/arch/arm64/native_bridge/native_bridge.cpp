@@ -25,9 +25,7 @@ Result NativeBridge::fill(Guest& guest, uint64_t dst, int byte, uint64_t size) {
 LoopResult NativeBridge::run_loop(const ArmLoopRegistry& registry, Guest& guest,
                                   thread::CpuContext& cpu, uint64_t budget,
                                   const LoopPolicy& policy) {
-  LoopKind kind;
-  if (!registry.match(guest, cpu.pc, kind)) return {Status::declined, Skip::site};
-  return execute_batch(*this, kind, guest, cpu, budget, policy);
+  return execute_match(*this, registry.match(guest, cpu.pc), guest, cpu, budget, policy);
 }
 
 }  // namespace cider::unrosetta2::native

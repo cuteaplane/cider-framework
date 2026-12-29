@@ -5,6 +5,13 @@ using namespace cider::unrosetta2;
 using namespace fixture;
 
 int main() {
+  constexpr auto libc = LoopPolicy::automatic(LoopPath::libc);
+  constexpr auto intel = LoopPolicy::automatic(LoopPath::intel);
+  static_assert(libc.guard_minimum(LoopKind::move) == 3072 && libc.move_rw == libc.move_ro);
+  static_assert(intel.guard_minimum(LoopKind::move) == 6144 && intel.move_rw == intel.move_ro);
+  static_assert(libc.guard_minimum(LoopKind::fill) == 7680);
+  static_assert(intel.guard_minimum(LoopKind::fill) == 12288);
+  static_assert(LoopPolicy{}.guard_minimum(LoopKind::move) == 2048);
   Guest g;
   auto* in = allocate(g, src, kPageSize);
   auto* out = allocate(g, dst, kPageSize);
@@ -23,6 +30,12 @@ int main() {
   auto c = context(sites[0], in, 4096);
   decline(c, Skip::budget_or_tail, force, 5);
   decline(c, Skip::threshold, {});
+  // X2 clears the libc guard, but the budget leaves the batch one pair short.
+  decline(c, Skip::threshold, libc, 96 * 6 - 1);
+  const auto saved = c;
+  const auto stale = execute_match(bridge, {0, false}, g, c, 96 * 6, libc);
+  assert(stale.status == Status::declined && stale.skip == Skip::site && !stale.ticks);
+  assert(same(c, saved) && !std::memcmp(out, before.data(), kPageSize));
   decline(c, Skip::backend, {LoopPath::intel, 0, 0, 0});
   auto overlap = c;
   overlap.x[1] = dst + 96 + 2048;  // overlap outside the current 320-byte batch

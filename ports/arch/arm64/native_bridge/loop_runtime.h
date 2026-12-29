@@ -17,11 +17,11 @@ class LoopRuntime {
 
   struct Guard {
     uint64_t pc, bypass;
-    uint32_t minimum, stride;
+    uint32_t minimum;
   };
-  std::array<Guard, 4> guards{};
+  std::array<Guard, kRules.size()> guards{};
   LoopResult run(Guest&, thread::CpuContext&, uint64_t budget);
-  bool tracing() const { return trace_; }
+  bool tracing() const { return stats_ != nullptr; }
   static uint64_t thread_ns();
   void record_jit(const Guest&, uint64_t elapsed);
 
@@ -32,16 +32,8 @@ class LoopRuntime {
   ArmLoopRegistry registry_;
   NativeBridge bridge_;
   LoopPolicy policy_;
-  bool trace_;
-  struct {
-    int host = 0;
-    uint64_t pid = 0, requests = 0, bytes = 0, ticks = 0;
-    uint64_t jit_calls = 0, jit_ns = 0, bridge_ns = 0;
-    uint64_t shared_moves = 0, shared_bytes = 0;
-    std::array<std::array<uint64_t, 4>, 2> sizes{};
-    std::array<uint64_t, 4> hits{};
-    std::array<uint64_t, 8> outcomes{};
-  } stats_;
+  struct Stats;
+  std::unique_ptr<Stats> stats_;
 };
 
 }  // namespace cider::unrosetta2::native

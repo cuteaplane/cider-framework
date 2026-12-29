@@ -19,10 +19,13 @@ struct Site {
   uint64_t pc;
   LoopKind kind;
   unsigned cost;
+  const char* rule;
 };
 constexpr Site sites[]{
-    {text + 0x1db8, LoopKind::move, 6}, {text + 0x1e14, LoopKind::move, 6},
-    {text + 0x1ad8, LoopKind::fill, 5}, {text + 0x1b1c, LoopKind::fill, 5},
+    {text + 0x1db8, LoopKind::move, 6, "move_stnp"},
+    {text + 0x1e14, LoopKind::move, 6, "move_stp"},
+    {text + 0x1ad8, LoopKind::fill, 5, "fill_stnp"},
+    {text + 0x1b1c, LoopKind::fill, 5, "fill_stp"},
 };
 constexpr auto uuid = "C208F2EB-29B0-3D9E-BA56-45FD90E37B16";
 

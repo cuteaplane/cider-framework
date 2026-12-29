@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <ctime>
 
 using namespace cider::unrosetta2;
@@ -104,9 +105,53 @@ uint64_t now() {
   return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
 
+// Exercise exactly one verified back edge per quantum. Compare equal work,
+// including the guard, exit, context transfer and possible ARM resumption.
+// Pair within each rotating round so a negative delta remains visible.
+void bench_rules(Machine& off, Machine& libc, Machine& intel) {
+  Machine* machines[]{&off, &libc, &intel};
+  std::puts("CPU ns/quantum, median of 7, signed savings = paired off minus path");
+  std::puts("rule       bytes       off      libc     intel    d_libc   d_intel");
+  for (auto site : sites) {
+    for (unsigned bytes : {1024, 16384}) {
+      const auto initial = context(site, off.in, 48000);
+      const auto budget = bytes / (site.kind == LoopKind::move ? 32 : 64) * site.cost;
+      auto call = [&](Machine& m) {
+        auto c = initial;
+        const auto r = m.engine->run(m.guest, c, budget);
+        assert(r.stop == Stop::Budget && c.pc == site.pc && c.x[2] == 48000 - bytes);
+        return c;
+      };
+      for (auto* m : machines) {
+        std::memset(m->out, 0xa5, capacity);
+        call(*m);
+      }
+      const auto reference = call(off);
+      double times[5][7]{};
+      constexpr unsigned repeats = 512;
+      for (int round = 0; round < 7; ++round) {
+        for (int i = 0; i < 3; ++i) {
+          const int index = (round + i) % 3;
+          auto& m = *machines[index];
+          const auto start = now();
+          for (unsigned j = 0; j < repeats; ++j) call(m);
+          times[index][round] = double(now() - start) / repeats;
+          assert(same(reference, call(m)) && !std::memcmp(off.out, m.out, capacity));
+        }
+        times[3][round] = times[0][round] - times[1][round];
+        times[4][round] = times[0][round] - times[2][round];
+      }
+      for (auto& row : times) std::sort(row, row + 7);
+      std::printf("%-9s %6u %9.1f %9.1f %9.1f %+9.1f %+9.1f\n", site.rule, bytes,
+                  times[0][3], times[1][3], times[2][3], times[3][3], times[4][3]);
+    }
+  }
+}
+
 void bench() {
   assert(!unsetenv("CIDER_NATIVE_LOOP_STATS"));
   Machine off("off"), libc("libc"), intel("intel");
+  bench_rules(off, libc, intel);
   Machine* machines[]{&off, &libc, &intel};
   std::puts("CPU ns/call, 32 guest calls per SVC, median of 7, automatic interception");
   std::puts("kind    bytes       off      libc     intel");
@@ -151,6 +196,59 @@ void bench() {
     }
   }
 }
+
+std::string_view last_line(const std::string& log, const std::string& prefix) {
+  const auto start = log.rfind(prefix);
+  assert(start != std::string::npos);
+  return std::string_view(log).substr(start, log.find('\n', start) - start);
+}
+
+uint64_t field(std::string_view line, const char* key) {
+  const std::string tag = std::string(" ") + key + "=";
+  const auto start = line.find(tag);
+  assert(start != std::string_view::npos);
+  uint64_t value = 0;
+  const auto* end = line.data() + line.size();
+  auto [p, ec] = std::from_chars(line.data() + start + tag.size(), end, value);
+  assert(ec == std::errc{} && (p == end || *p == ' '));
+  return value;
+}
+
+void check_rule_stats(const char* mode) {
+  Capture capture;
+  Machine m(mode);
+  for (auto site : sites) {
+    const auto stride = site.kind == LoopKind::move ? 32 : 64;
+    for (unsigned bytes : {1024, 16384}) {
+      auto c = context(site, m.in, 48000);
+      auto r = m.engine->run(m.guest, c, bytes / stride * site.cost);
+      assert(r.stop == Stop::Budget && c.pc == site.pc && c.x[2] == 48000 - bytes);
+    }
+  }
+  m.engine.reset();
+  const auto log = capture.finish();
+  const auto id = " host=" + std::to_string(getpid()) + " pid=" + std::to_string(m.guest.pid) +
+                  " path=" + mode + " ";
+  const auto total = last_line(log, "[native-loop]" + id);
+  assert(field(total, "requests") == 8 && field(total, "threshold") == 4);
+  assert(field(total, "move") == 2 && field(total, "fill") == 2);
+  assert(field(total, "m2") == 4 && field(total, "f2") == 4);
+  uint64_t ns = 0, ticks = 0;
+  for (auto site : sites) {
+    const auto line = last_line(log, "[native-rule]" + id + "rule=" + site.rule + " ");
+    assert(field(line, "requests") == 2 && field(line, "hits") == 1);
+    assert(field(line, "bytes") == 16384);
+    assert(field(line, "ticks") == (site.kind == LoopKind::move ? 3072 : 1280));
+    assert(field(line, "threshold") == 1 && field(line, "n2") == 2);
+    assert(field(line, "invalid") == 0 && field(line, "invalid_ns") == 0);
+    assert(field(line, "shared_moves") == 0 && field(line, "snapshot") == 8);
+    ns += field(line, "hit_ns") + field(line, "decline_ns");
+    ticks += field(line, "ticks");
+  }
+  assert(field(total, "bridge_ns") == ns && field(total, "ticks") == ticks);
+  assert(field(total, "bytes") == 65536 && field(total, "hits") == 4);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -176,8 +274,10 @@ int main(int argc, char** argv) {
                           " pid=" + std::to_string(m.guest.pid) + " path=" + selected + "\n";
     assert(log.find(identity) != std::string::npos);
     assert(log.find("[native-loop]") == std::string::npos);
+    assert(log.find("[native-rule]") == std::string::npos);
   }
   assert(!setenv("CIDER_NATIVE_LOOP_STATS", "1", 1));
+  check_rule_stats(mode);
   Machine ref("off"), fast(mode);
   for (unsigned i = 0; i < std::size(sites); ++i) {
     const auto s = sites[i];
@@ -294,6 +394,7 @@ int main(int argc, char** argv) {
     const auto log = capture.finish();
     assert(log.find(" path=off\n") != std::string::npos);
     assert(log.find("[native-loop]") == std::string::npos);
+    assert(log.find("[native-rule]") == std::string::npos);
   }
   // Invalidate and replace the verified page at the same VA. An old
   // registration must never supersede the new code.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "native_memory.h"
+#include "native_rule.h"
 
 #include <algorithm>
 
@@ -37,11 +38,12 @@ MoveWindow move_window(const Guest& guest, uint64_t start, uint64_t dst,
                        uint64_t next_src, uint64_t count, Backing backing) {
   constexpr uint64_t limit = arch::arm64::kGuestAddressLimit;
   constexpr uint64_t mask = 0x00ffffffffffffffULL;
-  if (dst < start || dst - start > limit - 64) return {};
+  if (dst < start || dst - start > limit - kMove.tail_bytes) return {};
   const uint64_t prefix = dst - start;
-  if (count > limit - prefix - 64 || (next_src & mask) < prefix + 32) return {};
-  const uint64_t length = prefix + count + 64;
-  return {checked_span(guest, next_src - prefix - 32, length, Read, backing),
+  if (count > limit - prefix - kMove.tail_bytes || (next_src & mask) < prefix + kMove.stride)
+    return {};
+  const uint64_t length = prefix + count + kMove.tail_bytes;
+  return {checked_span(guest, next_src - prefix - kMove.stride, length, Read, backing),
           checked_span(guest, start, length, Write, backing), prefix};
 }
 
