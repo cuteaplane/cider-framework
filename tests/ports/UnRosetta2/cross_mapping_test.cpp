@@ -124,6 +124,53 @@ void mixed_width_registers() {
   }
 }
 
+// Keep sixteen sources live across the first set of DUPs. The second set
+// aliases the inputs, and all outputs must be visible on a later fault.
+void broadcast_lanes() {
+  constexpr uint64_t data = code + page;
+  constexpr size_t words = 34;
+  std::array<uint32_t, 2 * words> ops{};
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto* block = ops.data() + lane * words;
+    for (unsigned i = 0; i < 16; ++i) {
+      const uint32_t dup = 0x4e080400u | (lane << 20) | (i << 5);
+      block[i] = dup | (i + 16);       // dup v(i+16).2d, vi.d[lane]
+      block[i + 16] = dup | i;         // dup vi.2d, vi.d[lane]
+    }
+    block[32] = ldr_zero;
+    block[33] = svc;
+  }
+  Guest guest;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, Read, {}, -1, 0, Read}};
+  std::string error;
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (bool fault : {false, true, false}) {
+    assert(guest.protect(data, page, fault ? 0 : Read) == 0);
+    for (unsigned lane = 0; lane < 2; ++lane) {
+      thread::CpuContext cpu{};
+      const auto pc = code + lane * words * sizeof(uint32_t);
+      cpu.pc = pc;
+      cpu.x[0] = data;
+      for (unsigned i = 0; i < 16; ++i)
+        cpu.q[i] = {0x8000111122223333ULL + i, 0x7ff00000abcd0001ULL + i};
+      const auto input = cpu.q;
+      const auto run = engine->run(guest, cpu, 64);
+      assert(run.stop == (fault ? api::ExecutionStop::Fault : api::ExecutionStop::Syscall));
+      assert(cpu.pc == pc + (fault ? 32 : words) * sizeof(uint32_t));
+      for (unsigned i = 0; i < 32; ++i) {
+        const auto expected = input[i % 16][lane];
+        assert(cpu.q[i][0] == expected && cpu.q[i][1] == expected);
+      }
+      assert(cpu.fpsr == 0);
+    }
+  }
+}
+
 // Acquire-release LSE operations with X0 as address, X2 as operand and
 // X4 as old value (also expected value for CAS). Cover all scalar widths.
 void table_atomics() {
@@ -699,6 +746,7 @@ int main() {
   store_pair();
   many_table_fallbacks();
   mixed_width_registers();
+  broadcast_lanes();
   table_atomics();
   for (bool tagged : {false, true})
     for (uint32_t op : {ldr_zero, str_q3, ldxr, ldadd, cas}) fault_registers(op, tagged);
