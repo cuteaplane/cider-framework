@@ -315,6 +315,19 @@ class FrameReport(unittest.TestCase):
         self.assertEqual(len(data["input_timeline"]), 4)
         self.assertNotIn("input", data["timeline"][0])
 
+    def test_hid_empty_observation_follows_lock_order(self):
+        def hid(enter, locked, nonempty, queued=1):
+            return (f"frame-hid: sample_ns=0 enter_ns={enter*MS} locked_ns={locked*MS} "
+                    f"done_ns={(locked+1)*MS} nonempty={nonempty} queued={queued}")
+
+        # The notification and logging threads can reorder text. A failed
+        # enqueue cannot start an interval. A missing queue separates runs.
+        boot = [hid(1, 12, 0), hid(3, 4, 1), hid(2, 2, 0),
+                hid(5, 7, 1, 0), hid(15, 15, -1, 0), hid(20, 20, 0)]
+        d = self.combined([frame(1)], boot)
+        wait = d["input_ms"]["hid_to_next_empty"]
+        self.assertEqual((wait["n"], wait["mean"], wait["max"]), (2, 10, 11))
+
     def test_legacy_and_reused_surface_do_not_imply_motion(self):
         data = self.report(["gpu-host: unrelated", frame(8, "shown", offset=50*MS), frame(7)])
         self.assertEqual(data["log"]["replies"], 0)
@@ -477,6 +490,8 @@ class FrameReport(unittest.TestCase):
             self.assertIsNone(d["host_completion_1pct_low_hz"])
             self.assertEqual(d["counts"]["confirmed"], 4)
             self.assertEqual(d["input_counts"]["hid"], 4)
+            empty = d["input_ms"]["hid_to_next_empty"]
+            self.assertEqual((empty["n"], empty["max"]), (2, 50))
             self.assertEqual([r["drag_index"] for r in d["timeline"]], [0, 0, 1, 1])
             self.assertEqual(d["timeline"][1]["replies"]["complete"]["seen_ns"], 350*MS)
             for table, name in [("confirmed_ms", "start"), ("confirmed_ms", "completion"),

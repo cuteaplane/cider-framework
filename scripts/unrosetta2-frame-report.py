@@ -517,6 +517,7 @@ def input_stats(inputs):
     counts = Counter(pointer=0, merged=0, ready_for_socket=0, hid=0, queued=0, nonempty=0)
     times = defaultdict(list)
     previous = {}
+    hid = []
     for event in inputs:
         enter, done = event["enter_ns"], event["done_ns"]
         is_pointer = event["kind"] == "frame-pointer"
@@ -537,6 +538,7 @@ def input_stats(inputs):
                 times["drain_to_output"].append(done - event["taken_ns"])
                 times["callback_to_output"].append(done - enter)
         else:
+            hid.append(event)
             counts["queued"] += event["queued"]
             counts["nonempty"] += event["nonempty"] == 1
             counts["unknown_queue"] += event["nonempty"] == -1
@@ -545,6 +547,21 @@ def input_stats(inputs):
                 times["hid_enqueue"].append(done - event["locked_ns"])
             if 0 < event["sample_ns"] <= enter:
                 times["sample_to_hid"].append(enter - event["sample_ns"])
+    # The queue is sampled between lock acquisition and done, before enqueue.
+    # Work backwards in lock order. Entry and log order can differ from it.
+    # A trace has no queue identity, so interpret this only for a single
+    # uninterrupted pointer service. An unknown snapshot breaks continuity.
+    next_empty = {}
+    for event in sorted(hid, key=lambda e: e["locked_ns"], reverse=True):
+        drag = event.get("drag_index", 0)
+        if event["nonempty"] == -1:
+            next_empty.pop(drag, None)
+        elif event["queued"] and drag in next_empty:
+            locked, done = next_empty[drag]
+            if event["done_ns"] <= locked:
+                times["hid_to_next_empty"].append(done - event["locked_ns"])
+        if event["nonempty"] == 0:
+            next_empty[drag] = event["locked_ns"], event["done_ns"]
     return dict(counts), {key: distribution(values) for key, values in sorted(times.items())}
 
 
@@ -699,6 +716,9 @@ def summarize(frames, records, start, end, inputs=(), windows=()):
             "Ring depth includes all input types. Pointer overflow covers the whole log.",
             "Sample time may come from panel or hostlink pacing. HID enqueue includes any wake.",
             "Nonempty is a snapshot before enqueue. Guest consumption time is unknown.",
+            "hid_to_next_empty spans the enqueue lock to the end of the next empty observation "
+            "in one drag. Use one continuous pointer service. Missing tails are excluded. "
+            "Its sample count can be smaller than queued.",
         ])
     else:
         notes.append("No input records in the selection. Enable UNROSETTA2_TRACE_TIMELINE=1 and pass --boot-log.")
