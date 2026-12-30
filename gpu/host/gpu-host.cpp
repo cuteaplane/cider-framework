@@ -361,6 +361,7 @@ struct SurfaceBlock {
   bool syncing = false;                 // a CPU lock of it is making its pages current
   bool written = false;                 // a command buffer wrote it since the pages were last made current
   SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
+  FrameTrace::Writer trace_writer;  // --trace-frames, under surface_lock_
 };
 
 // A shared event's port, by its name: what the kext keeps of one (RgfxPortName), and the
@@ -2686,6 +2687,7 @@ class Host {
           if (it == surfaces_.end() || it->second.offset != pair[0]) continue;
           it->second.written = true;
           surface_writes_.add(it->second.writes, words[0], words[1]);
+          if (g_trace_frames) it->second.trace_writer.record(words[0], words[1], record_now_ns());
         }
         return kIOReturnSuccess;
       }
@@ -3961,7 +3963,7 @@ class Host {
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
-    const uint64_t seqno = stage.posted(post_present(surface, signal, swap));
+    const uint64_t seqno = stage.posted(post_present(surface, signal, swap, frame));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     const int drawn_ms = present_drawn_ms_ + (signal ? std::max(0, render_ms) : 0);
     copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
@@ -4032,7 +4034,7 @@ class Host {
   // not in place and has none (RGFX_PRESENT_WAIT_NO_GEN): a generation of 0 would still fill a
   // cache that holds none yet.
   uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr,
-                        uint32_t swap = 0) {  // present_lock_ held
+                        uint32_t swap = 0, FrameTrace* frame = nullptr) {  // present_lock_ held
     struct {
       RgfxPresentSurface show;
       RgfxPresentSurfaceGen gen;
@@ -4054,6 +4056,7 @@ class Host {
         cached = true;
         shown_block_ = it->second.offset;
         message.gen.cpu_gen = it->second.cpu_gen;
+        if (frame) frame->source(it->second.serial, it->second.cpu_gen, it->second.trace_writer);
       }
     }
     uint64_t seqno = 0;

@@ -22,6 +22,24 @@ class FrameTrace {
 
   void mark(Stage stage) { stamps_[stage] = now_(); }
 
+  // SurfaceWrites registration order, not GPU submission or completion. Retain the
+  // last registration even after retirement. Unchanged counters do not prove equal pixels.
+  struct Writer {
+    uint64_t registrations = 0, queue = 0, seq = 0, registered_ns = 0;
+    void record(uint64_t id, uint64_t buffer, uint64_t ns) {
+      ++registrations;
+      queue = id;
+      seq = buffer;
+      registered_ns = ns;
+    }
+  };
+
+  void source(uint64_t serial, uint64_t cpu_gen, const Writer& writer) {
+    serial_ = serial;
+    cpu_gen_ = cpu_gen;
+    writer_ = writer;
+  }
+
   void finish(uint64_t result) {
     mark(End);
     say_("frame: op=%s surface=%u swap_ns=%llu wait=%llu:%llu release=%llu:%llu "
@@ -31,6 +49,13 @@ class FrameTrace {
          number(stamps_[Start]), number(stamps_[Ready]), number(stamps_[Locked]),
          number(stamps_[Posted]), number(stamps_[Notified]), number(stamps_[Returned]), number(stamps_[End]),
          swap_id);
+    // Only cached surfaces have a block identity. Emit outside the surface and
+    // present locks, keeping the original frame line and timestamps unchanged.
+    if (serial_ && seqno)
+      say_("frame-source: seq=%llu serial=%llu cpu_gen=%llu registrations=%llu "
+           "writer_queue=%llu writer_seq=%llu registered_ns=%llu",
+           number(seqno), number(serial_), number(cpu_gen_), number(writer_.registrations),
+           number(writer_.queue), number(writer_.seq), number(writer_.registered_ns));
   }
 
   uint64_t seqno = 0;  // control-ring present sequence; surface IDs can be reused
@@ -45,6 +70,8 @@ class FrameTrace {
   uint32_t surface_;
   uint64_t swap_ns_, wait_name_, wait_value_, release_name_, release_value_;
   uint64_t stamps_[Count]{};
+  uint64_t serial_ = 0, cpu_gen_ = 0;
+  Writer writer_;
 };
 
 // Service-thread side of --trace-frames. The request may be gone by the

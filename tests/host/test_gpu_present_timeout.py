@@ -154,7 +154,7 @@ __PRESENTED__
   uint64_t posted_seqno = 0;
 
   uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr,
-                        uint32_t swap = 0) {
+                        uint32_t swap = 0, FrameTrace* = nullptr) {
     std::lock_guard<std::mutex> hold(posted_mu);
     const uint64_t seqno = ++posted_seqno;
     Posted p;
@@ -502,6 +502,8 @@ WIRE_PREAMBLE = r'''
 
 #include "reims_graphics_wire.h"
 #include "gpu/host/gpu_host_linux_compat.h"
+#include "gpu/host/frame_trace.hpp"
+#include <cstdarg>
 
 struct ControlMessage {
   const uint8_t* data;
@@ -518,6 +520,8 @@ struct WireHost {
     bool making = false;
     bool releasing = false;
     uint64_t cpu_gen = 0;
+    uint64_t serial = 0;
+    FrameTrace::Writer trace_writer;
   };
   std::mutex surface_lock_;
   std::map<uint32_t, Block> surfaces_;
@@ -543,6 +547,15 @@ __PRESENTED__
 WIRE_TESTS = r'''
 };
 
+static char line[512];
+static void capture(const char* format, ...) {
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(line, sizeof line, format, args);
+  va_end(args);
+}
+static uint64_t now() { return 123; }
+
 static void check(bool ok, const char* why) {
   if (!ok) {
     std::fprintf(stderr, "FAIL: %s\n", why);
@@ -553,7 +566,11 @@ static void check(bool ok, const char* why) {
 int main() {
   WireHost h;
   // An uncached surface without a wait: the short RgfxPresentSurface only.
-  uint64_t seq = h.post_present(7, nullptr);
+  FrameTrace uncached(capture, now, "present", 7, 0);
+  uint64_t seq = h.post_present(7, nullptr, 0, &uncached);
+  uncached.seqno = seq;
+  uncached.finish(0);
+  check(std::strncmp(line, "frame: ", 7) == 0, "uncached surface has no invented generation");
   check(seq == 1 && h.last.size() == sizeof(RgfxPresentSurface), "uncached present size");
   RgfxPresentSurface show{};
   std::memcpy(&show, h.last.data(), sizeof show);
@@ -567,7 +584,16 @@ int main() {
   // A cached surface in place carries its CPU generation.
   h.surfaces_[7].offset = 0x5000;
   h.surfaces_[7].cpu_gen = 3;
-  seq = h.post_present(7, nullptr);
+  h.surfaces_[7].serial = 42;
+  h.surfaces_[7].trace_writer.record(11, 12, 13);
+  FrameTrace cached(capture, now, "present", 7, 0);
+  seq = h.post_present(7, nullptr, 0, &cached);
+  cached.seqno = seq;
+  h.surfaces_[7].trace_writer.record(21, 22, 23);
+  cached.finish(0);
+  check(std::strcmp(line, "frame-source: seq=2 serial=42 cpu_gen=3 registrations=1 "
+                          "writer_queue=11 writer_seq=12 registered_ns=13") == 0,
+        "source snapshot excludes registrations after the post");
   check(h.last.size() == RGFX_PRESENT_SURFACE_GEN_OFFSET + sizeof(RgfxPresentSurfaceGen),
         "cached present carries the generation");
   RgfxPresentSurfaceGen gen{};
