@@ -269,6 +269,41 @@ void isolation() {
   check_result(e, 4, 2);
 }
 
+// Exercise the first table miss in a fresh consumer before any local
+// translation can populate its process-private fallback slots.
+void cold_table_round_trip() {
+  auto dir = (std::filesystem::temp_directory_path() / "cider-cold-XXXXXX").string();
+  assert(mkdtemp(dir.data()));
+  const auto file = dir + "/synthetic";
+  const uint8_t uuid[16]{0x43, 0x4f, 0x4c, 0x44};
+  const auto id = Jit::HostFeatures();
+  constexpr unsigned index = 30;  // STR X1,[X4]; LDR X6,[X5]; RET
+  Engine source(true), loaded(true);
+  source.jit->Pretranslate(base + 4 * index);
+  assert(Jit::SavePersistentCache(*source.cache, file, uuid, id, base, base + 256));
+  const auto restore = [&] {
+    return Jit::LoadPersistentCache(*loaded.cache, file, uuid, id, base, base + 256);
+  };
+  // A legacy slab has no way to reconstruct this process's lazy slots.
+  const int fd = open(file.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  assert(fd >= 0);
+  assert(pwrite(fd, "A64JC06", 8, 0) == 8 && !restore());
+  assert(pwrite(fd, "A64JCT1", 8, 0) == 8 && !close(fd));
+  const auto blocks = restore();
+  assert(unlink(file.c_str()) == 0 && rmdir(dir.c_str()) == 0);
+  assert(blocks == 1);
+  loaded.seed(index);
+  assert(loaded.run(3) == Halt::MemoryAbort);
+  assert(loaded.cb.fetches == 0 && loaded.jit->GetPC() == base + 4 * (index + 1));
+  const auto& r = loaded.cb.result;
+  assert(r.writes == 1 && r.value == 101 && r.fault == 0x90000);
+  assert(loaded.jit->GetRegister(6) == 106);
+  Engine ref(false);
+  ref.seed(index);
+  assert(ref.run(3) == Halt::MemoryAbort);
+  ref.match(loaded);
+}
+
 void round_trip() {
   // Never accept a user-provided image or reuse a file from an earlier run.
   // Test the backend's relocation contract in one invocation of this binary.
@@ -304,7 +339,7 @@ void round_trip() {
 }
 
 // This experiment deliberately supports only the address-independent subset
-// of Dynarmic A64JC06. No embedded host calls, fixups, fastmem sites or links.
+// of Dynarmic A64JCT1. No embedded host calls, fixups, fastmem sites or links.
 struct Fixture {
   Page page{};
   std::array<uint8_t, 16> uuid{0x43, 0x49, 0x44, 0x45, 0x52};
@@ -312,7 +347,7 @@ struct Fixture {
   std::vector<uint64_t> pcs{base + 16, base + 24, base + 160, base + 168};
 
   const char* name() const {
-    return lo == text ? "26B131" : lo == base ? "synthetic" : "batch";
+    return lo == dispatch ? "26B131-objc" : lo == text ? "26B131" : lo == base ? "synthetic" : "batch";
   }
   void make_batch() {
     // Distinct descriptors and immediates, two guest instructions per block.
@@ -336,7 +371,21 @@ struct Fixture {
     for (auto pc : pcs) e.jit->Pretranslate(pc);
     assert(e.cb.fetches == (lo == dispatch ? 36 : lo == text ? 38 : lo == base ? 6 : 512));
   }
+  // Exercise the first object load in a restored dispatch page before
+  // any private translation can materialize its process-local trampoline.
+  static void dispatch_miss(Engine& engine) {
+    engine.seed(0);
+    engine.jit->SetPC(dispatch + 0x808);
+    engine.jit->SetRegister(0, 0x90000);
+    assert(engine.run(15) == Halt::MemoryAbort);
+    assert(engine.cb.result.fault == 0x90000 && engine.jit->GetPC() == dispatch + 0x808);
+  }
   void check_dispatch(Engine& e, Engine& ref) const {
+    dispatch_miss(e);
+    dispatch_miss(ref);
+    assert(!e.cb.fetches);
+    e.match(ref);
+
     // One block per run. The 26B131 loads use a private synthetic object,
     // class and bucket, never a pointer or an IMP from the recording.
     constexpr uint64_t va = 0x20000;
@@ -464,11 +513,12 @@ struct Header {
   char magic[8];
   uint8_t uuid[16];
   uint64_t build, bytes, blocks, prelude, relocs, fastmem, bases[9], pool, links;
+  uint64_t distance, write_offset, address_bits, shift, mirror, slots[168];
 };
 struct Entry {
   uint64_t pc, offset, size;
 };
-static_assert(sizeof(Header) == 160 && sizeof(Entry) == 24);
+static_assert(sizeof(Header) == 1544 && sizeof(Entry) == 24);
 
 constexpr size_t host_page = 4096;
 size_t round_page(size_t n) { return (n + host_page - 1) & ~(host_page - 1); }
@@ -516,7 +566,7 @@ Bytes snapshot(Engine& e, const Fixture& f, Image kind = Image::copied) {
   assert(read(fd, image.data(), size) == ssize_t(size));
   close(fd);
   std::memcpy(&h, image.data(), sizeof(h));
-  assert(!std::memcmp(h.magic, "A64JC06", 8) && h.blocks == f.pcs.size());
+  assert(!std::memcmp(h.magic, "A64JCT1", 8) && h.blocks == f.pcs.size());
   assert(!h.relocs && !h.fastmem && !h.links && !h.pool && size == sizeof(h) + h.blocks * sizeof(Entry) + h.bytes);
   assert(!std::memcmp(h.uuid, f.uuid.data(), sizeof(h.uuid)) && h.build == Jit::HostFeatures());
   if (kind == Image::shared_rx) {
@@ -669,6 +719,8 @@ void consume(const Fixture& f, Origin source) {
       if (f.lo == base) {
         loaded.seed(40);
         assert(!loaded.run(3) && loaded.jit->GetRegister(0) == loaded.tls);
+      } else if (f.lo == dispatch) {
+        f.dispatch_miss(loaded);
       } else {
         loaded.seed(0);
         loaded.jit->SetPC(f.pcs.front());
@@ -996,6 +1048,7 @@ int main(int argc, char** argv) {
   compare();
   isolation();
   inherited();
+  cold_table_round_trip();
   round_trip();
   exec_round_trip(Fixture{}, bench);
   Fixture batch;
@@ -1016,6 +1069,7 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "Expected the verified 26B131 dispatch page in .01\n");
       return 2;
     }
+    exec_round_trip(f, bench);
     rx_round_trip(f);
 #else
     std::fprintf(stderr, "CIDER_AOT_ARM_DSC requires CIDER_AOT_TEST_DSC and OpenSSL::Crypto\n");

@@ -30,3 +30,137 @@
 +            : conf(ForDispatcher(conf_))
              , block_of_code(GenRunCodeCallbacks(conf.callbacks, &LookupBlockThunk, nullptr, conf), JitStateInfo{A64JitState{}, static_cast<size_t>(A64JitState::kR15Bias)}, conf.code_cache_size, GenRCP(conf))
              , emitter(block_of_code, conf, nullptr)
+--- a/dynarmic/backend/x64/block_of_code.h
++++ b/dynarmic/backend/x64/block_of_code.h
+@@ -188,5 +188,9 @@
+     /// x86Sim: while set (A64 block emission), CallFunction marks *flag so the persistent cache skips the block
+     /// (FP/vector fallbacks, NaN handlers etc. call host functions without going through RegAlloc::HostCall).
+-    void SetCallFlag(bool* flag) { call_flag = flag; }
++    bool* SetCallFlag(bool* flag) {
++        auto* previous = call_flag;
++        call_flag = flag;
++        return previous;
++    }
+
+     /// Code emitter: Calls the lambda. Lambda must not have any captures.
+--- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -641,4 +641,8 @@
+     }
+     fallbacks_made[i] = true;
++    // The lazy prelude belongs to this process. Its calls are not part of
++    // the block being translated, even on the very first use of a slot.
++    const bool counted_table = conf.page_table && !conf.fastmem_pointer && conf.shared_translations && conf.enable_cycle_counting;
++    auto* const saved = counted_table ? code.SetCallFlag(nullptr) : nullptr;
+     const CodePtr was = code.getCurr();
+     code.SetCodePtr(reinterpret_cast<const void*>(function));
+@@ -651,4 +655,5 @@
+     PerfMapRegister(reinterpret_cast<const void*>(function), code.getCurr(), "a64_fallback");
+     code.SetCodePtr(was);
++    if (counted_table) code.SetCallFlag(saved);
+ }
+
+--- a/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -1503,4 +1503,20 @@
+ constexpr u64 kWholeSlab = ~0ull;
+
++// Counted page-table images only. A direct rel32 to a lazy prelude slot
++// has no fastmem fault record. Carry slot numbers, never producer pointers.
++// Keep upstream chunk and shared-image loaders out of this format.
++constexpr char kTableMagic[8] = "A64JCT1";
++struct TablePrelude {
++    u64 distance, write_offset, address_bits, shift, mirror;
++    std::array<u64, 168> slots;
++};
++
++bool TableCache(const A64::UserConfig& c) {
++    return c.shared_translations && c.enable_cycle_counting && !c.fastmem_pointer &&
++           c.absolute_offset_page_table && !c.page_table_pointer_mask_bits && !c.pinned_regs.size() &&
++           c.check_halt_on_memory_access && c.only_detect_misalignment_via_page_table_on_page_boundary &&
++           c.detect_misaligned_access_via_page_table == (16 | 32 | 64 | 128);
++}
++
+ // The .idx beside a .map (PublishStaticIndex). Also part of both files' name: builds with the same layout share a name,
+ // and an index in another format would be refused by every process and never replaced.
+@@ -1587,4 +1603,5 @@
+                              u64 cache_lo, u64 cache_hi, u64 code_off) {
+     const bool chunk = code_off != kWholeSlab;
++    if (g_bc_on || (conf.page_table && (chunk || !TableCache(conf)))) return 0;
+     const u64 base_off = chunk ? code_off : 0;
+     // Speed 5: snapshot under the shared lock, write the file after it (periodic saves from a live process must
+@@ -1765,5 +1782,17 @@
+     PersistHeader hdr{};
+     hdr.n_links = links.size();
+-    std::memcpy(hdr.magic, chunk ? kChunkMagic : kPersistMagic, 8);
++    TablePrelude table{};
++    if (conf.page_table) {
++        static_assert(3 * FallbackMap::kPerKind == table.slots.size() * 64);
++        table.distance = begin_u - reinterpret_cast<u64>(fallbacks_begin);
++        table.write_offset = conf.writable_page_table_offset;
++        table.address_bits = conf.page_table_address_space_bits;
++        table.shift = conf.PageTableShift();
++        table.mirror = conf.silently_mirror_page_table;
++        for (size_t i = 0; i < fallbacks_made.size(); ++i) {
++            if (fallbacks_made[i]) table.slots[i / 64] |= u64{1} << (i % 64);
++        }
++    }
++    std::memcpy(hdr.magic, conf.page_table ? kTableMagic : chunk ? kChunkMagic : kPersistMagic, 8);
+     std::memcpy(hdr.uuid, cache_uuid, 16);
+     hdr.build_id = build_id;
+@@ -1812,5 +1841,7 @@
+         return 0;
+     };
+-    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || (chunk && std::fwrite(&base_off, 8, 1, f) != 1)) {
++    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 ||
++        (conf.page_table && std::fwrite(&table, sizeof table, 1, f) != 1) ||
++        (chunk && std::fwrite(&base_off, 8, 1, f) != 1)) {
+         return fail_close();
+     }
+@@ -1864,5 +1895,5 @@
+                      static_cast<unsigned long long>(hdr.const_pool_used));
+     }
+-    return static_cast<size_t>(sizeof(PersistHeader) + entries.size() * 24 + relocs.size() * 8 +
++    return static_cast<size_t>(sizeof(PersistHeader) + (conf.page_table ? sizeof table : 0) + entries.size() * 24 + relocs.size() * 8 +
+                                fm_entries.size() * sizeof(FastmemPersist) + links.size() * sizeof(LinkPersist) + slab.size() +
+                                hdr.const_pool_used);
+@@ -2244,5 +2275,6 @@
+         return refuse("no header");
+     }
+-    if (std::memcmp(hdr.magic, kPersistMagic, 8) != 0 || hdr.build_id != build_id ||
++    if (g_bc_on || std::memcmp(hdr.magic, conf.page_table ? kTableMagic : kPersistMagic, 8) != 0 ||
++        hdr.build_id != build_id ||
+         std::memcmp(hdr.uuid, cache_uuid, 16) != 0) {
+         return refuse("another format, build or shared cache");
+@@ -2273,4 +2305,25 @@
+     }
+
++    std::vector<u64> table_slots;
++    if (conf.page_table) {
++        TablePrelude table{};
++        if (shared_image || !TableCache(conf) || hdr.n_fastmem ||
++            std::fread(&table, sizeof table, 1, f) != 1 ||
++            table.distance != reinterpret_cast<u64>(begin) - reinterpret_cast<u64>(fallbacks_begin) ||
++            table.write_offset != static_cast<u64>(conf.writable_page_table_offset) ||
++            table.address_bits != conf.page_table_address_space_bits || table.shift != conf.PageTableShift() ||
++            table.mirror != conf.silently_mirror_page_table) {
++            return refuse("incompatible table prelude");
++        }
++        const FallbackMap* maps[]{&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks};
++        for (size_t i = 0; i < fallbacks_made.size(); ++i) {
++            if (!(table.slots[i / 64] & (u64{1} << (i % 64)))) continue;
++            const auto& map = *maps[i / FallbackMap::kPerKind];
++            const u64 slot = reinterpret_cast<u64>(fallbacks_begin) + i * FallbackMap::kBytes;
++            const auto key = map.KeyOf(slot);
++            if (!key || mcl::bit_cast<u64>(map[*key]) != slot) return refuse("invalid table fallback");
++            table_slots.push_back(slot);
++        }
++    }
+     const long data_off = std::ftell(f);
+
+@@ -2459,4 +2512,5 @@
+     std::vector<u64> static_cbs;
+     code.EnableWriting();
++    for (u64 slot : table_slots) MakeFallback(slot);
+     if (mapped) {
+         std::fseek(f, static_cast<long>(hdr.code_size), SEEK_CUR);

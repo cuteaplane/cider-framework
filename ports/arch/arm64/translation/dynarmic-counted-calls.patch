@@ -223,7 +223,14 @@
 +            }
 +        }
      }
-@@ -4327,2 +4366,11 @@
+@@ -4320,9 +4359,18 @@
+     const auto addr = qword[r15 + JSO(pc)];
+     if (args[0].FitsInImmediateS32()) {
+         code.mov(addr, args[0].GetImmediateS32());
+     } else if (args[0].IsInXmm()) {
+         const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[0]);
+         code.movq(addr, to_store);
+     } else {
          const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[0]);
 +        if (code.CountedCalls() && !ctx.IsSingleStep() && inst == &ctx.block.back() &&
 +            boost::get<IR::Term::PopRSBHint>(&ctx.block.TerminalRef())) {
@@ -288,7 +295,16 @@
 +    }
 +
      if (const auto* halt = boost::get<IR::Term::CheckHalt>(&terminal); halt && boost::get<IR::Term::PopRSBHint>(&halt->else_)) {
-@@ -5417,2 +5515,19 @@
+@@ -5408,11 +5506,28 @@
+ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+     if (LeavesLoop([&] { EmitTerminalImpl(terminal, initial_location, is_single_step); })) {
+         return;
+     }
+     if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
+         StoreTerminalPC();
+         code.ReturnFromRunCode();
+         return;
+     }
 
 +    if (code.CountedCalls()) {
 +        // Never RET on an empty stack or a guest-directed mismatch.
