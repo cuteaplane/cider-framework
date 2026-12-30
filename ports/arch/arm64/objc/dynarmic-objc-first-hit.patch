@@ -178,8 +178,8 @@
 +    Xbyak::Label object_check, object_lookup, pair_check, pair_lookup;
 +    const auto lookup = [&](const Xbyak::Reg64& va, Xbyak::Label& slow) {
 +        code.mov(bias, va);
-+        code.shr(bias, int(page_bits));
-+        code.test(bias, 0xf8000000u);  // sign-extended, check every bit above bit 38
++        code.shr(bias, conf.PageTableShift());
++        code.test(bias, conf.PageIndexMask39());
 +        code.jnz(slow, code.T_NEAR);
 +        code.mov(bias, qword[r14 + bias * 8]);
 +        code.test(bias, bias);

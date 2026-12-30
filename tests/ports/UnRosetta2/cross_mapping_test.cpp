@@ -327,6 +327,18 @@ void table_atomics() {
           assert(actual == ((original & ~mask) | (next & mask)));
         }
       }
+      // A stale 27-bit index mask on a 16 KiB table would accept VA
+      // bits 39 and 40 and issue the atomic beyond the writable table.
+      for (unsigned bit : {39u, 40u}) {
+        thread::CpuContext invalid{};
+        invalid.pc = pc;
+        invalid.x[0] = data | (uint64_t{1} << bit);
+        invalid.x[2] = operand;
+        invalid.x[4] = original;
+        const auto fault = engine->run(guest, invalid, 16);
+        assert(fault.stop == api::ExecutionStop::Fault && invalid.pc == pc);
+        assert(invalid.x[4] == original);
+      }
       assert(guest.protect(data, page, Read) == 0);
       thread::CpuContext cpu{};
       cpu.pc = load_pc;
@@ -437,7 +449,7 @@ void exercise(uint64_t boundary) {
   };
   const uint32_t marker = 0x12345678;
   std::memcpy(right, &marker, sizeof marker);
-  // Exercise every 4 KiB JIT entry within this guest page, including
+  // Exercise every 4 KiB subrange of the same guest page, including
   // nonzero byte offsets, before taking it out of the writable table.
   for (size_t off = 0; off < page; off += 4096) {
     thread::CpuContext cpu{};
@@ -945,7 +957,7 @@ void many_table_fallbacks() {
 
 int main() {
   constant_table_slots(arch::arm64::kGuestAddressLimit - page, page - 8);
-  constant_table_slots(code + page, 4093);  // across two host table slots
+  constant_table_slots(code + page, 4093);  // across two 4 KiB host pages
   constant_table_slots(code + page, 13);    // unaligned, in one slot
   casp_spills();
   load_pair();

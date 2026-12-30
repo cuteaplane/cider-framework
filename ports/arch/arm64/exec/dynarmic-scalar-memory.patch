@@ -37,7 +37,7 @@
 +            code.jnz(*check, code.T_NEAR);
 +            code.L(*lookup);
 +            code.mov(bias, vaddr);
-+            code.shr(bias, int(page_bits));
++            code.shr(bias, conf.PageTableShift());
 +            code.mov(bias, qword[r14 + bias * sizeof(void*) + (store ? conf.writable_page_table_offset : 0)]);
 +            code.test(bias, bias);
 +            code.jz(abort, code.T_NEAR);

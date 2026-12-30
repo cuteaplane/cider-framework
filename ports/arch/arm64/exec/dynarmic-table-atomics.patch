@@ -20,15 +20,15 @@
 +    const auto addr = code.ABI_PARAM2;
 +    const auto value = code.ABI_PARAM3;
 +    Xbyak::Label slow;
-+    // Natural alignment proves the operand fits a single 4 KiB table entry.
++    // Natural alignment proves the operand fits a single table entry.
 +    if (log2) {
 +        code.test(addr.cvt8(), (1u << log2) - 1);
 +        code.jnz(slow);
 +    }
 +    code.mov(page, addr);
-+    code.shr(page, 12);
-+    // 39 address bits minus 12 page bits. TEST r64 sign extends imm32.
-+    code.test(page, 0xf8000000u);
++    code.shr(page, conf.PageTableShift());
++    // Check every bit above VA bit 38. TEST r64 sign extends imm32.
++    code.test(page, conf.PageIndexMask39());
 +    code.jnz(slow);
 +    code.mov(page, qword[r14 + page * 8 + conf.writable_page_table_offset]);
 +    code.test(page, page);

@@ -6,11 +6,16 @@
 
 --- a/dynarmic/interface/A64/config.h
 +++ b/dynarmic/interface/A64/config.h
-@@ -242,4 +242,6 @@
+@@ -242,4 +242,11 @@
      /// If page_table is nullptr, all memory accesses hit the memory callbacks.
      void** page_table = nullptr;
 +    /// A64/x64 byte displacement from page_table for writes and read-modify-write operations.
 +    std::int32_t writable_page_table_offset = 0;
++    // Private split bias tables may have one entry per ARM64 guest page.
++    // Keep the 4 KiB boundary checks conservative for individual accesses.
++    bool page_table_16k = false;
++    unsigned PageTableShift() const { return page_table_16k ? 14 : 12; }
++    std::uint32_t PageIndexMask39() const { return ~0u << (39 - PageTableShift()); }
      /// Declares how many valid address bits are there in virtual addresses.
      /// Determines the size of page_table. Valid values are between 12 and 64 inclusive.
 --- a/dynarmic/backend/x64/emit_x64_memory.h
@@ -49,11 +54,12 @@
 +[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool) {
      const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
      const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
-@@ -101,5 +112,5 @@
+@@ -101,5 +112,6 @@
 
  template<>
 -[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
 +[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load) {
++    const size_t page_bits = ctx.conf.PageTableShift();
      const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
      const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 @@ -138,5 +149,6 @@

@@ -24,7 +24,7 @@
 +            !conf.page_table_pointer_mask_bits && inst->GetArg(1).IsImmediate()) {
 +            const u64 va = inst->GetArg(1).GetU64();
 +            if ((va >> 39) == 0 && (va & page_mask) <= page_size - bitsize / 8) {
-+                const u64 offset = (va >> page_bits) * sizeof(void*) +
++                const u64 offset = (va >> conf.PageTableShift()) * sizeof(void*) +
 +                                   (store ? conf.writable_page_table_offset : 0);
 +                if (offset <= 0x7fffffff) {
 +                    const auto bias = ctx.reg_alloc.ScratchGpr();

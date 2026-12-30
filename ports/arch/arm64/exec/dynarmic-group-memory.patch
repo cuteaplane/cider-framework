@@ -237,8 +237,8 @@
 +    const auto [cross, ready] = MemoryLabels();
 +    const auto tmp = alloc.ScratchGpr(), bias = alloc.ScratchGpr();
 +    const auto slot = [this, abort, store](Xbyak::Reg64 addr) {
-+        code.shr(addr, int(page_bits));
-+        code.test(addr, 0xf8000000u);  // Sign-extended mask for a 27-bit page index.
++        code.shr(addr, conf.PageTableShift());
++        code.test(addr, conf.PageIndexMask39());
 +        code.jnz(*abort, code.T_NEAR);
 +        return qword[r14 + addr * sizeof(void*) + (store ? conf.writable_page_table_offset : 0)];
 +    };

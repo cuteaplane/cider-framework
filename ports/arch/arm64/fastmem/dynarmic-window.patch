@@ -23,11 +23,12 @@
 +[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool, bool) {
      const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
      const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
-@@ -112,5 +114,5 @@
+@@ -112,6 +114,6 @@
 
  template<>
 -[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load) {
 +[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool plain_load, bool probe) {
+     const size_t page_bits = ctx.conf.PageTableShift();
      const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
      const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 @@ -118,4 +120,21 @@

@@ -47,9 +47,15 @@ using Dynarmic::HaltReason;
 using a64::Vector;
 using AtomicResult = a64::AtomicCompareExchangeResult;
 
-constexpr unsigned kFastPageShift = 12;  // Dynarmic x86sim page table granularity
+#ifdef CIDER_DYNARMIC_SPLIT_TABLES
+// One bias per ARM64 VM page, with independent read and write permissions.
+constexpr unsigned kFastPageShift = 14;
+static_assert(kPageSize == (1u << kFastPageShift));
+#else
+constexpr unsigned kFastPageShift = 12;
+#endif
 // The desktop also allocates writable data near 0x7480000000. Cover the
-// 39-bit guest range with a sparse 1 GiB reservation on Linux x64. Leave
+// 39-bit guest range with sparse tables on Linux x64. Leave
 // higher and tagged addresses to the checked callbacks (no mirroring).
 #if defined(__linux__) && defined(__x86_64__)
 constexpr unsigned kFastAddressBits = 39;
@@ -354,7 +360,7 @@ class Callbacks final : public a64::UserCallbacks
         if (auto* base = guest_.translate(va - offset, kPageSize, Read)) {
           slot = {page | read_generation_, base};
           // Fault in read translations lazily. Each process touches only a
-          // fraction of the shared cache. The observer clears all four x64
+          // fraction of the shared cache. The observer clears the affected
           // slots on replacement, unmap and protection changes.
           if constexpr (kWriteOffset != 0) {
             const uint64_t first = (va - offset) >> kFastPageShift;
@@ -461,7 +467,8 @@ class FastTable final : public MemoryObserver {
 
   void write_range(uint64_t begin, uint64_t end, uint32_t protection, uint8_t* host) {
     if (!table_ || begin >= end) return;
-    if ((protection & (Read | Write)) != (Read | Write)) {
+    if ((protection & (Read | Write)) != (Read | Write) ||
+        ((begin | end) & ((uint64_t{1} << kFastPageShift) - 1))) {
       clear_range(begin, end);
       return;
     }
@@ -480,11 +487,12 @@ class FastTable final : public MemoryObserver {
 
   static void clear_entries(void** entries, size_t first, size_t last) {
 #if defined(__linux__) && defined(__x86_64__)
-    // A 24 GiB PROT_NONE reservation spans 48 MiB of each sparse table.
+    // A 24 GiB reservation spans 12 MiB of each 16 KiB-indexed table.
     // Drop whole 4 KiB host pages of the private anonymous table only.
     // Keep short invalidations in userspace and preserve adjacent entries.
     constexpr size_t slots = 4096 / sizeof(void*);
-    if (last - first >= 16 * slots) {
+    constexpr size_t min_entries = (32u << 20) >> kFastPageShift;
+    if (last - first >= min_entries) {
       const size_t lo = (first + slots - 1) & ~(slots - 1);
       const size_t hi = last & ~(slots - 1);
       if (madvise(entries + lo, (hi - lo) * sizeof(void*), MADV_DONTNEED) == 0) {
@@ -559,6 +567,7 @@ class DynarmicEngine final : public Engine {
     if (page_table_) {
       config.page_table = page_table_;
 #ifdef CIDER_DYNARMIC_SPLIT_TABLES
+      config.page_table_16k = true;
       config.writable_page_table_offset = kWriteOffset * sizeof(void*);
 #endif
       config.absolute_offset_page_table = kUsePageBias;
