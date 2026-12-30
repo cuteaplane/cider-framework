@@ -129,11 +129,45 @@ bool cursor_layout_ok(const MobilePicture& p) {
   const uint64_t row = static_cast<uint64_t>(p.width) * 4ull;
   if (p.bytes_per_row < row || p.offset > p.pixel_bytes) return false;
   const uint64_t avail = p.pixel_bytes - p.offset;
-  const uint64_t tail = static_cast<uint64_t>(p.height - 1) * p.bytes_per_row;
-  return tail <= avail && row <= avail - tail;
+  return row <= avail && p.height - 1 <= (avail - row) / p.bytes_per_row;
 }
 
 }  // namespace
+
+bool CursorImage::update(const MobilePicture& p, void (*publish)(uint32_t, uint32_t, const uint8_t*)) {
+  if (!cursor_layout_ok(p) || p.plane_count || p.pixel_format == 0x52476841u || !publish)
+    return false;
+
+  // As in kernel/iokit.cpp, compare visible bytes in the source layout.
+  // The same surface can be redrawn in place and padding is not displayed.
+  const bool bgra = p.pixel_format != 0x52474241u;
+  const size_t row = size_t{p.width} * 4;
+  const auto* src = p.pixels + p.offset;
+  const bool packed = p.bytes_per_row == row;
+  const size_t chunk = packed ? row * p.height : row;
+  const size_t count = packed ? 1 : p.height;
+  if (width_ == p.width && height_ == p.height && bgra_ == bgra) {
+    size_t i = 0;
+    while (i < count && !std::memcmp(pixels_.data() + i * chunk, src + i * p.bytes_per_row, chunk))
+      ++i;
+    if (i == count) return true;
+  }
+
+  pixels_.resize(row * p.height);
+  for (size_t i = 0; i < count; ++i)
+    std::memcpy(pixels_.data() + i * chunk, src + i * p.bytes_per_row, chunk);
+  width_ = p.width;
+  height_ = p.height;
+  bgra_ = bgra;
+  if (bgra) {
+    auto rgba = pixels_;
+    for (size_t i = 0; i < rgba.size(); i += 4) std::swap(rgba[i], rgba[i + 2]);
+    publish(width_, height_, rgba.data());
+  } else {
+    publish(width_, height_, pixels_.data());
+  }
+  return true;
+}
 
 bool valid_picture_layout(const MobilePicture& p) {
   if (!p.pixels || !p.width || !p.height || p.width > 8192 || p.height > 8192 ||

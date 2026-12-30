@@ -398,6 +398,49 @@ std::vector<uint8_t> swap_state(size_t size, bool shifted, const uint32_t ids[5]
   return b;
 }
 
+void test_cursor_publication() {
+  CursorImage cursor;
+  static unsigned sent;
+  static std::vector<uint8_t> image;
+  auto publish = [](uint32_t w, uint32_t h, const uint8_t* rgba) {
+    ++sent;
+    image.assign(rgba, rgba + size_t{w} * h * 4);
+  };
+  uint8_t bytes[] = {0, 1, 2, 3, 4, 0, 0, 5, 6, 7, 8};
+  MobilePicture p{};
+  p.pixels = bytes;
+  p.width = 1;
+  p.height = 2;
+  p.bytes_per_row = 6;
+  p.offset = 1;
+  p.pixel_bytes = sizeof bytes;
+  p.pixel_format = 0x42475241u;
+  check(cursor.update(p, publish) && sent == 1 &&
+        image == std::vector<uint8_t>({3, 2, 1, 4, 7, 6, 5, 8}), "padded BGRA cursor with offset");
+  bytes[5] = 88;
+  check(cursor.update(p, publish) && sent == 1, "ignore cursor padding on motion");
+  bytes[7] = 44;
+  check(cursor.update(p, publish) && sent == 2 && image[6] == 44, "in-place cursor redraw");
+  p.pixel_format = 0x52474241u;
+  check(cursor.update(p, publish) && sent == 3 && image[4] == 44, "cursor layout changed");
+  const uint8_t packed[] = {1, 2, 3, 4, 44, 6, 7, 8};
+  p.pixels = packed;
+  p.pixel_bytes = sizeof packed;
+  p.offset = 0;
+  p.bytes_per_row = 4;
+  check(cursor.update(p, publish) && sent == 3, "same visible pixels in a new packed surface");
+  p.height = 1;
+  p.width = 2;
+  p.bytes_per_row = 8;
+  check(cursor.update(p, publish) && sent == 4, "same bytes with different cursor dimensions");
+  check(cursor.update(p, publish) && sent == 4, "unchanged packed cursor");
+  cursor.invalidate();
+  check(cursor.update(p, publish) && sent == 5, "publish again after blanking");
+  p.height = 3;
+  p.bytes_per_row = uint64_t{1} << 63;
+  check(!cursor.update(p, publish) && sent == 5, "reject overflowing cursor stride");
+}
+
 void test_geometry_and_bounds(Fixture& f) {
   MobileReply r;
   check(call_method(f, method_wire(kSelGetDisplaySize, {}, {}, 0, 2), r) &&
@@ -969,6 +1012,7 @@ int main() {
   }
 
   Fixture f;
+  test_cursor_publication();
   test_geometry_and_bounds(f);
   test_unverified_selectors_and_notifications(f);
   test_events_power_matrix_and_frames(f);

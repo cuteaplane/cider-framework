@@ -105,6 +105,19 @@ struct MobilePicture {
 
 bool valid_picture_layout(const MobilePicture& p);
 
+// The sink serializes updates. The publisher consumes the RGBA bytes
+// synchronously. Position and visibility are independent of the bitmap.
+class CursorImage {
+ public:
+  bool update(const MobilePicture& picture, void (*publish)(uint32_t, uint32_t, const uint8_t*));
+  void invalidate() { width_ = 0; }
+
+ private:
+  std::vector<uint8_t> pixels_;
+  uint32_t width_ = 0, height_ = 0;
+  bool bgra_ = false;
+};
+
 struct MobileEvent {
   uint32_t port = 0;
   uint64_t value = 0;

@@ -160,6 +160,7 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
 
   bool power(bool on) override {
     if (!on) {
+      cursor_image_.invalidate();
       {
         std::unique_lock<std::shared_mutex> lk(g_scanout_mu);
         g_mobile_picture = {};
@@ -176,6 +177,7 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
   }
 
   bool blank() override {
+    cursor_image_.invalidate();
     {
       std::unique_lock<std::shared_mutex> lk(g_scanout_mu);
       g_mobile_picture = {};
@@ -295,37 +297,14 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
               const dd::mobile::MobilePicture* picture) override {
     (void)swap;
     if (!picture || !surface) {
+      cursor_image_.invalidate();
       idroid::hostlink::cursor_pos(0, 0, 0, 0, panel_width(), panel_height(), false);
       return true;
     }
     if (dst.width <= 0 || dst.height <= 0 || picture->plane_count) return false;
     // Keep the CPU view current when the GPU host drew this surface in place.
     if (translated_surface_backed()) idroid::iosurface::cpu_reads(surface);
-    const uint64_t row_bytes = static_cast<uint64_t>(picture->width) * 4;
-    if (!picture->pixels || !picture->width || !picture->height || picture->width > 1024 ||
-        picture->height > 1024 || picture->pixel_format == 0x52476841u ||
-        picture->bytes_per_row < row_bytes || picture->offset > picture->pixel_bytes ||
-        picture->pixel_bytes - picture->offset < row_bytes * picture->height)
-      return false;
-    const size_t bytes = static_cast<size_t>(row_bytes) * picture->height;
-    cursor_rgba_.resize(bytes);
-    const uint8_t* src = picture->pixels + picture->offset;
-    const bool bgra = picture->pixel_format != 0x52474241u;
-    for (uint32_t y = 0; y < picture->height; ++y) {
-      const uint8_t* in = src + static_cast<uint64_t>(y) * picture->bytes_per_row;
-      uint8_t* out = cursor_rgba_.data() + static_cast<size_t>(y) * row_bytes;
-      if (bgra) {
-        for (uint32_t x = 0; x < picture->width; ++x) {
-          out[x * 4 + 0] = in[x * 4 + 2];
-          out[x * 4 + 1] = in[x * 4 + 1];
-          out[x * 4 + 2] = in[x * 4 + 0];
-          out[x * 4 + 3] = in[x * 4 + 3];
-        }
-      } else {
-        std::memcpy(out, in, static_cast<size_t>(row_bytes));
-      }
-    }
-    idroid::hostlink::cursor_image(picture->width, picture->height, cursor_rgba_.data());
+    if (!cursor_image_.update(*picture, idroid::hostlink::cursor_image)) return false;
     idroid::hostlink::cursor_pos(dst.x, dst.y, static_cast<uint32_t>(dst.width),
                                  static_cast<uint32_t>(dst.height), panel_width(), panel_height(), true);
     return true;
@@ -345,6 +324,7 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
 
   // Caller holds g_scanout_mu exclusively and g_mu (service/shutdown).
   void clear_locked() {
+    cursor_image_.invalidate();
     hide_host();
     g_mobile_picture = {};
     g_mobile_active = false;
@@ -373,7 +353,7 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
       return 0;
     return data & ~idroid::gpu::kEventPortTag;
   }
-  std::vector<uint8_t> cursor_rgba_;
+  dd::mobile::CursorImage cursor_image_;
   std::vector<PendingSignal> signals_;
   struct {
     uint64_t entry_ns = 0, wait_ns = 0;
