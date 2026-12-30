@@ -258,6 +258,11 @@ def run_probe(args, mode, state, report):
         detail = (f"see {state}/launcher.log" if state == report else
                   "rerun without --reports-only to retain launcher.log")
         raise SystemExit(f"boot failed ({proc.returncode}), {detail}")
+    # Every probe starts in a fresh cider-* directory. Check before
+    # --reports-only removes the evidence of a leaked shared-memory file.
+    shm = state / ".ikernel-shm"
+    if shm.is_dir() and any(shm.iterdir()):
+        raise SystemExit(f"desktop left shared-memory files after exit in {shm}")
     shown, first, execs, latest, rules = log_summary(state)
     if first is not None:
         marks["first_present"] = round((first - start) / 1e9, 3)
