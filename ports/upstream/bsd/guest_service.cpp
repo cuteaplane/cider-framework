@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <limits>
 #include <limits.h>
+#include <memory>
 #include <new>
 #include <string_view>
 #include <unordered_map>
@@ -277,14 +278,17 @@ Result io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a, bool writin
   if (a[2] > INT64_MAX) return {.err = d::EINVAL_};
   CopyRange range;
   if (!range.prepare(g, a[1], a[2], writing ? Read : Write)) return {.err = d::EFAULT_};
-  std::vector<uint8_t> buf(std::min<uint64_t>(kIoChunk, a[2]));
+  // Only transfer the prefix supplied by read(2) or staged from the guest.
+  // Clearing the entire request here would dirty up to 16 MiB even at EOF.
+  const auto chunk = std::min<uint64_t>(kIoChunk, a[2]);
+  auto buf = std::make_unique_for_overwrite<uint8_t[]>(chunk);
   const int64_t off = positional ? static_cast<int64_t>(a[3]) : 0;
   if (writing) {
-    range.copy_in(buf.data(), buf.size());
-    return fs.write(fd, buf.data(), buf.size(), positional ? &off : nullptr, guard_id);
+    if (!range.copy_in(buf.get(), chunk)) return {.err = d::EFAULT_};
+    return fs.write(fd, buf.get(), chunk, positional ? &off : nullptr, guard_id);
   }
-  auto r = fs.read(fd, buf.data(), buf.size(), positional ? &off : nullptr, try_pipe);
-  if (!r.err) range.copy_out(buf.data(), r.v0);
+  auto r = fs.read(fd, buf.get(), chunk, positional ? &off : nullptr, try_pipe);
+  if (!r.err) range.copy_out(buf.get(), r.v0);
   return r;
 }
 Result vectored_io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a,
@@ -315,15 +319,15 @@ Result vectored_io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a,
   }
   if (!total) return {};
   const size_t chunk = static_cast<size_t>(std::min<uint64_t>(total, kIoChunk));
-  std::vector<uint8_t> flat(chunk);
+  auto flat = std::make_unique_for_overwrite<uint8_t[]>(chunk);
   if (!writing) {
-    auto r = fs.read(fd, flat.data(), flat.size(), nullptr);
+    auto r = fs.read(fd, flat.get(), chunk, nullptr);
     if (r.err) return r;
     uint64_t left = r.v0;
     size_t off = 0;
     for (size_t i = 0; i < vecs.size() && left; ++i) {
       const size_t n = static_cast<size_t>(std::min<uint64_t>(vecs[i].len, left));
-      if (n) ranges[i].copy_out(flat.data() + off, n);
+      if (n) ranges[i].copy_out(flat.get() + off, n);
       off += n;
       left -= n;
     }
@@ -334,25 +338,25 @@ Result vectored_io(Vfs& fs, const api::GuestMemoryView& g, const uint64_t* a,
   uint64_t voff = 0;
   while (written < total) {
     size_t filled = 0;
-    while (filled < flat.size() && vi < vecs.size()) {
+    while (filled < chunk && vi < vecs.size()) {
       if (voff >= vecs[vi].len) {
         ++vi;
         voff = 0;
         continue;
       }
       const size_t n = static_cast<size_t>(
-          std::min<uint64_t>(vecs[vi].len - voff, flat.size() - filled));
+          std::min<uint64_t>(vecs[vi].len - voff, chunk - filled));
       if (n) {
         CopyRange part;
         // The vector was validated above; read the slice at its current offset.
         if (!part.prepare(g, vecs[vi].base + voff, n, Read)) return {.err = d::EFAULT_};
-        part.copy_in(flat.data() + filled, n);
+        if (!part.copy_in(flat.get() + filled, n)) return {.err = d::EFAULT_};
       }
       filled += n;
       voff += n;
     }
     if (!filled) break;
-    auto r = fs.write(fd, flat.data(), filled, nullptr, guard_id);
+    auto r = fs.write(fd, flat.get(), filled, nullptr, guard_id);
     if (r.err) {
       if (written) return {.v0 = written};
       return r;

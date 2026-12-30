@@ -220,6 +220,20 @@ void run_fixture() {
   int dup=descriptor(service.call(B_dup,{static_cast<uint64_t>(fd)}));
   expect(service.call(B_read,{static_cast<uint64_t>(dup),data,4}),0,4);
   assert(memory.matches(data,"cdef"));
+
+  // A short readv ends inside the last vector. Neither the unread tail
+  // nor a second read at EOF may publish bytes from the staging allocation.
+  const uint64_t vectors[] = {data, 3, 0, 0, data + 8, 16};
+  memory.put(other, vectors, sizeof vectors);
+  memory.fill(data, 24, 0x5c);
+  expect(service.call(B_lseek,{static_cast<uint64_t>(dup),0,SEEK_SET}));
+  expect(service.call(B_readv,{static_cast<uint64_t>(dup),other,3}),0,6);
+  assert(memory.matches(data,"abc") && memory.matches(data+8,"def"));
+  expect(service.call(B_readv_nocancel,{static_cast<uint64_t>(dup),other,3}),0,0);
+  assert(memory.matches(data,"abc") && memory.matches(data+8,"def"));
+  for (size_t i=3; i<24; ++i)
+    if (i<8 || i>=11) assert(memory.at(data+i)==0x5c);
+
   expect(service.call(B_write,{static_cast<uint64_t>(dup),data,1}),d::EROFS_);
   expect(service.call(B_fcntl,{static_cast<uint64_t>(dup),50,other}));
   assert(memory.matches(other,"/sample") && memory.at(other+7)==0);
