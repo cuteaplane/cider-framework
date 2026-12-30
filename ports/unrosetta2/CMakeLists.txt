@@ -107,6 +107,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-register-cycles.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-broadcast.patch"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-horizontal-minmax.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-exclusive-state.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-fallbacks.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-index.patch"
@@ -140,6 +141,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     set(_memory_emitter backend/x64/a64_emit_x64_memory.cpp)
     set(_interface backend/x64/a64_interface.cpp)
     set(_x64_sources ${_emitter} ${_memory_emitter} ${_interface}
+                     frontend/A64/translate/impl/simd_across_lanes.cpp
                      backend/x64/emit_x64_vector.cpp
                      backend/x64/block_of_code.cpp backend/x64/emit_x64.cpp)
     list(APPEND _files ${_x64_sources} backend/x64/block_of_code.h)

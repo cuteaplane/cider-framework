@@ -227,6 +227,54 @@ void broadcast_lanes() {
   }
 }
 
+// Put the only extremum in each possible lane, including the lanes lost
+// by a wrong shuffle. D forms must ignore the high half and clear it on write.
+void integer_reductions() {
+  std::vector<uint32_t> ops;
+  for (unsigned shape : {0u, 1u, 4u, 5u, 6u}) {
+    for (unsigned op = 0; op < 4; ++op) {
+      // [SU]M{AX,IN}V b1/h1/s1, v1.<arrangement>
+      ops.push_back(0x0e30a821u | ((shape & 4) << 28) | ((shape & 3) << 22) |
+                    ((op & 2) << 28) | ((op & 1) << 16));
+      ops.push_back(svc);
+    }
+  }
+  Guest guest;
+  std::string error;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute}};
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  for (size_t i = 0; i < ops.size(); i += 2) {
+    const auto insn = ops[i];
+    const unsigned width = 1u << ((insn >> 22) & 3);
+    const unsigned lanes = (insn & (1u << 30) ? 16 : 8) / width;
+    const bool minimum = insn & (1u << 16);
+    const bool is_unsigned = insn & (1u << 29);
+    const uint32_t sign = 1u << (8 * width - 1);
+    const uint32_t winner = minimum == is_unsigned ? sign - 1 : sign;
+    const uint32_t other = winner == sign ? sign - 1 : sign;
+    for (unsigned lane = 0; lane <= lanes; ++lane) {
+      thread::CpuContext cpu{};
+      const auto pc = code + i * 4;
+      cpu.pc = pc;
+      cpu.nzcv = 0xa0000000;
+      cpu.fpsr = 1u << 27;
+      auto* bytes = reinterpret_cast<std::byte*>(cpu.q[1].data());
+      for (unsigned j = 0; j < 16 / width; ++j) {
+        const auto value = j == lane || j >= lanes ? winner : other;
+        std::memcpy(bytes + j * width, &value, width);
+      }
+      const auto run = engine->run(guest, cpu, 2);
+      assert(run.stop == api::ExecutionStop::Syscall && cpu.pc == pc + 8);
+      assert(cpu.q[1][0] == (lane == lanes ? other : winner) && cpu.q[1][1] == 0);
+      assert(cpu.nzcv == 0xa0000000 && cpu.fpsr == (1u << 27));
+    }
+  }
+}
+
 // Split page tables use the monitor callbacks for exclusive stores, even
 // on a writable page. Check every width with and without a reservation.
 void exclusive_stores() {
@@ -968,6 +1016,7 @@ int main() {
   large_table_invalidation();
   mixed_width_registers();
   broadcast_lanes();
+  integer_reductions();
   exclusive_stores();
   table_atomics();
   for (bool tagged : {false, true})
