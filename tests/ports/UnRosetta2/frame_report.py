@@ -172,6 +172,35 @@ class FrameReport(unittest.TestCase):
             self.assertIn("total_runs 4", text.stdout)
             self.assertIn("engine_no_compile", text.stdout)
 
+    def test_dispatch_readiness_is_time_weighted_and_optional(self):
+        # A had one peer throughout 3 ms; B spent 1 ms with three peers
+        # and 2 ms with none. 2 ms with no scheduler must not dilute the ratio.
+        lines, boot = [], []
+        for i, (elapsed, known, shared, weighted) in enumerate(
+                [(0, 0, 0, 0), (5, 3, 3, 3), (8, 6, 4, 6)], 1):
+            t = 50 * (i - 1)
+            lines.extend([frame(i, offset=t*MS) + f" swap_id={i}", reply(i, "idcp", t+20)])
+            boot.append(adapter(i, offset=t*MS) + lane(i*2, i*2+1, elapsed*MS, 0, 0, i*3)
+                        + f" known_run_ns={known*MS} with_peer_ns={shared*MS} peer_sum_ns={weighted*MS}")
+        def report(rows):
+            return self.combined(lines, rows, "--adjacent")["adjacent"]["all"]["lane"]
+        ready = report(boot)["readiness"]
+        self.assertEqual(ready["pairs"], 2)
+        self.assertEqual(ready["with_peer_pct"], 66.667)
+        self.assertEqual(ready["mean_ready"], 2)
+        self.assertEqual(ready["total_ns"]["peer_sum"], 6*MS)
+        # Damaged, pre-upgrade and reset counters cannot create false solo
+        # time. Keep the valid engine timing even if readiness is unavailable.
+        for row in (boot[2].split(" known_run_ns")[0], boot[2].split(" peer_sum_ns")[0],
+                    boot[2] + " peer_sum_ns=0", boot[2].replace("peer_sum_ns=6000000", "peer_sum_ns=-1"),
+                    boot[2].replace("known_run_ns=6000000", "known_run_ns=7000000"),
+                    boot[2].replace("with_peer_ns=4000000", "with_peer_ns=2000000")):
+            with self.subTest(row=row):
+                data = report(boot[:2] + [row])
+                self.assertEqual(data["engine"]["pairs"], 2)
+                self.assertEqual(data["readiness"]["pairs"], 1)
+                self.assertEqual(data["readiness"]["with_peer_pct"], 100)
+
     def test_lane_optional_suffix_and_independent_denominators(self):
         lines, boot = [], []
         for i, t in enumerate((0, 50, 105, 165), 1):

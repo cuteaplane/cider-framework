@@ -36,6 +36,7 @@ REPLY_KIND = {"drawn": "idcp", "shown": "complete", "refused": "refused"}
 STATES = (*REPLY_KIND, "pending", "none")
 ADJACENT_GROUPS = ("all", "same_surface", "changed_surface")
 ENGINE_COUNTERS = ("engine_ns", "engine_cpu_ns", "compile_ns", "runs")
+READY_COUNTERS = ("known_run_ns", "with_peer_ns", "peer_sum_ns")
 LANE_FIELDS = ("lane_pid", "lane_tid", "entry_cpu_ns", "return_cpu_ns", *ENGINE_COUNTERS)
 MARKER = re.compile(r"(?:^|\s)(frame(?:-reply|-pointer|-pointer-loss)?):\s*")
 BOOT_MARKER = re.compile(r"(?:^|\s)(frame-(?:swap|hid)):\s*")
@@ -177,12 +178,16 @@ def parse_frame(fields):
 
 
 def fields_of(line, marker, *, is_swap=False):
-    fields, lane = {}, {}
+    fields, lane, ready = {}, {}, {}
     for item in line[marker.end():].split():
         key, sep, value = item.partition("=")
         # A truncated or duplicate optional suffix must not invalidate the RPC.
         if is_swap and key in LANE_FIELDS:
             lane[key] = value if key not in lane else ""
+        elif is_swap and key in READY_COUNTERS:
+            ready[key] = value if key not in ready else ""
+        elif is_swap and not sep and any(name.startswith(key) for name in READY_COUNTERS):
+            break
         elif not sep and (lane or (is_swap and "lane_pid".startswith(key))):
             return fields
         elif not sep or key in fields:
@@ -191,6 +196,8 @@ def fields_of(line, marker, *, is_swap=False):
             fields[key] = value
     if len(lane) == len(LANE_FIELDS):
         fields.update(lane)
+        if len(ready) == len(READY_COUNTERS):
+            fields.update(ready)
     return fields
 
 
@@ -225,6 +232,14 @@ def parse_event(kind, fields):
             else:
                 if all(0 < lane[k] < 1 << 31 for k in ("lane_pid", "lane_tid")):
                     row.update(lane)
+                    if "known_run_ns" in fields:
+                        try:
+                            known, shared, weighted = (uint(fields[k], 63) for k in READY_COUNTERS)
+                        except (KeyError, ValueError):
+                            pass
+                        else:
+                            if shared <= known <= lane["engine_ns"] and shared <= weighted <= 63 * shared:
+                                row.update(known_run_ns=known, with_peer_ns=shared, peer_sum_ns=weighted)
     elif kind == "frame-pointer":
         row.update(merged=uint(fields["merged"], 1), depth=uint(fields["depth"], 32))
     else:
@@ -396,13 +411,21 @@ def lane_gap(a, b):
             gap["engine"] = dict(return_to_entry=wall, engine=engine, engine_cpu=cpu,
                                  compile=compile_ns, outside_engine=wall - engine,
                                  engine_no_compile=engine - compile_ns, runs=runs)
+            # Unknown readiness is not evidence of a solo run. Use only
+            # intervals for which both snapshots have valid counters.
+            if all(0 <= a.get(k, -1) <= b.get(k, -1) for k in READY_COUNTERS):
+                known, shared, weighted = (b[k] - a[k] for k in READY_COUNTERS)
+                if (0 < known <= engine and 0 <= shared <= known
+                        and shared <= weighted <= 63 * shared):
+                    gap["readiness"] = dict(return_to_entry=wall, known_run=known,
+                                            with_peer=shared, peer_sum=weighted)
     return gap
 
 
 def lane_stats(gaps):
     # Each table carries the wall denominator for exactly its own samples.
     result = dict(pairs=len(gaps))
-    for kind in ("cpu", "engine"):
+    for kind in ("cpu", "engine", "readiness"):
         times = defaultdict(list)
         for gap in gaps:
             for key, value in gap.get(kind, {}).items():
@@ -413,6 +436,12 @@ def lane_stats(gaps):
                      ms={k: distribution(v, include_min=True) for k, v in times.items()})
         if runs:
             table.update(total_runs=sum(runs), runs=distribution(runs, include_min=True, divisor=1))
+        if kind == "readiness":
+            if not table["pairs"]:
+                continue
+            ns = table["total_ns"]
+            table.update(with_peer_pct=round(100 * ns["with_peer"] / ns["known_run"], 3),
+                         mean_ready=round(1 + ns["peer_sum"] / ns["known_run"], 3))
         result[kind] = table
     return result
 
@@ -745,9 +774,13 @@ def print_summary(report):
             if "lane" in group:
                 lane = group["lane"]
                 print(f"same_thread pairs={lane['pairs']}")
-                for kind in ("cpu", "engine"):
+                for kind in ("cpu", "engine", "readiness"):
+                    if kind not in lane:
+                        continue
                     table = lane[kind]
                     print(f"gap_{kind} pairs={table['pairs']}")
+                    if kind == "readiness":
+                        print(f"with_peer_pct={table['with_peer_pct']} mean_ready={table['mean_ready']}")
                     if "runs" in table:
                         print("total_runs", table["total_runs"], "runs_per_pair",
                               " ".join(f"{k}={v}" for k, v in table["runs"].items()))
@@ -833,6 +866,10 @@ def main():
                 "Thread CPU uses CLOCK_THREAD_CPUTIME_ID from A return to B entry. Wall and CPU samples can skew.",
                 "Engine counters use entry snapshots. Engine wall includes compilation. Residuals do not isolate waits.",
             ])
+            if "readiness" in report["adjacent"]["all"]["lane"]:
+                report["notes"].append(
+                    "Readiness weights dispatch snapshots by engine wall with known state. Mean ready includes "
+                    "the running thread. Peer sum is thread time. Readiness does not prove independent work.")
     if args.timeline:
         report["timeline"] = frames
         report["input_timeline"] = inputs

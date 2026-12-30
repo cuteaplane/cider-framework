@@ -143,7 +143,7 @@ class Scheduler {
   bool enabled() const { return enabled_; }
   bool deferred_waits_enabled() const { return enabled_ && complete_wait_; }
   size_t live_count() const { return directory_.size(); }
-  // Executor only, during a trap. Snapshot without polling, waking or rotating.
+  // Executor only, at dispatch or in a trap. Never poll, wake or rotate.
   int trace_runnable_peers() const noexcept {
     const uint32_t current = directory_.current();
     if (!deferred_waits_enabled() || !directory_.runnable(current)) return -1;

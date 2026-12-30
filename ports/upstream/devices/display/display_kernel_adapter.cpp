@@ -149,7 +149,8 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
     if (selector == dd::mobile::kSelSwapEnd) {
       timing_.entry_ns = dd::trace::now_ns();
       timing_.entry_cpu_ns = dd::trace::now_ns(CLOCK_THREAD_CPUTIME_ID);
-      if (dd::trace::engine_counters) dd::trace::engine_counters(timing_.engine);
+      if (dd::trace::engine_counters)
+        dd::trace::engine_counters(timing_.engine, dd::trace::runnable_peers);
     }
   }
 
@@ -253,7 +254,7 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
                      "entry_ns=%llu call_ns=%llu return_ns=%llu peers=%d rpc_cpu_ns=%lld "
                      "raw_waits=%zu raw_signals=%zu copied=%d lane_pid=%d lane_tid=%d "
                      "entry_cpu_ns=%llu return_cpu_ns=%llu engine_ns=%lld engine_cpu_ns=%lld "
-                     "compile_ns=%lld runs=%lld\n",
+                     "compile_ns=%lld runs=%lld known_run_ns=%lld with_peer_ns=%lld peer_sum_ns=%lld\n",
                      swap.id, surface, on_host, timing_.waits, static_cast<unsigned long long>(timing_.wait_ns),
                      static_cast<unsigned long long>(timing_.entry_ns), static_cast<unsigned long long>(call),
                      static_cast<unsigned long long>(returned), peers, cpu_ns,
@@ -261,7 +262,9 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
                      static_cast<unsigned long long>(timing_.entry_cpu_ns),
                      static_cast<unsigned long long>(cpu_end),
                      static_cast<long long>(t[0]), static_cast<long long>(t[1]),
-                     static_cast<long long>(t[2]), static_cast<long long>(t[3]));
+                     static_cast<long long>(t[2]), static_cast<long long>(t[3]),
+                     static_cast<long long>(t[4]), static_cast<long long>(t[5]),
+                     static_cast<long long>(t[6]));
         if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
           while (write(STDERR_FILENO, line, static_cast<size_t>(n)) < 0 && errno == EINTR) {}
         }
@@ -358,7 +361,7 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
   struct {
     uint64_t entry_ns = 0, wait_ns = 0;
     uint64_t entry_cpu_ns = 0;
-    std::array<int64_t, 4> engine{-1, -1, -1, -1};
+    std::array<int64_t, 7> engine{-1, -1, -1, -1, -1, -1, -1};
     unsigned waits = 0;
   } timing_;
 };

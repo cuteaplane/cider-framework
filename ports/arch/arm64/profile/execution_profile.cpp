@@ -55,7 +55,9 @@ struct FrameClock {
   bool enabled = false, failed = false;
   unsigned depth = 0;
   int64_t start = 0, cpu = 0, compiling = 0;
-  std::array<int64_t, 4> totals{};
+  std::array<int64_t, 7> totals{};
+  int (*peers)() noexcept = nullptr;
+  int ready_peers = -1;
 
   int64_t read(clockid_t which = CLOCK_MONOTONIC) {
     timespec ts{};
@@ -370,8 +372,9 @@ void after_fork() {
   }
 }
 
-void frame_counters(std::array<int64_t, 4>& totals) noexcept {
+void frame_counters(std::array<int64_t, 7>& totals, int (*peers)() noexcept) noexcept {
   frame.enabled = true;
+  frame.peers = peers;
   if (frame.failed || frame.start) totals.fill(-1);
   else totals = frame.totals;
 }
@@ -384,6 +387,9 @@ void Session::enter(uint32_t port) {
     r->phase.store(Phase::Engine, std::memory_order_relaxed);
   }
   if (frame.enabled) {
+    // Snapshot before taking either clock. Guest scheduling is serialized
+    // throughout this run. Do not poll waiters or count the current thread.
+    frame.ready_peers = frame.peers ? frame.peers() : -1;
     frame.cpu = frame.read(CLOCK_THREAD_CPUTIME_ID);
     frame.start = frame.read();
   }
@@ -391,9 +397,17 @@ void Session::enter(uint32_t port) {
 
 void Session::leave() {
   if (frame.start) {
-    frame.totals[0] += frame.read() - frame.start;
+    const int64_t elapsed = frame.read() - frame.start;
+    frame.totals[0] += elapsed;
     frame.totals[1] += frame.read(CLOCK_THREAD_CPUTIME_ID) - frame.cpu;
     ++frame.totals[3];
+    if (frame.ready_peers >= 0 && !frame.failed) {
+      frame.totals[4] += elapsed;
+      if (frame.ready_peers) {
+        frame.totals[5] += elapsed;
+        frame.totals[6] += elapsed * frame.ready_peers;
+      }
+    }
     frame.start = 0;
   }
   if (auto* r = active.load(std::memory_order_relaxed)) {

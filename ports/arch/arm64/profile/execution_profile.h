@@ -25,8 +25,9 @@ class Session final {
 
 void after_fork();
 // Opt in on the display executor's first swap. Cumulative wall time, thread
-// CPU time, compilation wall time (inside run), and completed engine calls.
-void frame_counters(std::array<int64_t, 4>& totals) noexcept;
+// CPU time, compilation wall time (inside run), completed engine calls,
+// runs with known readiness (ns), runs with peers (ns), peer-thread ns.
+void frame_counters(std::array<int64_t, 7>& totals, int (*peers)() noexcept) noexcept;
 void reset_cache();
 void block(uint64_t pc, uint32_t fpcr, const void* entry, size_t size,
            uint64_t end_ns, uint64_t elapsed_ns);

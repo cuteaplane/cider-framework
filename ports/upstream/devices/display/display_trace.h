@@ -16,7 +16,7 @@ inline const bool enabled = [] {
 
 // Optional executor-side snapshot. Never access a scheduler from a worker.
 inline thread_local int (*runnable_peers)() noexcept = nullptr;
-inline thread_local void (*engine_counters)(std::array<int64_t, 4>&) noexcept = nullptr;
+inline thread_local void (*engine_counters)(std::array<int64_t, 7>&, int (*)() noexcept) noexcept = nullptr;
 
 // The GPU ledger uses this host clock. Guest Mach ticks and SwapEnd's
 // requested presentation time are different domains.
