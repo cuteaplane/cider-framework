@@ -6,13 +6,17 @@
 #include "darwin.h"
 
 #include <fcntl.h>
+#include <linux/mount.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -93,6 +97,70 @@ struct PendingBacking {
   ~PendingBacking() { if (ptr) munmap(ptr, size); }
   void release() noexcept { ptr = nullptr; }
 };
+
+// An O_RDONLY descriptor or a read-only bind mount alone cannot prevent
+// truncation through a different mount. Only use session firmware on a
+// read-only superblock. Later guest mprotect may request execute access.
+bool readonly_firmware(int fd) noexcept {
+#if defined(SYS_statmount) && defined(STATMOUNT_BY_FD)
+  struct mnt_id_req req{};
+  req.size = sizeof(req);
+  req.mnt_fd = fd;
+  req.param = STATMOUNT_SB_BASIC | STATMOUNT_MNT_BASIC;
+  struct statmount info{};
+  return !syscall(SYS_statmount, &req, &info, sizeof(info), STATMOUNT_BY_FD) &&
+         (info.mask & req.param) == req.param && (info.sb_flags & MS_RDONLY) &&
+         !(info.mnt_attr & MOUNT_ATTR_NOEXEC);
+#else
+  (void)fd;
+  return false;
+#endif
+}
+
+// The guest may reopen all subcaches at once through a writable overlay.
+// Its file can differ from the installed image. Only borrow a private view
+// if the guest's entire snapshot matches, without touching guest mappings.
+void* cache_snapshot(int source, uint64_t size) noexcept {
+  const char* directory = std::getenv("CIDER_ARM64E_DSC_DIR");
+  if (!directory || *directory != '/') return MAP_FAILED;
+  char link[64], path[4096];
+  std::snprintf(link, sizeof(link), "/proc/self/fd/%d", source);
+  const ssize_t n = readlink(link, path, sizeof(path) - 1);
+  if (n <= 0 || size_t(n) >= sizeof(path) - 1) return MAP_FAILED;
+  path[n] = 0;
+  const char* name = std::strrchr(path, '/');
+  constexpr char prefix[] = "/dyld_shared_cache_arm64e";
+  if (!name || std::strncmp(name, prefix, sizeof(prefix) - 1)) return MAP_FAILED;
+  const int dir = open(directory, O_DIRECTORY | O_CLOEXEC | O_PATH);
+  if (dir < 0) return MAP_FAILED;
+  const int fd = openat(dir, name + 1, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  close(dir);
+  if (fd < 0) return MAP_FAILED;
+  struct stat st{};
+  void* raw = MAP_FAILED;
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && uint64_t(st.st_size) == size &&
+      readonly_firmware(fd))
+    raw = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (raw == MAP_FAILED) return MAP_FAILED;
+
+  PendingBacking view{raw, size};
+  constexpr size_t chunk = 512 * 1024;
+  std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[chunk]);
+  if (!buffer) return MAP_FAILED;
+  for (uint64_t pos = 0; pos < size;) {
+    const size_t count = std::min<uint64_t>(size - pos, chunk);
+    auto* expected = static_cast<uint8_t*>(raw) + pos;
+    if (pread(source, buffer.get(), count, pos) != static_cast<ssize_t>(count) ||
+        std::memcmp(buffer.get(), expected, count)) return MAP_FAILED;
+    // This view is still clean and unpublished. Keep the resident set of
+    // the comparison bounded even for multi-gigabyte linkedit subcaches.
+    madvise(expected, count, MADV_DONTNEED);
+    pos += count;
+  }
+  view.release();
+  return raw;
+}
 
 // One bounded, append-only pool inherited by the desktop's host processes.
 // The source VFS descriptor is never mapped or retained. File identity is
@@ -834,31 +902,35 @@ int Guest::map_file(uint64_t address, uint64_t size, uint32_t protection, bool f
   const uint64_t epoch = new_mapping_epoch();
   if (!epoch) return d::ENOMEM_;
 
-  // Never expose the source file to either CPU backend: even an initially
-  // in-bounds file mapping may SIGBUS after the file is truncated.
-  // Snapshot accessible bytes into a private anonymous mapping instead.
-  // Untouched bytes (the final partial page and all subsequent pages) are
-  // zero-filled by the host. Guest writes never reach the source file.
-  void* raw = mmap(nullptr, map_size, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void* raw = MAP_FAILED;
+  if (snapshots.index && protection == Read && !offset && map_size == file_size &&
+      map_size == uint64_t(st.st_size) && map_size >= (16u << 20))
+    raw = cache_snapshot(host_fd, map_size);
+  const bool backed = raw != MAP_FAILED;
+  // Never map a mutable source descriptor: a later truncate can SIGBUS.
+  // Anonymous storage also supplies any required zero-filled tail.
+  if (!backed)
+    raw = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (raw == MAP_FAILED) return d::err(errno);
   PendingBacking pending{raw, map_size};
-  auto* bytes = static_cast<uint8_t*>(raw);
-  const uint64_t available = offset < file_size
-      ? std::min(map_size, file_size - offset) : 0;
-  uint64_t filled = 0;
-  while (filled < available) {
-    const size_t count = std::min<uint64_t>(available - filled, 1u << 20);
-    const ssize_t n = pread(host_fd, bytes + filled, count, static_cast<off_t>(offset + filled));
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0) return d::err(errno);
-    if (!n) break;  // file was shortened since fstat; leave the tail zero
-    filled += static_cast<uint64_t>(n);
-  }
-  if (mprotect(raw, map_size, host_protection(protection)) != 0) return d::err(errno);
+  if (!backed) {
+    auto* bytes = static_cast<uint8_t*>(raw);
+    const uint64_t available = offset < file_size
+        ? std::min(map_size, file_size - offset) : 0;
+    uint64_t filled = 0;
+    while (filled < available) {
+      const size_t count = std::min<uint64_t>(available - filled, 1u << 20);
+      const ssize_t n = pread(host_fd, bytes + filled, count, static_cast<off_t>(offset + filled));
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) return d::err(errno);
+      if (!n) break;  // file was shortened since fstat; leave the tail zero
+      filled += static_cast<uint64_t>(n);
+    }
+    if (mprotect(raw, map_size, host_protection(protection)) != 0) return d::err(errno);
 
-  if (protection == Read && filled == available && available > map_size - kGuestPage)
-    snapshots.share(st, offset, pending);
+    if (protection == Read && filled == available && available > map_size - kGuestPage)
+      snapshots.share(st, offset, pending);
+  }
   const Mapping candidate{base, base + map_size, protection, Read | Write | Execute,
                           static_cast<uint8_t*>(pending.ptr), epoch};
   if (int error = publish_mappings({&candidate, 1}, fixed)) return error;

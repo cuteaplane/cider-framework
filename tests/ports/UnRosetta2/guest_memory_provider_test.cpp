@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <map>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -245,6 +246,33 @@ void repeated_snapshots() {
   assert(old[size - 2] == 'x' && copy[size - 2] == 'x' && fresh[size - 2] == 'y');
 }
 
+// A read-only descriptor and a matching cache name, size and contents
+// cannot make a writable filesystem safe to map. Truncation after a false
+// hit would SIGBUS in the CPU engine on its very next load.
+void mutable_cache_snapshot() {
+  assert(r::Guest::enable_file_snapshot_pool());
+  char dir[] = "/tmp/cider-cache-snapshot-XXXXXX";
+  assert(mkdtemp(dir));
+  const auto path = std::string(dir) + "/dyld_shared_cache_arm64e.01";
+  const int writer = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+  constexpr uint64_t size = 16u << 20;
+  assert(writer >= 0 && ftruncate(writer, size) == 0);
+  assert(pwrite(writer, "x", 1, size - 1) == 1);
+  const int reader = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  assert(reader >= 0 && !setenv("CIDER_ARM64E_DSC_DIR", dir, 1));
+  r::Guest guest;
+  uint64_t addr;
+  assert(!guest.map_file(Base, size, r::Read, true, reader, size, 0, &addr));
+  auto* p = guest.translate(Base, size, r::Read);
+  assert(addr == Base && p && !guest.translate(Base, size, r::Write));
+  assert(!unsetenv("CIDER_ARM64E_DSC_DIR") && !ftruncate(writer, 0));
+  assert(!close(reader) && !close(writer) && !unlink(path.c_str()) && !rmdir(dir));
+  assert(p[size - 1] == 'x');
+  assert(!guest.protect(Base + size - Page, Page, r::Read | r::Write));
+  p[size - 1] = 'y';
+  assert(*guest.translate(Base + size - 1, 1, r::Read) == 'y');
+}
+
 void translated_remap() {
   Observer observer;
   r::Guest guest;
@@ -373,6 +401,7 @@ int main() {
   separate_guests();
   synthetic_file_snapshot();
   repeated_snapshots();
+  mutable_cache_snapshot();
   translated_remap();
   std::puts("PASS ARM guest memory provider: actual VM copies, readonly snapshot, no-replace, receipt lifetime and transactional release");
 }

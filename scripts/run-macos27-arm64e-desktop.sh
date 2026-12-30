@@ -353,6 +353,16 @@ wrap+=(
   --setenv TMPDIR "$STATE/tmp"
   --setenv CIDER_ARM64E_WRITABLE_ROOT 1
 )
+# Give the VM the original cache directory as a possible snapshot source.
+# The overlay stays writable. File names alone never authorize reuse.
+wrap+=(--unsetenv CIDER_ARM64E_DSC_DIR)
+for cache_dir in "$ROOT/System/Library/dyld" \
+                 "$ROOT/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"; do
+  if [[ -f "$cache_dir/dyld_shared_cache_arm64e" ]]; then
+    wrap+=(--setenv CIDER_ARM64E_DSC_DIR "$cache_dir")
+    break
+  fi
+done
 if [[ "$ENABLE_GPU" == "1" && -d "$BUNDLE" ]]; then
   driver="$(realpath -e -- "$BUNDLE/Contents/MacOS/reims-graphics")"
   wrap+=(--setenv CIDER_ARM64E_GPU_DRIVER "$driver")
