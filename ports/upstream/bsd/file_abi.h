@@ -164,8 +164,18 @@ struct AttrRecord {
   size_t fixed = 24, nrefs = 0;
   bool ok = true;
 
+  // Reuse the scratch space across directory entries. Only the prefix
+  // returned by finish() is valid. Initialize every field and padding byte
+  // in that prefix even if the previous record was only partially packed.
+  void reset() {
+    returned = {kReturned, 0, 0, 0, 0};
+    fixed = 24;
+    nrefs = 0;
+    ok = true;
+  }
   void zeros(size_t n) {
     if (n > bytes.size() - fixed) { ok = false; return; }
+    std::memset(bytes.data() + fixed, 0, n);
     fixed += n;
   }
   void put(const void* data, size_t n) {
@@ -196,14 +206,16 @@ struct AttrRecord {
       uint32_t pair[2] = {static_cast<uint32_t>(at - r.at), static_cast<uint32_t>(len)};
       std::memcpy(bytes.data() + r.at, pair, sizeof(pair));
       if (!r.text.empty()) std::memcpy(bytes.data() + at, r.text.data(), r.text.size());
+      std::memset(bytes.data() + at + r.text.size(), 0, padded - r.text.size());
       at += padded;
     }
-    at = (at + 7) & ~size_t(7);
-    if (at > bytes.size()) return 0;
-    const uint32_t len = static_cast<uint32_t>(at);
+    const size_t aligned = (at + 7) & ~size_t(7);
+    if (aligned > bytes.size()) return 0;
+    if (at != aligned) std::memset(bytes.data() + at, 0, aligned - at);
+    const uint32_t len = static_cast<uint32_t>(aligned);
     std::memcpy(bytes.data(), &len, sizeof(len));
     std::memcpy(bytes.data() + 4, returned.data(), 20);
-    return at;
+    return aligned;
   }
 };
 
@@ -211,7 +223,7 @@ inline size_t pack_bulk_record(const AttrList& a, uint64_t options, std::string_
                                std::string_view guest_path, const FileMetadata& meta,
                                uint64_t parent, int item_error, bool directory_hint,
                                AttrRecord& out) {
-  out = AttrRecord{};
+  out.reset();
   if (validate_bulk_request(a, options) || name.empty() || name.find('/') != std::string_view::npos)
     return 0;
   const auto& st = meta.stat;

@@ -2481,8 +2481,10 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
   if (int e = cider::upstream::bsd_abi::validate_bulk_request(attrs, options))
     return {.err = e};
 
-  std::string parent_path;
-  if (int e = getpath(fd, parent_path)) return {.err = e};
+  std::string path;
+  if (int e = getpath(fd, path)) return {.err = e};
+  if (path != "/") path += '/';
+  const size_t prefix = path.size();
   const int host = slot->fd.get();
   off_t start = ::lseek(host, 0, SEEK_CUR);
   if (start < 0) return {.err = host_error()};
@@ -2505,6 +2507,7 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
     return {.v0 = count};
   };
 
+  cider::upstream::bsd_abi::AttrRecord record;
   std::array<uint8_t, 8192> batch;
   for (;;) {
     long n = ::syscall(SYS_getdents64, host, batch.data(), batch.size());
@@ -2519,8 +2522,7 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
         return finish(d::EIO_, false);
       pos += len;
       if (entry.name == "." || entry.name == "..") { consumed = entry.next; continue; }
-      std::string path = parent_path;
-      if (path != "/") path += '/';
+      path.resize(prefix);
       path.append(entry.name);
       struct stat st{};
       struct statx sx{};
@@ -2565,7 +2567,6 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
           if (sx.stx_attributes & STATX_ATTR_APPEND) metadata.stat.flags |= 0x00040000;
         }
       }
-      cider::upstream::bsd_abi::AttrRecord record;
       size_t bytes = cider::upstream::bsd_abi::pack_bulk_record(
           attrs, options, entry.name, path, metadata, parent.st_ino, e,
           entry.type == DT_DIR, record);

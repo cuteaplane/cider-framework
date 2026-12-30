@@ -188,6 +188,23 @@ void valid_metadata() {
   // A rejected record can be followed by a completely fresh valid record.
   n = abi::pack_bulk_record(request, 0, "x", "/x", m, 9, 0, false, r);
   assert(n && reference(r, n, 24) == "x");
+
+  // A failed pack can leave arbitrary bytes in the scratch record. Check
+  // absent fields, both strings' NULs, and all 4/8-byte padding on reuse.
+  abi::AttrList short_request{5, 0, abi::kReturned | abi::kAttrName |
+      0x00400000u | 0x08000000u, 0, 0, 0, 0};
+  for (size_t i = 1; i <= 8; ++i) {
+    const std::string name(i, 'n'), path = "/dir/" + name;
+    r.bytes.fill(0xa5);
+    n = abi::pack_bulk_record(short_request, abi::kPackInvalid, name, path, m, 9, 0, false, r);
+    header(r, n, short_request.common & ~0x00400000u, 0, 0, 0);
+    assert(reference(r, n, 24) == name && reference(r, n, 40) == path);
+    assert(read<uint64_t>(r, n, 32) == 0);
+    const size_t path_at = 48 + ((name.size() + 4) & ~size_t(3));
+    assert(n == ((path_at + path.size() + 8) & ~size_t(7)));
+    for (size_t j = 48 + name.size(); j < path_at; ++j) assert(r.bytes[j] == 0);
+    for (size_t j = path_at + path.size(); j < n; ++j) assert(r.bytes[j] == 0);
+  }
 }
 // Compare the common sizing/type adapter to the original native ikernel
 // formulas for every attr bit and all 16-bit mode patterns. Native type and
