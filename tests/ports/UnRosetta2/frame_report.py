@@ -392,10 +392,33 @@ class FrameReport(unittest.TestCase):
             self.assertEqual(motion["last_from_up_ms"], [90, 190])
             self.assertEqual(motion["changes_per_drag_s"], 5)
             self.assertEqual(motion["tracking_lag_ms"]["max"], 199)
+            self.assertEqual(motion["change_interval_ms"]["max"], 400)
+            self.assertIsNone(self.report(lines, *args)["edge_summary"]["change_1pct_low_hz"])
             # An occluded edge or truncated recording must not report fast motion.
             for bad in (trace.replace("0.4 130", "0.4 160"), trace.split("edge 0.7")[0]):
                 path.write_text(bad)
                 self.assertEqual(invoke(lines, *args).returncode, 2)
+
+    def test_edge_tail_ignores_repeats_and_the_pause_between_gestures(self):
+        # Two 51-step drags give 100 intervals. Repeated captures during a
+        # stall are not motion, and the idle gap must not dominate the tail.
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["--edge-travel", "51"]
+            for i in range(2):
+                path = Path(tmp) / str(i)
+                lines = [f"edge {10*i} 1 100", f"down {10*i}.001"]
+                for k in range(1, 57):
+                    if k == 52:
+                        lines.append(f"up {10*i}.515")
+                    position = 1 + k if k < 51 else (51 if k < 55 else 52)
+                    lines.append(f"edge {10*i}.{10*k:03d} {position} 100")
+                path.write_text("\n".join(lines))
+                args.extend(["--drag", str(path)])
+            data = self.report([frame(1)], *args)["edge_summary"]
+            self.assertEqual(data["change_interval_ms"]["n"], 100)
+            self.assertEqual(data["change_interval_ms"]["p50"], 10)
+            self.assertEqual(data["change_interval_ms"]["p99"], 50)
+            self.assertEqual(data["change_1pct_low_hz"], 20)
 
     def test_completion_tail_includes_stalls_beyond_p99(self):
         # 101 intervals, slowest two span 100 + 300 ms. A reciprocal

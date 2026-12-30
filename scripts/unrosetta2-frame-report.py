@@ -79,7 +79,17 @@ def drag_bounds(path):
     return marks["down"][0], marks["up"][0]
 
 
-def edge_motion(path, bounds, travel):
+def low_hz(intervals):
+    # Average the slowest whole 1% of observed intervals, including
+    # stalls above p99. A shorter trace cannot resolve a 1% tail.
+    if len(intervals) < 100:
+        return None
+    slow = sorted(intervals, reverse=True)[:(len(intervals) + 99) // 100]
+    duration = sum(slow)
+    return round(len(slow) * 1e9 / duration, 6) if duration else None
+
+
+def edge_motion(path, bounds, travel, intervals=None):
     """Sampled window position during a constant-speed, one-way drag."""
     down, up = bounds
     stamps, positions = [], []
@@ -120,7 +130,13 @@ def edge_motion(path, bounds, travel):
     def bracket(i, origin):
         return [(stamps[j] - origin) / 1e6 for j in (i-1, i)]
 
+    # Use the first sample that shows each new position. Repeated samples
+    # extend the preceding gap. Never bridge separate drag gestures.
+    gaps = [stamps[b] - stamps[a] for a, b in zip(changes, changes[1:])]
+    if intervals is not None:
+        intervals.extend(gaps)
     return dict(changes=len(changes), changes_per_drag_s=len(changes) * 1e9 / span,
+                change_interval_ms=distribution(gaps),
                 first_from_down_ms=bracket(changes[0], down), last_from_up_ms=bracket(changes[-1], up),
                 sample_interval_ms=distribution(b-a for a, b in zip(stamps, stamps[1:])),
                 tracking_lag_ms=distribution(lag, include_min=True))
@@ -663,16 +679,11 @@ def summarize(frames, records, start, end, inputs=(), windows=()):
     elif bounded and (start < records["first_end_ns"] or end > records["last_end_ns"]):
         notes.insert(0, "Window extends beyond the recorded Ends. Rate uses the entire requested window.")
     input_counts, input_ms = input_stats(inputs)
-    # Use actual intervals within gestures. Inverting p99 would discard
-    # the long stalls that this statistic is intended to capture.
-    intervals = times["completion_interval"]
-    slow = sorted(intervals, reverse=True)[:(len(intervals) + 99) // 100] if len(intervals) >= 100 else []
-    slow_ns = sum(slow)
     report = dict(
         clock="CLOCK_MONOTONIC", start_ns=start, end_ns=end, selection="start <= End < end",
         log=records, counts=dict(counts), outcomes=dict(sorted(outcomes.items())),
         host_completion_hz=round(hz, 6) if hz is not None else None,
-        host_completion_1pct_low_hz=round(len(slow) * 1e9 / slow_ns, 6) if slow_ns else None,
+        host_completion_1pct_low_hz=low_hz(times["completion_interval"]),
         rate_basis="count / window" if bounded else "intervals / first-to-last completion span",
         confirmed_ms={key: distribution(values) for key, values in times.items()},
         wait_by_state_ms={key: distribution(values) for key, values in sorted(waits.items())},
@@ -710,6 +721,8 @@ def print_summary(report):
     print("Host completions/s (1% low)", low if low is not None else "unavailable")
     for index, motion in enumerate(report.get("edge_motion", [])):
         print("Sampled window motion", index, json.dumps(motion))
+    if "edge_summary" in report:
+        print("Sampled window motion across drags", json.dumps(report["edge_summary"]))
     for key in ("confirmed_ms", "wait_by_state_ms", "async_ms", "adapter_ms", "input_ms"):
         if not report[key]:
             continue
@@ -778,7 +791,8 @@ def main():
                 parser.error("drag windows must not overlap")
             start, end = windows[0][0], windows[-1][1]
             if args.edge_travel:
-                motion = [edge_motion(path, bounds, args.edge_travel) for bounds, path in drags]
+                gaps = []
+                motion = [edge_motion(path, bounds, args.edge_travel, gaps) for bounds, path in drags]
         if start is not None and end is not None and end <= start:
             parser.error("end must be greater than start")
         with ExitStack() as stack:
@@ -797,6 +811,10 @@ def main():
     report = summarize(frames, records, start, end, inputs, windows if len(windows) > 1 else ())
     if args.edge_travel:
         report["edge_motion"] = motion
+        span = sum(b - a for a, b in windows)
+        report["edge_summary"] = dict(
+            changes_per_drag_s=sum(row["changes"] for row in motion) * 1e9 / span,
+            change_interval_ms=distribution(gaps), change_1pct_low_hz=low_hz(gaps))
         report["notes"].append(
             "Edge changes include the motion tail. Lag uses the last sampled position versus the commanded path. "
             "Capture cadence limits precision. No association to individual requests or scanout is implied.")
