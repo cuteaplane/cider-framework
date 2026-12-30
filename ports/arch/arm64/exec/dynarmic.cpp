@@ -737,7 +737,7 @@ std::unique_ptr<Engine> create_engine(Guest& guest) {
   std::call_once(dispatch_size, [] {
     const char* compact = std::getenv("CIDER_COMPACT_DISPATCH");
     if (compact && std::strcmp(compact, "1") == 0)
-      a64::Jit::SetFastDispatchEntries(64 * 1024);
+      a64::Jit::SetFastDispatchEntries(32 * 1024);
   });
 #endif
   return std::make_unique<DynarmicEngine>(guest);

@@ -182,7 +182,7 @@ void compare_and_branch() {
 void check_dispatch_size() {
 #if defined(__linux__) && defined(__x86_64__)
   const char* compact = std::getenv("CIDER_COMPACT_DISPATCH");
-  const size_t mib = compact && std::strcmp(compact, "1") == 0 ? 1 : 4;
+  const size_t kib = compact && std::strcmp(compact, "1") == 0 ? 512 : 4096;
   std::ifstream maps("/proc/self/maps");
   std::string line;
   bool named_code = false, named_table = false;
@@ -192,7 +192,7 @@ void check_dispatch_size() {
     named_table = true;
     unsigned long lo, hi;
     assert(std::sscanf(line.c_str(), "%lx-%lx", &lo, &hi) == 2);
-    assert(hi - lo == (mib << 20));
+    assert(hi - lo == (kib << 10));
   }
   assert(!named_code || named_table);
 #endif
