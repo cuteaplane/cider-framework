@@ -577,7 +577,10 @@ class FastTable final : public MemoryObserver {
   }
 
   void invalidate(uint64_t address, uint64_t size) {
-    if (jit_ && size) jit_->InvalidateCacheRange(address, size);
+    if (!jit_ || !size) return;
+    // The same VA and bytes may now designate a different backing.
+    jit_->ClearExclusiveState();
+    jit_->InvalidateCacheRange(address, size);
   }
 };
 
@@ -679,6 +682,12 @@ class DynarmicEngine final : public Engine {
     return nullptr;
   }
 
+  void clear_exclusive() override {
+    // Dynarmic tests the local flag before consulting the global monitor.
+    // The next LDXR replaces this slot's address and saved bytes.
+    jit_->ClearExclusiveState();
+  }
+
   size_t trim_idle_cache() override {
 #ifdef CIDER_DYNARMIC_SPLIT_TABLES
     // Skip tiny caches and large working sets that are expensive to warm.
@@ -708,11 +717,13 @@ class DynarmicEngine final : public Engine {
     while (callbacks_.ticks > 0) {
       const auto reason = run_jit();
       if (callbacks_.fault) {
+        clear_exclusive();
         save(context);
         return {api::ExecutionStop::Fault, callbacks_.fault,
                 callbacks_.fault_pc ? callbacks_.fault_pc : jit_->GetPC()};
       }
       if (Dynarmic::Has(reason, kSvc)) {
+        clear_exclusive();
         save(context);
         return {api::ExecutionStop::Syscall, nullptr, context.pc};
       }

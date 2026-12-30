@@ -4541,6 +4541,10 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
                    boundary.err, boundary.signal);
       return runner::kExitExecutionError;
     }
+    // SVC already cleared the reservation. A budget stop can also lead
+    // to a different thread or a signal handler taking over this CPU.
+    if (run.stop == api::ExecutionStop::Budget && (boundary.switched || boundary.delivered))
+      engine->clear_exclusive();
     if (!sync_thread())
       return execution_error("guest scheduler lost its thread host", cpu.pc);
   }

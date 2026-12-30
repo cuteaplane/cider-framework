@@ -1279,6 +1279,12 @@ QuartzCore 占 8,751，SkyLight 占 2,837。QuartzCore 的 `prepare_layer`
 对象访问的进程中位数从 95.63 到 95.07 ms，排序从 83.32 到 83.31 ms。
 本项修复保证这两条路径能安全竞争，未测出明确的吞吐收益。
 
+Dynarmic 的本地独占标志不在 `CpuContext` 中。LDXR 与 STXR 之间恰好
+用尽预算时，同一线程可以续跑。切换线程、交付信号、陷入系统调用、访存
+故障及映射变更会取消保留。原版在同一执行器换线程后仍能成功写入，
+现由 `exclusive_reservations` 检查写入状态和内存。六对 Foundation
+进程总时间中位数为 3.238 和 3.237 s。
+
 ### 对照可选的执行优化
 
 下面是 Linux x86_64 的 Dynarmic 实验选项，均默认关闭。配置时使用

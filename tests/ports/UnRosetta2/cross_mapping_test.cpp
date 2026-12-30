@@ -335,6 +335,51 @@ void exclusive_stores() {
   }
 }
 
+// Split LDXR / STXR across a real budget stop. Identical registers and
+// bytes must not let a different thread or a remapped page inherit it.
+void exclusive_reservations() {
+  constexpr uint64_t data = code + page;
+  constexpr std::array<uint32_t, 6> ops{
+      ldxr, 0xd61f0260,      // ldxr x4,[x0]; br x19
+      0xc8037c01, svc,       // stxr w3,x1,[x0]; svc
+      ldxr, svc};
+  Guest guest;
+  std::string error;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw}};
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  enum Stop { Resume, Switch, Reprotect, Syscall };
+  for (auto stop : {Resume, Switch, Reprotect, Syscall, Resume}) {
+    auto* bytes = guest.translate(data, 8, rw);
+    assert(bytes);
+    std::memset(bytes, 0, 8);
+    thread::CpuContext cpu{};
+    cpu.pc = stop == Syscall ? code + 16 : code;
+    cpu.x[0] = data;
+    cpu.x[1] = 42;
+    cpu.x[3] = UINT64_MAX;
+    cpu.x[19] = code + 8;
+    const auto load = engine->run(guest, cpu, 2);
+    assert(load.stop == (stop == Syscall ? RunStop::Syscall : RunStop::Budget));
+    assert(cpu.pc == (stop == Syscall ? code + 24 : code + 8) && cpu.x[4] == 0);
+    if (stop == Switch) engine->clear_exclusive();
+    if (stop == Reprotect) {
+      assert(!guest.protect(data, page, Read));
+      assert(!guest.protect(data, page, rw));
+    }
+    cpu.pc = code + 8;
+    assert(engine->run(guest, cpu, 2).stop == RunStop::Syscall);
+    assert(cpu.x[3] == (stop == Resume ? 0 : 1));
+    uint64_t actual;
+    std::memcpy(&actual, guest.translate(data, 8, Read), 8);
+    assert(actual == (stop == Resume ? 42 : 0));
+  }
+}
+
 // Acquire-release LSE operations with X0 as address, X2 as operand and
 // X4 as old value (also expected value for CAS). Cover all scalar widths.
 void table_atomics() {
@@ -1157,6 +1202,7 @@ int main() {
   broadcast_lanes();
   integer_reductions();
   exclusive_stores();
+  exclusive_reservations();
   table_atomics();
 #if defined(__x86_64__)
   atomic_alignment();
