@@ -139,10 +139,15 @@ void vm_test() {
   CHECK(bridge.protect({base+P,base+2*P},api::MemoryProtection::read,e)==VS::ok);
   uint64_t other=0x55555555;
   CHECK(bridge.copy_out(base+P-4,&other,8,e)==VS::permission_denied);
+  CHECK(e.status==VS::permission_denied && e.failing_start==base+P-4 && e.failing_size==8);
   CHECK(bridge.copy_in(&observed,base+P-4,8,e)==VS::ok && observed==marker);
+  CHECK(e.status==VS::ok && !e.failing_start && !e.failing_size);
   CHECK(bridge.copy_in(&observed,UINT64_MAX-3,8,e)==VS::overflow);
+  CHECK(e.failing_start==UINT64_MAX-3 && e.failing_size==3 && observed==marker);
   CHECK(bridge.unmap({base+P+4096,base+2*P},e)==VS::misaligned);
-  CHECK(bridge.copy_out(base+2*P-4,&other,8,e)!=VS::ok);
+  CHECK(bridge.copy_in(&observed,base+2*P-4,8,e)==VS::unmapped && observed==marker);
+  CHECK(e.failing_start==base+2*P-4 && e.failing_size==8);
+  CHECK(bridge.copy_out(base+2*P-4,&other,8,e)==VS::permission_denied);
   auto guard=request(base+2*P,P);guard.flags|=api::kReserveFlagNoAccess;
   CHECK(bridge.reserve_exact(guard,r,e)==VS::ok && r.protection==api::MemoryProtection::none);
   CHECK(bridge.copy_in(&observed,base+2*P,8,e)==VS::permission_denied);
@@ -381,6 +386,12 @@ void fixed_mapping_transaction_test() {
   CHECK(!poisoned.translate(base,8,Read)&&!poisoned.wait_identity(base,8,Read));
   c::MemoryBridge bridge(poisoned);api::VmError error{};api::SparseRegion region{};
   CHECK(bridge.check(base,8,api::MemoryProtection::read,error)==VS::host_error);
+  // Empty copies normally need no spans. They must still reject a VM whose
+  // mapping rollback failed, even when a previous access warmed the hint.
+  CHECK(bridge.copy_in(nullptr,base,0,error)==VS::host_error);
+  CHECK(bridge.copy_out(base,nullptr,0,error)==VS::host_error);
+  CHECK(bridge.copy_out(base,&words[1],8,error)==VS::host_error);
+  CHECK(!std::memcmp(saved.host,&words[0],8));
   CHECK(!bridge.find_region(base,region)&&!bridge.mapping_lifetime(base,8,api::MemoryProtection::read));
   CHECK(poisoned.map_anonymous_fixed_replace(base,P,Read,&where)==d::EIO_);
   CHECK(poisoned.deallocate(base,P)!=0&&poisoned.protect(base,P,Read)!=0);

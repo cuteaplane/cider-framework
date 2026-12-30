@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "arch/arm64/exec/backend.h"
+#include "guest_memory_view.h"
 #include "layout.h"
 #include "api/host_shared_buffer.h"
 #include "darwin.h"
@@ -211,26 +211,6 @@ void release_mapping(const Mapping& m) noexcept {
   if (m.host && !m.local_alias) munmap(m.host, m.end - m.begin);
 }
 
-// Readers may share a stopped Guest. Keep hints local to the host thread,
-// never cache a backing pointer or epoch, and validate even a matching page:
-// a split, exec or another Guest can put a different record at the same index.
-const Mapping* find_mapping(const std::vector<Mapping>& mappings, uint64_t address,
-                            uint32_t access) noexcept {
-  struct Hint { uint64_t page; size_t index; };
-  static thread_local Hint hints[2][16]{};
-  const uint64_t page = address / kGuestPage;
-  auto& hint = hints[(access & Execute) != 0][(page ^ (page >> 4) ^ (page >> 8)) & 15];
-  if (hint.page == page && hint.index < mappings.size()) {
-    const auto& m = mappings[hint.index];
-    if (m.begin <= address && address < m.end) return &m;
-  }
-  const auto it = std::lower_bound(mappings.begin(), mappings.end(), address,
-      [](const Mapping& m, uint64_t a) { return m.end <= a; });
-  if (it == mappings.end() || it->begin > address) return nullptr;
-  hint = {page, static_cast<size_t>(it - mappings.begin())};
-  return &*it;
-}
-
 enum class ObserverChange { ok, rejected, rollback_failed };
 
 // The old ledger and host backing remain live throughout these callbacks.
@@ -384,7 +364,7 @@ bool Guest::install(std::vector<Segment>& segments, std::string& error) {
 uint8_t* Guest::translate(uint64_t address, uint64_t length, uint32_t access) const {
   if (!memory_consistent()) return nullptr;
   if (length > std::numeric_limits<uint64_t>::max() - address) return nullptr;
-  const auto* m = find_mapping(mappings, address, access);
+  const auto* m = vm_detail::find_mapping(mappings, address, access);
   if (!m || !m->host || (m->protection & access) != access || length > m->end - address)
     return nullptr;
   return m->host + (address - m->begin);
@@ -397,7 +377,7 @@ uint64_t Guest::wait_identity(uint64_t address, uint64_t length,
   // (the PROT_NONE reservation's backing identity is still meaningful).
   if (!length || (access & ~uint32_t{7}) || length > UINT64_MAX - address)
     return 0;
-  const auto* m = find_mapping(mappings, address, access);
+  const auto* m = vm_detail::find_mapping(mappings, address, access);
   if (!m || !m->host || (m->protection & access) != access || length > m->end - address)
     return 0;
   return m->epoch;
@@ -767,7 +747,7 @@ api::VmStatus Guest::promote_local_aliases(const api::HostOwnedSharedBuffer& bac
   if (!memory_consistent()) return fail(S::host_error);
   if (!size || backing.device_range() || (address & (kGuestPage - 1)))
     return fail(S::invalid_argument);
-  const auto* source = find_mapping(mappings, address, Read);
+  const auto* source = vm_detail::find_mapping(mappings, address, Read);
   if (!source || !source->host || size > source->end - address) return fail(S::unmapped);
   if (!(source->protection & Read)) return fail(S::permission_denied);
   if (!source->local_alias) {

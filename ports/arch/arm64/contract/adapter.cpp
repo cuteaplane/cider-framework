@@ -48,11 +48,6 @@ api::VmStatus validate_range(const api::GuestRange& range, api::VmError& error,
   if (!range.is_aligned(kGuestPage)) return error_status(error, api::VmStatus::misaligned, range);
   return error_status(error, api::VmStatus::ok);
 }
-const Mapping* at(const Guest& guest, uint64_t addr) noexcept {
-  auto it = std::lower_bound(guest.mappings.begin(), guest.mappings.end(), addr,
-      [](const Mapping& m, uint64_t a) { return m.end <= a; });
-  return it != guest.mappings.end() && it->begin <= addr ? &*it : nullptr;
-}
 uint32_t region_id(uint64_t addr) noexcept {
   return static_cast<uint32_t>(addr / kGuestPage);
 }
@@ -85,17 +80,35 @@ api::VmStatus validate_access(const Guest& guest, uint64_t addr, size_t len,
     return error_status(error, api::VmStatus::overflow, {addr, UINT64_MAX});
   const api::GuestRange r{addr, addr + len};
   while (len) {
-    const auto* m = at(guest, addr);
+    const auto* m = vm_detail::find_mapping(guest.mappings, addr, access);
     if (!m || !m->host) return error_status(error, api::VmStatus::unmapped, r);
     const uint32_t available = check_max ? m->maximum : m->protection;
     if ((available & access) != access)
       return error_status(error, api::VmStatus::permission_denied, r);
     const size_t n = std::min<uint64_t>(len, m->end - addr);
-    if (!guest.translate(addr, n, check_max ? 0 : access))
-      return error_status(error, api::VmStatus::unmapped, r);
     addr += n; len -= n;
   }
   return error_status(error, api::VmStatus::ok);
+}
+
+// The stopped-guest view already checks every backing and permission.
+// Revisit a failed request only to report the precise VM error. In
+// particular, a zero-length copy on an inconsistent VM must still fail.
+api::VmStatus prepare_copy(const Guest& guest, api::GuestCopyRange& range,
+                           uint64_t address, size_t len, api::MemoryProtection mode,
+                           api::VmError& error) {
+  using S = api::VmStatus;
+  if (!guest.memory_consistent()) return error_status(error, S::host_error);
+  S failure = S::unmapped;
+  try {
+    if (range.prepare(guest_memory_view(guest), address, len, mode))
+      return error_status(error, S::ok);
+  } catch (const std::bad_alloc&) {
+    failure = S::out_of_memory;
+  }
+  if (auto status = validate_access(guest, address, len, static_cast<uint32_t>(mode), error);
+      status != S::ok) return status;
+  return error_status(error, failure, {address, address + len});
 }
 }  // namespace
 
@@ -475,7 +488,7 @@ api::MappingLifetime MemoryBridge::mapping_lifetime(
 bool MemoryBridge::find_region(uint64_t address, api::SparseRegion& region) const {
   region = {};
   if (!guest_.memory_consistent()) return false;
-  const auto* m = at(guest_, address);
+  const auto* m = vm_detail::find_mapping(guest_.mappings, address, 0);
   if (!m || !m->host) return false;
   region.region_id = region_id(m->begin);
   region.state = api::RegionState::mapped;
@@ -496,19 +509,11 @@ api::VmStatus MemoryBridge::copy_in(void* host_dst, uint64_t address, size_t len
                                     api::VmError& error) {
   using S = api::VmStatus;
   if (!host_dst && len) return error_status(error, S::invalid_argument);
-  if (auto status = validate_access(guest_, address, len, Read, error); status != S::ok)
-    return status;
-  // Precise VmStatus classification above is separate from the common
-  // checked-span copy provider. GuestCopyRange owns the atomic preflight
-  // and copy semantics for ordinary guest data access across all services.
-  try {
-    api::GuestCopyRange range;
-    if (!range.prepare(guest_memory_view(guest_), address, len, api::MemoryProtection::read) ||
-        !range.copy_in(host_dst, len))
-      return error_status(error, S::unmapped, {address, address + len});
-  } catch (const std::bad_alloc&) {
-    return error_status(error, S::out_of_memory, {address, address + len});
-  }
+  api::GuestCopyRange range;
+  if (auto status = prepare_copy(guest_, range, address, len, api::MemoryProtection::read, error);
+      status != S::ok) return status;
+  if (!range.copy_in(host_dst, len))
+    return error_status(error, S::unmapped, {address, address + len});
   return S::ok;
 }
 
@@ -516,16 +521,11 @@ api::VmStatus MemoryBridge::copy_out(uint64_t address, const void* host_src, siz
                                      api::VmError& error) {
   using S = api::VmStatus;
   if (!host_src && len) return error_status(error, S::invalid_argument);
-  if (auto status = validate_access(guest_, address, len, Write, error); status != S::ok)
-    return status;
-  try {
-    api::GuestCopyRange range;
-    if (!range.prepare(guest_memory_view(guest_), address, len, api::MemoryProtection::write) ||
-        !range.copy_out(host_src, len))
-      return error_status(error, S::unmapped, {address, address + len});
-  } catch (const std::bad_alloc&) {
-    return error_status(error, S::out_of_memory, {address, address + len});
-  }
+  api::GuestCopyRange range;
+  if (auto status = prepare_copy(guest_, range, address, len, api::MemoryProtection::write, error);
+      status != S::ok) return status;
+  if (!range.copy_out(host_src, len))
+    return error_status(error, S::unmapped, {address, address + len});
   return S::ok;
 }
 
