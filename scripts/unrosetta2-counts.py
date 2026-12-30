@@ -19,6 +19,12 @@ sends by first mismatch in two 4096-slot tables, indexed by LR and by LR
 mixed with selector bits. Neither table supplies a dispatch result.
 PC and FPCR are hexadecimal. Other numbers are decimal. US is the host
 monotonic timestamp of a batch, not an individual event time.
+
+Span mode also emits point samples at ordinary table lookups and final moves.
+ur2m1 site PID IMAGE US PORT PC r|w BYTES lookup|access KIND REGION LO HI EPOCH PROT PAGE
+PC, LO, HI and PAGE are guest hex values. LO..HI and EPOCH describe the
+mapping when the engine returned. SP denotes the mapping containing the
+stopped SP. Ordered, grouped and fallback accesses are outside this metric.
 """
 
 import argparse
@@ -147,6 +153,23 @@ def path_hints(recording):
     return ",".join(f"{pc:x}+{(dst - pc) // 4}" for pc, dst in ranked[:256])
 
 
+def memory_sample(data, windows, memory):
+    if len(data) != 13:
+        raise ValueError("invalid memory sample")
+    timestamp, port, pc, op, width, stage, kind, region, lo, hi, epoch, prot, page = data
+    timestamp, port, width, epoch, prot = map(int, (timestamp, port, width, epoch, prot))
+    pc, lo, hi, page = (int(n, 16) for n in (pc, lo, hi, page))
+    if (op not in (b"r", b"w") or stage not in (b"lookup", b"access") or
+            width not in (1, 2, 4, 8, 16) or (hi and not lo <= page < hi)):
+        raise ValueError("invalid memory access")
+    if windows and not any(a <= timestamp < b for a, b in windows):
+        return
+    memory["sites"][pc, op.decode(), width] += 1
+    memory["regions"][kind.decode(), region.decode(), prot] += 1
+    memory["mappings"][lo, hi, epoch] += 1
+    memory["stages"][stage] += 1
+
+
 def show_spans(args):
     # Include only entire samples. A counter delta cannot be divided
     # reliably when an interaction begins halfway through a quantum.
@@ -154,15 +177,23 @@ def show_spans(args):
     if any(start >= end for start, end in windows) or any(
             a[1] > b[0] for a, b in zip(windows, windows[1:])):
         sys.exit("Expected nonempty, non-overlapping intervals")
-    totals, last = {}, {}
+    totals, last, samples = {}, {}, {}
     with args.log.open("rb") as log:
         for line_no, line in enumerate(log, 1):
-            if not line.startswith(b"ur2b1 "):
+            if not line.startswith((b"ur2b1 ", b"ur2m1 ")):
                 continue
             try:
                 _, kind, pid, name, *data = line.split()
                 pid, name = int(pid), name.decode()
                 if (args.pid is not None and pid != args.pid) or (args.name and name != args.name):
+                    continue
+                if line.startswith(b"ur2m1 "):
+                    if kind != b"site":
+                        raise ValueError("invalid memory record")
+                    key = pid, name
+                    if key not in samples:
+                        samples[key] = {k: Counter() for k in ("sites", "regions", "mappings", "stages")}
+                    memory_sample(data, windows, samples[key])
                     continue
                 if kind != b"span" or len(data) != 17:
                     raise ValueError("invalid span record")
@@ -197,6 +228,20 @@ def show_spans(args):
             print(f"  per hit arm={arm/hits:.1f} x64={x64/hits:.1f} "
                   f"x64/arm={x64/arm:.2f} memory_ir/x64={memory/x64:.2%}")
 
+    for (pid, name), memory in sorted(samples.items()):
+        stages = memory["stages"]
+        if not stages:
+            continue
+        print(f"{pid} {name} sampled table IPs (CPU samples, not access counts) "
+              f"lookup={stages[b'lookup']} access={stages[b'access']}")
+        for (kind, region, prot), count in memory["regions"].most_common(args.top):
+            print(f"  region={kind}/{region} prot={prot} samples={count}")
+        for (lo, hi, epoch), count in memory["mappings"].most_common(args.top):
+            if hi:
+                print(f"  mapping={lo:x}-{hi:x} epoch={epoch} samples={count}")
+        for (pc, op, width), count in memory["sites"].most_common(args.top):
+            print(f"  site={pc:x} {op}{width} samples={count}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -213,10 +258,10 @@ def main():
     args = parser.parse_args()
     if args.spans and args.paths or args.interval_us and not args.spans:
         parser.error("use --interval-us with --spans and without --paths")
-    if args.spans:
-        return show_spans(args)
     if args.top < 0:
         parser.error("--top must be nonnegative")
+    if args.spans:
+        return show_spans(args)
     current = {}
     with args.log.open("rb") as log:
         for line_no, line in enumerate(log, 1):

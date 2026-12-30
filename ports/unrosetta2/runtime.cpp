@@ -3781,7 +3781,7 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
 #endif
     const api::ExecutionQuantumResult run = engine->run(*guest, cpu, budget);
 #ifdef CIDER_UNROSETTA2_PROFILE
-    recording.leave();
+    recording.leave(guest.get(), cpu.sp);
 #endif
     if (trace_parked && sched && counter_ticks() >= next_park_trace &&
         (trace_selected_image || trace_pid_enabled(process.pid))) {

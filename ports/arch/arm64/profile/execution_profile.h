@@ -8,6 +8,8 @@
 #include <memory>
 #include <string_view>
 
+namespace cider::unrosetta2 { struct Guest; }
+
 namespace cider::unrosetta2::profile {
 
 // One host execution lane serves many virtual threads. Only a committed
@@ -20,7 +22,7 @@ class Session final {
   Session& operator=(const Session&) = delete;
   void replace(std::string_view path, std::string_view cache_uuid);
   void enter(uint32_t port);
-  void leave();
+  void leave(const Guest* guest = nullptr, uint64_t sp = 0);
 };
 
 void after_fork();
@@ -29,6 +31,10 @@ void after_fork();
 // runs with known readiness (ns), runs with peers (ns), peer-thread ns.
 void frame_counters(std::array<int64_t, 7>& totals, int (*peers)() noexcept) noexcept;
 void reset_cache();
+// From the first lookup instruction through the IP of the final MOV, inclusive.
+// The allocator holds the unmodified guest VA in the same GPR throughout.
+void table_site(const void* first, const void* access, uint64_t pc, unsigned reg,
+                unsigned width, bool write);
 void block(uint64_t pc, uint32_t fpcr, const void* entry, size_t size,
            uint64_t end_ns, uint64_t elapsed_ns);
 

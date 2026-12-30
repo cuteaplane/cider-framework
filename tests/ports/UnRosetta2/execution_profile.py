@@ -173,11 +173,11 @@ def check(runner, session, selection, blocks, counts=0, status=17, fork=False):
     assert p.returncode == status and not p.stdout, (p.returncode, p.stdout, p.stderr[:500])
     if status == 4:
         assert "guest read fault at 0x1000 (size 8)" in p.stderr, p.stderr
-    rows = [x.split() for x in p.stderr.splitlines() if x.startswith(("ur2p1 ", "ur2c1 ", "ur2b1 "))]
+    rows = [x.split() for x in p.stderr.splitlines() if x.startswith(("ur2p1 ", "ur2c1 ", "ur2b1 ", "ur2m1 "))]
     if counts != 1:
         assert not any(row[0] == "ur2c1" for row in rows)
     if not str(counts).startswith("span="):
-        assert not any(row[0] == "ur2b1" for row in rows)
+        assert not any(row[0] in ("ur2b1", "ur2m1") for row in rows)
     return rows
 
 
@@ -264,11 +264,23 @@ def check_counts(runner, session):
     n = 256 * 59999
     rows = check(runner, session, "loop.macho", 0, f"span=1000-1004,{pc:x}-{pc+12:x}")
     assert span_totals(rows, 0x1000) == [0] * 13
+    # All sampled table IPs in this loop belong to one LDR X5, [SP].
+    # Detect stale site ranges, a wrong GPR number or post-load sampling.
+    sites = [r for r in rows if r[0] == "ur2m1"]
+    assert sites
+    for r in sites:
+        assert len(r) == 17 and r[1] == "site" and r[6:9] == [f"{pc:x}", "r", "8"], r
+        assert r[9] in ("lookup", "access") and r[10:12] == ["anon", "sp"], r
+        page = int(r[16], 16)
+        assert int(r[12], 16) <= page < int(r[13], 16) and page % guest.GUEST_PAGE_SIZE == 0
+        assert int(r[14]) and int(r[15]) & 1
     body = span_totals(rows, pc)
     assert body[:3] == [n, n, 3 * n] and body[3] > body[2], body
     assert all(value > 0 and value % n == 0 for value in body[4:8]), body
     assert body[8:] == [n, 0, 0, 0, 0], body
-    assert f"hits={n} blocks={n} arm={3*n}" in report(session, rows, extra=["--spans"])
+    summary = report(session, rows, extra=["--spans"])
+    assert f"hits={n} blocks={n} arm={3*n}" in summary
+    assert f"site={pc:x} r8 samples={len(sites)}" in summary
     # A sample straddling input must not be prorated or counted twice.
     record = next(r for r in rows if r[0] == "ur2b1" and int(r[8]))
     sample = record[:4] + ["10", "20"] + record[6:]

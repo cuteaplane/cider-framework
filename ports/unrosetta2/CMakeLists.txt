@@ -160,6 +160,8 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
       configure_file("../arch/arm64/profile/execution_profile.h"
                      "${_include}/dynarmic/cider_profile.h" COPYONLY)
       target_sources(dynarmic PRIVATE ../arch/arm64/profile/execution_profile.cpp)
+      set_property(SOURCE ../arch/arm64/profile/execution_profile.cpp
+        TARGET_DIRECTORY dynarmic APPEND PROPERTY INCLUDE_DIRECTORIES "${CIDER_PORTS_DIR}")
       target_compile_definitions(cider_unrosetta2_core PRIVATE CIDER_UNROSETTA2_PROFILE=1)
     endif()
     if(CIDER_UNROSETTA2_ADJACENT_LINKS)

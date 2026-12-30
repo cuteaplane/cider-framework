@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Link ONLY into a dedicated CLI with --wrap on create_engine(Guest&).
 #include "arch/arm64/fastmem/coverage.h"
+#include "arch/arm64/profile/mapping.h"
 #include "arch/arm64/threads/thread_scheduler.h"
 
 #include <algorithm>
@@ -18,41 +19,9 @@ namespace cider::unrosetta2 {
 namespace {
 using namespace fastmem;
 
-// Stopped Guest only. Keep the actual mapping, even if Window::eligible
-// rejects it. Never dereference host storage or normalize a tagged address.
-using Target = std::pair<std::string_view, const Mapping*>;
-
-Target target(const Guest& guest, uint64_t va) {
-  constexpr auto limit = arch::arm64::kGuestAddressLimit;
-  if (!guest.memory_consistent()) return {"inconsistent", nullptr};
-  if (va >> 56) return {"tagged", nullptr};
-  if (va > limit - 8) return {"outside", nullptr};
-  const auto& maps = guest.mappings;
-  const auto m = std::lower_bound(maps.begin(), maps.end(), va,
-      [](const Mapping& item, uint64_t address) { return item.end <= address; });
-  if (m == maps.end() || m->begin > va) return {"gap", nullptr};
-  if (m->end - va < 8) return {"split", nullptr};
-  if (!m->host || !m->epoch || m->end > limit || (m->begin | m->end) % kPageSize)
-    return {"invalid", nullptr};
-  if (!(m->protection & Read)) return {"denied", nullptr};
-  if (m->local_alias) return {m->external ? "external-alias" : "alias", &*m};
-  if (m->shared) return {m->external ? "external-shared" : "shared", &*m};
-  if (m->object_id != m->epoch) return {"other-id", &*m};
-  return {m->external ? "direct" : "anon", &*m};
-}
-
-// Cache is an address envelope, not proof of a particular file or image.
-const char* region(const Guest& guest, const Mapping& m, uint64_t sp) {
-  if (m.begin <= sp && sp < m.end) return "sp";
-  constexpr auto limit = arch::arm64::kGuestAddressLimit;
-  if (guest.cache_base && guest.cache_base < limit && guest.cache_size &&
-      guest.cache_size <= limit - guest.cache_base) {
-    const auto end = guest.cache_base + guest.cache_size;
-    if (m.begin >= guest.cache_base && m.end <= end) return "cache";
-    if (m.begin < end && m.end > guest.cache_base) return "partial";
-  }
-  return "other";
-}
+using profile::region;
+using profile::Target;
+using profile::target;
 
 const char* permissions(uint32_t bits) {
   static constexpr const char* names[]{"---", "r--", "-w-", "rw-", "--x", "r-x", "-wx", "rwx"};
@@ -137,7 +106,7 @@ class Sampled final : public Engine {
     std::map<uint64_t, Ranges> sites;
     if (ranges_) {
       for (auto it = events.rbegin(); it != events.rend(); ++it) {
-        const auto t = target(guest, it->va);
+        const auto t = target(guest, it->va, 8, Read);
         total.add(t, it->va);
         sites[it->pc].add(t, it->va);
       }

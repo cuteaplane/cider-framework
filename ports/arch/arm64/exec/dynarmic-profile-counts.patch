@@ -145,9 +145,20 @@
          code.jmp(ptr[rsi + rdx + offsetof(FastDispatchEntry, code_ptr)]);
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -22,4 +22,34 @@
+@@ -22,4 +22,45 @@
  using Vector = std::array<u64, 2>;
 
++template<class Context>
++void RecordTableSite(Context& ctx, IR::Inst* inst, const void* first, const void* access,
++                     Xbyak::Reg64 vaddr, unsigned width, bool store, bool ordered) {
++    if constexpr (std::is_same_v<Context, A64EmitContext>) {
++        if (ctx.body && !ordered && !ctx.folds_addresses) {
++            const A64::LocationDescriptor site{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
++            cider::unrosetta2::profile::table_site(first, access, site.PC(), vaddr.getIdx(), width, store);
++        }
++    }
++}
++
 +// Count only the ordinary single-access table emitters, including ordered
 +// operations and accesses that fault. Registers may hold live addresses,
 +// data or return values. Preserve both scratch registers and all flags.
@@ -180,7 +191,7 @@
 +
  // Keep the optional misalignment check and its fallthrough callback together.
  // Shared translations need contiguous stubs for relocation. Cider uses a
-@@ -34,5 +64,7 @@
+@@ -34,5 +75,7 @@
              // Reserve space for one boundary test, callback call, halt check
              // and PC restoration. EndCold verifies the bound in debug builds.
 -            ctx.deferred_emits.emplace_back([&code] { code.BeginCold(96); });
@@ -189,25 +200,31 @@
 +            ctx.deferred_emits.emplace_back([&code, bytes] { code.BeginCold(bytes); });
              return true;
          }
-@@ -302,4 +334,5 @@
+@@ -302,5 +345,8 @@
          // Use page table
          ASSERT(conf.page_table);
 +        CountTableAccess(code, ctx, false, false);
          const bool cold = BeginTableFallback(code, ctx);
++        const auto* lookup = code.getCurr();
          const auto src_ptr = TableOperand(code, ctx, inst, bitsize, *abort, vaddr, false, ordered);
-@@ -308,4 +341,5 @@
++        RecordTableSite(ctx, inst, lookup, code.getCurr(), vaddr, bitsize / 8, false, ordered);
+         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+@@ -308,4 +354,5 @@
          ctx.deferred_emits.emplace_back([=, this, &ctx] {
              code.L(*abort);
 +            CountTableAccess(code, ctx, false, true);
              CallFallback(wrapped_fn);
              EmitCheckMemoryAbort(ctx, inst, end.get());
-@@ -440,4 +474,5 @@
+@@ -440,5 +487,8 @@
          // Use page table
          ASSERT(conf.page_table);
 +        CountTableAccess(code, ctx, true, false);
          const bool cold = BeginTableFallback(code, ctx);
++        const auto* lookup = code.getCurr();
          const auto dest_ptr = TableOperand(code, ctx, inst, bitsize, *abort, vaddr, true, ordered);
-@@ -446,4 +481,5 @@
++        RecordTableSite(ctx, inst, lookup, code.getCurr(), vaddr, bitsize / 8, true, ordered);
+         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+@@ -446,4 +496,5 @@
          ctx.deferred_emits.emplace_back([=, this, &ctx] {
              code.L(*abort);
 +            CountTableAccess(code, ctx, true, true);

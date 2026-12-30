@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "execution_profile.h"
+#include "mapping.h"
 
 #include <Zydis/Zydis.h>
 
@@ -114,6 +115,17 @@ struct Range {
   uint64_t pc;
 };
 
+struct TableSite {
+  uintptr_t first, access;
+  uint64_t pc;
+  unsigned reg, width;
+  bool write;
+};
+
+// Xbyak GPR order. Keep snapshots private to span mode. The signal handler
+// must never search mutable JIT metadata or walk guest mappings.
+using Registers = std::array<uint64_t, 16>;
+
 struct Sample {
   uint64_t time;
   uintptr_t ip;
@@ -137,10 +149,13 @@ struct Recorder {
   // A single producer interrupts the consumer on the same host thread.
   // Publish complete slots before returning from the signal handler.
   std::array<Sample, 4096> ring;
+  std::unique_ptr<Registers[]> registers;
+  std::vector<TableSite> sites;
   std::atomic<uint32_t> head{0}, tail{0}, lost{0}, port{0};
   std::atomic<Phase> phase{Phase::Outside};
 
-  void drain();
+  void drain(const Guest* guest = nullptr, uint64_t sp = 0);
+  void memory(const Sample&, const Registers&, const Guest&, uint64_t sp);
   void reset();
   void start_counts();
   void report(const char* reason);
@@ -158,7 +173,15 @@ void tick(int, siginfo_t* info, void* context) {
   if (r && info->si_code == SI_TIMER && info->si_value.sival_ptr == r) {
     const auto n = r->head.load(std::memory_order_relaxed);
     if (n - r->tail.load(std::memory_order_acquire) < r->ring.size()) {
-      const auto ip = static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP];
+      const auto& g = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
+      const auto ip = g[REG_RIP];
+      if (r->registers) {
+        constexpr int order[]{REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI,
+                              REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13,
+                              REG_R14, REG_R15};
+        auto& out = r->registers[n % r->ring.size()];
+        for (unsigned i = 0; i < out.size(); ++i) out[i] = g[order[i]];
+      }
       r->ring[n % r->ring.size()] = {monotonic_us(), uintptr_t(ip),
                                     r->port.load(std::memory_order_relaxed),
                                     r->phase.load(std::memory_order_relaxed)};
@@ -192,7 +215,21 @@ bool Recorder::arm() {
   return true;
 }
 
-void Recorder::drain() {
+void Recorder::memory(const Sample& sample, const Registers& regs, const Guest& guest, uint64_t sp) {
+  auto it = std::lower_bound(sites.begin(), sites.end(), sample.ip,
+                             [](const TableSite& s, uintptr_t ip) { return s.access < ip; });
+  if (it == sites.end() || sample.ip < it->first) return;
+  const uint64_t va = regs[it->reg];
+  const auto [kind, m] = target(guest, va, it->width, it->write ? Write : Read);
+  // Only log the guest page, never raw register values or host addresses.
+  count_line("ur2m1 site %d %s %lu %u %lx %c %u %s %s %s %lx %lx %lu %u %lx\n",
+             pid, name.c_str(), sample.time, sample.port, it->pc, it->write ? 'w' : 'r',
+             it->width, it->access == sample.ip ? "access" : "lookup", kind.data(),
+             m ? region(guest, *m, sp) : "none", m ? m->begin : 0, m ? m->end : 0,
+             m ? m->epoch : 0, m ? m->protection : 0, m ? va & ~(kPageSize - uint64_t{1}) : 0);
+}
+
+void Recorder::drain(const Guest* guest, uint64_t sp) {
   static constexpr const char* kinds[] = {"outside", "engine", "compile", "bridge"};
   auto i = tail.load(std::memory_order_relaxed);
   const auto end = head.load(std::memory_order_acquire);
@@ -209,6 +246,7 @@ void Recorder::drain() {
           kind = "jit";
           pc = it->pc;
           offset = sample.ip - it->entry;
+          if (guest && registers) memory(sample, registers[(i - 1) % ring.size()], *guest, sp);
         }
       }
     }
@@ -223,6 +261,7 @@ void Recorder::drain() {
 void Recorder::reset() {
   drain();
   ranges.clear();
+  sites.clear();
   std::fprintf(stderr, "ur2p1 reset %d %s %lu\n", pid, name.c_str(), monotonic_us());
 }
 
@@ -408,6 +447,7 @@ void Session::replace(std::string_view path, std::string_view cache_uuid) {
   if (counts && std::string_view(counts).starts_with("span=")) {
     r->want_counts = true;
     r->selection = counts;
+    r->registers = std::make_unique<Registers[]>(r->ring.size());
   }
   sigset_t mask{};
   struct sigaction action{};
@@ -478,7 +518,7 @@ void Session::enter(uint32_t port) {
   }
 }
 
-void Session::leave() {
+void Session::leave(const Guest* guest, uint64_t sp) {
   if (frame.start) {
     const int64_t elapsed = frame.read() - frame.start;
     frame.totals[0] += elapsed;
@@ -497,7 +537,7 @@ void Session::leave() {
     r->phase.store(Phase::Outside, std::memory_order_relaxed);
     r->in_quantum = false;
     if (r->head.load(std::memory_order_relaxed) != r->tail.load(std::memory_order_relaxed))
-      r->drain();
+      r->drain(guest, sp);
     if (r->counts) {
       if (r->counts->exit_requested)
         r->report("exit");
@@ -567,6 +607,14 @@ Scope::~Scope() {
     frame.totals[2] += frame.read() - frame.compiling;
   if (auto* r = active.load(std::memory_order_relaxed))
     r->phase.store(previous_, std::memory_order_relaxed);
+}
+
+void table_site(const void* first, const void* access, uint64_t pc, unsigned reg,
+                unsigned width, bool write) {
+  auto* r = active.load(std::memory_order_relaxed);
+  if (!r || !r->registers || reg >= 16 || uintptr_t(first) > uintptr_t(access)) return;
+  if (!r->sites.empty() && r->sites.back().access >= uintptr_t(first)) r->reset();
+  r->sites.push_back({uintptr_t(first), uintptr_t(access), pc, reg, width, write});
 }
 
 void reset_cache() {
