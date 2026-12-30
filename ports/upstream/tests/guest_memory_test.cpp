@@ -59,6 +59,34 @@ void segmented_copy() {
   assert((f.first == std::array<uint8_t,4>{1, 2, 21, 22}));
   assert((f.second == std::array<uint8_t,8>{23, 6, 7, 8, 9, 10, 11, 12}));
 }
+void reusing_split_ranges() {
+  Fixture f;
+  // Make all three backings adjacent. The last is initially read-only.
+  f.regions[2].begin = 0x100c;
+  a::GuestCopyRange range;
+  std::array<uint8_t, 12> bytes{};
+  assert(range.prepare(f.view(), 0x1002, bytes.size(), P::read));
+  assert(range.copy_in(bytes.data(), bytes.size()));
+  assert((bytes == std::array<uint8_t, 12>{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}));
+
+  // A failed third lookup cannot publish either of the two writable spans.
+  bytes.fill(42);
+  assert(!range.prepare(f.view(), 0x1002, bytes.size(), P::write));
+  assert(!range.copy_out(bytes.data(), 1) && f.first[2] == 3);
+  f.regions[2].protection = P::read | P::write;
+  assert(range.prepare(f.view(), 0x1002, bytes.size(), P::write));
+  assert(range.copy_out(bytes.data(), bytes.size() - 1));
+  assert(f.first[2] == 42 && f.second.back() == 42 && f.last[0] == 42 && f.last[1] == 14);
+
+  // Reusing the object for short I/O must drop the old three-span plan.
+  assert(range.prepare(f.view(), 0x100b, 3, P::write));
+  auto saved = range;
+  assert(range.prepare(f.view(), 0x1000, 1, P::write));
+  bytes.fill(9);
+  assert(saved.copy_out(bytes.data(), 2));
+  assert(f.second.back() == 9 && f.last[0] == 9 && f.last[1] == 14);
+  assert(range.copy_out(bytes.data(), 1) && f.first[0] == 9);
+}
 void failure_atomicity() {
   Fixture f;
   a::GuestCopyRange span;
@@ -178,6 +206,7 @@ void strings() {
 }
 int main() {
   segmented_copy();
+  reusing_split_ranges();
   failure_atomicity();
   copy_operations();
   copy_operation_equivalence();

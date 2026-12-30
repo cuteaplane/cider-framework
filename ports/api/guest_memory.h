@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -56,11 +58,20 @@ class GuestCopyRange {
     if (n > UINT64_MAX - addr || n > SIZE_MAX ||
         (access != MemoryProtection::read && access != MemoryProtection::write)) return false;
     std::vector<GuestSpan> parts;
+    used_ = 0;
     uint64_t remaining = n;
     while (remaining) {
       const auto span = checked_guest_span(view, addr, static_cast<size_t>(remaining), access);
       if (!span.size) return false;
-      parts.push_back(span);
+      if (used_ < std::size(local_)) {
+        local_[used_++] = span;
+      } else {
+        if (parts.empty()) {
+          parts.reserve(2 * std::size(local_));
+          parts.assign(local_, local_ + used_);
+        }
+        parts.push_back(span);
+      }
       addr += span.size;
       remaining -= span.size;
     }
@@ -74,7 +85,7 @@ class GuestCopyRange {
   bool copy_in(void* dst, size_t n) const {
     if (access_ != MemoryProtection::read || n > length_ || (n && !dst)) return false;
     auto* out = static_cast<uint8_t*>(dst);
-    for (auto part : parts_) {
+    for (auto part : spans()) {
       if (!n) break;
       const size_t take = std::min(part.size, n);
       std::memcpy(out, part.data, take);
@@ -85,7 +96,7 @@ class GuestCopyRange {
   bool copy_out(const void* src, size_t n) const {
     if (access_ != MemoryProtection::write || n > length_ || (n && !src)) return false;
     const auto* in = static_cast<const uint8_t*>(src);
-    for (auto part : parts_) {
+    for (auto part : spans()) {
       if (!n) break;
       const size_t take = std::min(part.size, n);
       std::memcpy(part.data, in, take);
@@ -95,8 +106,17 @@ class GuestCopyRange {
   }
 
  private:
+  // Keep the common single backing and a message straddling a mapping
+  // boundary inline. Copies stop at the validated byte count, including
+  // short host I/O. Never retain a pointer into this object across moves.
+  std::span<const GuestSpan> spans() const {
+    if (parts_.empty()) return {local_, used_};
+    return parts_;
+  }
+  GuestSpan local_[2];
   std::vector<GuestSpan> parts_;
   size_t length_ = 0;
+  uint8_t used_ = 0;
   MemoryProtection access_ = MemoryProtection::none;
 };
 
