@@ -58,6 +58,37 @@ void exercise(Comparison& t, uint64_t entry) {
   }
 }
 
+// BLR X30 reads the old LR and publishes a different one before the
+// budget check. A resumed RET starts with an empty prediction stack.
+void alias_lr(Comparison& t) {
+  constexpr uint64_t entry = (1ull << 32) + a, callee = entry + page;
+  for (bool change_fpcr : {false, true}) {
+    t.install(entry, {change_fpcr ? 0xd51b4405u : add(0), 0xd63f03c0, add(1), svc});
+    t.install(callee, {add(2), ret});
+    for (unsigned round = 0; round < 4; ++round) {
+      t.seed(entry, round);
+      for (auto* m : {&t.reference, &t.candidate}) {
+        m->jit->SetRegister(30, callee);
+        m->jit->SetRegister(5, 1u << 22);
+      }
+      if (round % 2 == 0) {
+        t.compare(2);
+        assert(t.candidate.jit->GetPC() == callee);
+        assert(t.candidate.jit->GetRegister(30) == entry + 8);
+        if (round == 2) {  // RET must dispatch with no pending call.
+          t.compare(8, HaltReason::UserDefined1);
+          continue;
+        }
+        t.compare(2);
+      } else {
+        t.compare(4);
+      }
+      assert(t.candidate.jit->GetPC() == entry + 8);
+      t.compare(8, HaltReason::UserDefined1);
+    }
+  }
+}
+
 // Replace only the next page. Both the BL and the callee survive it.
 void relink(Comparison& t) {
   const auto entry = b - 4;
@@ -202,6 +233,7 @@ int main(int argc, char** argv) {
   Comparison t;
   exercise(t, a);
   exercise(t, a + (1ull << 32));
+  alias_lr(t);
   relink(t);
   counter();
   spill(t);

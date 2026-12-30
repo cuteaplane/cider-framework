@@ -132,30 +132,81 @@
 +    }
      return xword[rsp + reserved_stack_space + ABI_SHADOW_SPACE + offsetof(StackLayout, spill) + i * sizeof(StackLayout::spill[0])];
  }
+--- a/dynarmic/backend/x64/a64_emit_x64.h
++++ b/dynarmic/backend/x64/a64_emit_x64.h
+@@ -238,6 +238,8 @@
+     const void* terminal_handler_pop_rsb_hint;
+     const void* terminal_handler_call_stack_miss = nullptr;
++    const void* counted_return_exit = nullptr;
+     const void* terminal_handler_br_check = nullptr;
+     const void* terminal_handler_call_check = nullptr;
++    std::optional<u64> counted_lr;
+     std::optional<u64> x30_stored;  // the constant the block being emitted stored to x30 last
+     const void* terminal_handler_fast_dispatch_hint = nullptr;
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -334,4 +334,6 @@
+@@ -383,4 +383,6 @@
              std::erase(gprs, HostLoc::R12);
          }
 +        if (code.CountedCalls())
 +            std::erase(gprs, HostLoc::R13);
          // Perf 14: pinned guest registers own r12/r13/r14
          const HostLoc pinned_hosts[4] = {HostLoc::R12, HostLoc::R13, HostLoc::R14, HostLoc::RBP};
-@@ -595,4 +597,6 @@
+@@ -404,4 +406,5 @@
+     flag_lookahead.clear();
+     x30_stored.reset();
++    counted_lr.reset();
+     if (code.HostCallStack() && !ctx.IsSingleStep() && !conf.very_verbose_debugging_output) {
+         FindUnreadFlags(ctx);
+@@ -644,3 +647,10 @@
+     reg_alloc.AssertNoMoreUses();
+
++    if (counted_lr) {
++        // SetPC consumed the original target (including BLR X30).
++        // Publish LR before either budget exit and carry it through the
++        // R12 decrement and RAX frame check to the host push.
++        code.mov(rcx, *counted_lr);
++        code.mov(qword[r15 + JSO(reg) + 30 * sizeof(u64)], rcx);
++    }
+     if (conf.enable_cycle_counting && !link_cycles) {
+@@ -648,8 +658,8 @@
+-        // BR/BLR and RET already stored the destination PC. Their cache
+-        // hit paths bypass the normal budget check. Use the flags from
++        // Indirect hits bypass the normal budget check. A final counted
++        // RET can still have its PC in RAX. Use the flags from
+         // EmitAddCycles before the indirect lookup clobbers them.
+         if (boost::get<IR::Term::FastDispatchHint>(&block.TerminalRef()) ||
+             boost::get<IR::Term::PopRSBHint>(&block.TerminalRef())) {
+-            code.jle(code.GetForceReturnFromRunCodeAddress());
++            code.jle(code.CountedCalls() && pc_in_rax ? counted_return_exit : code.GetForceReturnFromRunCodeAddress());
+         }
+         host_flags_hold_nzcv = false;  // its sub changed the host flags
+@@ -658,4 +668,6 @@
      }
      block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
 +    if (code.CountedCalls() && block_sets_fpcr)
 +        code.mov(rsp, r13);  // saved links used the old FPCR
      if (code.HostCallStack() && block_sets_fpcr) {
          code.ResetCallStack();  // the return sites pushed so far go on with the old FPCR
-@@ -2661,4 +2665,6 @@
+@@ -2724,4 +2736,6 @@
          code.jmp(ptr[rdx + offsetof(FastDispatchEntry, code_ptr)]);
          code.L(fast_dispatch_cache_miss);
 +        if (code.CountedCalls())
 +            code.mov(rsp, r13);  // LookupBlock may clear the cache
          code.not_(rbx);
          code.mov(qword[rdx + offsetof(FastDispatchEntry, location_descriptor)], rbx);
-@@ -2715,4 +2721,11 @@
+@@ -2760,4 +2774,10 @@
+     }
+
++    if (code.CountedCalls()) {
++        counted_return_exit = code.getCurr<const void*>();
++        code.mov(qword[r15 + JSO(pc)], rax);
++        code.ForceReturnFromRunCode();
++    }
++
+     // x86Sim Load 1: the tails of shared (AOT image) link sites. An unlinked site is `mov rax, pc` (its patchable head)
+     // then one jcc/jmp here; these store rax as the guest PC and go on to the fast dispatch probe or out of the run
+@@ -2778,4 +2798,11 @@
          return;
      }
 +    if (code.CountedCalls()) {
@@ -167,27 +218,47 @@
 +    }
      if (code.HostCallStack()) {
          if (!static_cast<A64EmitContext&>(ctx).IsSingleStep()) {
-@@ -2736,5 +2749,5 @@
+@@ -2799,5 +2826,5 @@
          return;
      }
 -    code.mov(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
 +    code.mov(code.byte[code.FrameBase() + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
  }
 
-@@ -3169,4 +3182,12 @@
+@@ -3134,4 +3161,18 @@
+     if (inst->GetArg(0).GetA64RegRef() == A64::Reg::R30) {
+         x30_stored = args[1].IsImmediate() ? std::optional{args[1].GetImmediateU64()} : std::nullopt;
++        if (code.CountedCalls() && x30_stored && !ctx.IsSingleStep()) {
++            // Only cross PushRSB (metadata) and an optional final SetPC.
++            // No guest memory operation, callback or side exit may intervene.
++            auto it = std::next(IR::Block::iterator{inst});
++            if (it != ctx.block.end() && it->GetOpcode() == IR::Opcode::PushRSB) {
++                ++it;
++                if (it != ctx.block.end() && it->GetOpcode() == IR::Opcode::A64SetPC)
++                    ++it;
++                if (it == ctx.block.end()) {
++                    counted_lr = x30_stored;
++                    return;
++                }
++            }
++        }
+     }
+     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
+@@ -3259,4 +3300,13 @@
+     } else {
          const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[0]);
-         code.mov(addr, to_store);
 +        if (code.CountedCalls() && !ctx.IsSingleStep() && inst == &ctx.block.back() &&
 +            boost::get<IR::Term::PopRSBHint>(&ctx.block.TerminalRef())) {
-+            // The terminal sub only touches R12 and flags. Avoid a store-forward
-+            // dependency on the PC slot while keeping it valid for slice exits.
++            // No observable exit before the budget check. RAX survives
++            // the R12 decrement and the FPCR stack reset.
 +            if (to_store != rax)
 +                code.mov(rax, to_store);
 +            pc_in_rax = true;
++            return;
 +        }
+         code.mov(addr, to_store);
          // Keep the store for slice exits and misses. A final SetPC can also
-         // pass its register to the probe across EmitAddCycles (r12 or memory).
-@@ -3374,4 +3395,49 @@
+@@ -3465,4 +3515,51 @@
      const IR::LocationDescriptor next = *pending_call;
      const u64 next_pc = A64::LocationDescriptor{next}.PC();
 +
@@ -216,7 +287,9 @@
 +        code.ja(space);
 +        code.mov(rsp, r13);
 +        code.L(space);
-+        if (x30_stored == next_pc) {
++        if (counted_lr == next_pc) {
++            code.push(rcx);
++        } else if (x30_stored == next_pc) {
 +            code.push(qword[r15 + JSO(reg) + 30 * sizeof(u64)]);
 +        } else {
 +            code.mov(rax, next_pc);
@@ -237,29 +310,29 @@
 +    }
 
      if (const auto* halt = boost::get<IR::Term::CheckHalt>(&terminal); halt && boost::get<IR::Term::PopRSBHint>(&halt->else_)) {
-@@ -3922,4 +3988,21 @@
+@@ -4013,4 +4110,21 @@
      }
 
 +    if (code.CountedCalls()) {
 +        // Never RET on an empty stack or a guest-directed mismatch.
-+        // The IR already published the destination and checked its budget.
++        // Even the empty-stack path needs RAX for the shared miss stub.
 +        Xbyak::Label miss;
-+        code.cmp(rsp, r13);
-+        code.je(miss);
 +        if (!pc_in_rax)
 +            code.mov(rax, qword[r15 + JSO(pc)]);
 +        pc_in_rax = false;
++        code.cmp(rsp, r13);
++        code.je(miss);
 +        code.cmp(rax, qword[rsp + 8]);
 +        code.jne(miss);
 +        code.ret();
 +        code.L(miss);
 +        code.mov(rsp, r13);
-+        code.jmp(DispatchAddress());
++        code.jmp(terminal_handler_store_pc_dispatch);
 +        return;
 +    }
      if (code.HostCallStack()) {
          if (!pc_in_rax) {
-@@ -4080,5 +4163,5 @@
+@@ -4171,5 +4285,5 @@
          code.jnc(fail);
      } else {
 -        code.cmp(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
