@@ -441,6 +441,29 @@ class FrameReport(unittest.TestCase):
                 path.write_text(bad)
                 self.assertEqual(invoke(lines, *args).returncode, 2)
 
+    def test_empty_queue_uses_the_following_edge_sample(self):
+        def hid(ms, nonempty=0, queued=1):
+            return (f"frame-hid: sample_ns=0 queued={queued} nonempty={nonempty} "
+                    f"enter_ns={ms*MS} locked_ns={ms*MS} done_ns={(ms+1)*MS}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["--edge-travel", "100"]
+            for i in range(2):
+                p = Path(tmp) / str(i)
+                p.write_text(f"down {i}.01\nup {i}.41\nedge {i}.00 180 200\n"
+                             f"edge {i}.20 130 200\nedge {i}.30 130 200\n"
+                             f"edge {i}.42 80 200\nedge {i}.50 80 200\n")
+                args.extend(["--drag", str(p)])
+            # Reversed log order. At 150 ms the commanded displacement
+            # was 35 px. After the empty observation the edge has moved
+            # 50 px, so the difference is negative, not a 140 ms stall.
+            boot = [hid(180), hid(150), hid(205, -1), hid(220, queued=0),
+                    hid(240), hid(270), hid(310), hid(1150)]
+            d = self.combined([frame(1)], boot, *args)["edge_summary"]["lag_after_empty_ms"]
+            # Ignore unknown or failed enqueues, captures after release
+            # and pairs straddling the idle gap between the two drags.
+            self.assertEqual((d["n"], d["min"], d["max"]), (2, -60, 30))
+
     def test_edge_tail_ignores_repeats_and_the_pause_between_gestures(self):
         # Two 51-step drags give 100 intervals. Repeated captures during a
         # stall are not motion, and the idle gap must not dominate the tail.

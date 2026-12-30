@@ -90,7 +90,7 @@ def low_hz(intervals):
     return round(len(slow) * 1e9 / duration, 6) if duration else None
 
 
-def edge_motion(path, bounds, travel, intervals=None):
+def edge_motion(path, bounds, travel, intervals=None, hid=(), after_empty=None):
     """Sampled window position during a constant-speed, one-way drag."""
     down, up = bounds
     stamps, positions = [], []
@@ -127,6 +127,19 @@ def edge_motion(path, bounds, travel, intervals=None):
         elapsed = span * step // 400
         index = bisect_right(stamps, down + elapsed) - 1
         lag.append(elapsed - span * abs(positions[index] - positions[0]) / travel)
+
+    # Compare the path at one enqueue with the first edge sample *after*
+    # the next enqueue observed an empty queue. Never use the earlier
+    # sample-and-hold position here: it may predate the empty observation.
+    if after_empty is not None:
+        for prev, curr in zip(hid, hid[1:]):
+            if (not prev["queued"] or prev["nonempty"] < 0 or curr["nonempty"] != 0
+                    or prev["done_ns"] > curr["locked_ns"]):
+                continue
+            elapsed = prev["locked_ns"] - down
+            index = bisect_right(stamps, curr["done_ns"])
+            if elapsed >= span // 4 and index < len(stamps) and stamps[index] <= up:
+                after_empty.append(elapsed - span * abs(positions[index] - positions[0]) / travel)
 
     def bracket(i, origin):
         return [(stamps[j] - origin) / 1e6 for j in (i-1, i)]
@@ -843,9 +856,6 @@ def main():
             if any(a < prev for (_, prev), (a, _) in zip(windows, windows[1:])):
                 parser.error("drag windows must not overlap")
             start, end = windows[0][0], windows[-1][1]
-            if args.edge_travel:
-                gaps = []
-                motion = [edge_motion(path, bounds, args.edge_travel, gaps) for bounds, path in drags]
         if start is not None and end is not None and end <= start:
             parser.error("end must be greater than start")
         with ExitStack() as stack:
@@ -854,13 +864,24 @@ def main():
             stream = sys.stdin if str(args.log) == "-" else opened(args.log)
             boot = opened(args.boot_log) if args.boot_log else ()
             frames, records, inputs = read_log(stream, start, end, boot, adjacent=args.adjacent)
+        if len(windows) > 1:
+            frames = select_drags(frames, "end_ns", windows)
+            inputs = select_drags(inputs, "enter_ns", windows)
+        if args.edge_travel:
+            gaps, after_empty = [], []
+            per_drag = defaultdict(list)
+            for event in inputs:
+                i = event.get("drag_index", 0)
+                if event["kind"] == "frame-hid" and event["done_ns"] < windows[i][1]:
+                    per_drag[i].append(event)
+            for events in per_drag.values():
+                events.sort(key=lambda e: e["locked_ns"])
+            motion = [edge_motion(path, bounds, args.edge_travel, gaps, per_drag[i], after_empty)
+                      for i, (bounds, path) in enumerate(drags)]
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if not records["requests"] and not inputs:
         parser.error(f"no valid frame records ({records['malformed']} malformed), enable gpu-host --trace-frames")
-    if len(windows) > 1:
-        frames = select_drags(frames, "end_ns", windows)
-        inputs = select_drags(inputs, "enter_ns", windows)
     report = summarize(frames, records, start, end, inputs, windows if len(windows) > 1 else ())
     if args.edge_travel:
         report["edge_motion"] = motion
@@ -868,6 +889,13 @@ def main():
         report["edge_summary"] = dict(
             changes_per_drag_s=sum(row["changes"] for row in motion) * 1e9 / span,
             change_interval_ms=distribution(gaps), change_1pct_low_hz=low_hz(gaps))
+        if after_empty:
+            report["edge_summary"]["lag_after_empty_ms"] = distribution(after_empty, include_min=True)
+            report["notes"].append(
+                "For consecutive HID records where the second saw an empty queue, compare the commanded "
+                "position at the first enqueue lock to the first edge sample after the second enqueue. "
+                "Requires one continuous pointer service. This signed difference in path time does not "
+                "identify which event reached the application or measure its latency.")
         report["notes"].append(
             "Edge changes include the motion tail. Lag uses the last sampled position versus the commanded path. "
             "Capture cadence limits precision. No association to individual requests or scanout is implied.")
