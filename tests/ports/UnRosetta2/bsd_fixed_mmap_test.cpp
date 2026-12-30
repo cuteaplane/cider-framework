@@ -388,6 +388,43 @@ void protection_contract() {
   errno_is(protect(guest, Low+2*P, 2*P, r::Read|r::Write), 0);
   preserved();
 }
+void residency_ranges() {
+  r::Guest guest;
+  constexpr uint32_t rw = r::Read | r::Write;
+  constexpr uint64_t Vec = Base + 300*P;
+  const auto query = [&](uint64_t start, uint64_t len, uint64_t out = Vec) {
+    const uint64_t args[] = {start, len, out};
+    return s::dispatch(guest, idroid::gen::B_mincore, args);
+  };
+  assert(mmap(guest, Base, 2*P, rw).v0 == Base);
+  assert(mmap(guest, Base+3*P, P, rw).v0 == Base+3*P);
+  assert(mmap(guest, Vec, P, rw).v0 == Vec);
+  auto* bytes = guest.translate(Base, 2*P, rw);
+  auto* out = guest.translate(Vec, P, rw);
+  assert(bytes && out);
+  std::memset(out, 9, P);
+  bytes[P-1] = 1;
+  assert(!::madvise(bytes+P, P, MADV_DONTNEED));
+  *guest.translate(Base+3*P, 1, rw) = 1;
+  assert(!guest.protect(Base+3*P, P, 0));
+  // SQLite queries an unaligned eight-byte range before using a tokenizer.
+  // A single resident constituent counts even at the end of a guest page.
+  errno_is(query(Base+8, 8), 0);
+  assert(out[0] == 1 && out[1] == 9);
+  errno_is(query(Base+P-1, 2*P+2), 0);
+  assert(out[0] == 1 && out[1] == 0 && out[2] == 0x80 && out[3] == 1 && out[4] == 9);
+  // A hole may span several output batches. Do not consult unrelated host VAs.
+  errno_is(query(0xffffff8000000000ULL, 257*P), 0);
+  for (size_t i = 0; i < 257; ++i) assert(out[i] == 0x80);
+  assert(out[257] == 9);
+  errno_is(query(UINT64_MAX, 0, 0), 0);
+  errno_is(query(UINT64_MAX, 8), d::EINVAL_);
+  errno_is(query(UINT64_MAX-1, 1), d::EINVAL_);
+  errno_is(query(Base, 8, 0), d::EFAULT_);
+  assert(!guest.protect(Vec, P, r::Read));
+  errno_is(query(Base+2*P, 8), d::EFAULT_);
+}
+
 void advice_ranges() {
   Observer observer;
   r::Guest guest;
@@ -543,6 +580,7 @@ int main() {
   overlapping_views();
   fail_stop();
   protection_contract();
+  residency_ranges();
   advice_ranges();
   sync_ranges();
   std::puts("PASS BSD anonymous mmap: tags, shared aliases, private copies, fixed replacement, observer rollback, fail-stop; mprotect lowVA/coverage/max/errno/rollback");

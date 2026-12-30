@@ -2733,7 +2733,8 @@ void dispatch(Guest& guest, Trap& trap) {
     result = shared_file_mmap(guest, args);
   } else if (number == gen::B_msync || number == gen::B_msync_nocancel ||
              number == gen::B_mmap || number == gen::B_mprotect ||
-             number == gen::B_munmap || number == gen::B_madvise) {
+             number == gen::B_munmap || number == gen::B_madvise ||
+             number == gen::B_mincore) {
     const auto r = bsd_memory::dispatch(
         guest, number, args,
         +[](void* context, int guest_fd, int* host_fd, uint64_t* file_size) -> int {

@@ -3,7 +3,7 @@
 """Probe the synthetic Darwin Mach/BSD service layer through the runner.
 
 Each image is a static ARM64 Mach-O that exits 0 on success. The probes cover
-Mach self/timebase/VM traps, BSD anonymous mmap/mprotect/munmap/madvise,
+Mach self/timebase/VM traps, BSD anonymous mmap/mprotect/munmap/madvise/mincore,
 sysctlbyname, csops, and Sandbox. They intentionally avoid host firmware files.
 """
 
@@ -32,6 +32,7 @@ BSD_MSYNC_NOCANCEL = 405
 BSD_MUNMAP = 73
 BSD_MPROTECT = 74
 BSD_MADVISE = 75
+BSD_MINCORE = 78
 BSD_MMAP = 197
 BSD_SYSCTLByname = 274
 BSD_CSOPS = 169
@@ -257,6 +258,16 @@ def build_mmap_roundtrip() -> bytes:
     a.b_cond(COND_NE, "fail")
     a.movz(5, 0x1234)
     store64(a, 5, 19, 0)
+    # Exercise the runner's syscall routing as well as the VM adapter.
+    # SQLite passes a pointer-sized range inside an already touched page.
+    a.add_imm(0, 19, 8)
+    a.movz(1, 8)
+    a.add_imm(2, 19, 16)
+    call(a, BSD_MINCORE)
+    a.b_cond(COND_CS, "fail")
+    a.ldrb(6, 19, 16)
+    a.cmp_imm(6, 1)
+    a.b_cond(COND_NE, "fail")
     for syscall in (BSD_MSYNC, BSD_MSYNC_NOCANCEL):
         a.mov_reg(0, 19)
         a.movz(1, 8)
@@ -688,7 +699,7 @@ CASES = (
     ("mach_timebase", build_mach_timebase, "Mach timebase writes 125/3"),
     ("mach_timers", build_mach_timers, "Mach arm/leeway expire and cancel in guest ticks"),
     ("mach_vm_allocate", build_mach_vm_allocate, "Mach VM allocate/write/deallocate"),
-    ("mmap_roundtrip", build_mmap_roundtrip, "BSD anonymous mmap/mprotect/msync/madvise/munmap"),
+    ("mmap_roundtrip", build_mmap_roundtrip, "BSD anonymous mmap/mprotect/mincore/msync/madvise/munmap"),
     ("sysctl_pagesize", build_sysctl, "sysctlbyname hw.pagesize returns 16384"),
     ("audit_sessions", build_audit_sessions, "audit ports, membership and session flags agree"),
     ("sandbox", build_sandbox, "Sandbox audit targets, container registration, extensions and queries"),

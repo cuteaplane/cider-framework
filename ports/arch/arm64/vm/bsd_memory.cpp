@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "arch/arm64/vm/bsd_memory.h"
+#include "arch/arm64/vm/residency.h"
 #include "arch/arm64/contract/adapter.h"
 
 #include "darwin.h"
@@ -158,6 +159,43 @@ Result msync_call(Guest& guest, const uint64_t* a) {
   return {};
 }
 
+Result mincore_call(Guest& guest, const uint64_t* a) {
+  if (!a[1]) return {};
+  uint64_t end;
+  if (a[1] > UINT64_MAX - a[0] || !align_up_checked(a[0] + a[1], end))
+    return fail(d::EINVAL_);
+  if (!guest.memory_consistent()) return fail(d::EINVAL_);
+
+  uint64_t pos = a[0] & ~kPageMask;
+  auto it = std::lower_bound(guest.mappings.begin(), guest.mappings.end(), pos,
+      [](const Mapping& m, uint64_t va) { return m.end <= va; });
+  contract::MemoryBridge memory(guest);
+  api::VmError error{};
+  uint8_t vec[vm_detail::kResidencyBatch];
+  uint64_t written = 0;
+  while (pos < end) {
+    const size_t n = std::min<uint64_t>(sizeof(vec), (end - pos) / kPageSize);
+    for (size_t i = 0; i < n;) {
+      // Darwin reports MINCORE_ANONYMOUS for holes, including addresses
+      // outside user space. Match tests/abi/mincore.c and kernel/bsd.cpp.
+      const bool hole = it == guest.mappings.end() || pos < it->begin;
+      const uint64_t limit = it == guest.mappings.end() ? end : hole ? it->begin : it->end;
+      const size_t count = std::min<uint64_t>(n - i, (limit - pos) / kPageSize);
+      if (!count) return fail(d::EINVAL_);
+      if (hole) std::memset(vec + i, 0x80, count);
+      else if (!vm_detail::mapped_residency(*it, pos, count, vec + i)) return fail(d::ENOMEM_);
+      i += count;
+      pos += count * kPageSize;
+      if (!hole && pos == it->end) ++it;
+    }
+    if (a[2] > UINT64_MAX - written ||
+        memory.copy_out(a[2] + written, vec, n, error) != api::VmStatus::ok)
+      return fail(d::EFAULT_);
+    written += n;
+  }
+  return {};
+}
+
 Result madvise_call(Guest& guest, const uint64_t* a) {
   const uint64_t address = a[0];
   const uint64_t len = a[1];
@@ -220,6 +258,7 @@ Result dispatch(Guest& guest, uint64_t number, const uint64_t* args,
     case gen::B_msync:
     case gen::B_msync_nocancel: return msync_call(guest, args);
     case gen::B_madvise: return madvise_call(guest, args);
+    case gen::B_mincore: return mincore_call(guest, args);
     default: return fail(d::ENOSYS_);
   }
 }

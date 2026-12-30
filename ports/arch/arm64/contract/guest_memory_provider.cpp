@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "guest_memory_provider.h"
 #include "arch/arm64/vm/layout.h"
+#include "arch/arm64/vm/residency.h"
 
 #include "darwin.h"
 
 #include <algorithm>
 #include <limits>
-#include <sys/mman.h>
-#include <unistd.h>
 
 namespace cider::unrosetta2::contract {
 namespace {
@@ -171,21 +170,12 @@ bool ArmGuestMemoryProvider::region(uint64_t address, uint64_t residency_limit,
          it->maximum, 0, it->shared, it->external};
   if (!residency_limit) return true;
 
-  // mincore sees only our backing. Count a guest page once if any constituent
-  // host page is resident, including for mappings without read permission.
-  const size_t host_page = ::getpagesize();
-  if (kPageSize % host_page) return true;
-  const size_t per = kPageSize / host_page;
-  unsigned char vec[1024];
-  const size_t chunk = sizeof(vec) / per * kPageSize;
-  const uint64_t length = std::min(it->end - it->begin, residency_limit);
-  for (uint64_t pos = 0; pos < length; pos += chunk) {
-    const size_t bytes = std::min<uint64_t>(chunk, length - pos);
-    if (::mincore(it->host + pos, bytes, vec)) break;
-    for (size_t i = 0; i + per <= bytes / host_page; i += per) {
-      if (std::any_of(vec + i, vec + i + per, [](unsigned char v) { return v & 1; }))
-        ++out.resident;
-    }
+  uint8_t vec[vm_detail::kResidencyBatch];
+  const size_t pages = std::min(it->end - it->begin, residency_limit) / kPageSize;
+  for (size_t i = 0; i < pages; i += sizeof(vec)) {
+    const size_t n = std::min(sizeof(vec), pages - i);
+    if (!vm_detail::mapped_residency(*it, it->begin + i * kPageSize, n, vec)) break;
+    out.resident += std::count(vec, vec + n, 1);
   }
   return true;
 }
