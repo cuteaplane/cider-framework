@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "execution_profile.h"
 
+#include <Zydis/Zydis.h>
+
 #include <signal.h>
 #include <limits.h>
 #include <time.h>
@@ -11,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -19,7 +22,42 @@
 #include <vector>
 
 namespace cider::unrosetta2::profile {
+
+void Body::record(const uint8_t* begin, const uint8_t* end, bool access) {
+  if (begin == end) return;
+  ZydisDecoder decoder;
+  ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+  for (auto p = begin; p < end;) {
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, p, end - p, &ins, ops))) {
+      invalid = true;
+      return;
+    }
+    ++host;
+    memory += access;
+    for (unsigned i = 0; i < ins.operand_count_visible; ++i) {
+      const auto& op = ops[i];
+      if (op.type != ZYDIS_OPERAND_TYPE_MEMORY || op.mem.type != ZYDIS_MEMOP_TYPE_MEM) continue;
+      if (op.mem.base == ZYDIS_REGISTER_R15) {
+        loads += (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0;
+        stores += (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+      }
+      tables += op.mem.base == ZYDIS_REGISTER_R14;
+    }
+    p += ins.length;
+  }
+}
+
+Body* Counts::select(uint64_t pc, uint64_t guest) {
+  for (auto& span : spans)
+    if (pc >= span.lo && pc < span.hi)
+      return &span.bodies.emplace_back(Body{pc, guest});
+  return nullptr;
+}
+
 namespace {
+constexpr uint64_t span_period_us = 250'000;
 
 // Desktop children share stderr. Unbuffered fprintf can split even a
 // 190-byte total into multiple writes, with another process in between.
@@ -89,6 +127,8 @@ struct Recorder {
   bool blocks = false;
   bool want_counts = false, in_quantum = false;
   std::shared_ptr<Counts> counts;
+  std::string selection;
+  uint64_t previous_report = 0;
   uint64_t next_report = 0;
   std::vector<Range> ranges;
   timer_t timer{};
@@ -190,6 +230,11 @@ void Recorder::start_counts() {
   // Announce only once a private split-table engine actually binds.
   // A full cache clear starts a new table in the same recording.
   const auto now = monotonic_us();
+  if (!counts->spans.empty()) {
+    previous_report = now;
+    next_report = now + span_period_us;
+    return;
+  }
   if (!next_report)
     count_line("ur2c1 begin %d %s %lu %s\n", pid, name.c_str(), now, blocks ? "all" : "top128");
   next_report = now + 5'000'000;
@@ -199,6 +244,8 @@ void Recorder::start_counts() {
 // successor identities across reports, even if neither ran this time.
 // Only the child of fork must also forget its parent's target choices.
 void clear_counts(Counts& c, bool child) {
+  for (auto& span : c.spans)
+    for (auto& b : span.bodies) b.entries = b.slow_reads = b.slow_writes = 0;
   c.previous = nullptr;
   c.exit_requested = false;
   c.reads = c.slow_reads = c.writes = c.slow_writes = c.probes = c.hits = 0;
@@ -218,6 +265,38 @@ void clear_counts(Counts& c, bool child) {
 void Recorder::report(const char* reason) {
   auto& c = *counts;
   const auto now = monotonic_us();
+  if (!c.spans.empty()) {
+    for (auto& span : c.spans) {
+      uint64_t calls = 0, blocks_seen = 0, guest = 0, host = 0, loads = 0, stores = 0;
+      uint64_t memory = 0, tables = 0, reads = 0, slow_reads = 0, writes = 0, slow_writes = 0, bad = 0;
+      for (auto& b : span.bodies) {
+        const auto n = b.entries;
+        if (!n) continue;
+        if (b.pc == span.lo) calls += n;
+        blocks_seen += n;
+        guest += n * b.guest;
+        host += n * b.host;
+        loads += n * b.loads;
+        stores += n * b.stores;
+        memory += n * b.memory;
+        tables += n * b.tables;
+        reads += n * b.reads;
+        writes += n * b.writes;
+        slow_reads += b.slow_reads;
+        slow_writes += b.slow_writes;
+        if (b.invalid) bad += n;
+        b.entries = b.slow_reads = b.slow_writes = 0;
+      }
+      count_line("ur2b1 span %d %s %lu %lu %lx %lx %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
+                 pid, name.c_str(), previous_report, now, span.lo, span.hi, calls, blocks_seen, guest,
+                 host, loads, stores, memory, tables, reads, slow_reads, writes, slow_writes, bad);
+    }
+    c.previous = nullptr;
+    c.exit_requested = false;
+    previous_report = now;
+    next_report = now + span_period_us;
+    return;
+  }
   next_report = now + 5'000'000;
   // Bound default log volume for long-lived desktop processes. Summaries
   // include ALL translations. PROFILE_BLOCKS requests every active row.
@@ -326,6 +405,10 @@ void Session::replace(std::string_view path, std::string_view cache_uuid) {
   r->blocks = detail && std::string_view(detail) == "1";
   const char* counts = std::getenv("UNROSETTA2_PROFILE_COUNTS");
   r->want_counts = counts && std::string_view(counts) == "1";
+  if (counts && std::string_view(counts).starts_with("span=")) {
+    r->want_counts = true;
+    r->selection = counts;
+  }
   sigset_t mask{};
   struct sigaction action{};
   action.sa_sigaction = tick;
@@ -430,6 +513,30 @@ std::shared_ptr<Counts> acquire_counts() {
   // selected. Only bind during execution of the committed engine.
   if (!r || !r->want_counts || !r->in_quantum || r->counts) return {};
   r->counts = std::make_shared<Counts>();
+  if (!r->selection.empty()) {
+    const char* p = r->selection.data() + 5;
+    const char* end = r->selection.data() + r->selection.size();
+    for (;;) {
+      uint64_t lo = 0, hi = 0;
+      const auto a = std::from_chars(p, end, lo, 16);
+      if (a.ec != std::errc{} || a.ptr == end || *a.ptr != '-') break;
+      const auto b = std::from_chars(a.ptr + 1, end, hi, 16);
+      auto& spans = r->counts->spans;
+      if (b.ec != std::errc{} || lo >= hi || (lo | hi) % 4 || hi - lo > (1u << 20) ||
+          spans.size() >= 8 || (!spans.empty() && lo < spans.back().hi)) break;
+      spans.push_back({lo, hi, {}});
+      if (b.ptr == end) {
+        r->start_counts();
+        return r->counts;
+      }
+      if (*b.ptr != ',') break;
+      p = b.ptr + 1;
+    }
+    count_line("ur2b1 error %d %s invalid-span\n", r->pid, r->name.c_str());
+    r->want_counts = false;
+    r->counts.reset();
+    return {};
+  }
   r->start_counts();
   return r->counts;
 }

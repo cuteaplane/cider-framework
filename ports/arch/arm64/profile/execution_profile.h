@@ -61,7 +61,25 @@ struct ObjcSites {
   Table caller, caller_selector;
 };
 
+// The diagnostic stores the emitted shape once and weights it at block
+// entry. These are static x86 body instructions, not PMU retirements.
+struct Body {
+  uint64_t pc, guest;
+  uint64_t entries = 0, slow_reads = 0, slow_writes = 0;
+  uint32_t host = 0, loads = 0, stores = 0, memory = 0, tables = 0;
+  uint32_t reads = 0, writes = 0;
+  bool invalid = false;
+  void record(const uint8_t* begin, const uint8_t* end, bool access);
+};
+
+struct Span {
+  uint64_t lo, hi;
+  std::deque<Body> bodies;
+};
+
 struct Counts {
+  std::deque<Span> spans;
+  Body* select(uint64_t pc, uint64_t guest);
   std::deque<BlockCounts> blocks;
   BlockCounts* previous = nullptr;
   uint64_t reads = 0, slow_reads = 0, writes = 0, slow_writes = 0;

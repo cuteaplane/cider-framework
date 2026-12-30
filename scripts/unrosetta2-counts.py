@@ -147,6 +147,57 @@ def path_hints(recording):
     return ",".join(f"{pc:x}+{(dst - pc) // 4}" for pc, dst in ranked[:256])
 
 
+def show_spans(args):
+    # Include only entire samples. A counter delta cannot be divided
+    # reliably when an interaction begins halfway through a quantum.
+    windows = sorted(args.interval_us)
+    if any(start >= end for start, end in windows) or any(
+            a[1] > b[0] for a, b in zip(windows, windows[1:])):
+        sys.exit("Expected nonempty, non-overlapping intervals")
+    totals, last = {}, {}
+    with args.log.open("rb") as log:
+        for line_no, line in enumerate(log, 1):
+            if not line.startswith(b"ur2b1 "):
+                continue
+            try:
+                _, kind, pid, name, *data = line.split()
+                pid, name = int(pid), name.decode()
+                if (args.pid is not None and pid != args.pid) or (args.name and name != args.name):
+                    continue
+                if kind != b"span" or len(data) != 17:
+                    raise ValueError("invalid span record")
+                start, end = map(int, data[:2])
+                lo, hi = (int(v, 16) for v in data[2:4])
+                values = list(map(int, data[4:]))
+                key = (pid, name, lo, hi)
+                if (start < last.get(key, 0) or end < start or lo >= hi or min(values) < 0
+                        or values[0] > values[1] or values[6] > values[3]):
+                    raise ValueError("inconsistent span counts or times")
+                last[key] = end
+                if windows and not any(a <= start and end <= b for a, b in windows):
+                    continue
+                if values[-1]:
+                    raise ValueError("incomplete block decode")
+                row = totals.setdefault(key, [0] * 14)
+                row[0] += end - start
+                for i, value in enumerate(values, 1):
+                    row[i] += value
+            except ValueError as error:
+                sys.exit(f"line {line_no}: {error}")
+    if not totals:
+        sys.exit("No complete span intervals for this selection")
+    print("Weighted emitted bodies only. Entry hits need not be calls. "
+          "Memory IR and state operands can overlap. Slow counts are callback visits.")
+    for (pid, name, lo, hi), row in sorted(totals.items()):
+        us, hits, blocks, arm, x64, loads, stores, memory, table, reads, sr, writes, sw, _ = row
+        print(f"{pid} {name} {lo:x}-{hi:x} us={us} hits={hits} blocks={blocks} "
+              f"arm={arm} x64={x64} state_r={loads} state_w={stores} "
+              f"memory_ir={memory} table={table} slow_r={sr}/{reads} slow_w={sw}/{writes}")
+        if hits and arm and x64:
+            print(f"  per hit arm={arm/hits:.1f} x64={x64/hits:.1f} "
+                  f"x64/arm={x64/arm:.2f} memory_ir/x64={memory/x64:.2%}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("log", type=Path)
@@ -155,7 +206,15 @@ def main():
     parser.add_argument("--top", type=int, default=10)
     parser.add_argument("--paths", action="store_true",
                         help="emit CIDER_COUNTED_PATHS for one full counter session")
+    parser.add_argument("--spans", action="store_true",
+                        help="summarize UNROSETTA2_PROFILE_COUNTS=span=LO-HI records")
+    parser.add_argument("--interval-us", type=int, nargs=2, action="append", default=[],
+                        help="include span deltas fully inside these monotonic timestamps (repeatable)")
     args = parser.parse_args()
+    if args.spans and args.paths or args.interval_us and not args.spans:
+        parser.error("use --interval-us with --spans and without --paths")
+    if args.spans:
+        return show_spans(args)
     if args.top < 0:
         parser.error("--top must be nonnegative")
     current = {}

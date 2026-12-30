@@ -28,19 +28,20 @@
 +#include "dynarmic/cider_profile.h"
 
  namespace Dynarmic::Backend::X64 {
-@@ -61,4 +62,5 @@
+@@ -61,4 +62,6 @@
      /// x86Sim RAM 3: unchecked fastmem, but this block's accesses faulted often: emit the inline check here.
      bool checked_memory = false;
 +    cider::unrosetta2::profile::Counts* counts = nullptr;
++    cider::unrosetta2::profile::Body* body = nullptr;
  };
 
-@@ -104,4 +106,5 @@
+@@ -104,4 +107,5 @@
      void SetConstantPoolRegion(const std::vector<u8>& pool, size_t region_off);
 
 +    cider::unrosetta2::profile::Counts* ProfileCounts() const { return profile_counts.get(); }
      void ClearCache() override;
      /// x86sim-retail: drops every live-translated block (not the static image's) and gives their memory back: the code
-@@ -238,4 +241,5 @@
+@@ -238,4 +242,5 @@
      bool compact_link_exits = false;
      bool private_pc_in_rbx = false;
 +    std::shared_ptr<cider::unrosetta2::profile::Counts> profile_counts;
@@ -85,7 +86,7 @@
 +
  A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, size_t* hot_size) {
      if (conf.very_verbose_debugging_output) {
-@@ -383,4 +415,19 @@
+@@ -383,4 +415,26 @@
      ASSERT(block.GetCondition() == IR::Cond::AL);
 
 +    // PrivateBlockIndex requires separate read/write tables, private
@@ -96,7 +97,14 @@
 +        conf.enable_cycle_counting && !ctx.IsSingleStep()) {
 +        if (!profile_counts && block_descriptors.empty())
 +            profile_counts = cider::unrosetta2::profile::acquire_counts();
-+        if (profile_counts) {
++        if (profile_counts && !profile_counts->spans.empty()) {
++            ctx.body = profile_counts->select(ctx.Location().PC(), block.CycleCount());
++            if (ctx.body) {
++                ctx.has_host_call = true;
++                code.mov(rax, reinterpret_cast<u64>(&ctx.body->entries));
++                code.inc(qword[rax]);
++            }
++        } else if (profile_counts) {
 +            ctx.has_host_call = true;
 +            ctx.counts = profile_counts.get();
 +            EmitCountEntry(code, *ctx.counts, ctx.Location().PC(), ctx.Location().FPCR().Value());
@@ -105,31 +113,41 @@
 +
      host_flags_hold_nzcv = false;
      host_cf_is_check_bit = false;
-@@ -867,4 +914,5 @@
+@@ -407,2 +461,4 @@
+
++        const auto* body_start = code.getCurr();
++        const bool access = ctx.body && inst->IsMemoryReadOrWrite();
+         // Call the relevant Emit* member function.
+@@ -438,2 +494,4 @@
++        if (ctx.body)
++            ctx.body->record(body_start, code.getCurr(), access);
+         ctx.reg_alloc.EndOfAllocScope();
+         ctx.reg_alloc.preserve_flags = false;
+@@ -867,4 +925,5 @@
      // not stall guest threads for the file write nor unlink their code).
      std::unique_lock lock{shared_mutex};
 +    if (profile_counts) return 0;  // Also covers any shared cold slab bytes.
      const u8* begin = static_cast<const u8*>(code.GetCodeBegin());
      const u8* end = code.MainCodeEnd();  // x86Sim: blocks in the overflow region are not saved
-@@ -2228,4 +2276,6 @@
+@@ -2228,4 +2287,6 @@
      fastmem_recompile_markers.clear();
      reloc_entries.clear();
 +    if (profile_counts)
 +        cider::unrosetta2::profile::retire_counts(profile_counts);
  }
 
-@@ -3791,6 +3841,16 @@
+@@ -3791,6 +3852,16 @@
          code.and_(edx, fast_dispatch_table_mask);
          code.not_(rbx);
 +        // Only probes past the budget check. Keep cmp/jne adjacent.
 +        // RAX is scratch on both exits.
-+        if (profile_counts) {
++        if (profile_counts && profile_counts->spans.empty()) {
 +            code.mov(rax, reinterpret_cast<u64>(&profile_counts->probes));
 +            code.inc(qword[rax]);
 +        }
          code.cmp(rbx, qword[rsi + rdx + offsetof(FastDispatchEntry, location_descriptor)]);
          code.jne(terminal_handler_fast_dispatch_hint);
-+        if (profile_counts) {
++        if (profile_counts && profile_counts->spans.empty()) {
 +            code.mov(rax, reinterpret_cast<u64>(&profile_counts->hits));
 +            code.inc(qword[rax]);
 +        }
@@ -137,7 +155,7 @@
          return;
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -14,4 +14,24 @@
+@@ -14,4 +14,34 @@
  using Vector = std::array<u64, 2>;
 
 +// Count only the ordinary single-access table emitters, including ordered
@@ -146,12 +164,22 @@
 +template<class Context>
 +void CountTableAccess(BlockOfCode& code, Context& ctx, bool store, bool slow) {
 +    if constexpr (std::is_same_v<Context, A64EmitContext>) {
-+        if (!ctx.counts) return;
-+        auto& c = *ctx.counts;
-+        auto& value = store ? (slow ? c.slow_writes : c.writes) : (slow ? c.slow_reads : c.reads);
++        u64* counter;
++        if (ctx.body) {
++            if (!slow) {
++                ++(store ? ctx.body->writes : ctx.body->reads);
++                return;
++            }
++            counter = store ? &ctx.body->slow_writes : &ctx.body->slow_reads;
++        } else if (ctx.counts) {
++            auto& c = *ctx.counts;
++            counter = store ? (slow ? &c.slow_writes : &c.writes) : (slow ? &c.slow_reads : &c.reads);
++        } else {
++            return;
++        }
 +        code.push(rax);
 +        code.push(rcx);
-+        code.mov(rax, reinterpret_cast<u64>(&value));
++        code.mov(rax, reinterpret_cast<u64>(counter));
 +        code.mov(rcx, qword[rax]);
 +        code.lea(rcx, ptr[rcx + 1]);
 +        code.mov(qword[rax], rcx);
@@ -162,34 +190,34 @@
 +
  // Keep the optional misalignment check and its fallthrough callback together.
  // Shared translations need contiguous stubs for relocation. Cider uses a
-@@ -26,5 +46,7 @@
+@@ -26,5 +56,7 @@
              // Reserve space for one boundary test, callback call, halt check
              // and PC restoration. EndCold verifies the bound in debug builds.
 -            ctx.deferred_emits.emplace_back([&code] { code.BeginCold(96); });
 +            // The extra counter is at most 24 bytes, including movabs.
-+            const size_t bytes = ctx.counts ? 128 : 96;
++            const size_t bytes = ctx.counts || ctx.body ? 128 : 96;
 +            ctx.deferred_emits.emplace_back([&code, bytes] { code.BeginCold(bytes); });
              return true;
          }
-@@ -217,4 +239,5 @@
+@@ -217,4 +249,5 @@
          // Use page table
          ASSERT(conf.page_table);
 +        CountTableAccess(code, ctx, false, false);
          const bool cold = BeginTableFallback(code, ctx);
          const auto src_ptr = TableOperand(code, ctx, inst, bitsize, *abort, vaddr, false, ordered);
-@@ -223,4 +246,5 @@
+@@ -223,4 +256,5 @@
          ctx.deferred_emits.emplace_back([=, this, &ctx] {
              code.L(*abort);
 +            CountTableAccess(code, ctx, false, true);
              code.call(wrapped_fn);
              EmitCheckMemoryAbort(ctx, inst, end.get());
-@@ -333,4 +357,5 @@
+@@ -333,4 +367,5 @@
          // Use page table
          ASSERT(conf.page_table);
 +        CountTableAccess(code, ctx, true, false);
          const bool cold = BeginTableFallback(code, ctx);
          const auto dest_ptr = TableOperand(code, ctx, inst, bitsize, *abort, vaddr, true, ordered);
-@@ -339,4 +364,5 @@
+@@ -339,4 +374,5 @@
          ctx.deferred_emits.emplace_back([=, this, &ctx] {
              code.L(*abort);
 +            CountTableAccess(code, ctx, true, true);

@@ -173,9 +173,11 @@ def check(runner, session, selection, blocks, counts=0, status=17, fork=False):
     assert p.returncode == status and not p.stdout, (p.returncode, p.stdout, p.stderr[:500])
     if status == 4:
         assert "guest read fault at 0x1000 (size 8)" in p.stderr, p.stderr
-    rows = [x.split() for x in p.stderr.splitlines() if x.startswith(("ur2p1 ", "ur2c1 "))]
+    rows = [x.split() for x in p.stderr.splitlines() if x.startswith(("ur2p1 ", "ur2c1 ", "ur2b1 "))]
     if counts != 1:
-        assert all(row[0] == "ur2p1" for row in rows)
+        assert not any(row[0] == "ur2c1" for row in rows)
+    if not str(counts).startswith("span="):
+        assert not any(row[0] == "ur2b1" for row in rows)
     return rows
 
 
@@ -183,11 +185,18 @@ def counted(rows, kind):
     return [r for r in rows if r[:2] == ["ur2c1", kind]]
 
 
-def report(session, rows, valid=True, paths=False):
+def span_totals(rows, lo):
+    buckets = [r for r in rows if r[:2] == ["ur2b1", "span"] and int(r[6], 16) == lo]
+    assert buckets and all(len(r) == 21 and int(r[4]) <= int(r[5]) for r in buckets)
+    assert all(a[5] == b[4] for a, b in zip(buckets, buckets[1:]))
+    return [sum(map(int, column)) for column in zip(*(r[8:] for r in buckets))]
+
+
+def report(session, rows, valid=True, paths=False, extra=()):
     path = session / "counts.log"
     path.write_text("".join(" ".join(row) + "\n" for row in rows))
     script = Path(__file__).resolve().parents[3] / "scripts/unrosetta2-counts.py"
-    p = subprocess.run([sys.executable, "-B", script, path, "--top", "1"] +
+    p = subprocess.run([sys.executable, "-B", script, path, "--top", "1", *extra] +
                        (["--paths"] if paths else []),
                        capture_output=True, text=True, timeout=10)
     assert (p.returncode == 0) == valid, (p.stdout, p.stderr)
@@ -249,6 +258,27 @@ def check_counts(runner, session):
     assert hot[5:7] == hot[8:10] and int(hot[7]) == 256 * 59999
     assert int(hot[10]) == 256 * 59998 and int(hot[13]) == 256
 
+    # Direct links must reach the entry counter. The first iteration
+    # belongs to a preceding setup block even though its PC range overlaps.
+    pc = int(hot[5], 16)
+    n = 256 * 59999
+    rows = check(runner, session, "loop.macho", 0, f"span=1000-1004,{pc:x}-{pc+12:x}")
+    assert span_totals(rows, 0x1000) == [0] * 13
+    body = span_totals(rows, pc)
+    assert body[:3] == [n, n, 3 * n] and body[3] > body[2], body
+    assert all(value > 0 and value % n == 0 for value in body[4:8]), body
+    assert body[8:] == [n, 0, 0, 0, 0], body
+    assert f"hits={n} blocks={n} arm={3*n}" in report(session, rows, extra=["--spans"])
+    # A sample straddling input must not be prorated or counted twice.
+    record = next(r for r in rows if r[0] == "ur2b1" and int(r[8]))
+    sample = record[:4] + ["10", "20"] + record[6:]
+    later = record[:4] + ["20", "30"] + record[6:]
+    assert f"hits={record[8]} " in report(session, [sample, later],
+                                        extra=["--spans", "--interval-us", "15", "30"])
+    assert "incomplete block" in report(session, [record[:-1] + ["1"]], valid=False, extra=["--spans"])
+    rows = check(runner, session, "loop.macho", 0, f"span={pc:x}-{pc+12:x},{pc:x}-{pc+4:x}")
+    assert [r[-1] for r in rows if r[0] == "ur2b1"] == ["invalid-span"]
+
     path.write_bytes(branch_fixture())
     rows = check(runner, session, "loop.macho", 1, 1)
     total, = counted(rows, "total")
@@ -285,6 +315,12 @@ def check_counts(runner, session):
         summary = report(session, rows)
         assert "combined=200/400" in summary
         assert ("lower bounds" in summary) == (not detail)
+
+    # Static access counts are weighted by entries. Only tagged loads
+    # and stores actually visit the cold callback in this fixture.
+    start = min(int(r[5], 16) for r in counted(rows, "block"))
+    rows = check(runner, session, "loop.macho", 0, f"span={start:x}-{start+4096:x}")
+    assert span_totals(rows, start)[8:] == [200, 100, 200, 100, 0]
 
     path.write_bytes(fault_fixture())
     rows = check(runner, session, "loop.macho", 0, 1, status=4)
