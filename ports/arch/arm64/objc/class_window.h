@@ -20,6 +20,19 @@ class ClassWindow {
  public:
   struct CacheHints {
     uint64_t words[256]{};
+    // One translation per selector hash. Only a successful, checked
+    // lookup can set a tag. An address derived from the low 48 bits of
+    // the cache and a 16-bit index cannot equal UINT64_MAX.
+    uint64_t addresses[256];
+    uint64_t biases[256];
+    uint8_t populated = 0;
+    uint64_t direct = 0, trained = 0;
+    CacheHints() noexcept { invalidate(); }
+    void invalidate() noexcept {
+      std::memset(addresses, 0xff, sizeof(addresses));
+      std::memset(biases, 0, sizeof(biases));
+      populated = 0;
+    }
     uint64_t matches = 0;
     uint64_t misses = 0;
   };
@@ -52,8 +65,9 @@ class ClassWindow {
       std::fprintf(stderr, "ur2class1 hits=%" PRIu64 " misses=%" PRIu64 "\n",
                    state_.hits, state_.misses);
     if (trace_hints_ && hints_ && (hints_->matches || hints_->misses))
-      std::fprintf(stderr, "ur2hint1 matches=%" PRIu64 " misses=%" PRIu64 "\n",
-                   hints_->matches, hints_->misses);
+      std::fprintf(stderr, "ur2hint1 matches=%" PRIu64 " misses=%" PRIu64
+                           " direct=%" PRIu64 " trained=%" PRIu64 "\n",
+                   hints_->matches, hints_->misses, hints_->direct, hints_->trained);
   }
 
   State* state() noexcept { return enabled_ ? &state_ : nullptr; }
@@ -68,7 +82,8 @@ class ClassWindow {
   // stayed the same. A protect or alias promotion can retain both.
   class Lease {
    public:
-    Lease(ClassWindow& window, const Guest& guest) noexcept : state_(window.state()) {
+    Lease(ClassWindow& window, const Guest& guest) noexcept
+        : state_(window.state()), buckets_(state_ ? window.cache_hints() : nullptr) {
       if (!state_ || !guest.memory_consistent()) return;
       const auto va = state_->hint;
       constexpr auto limit = arch::arm64::kGuestAddressLimit;
@@ -88,11 +103,16 @@ class ClassWindow {
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
     ~Lease() {
+      // Even when the class window missed, buckets may have used the
+      // read table in this run. Never carry those host addresses over
+      // a protection change, remap, fork or switch of guest thread.
+      if (buckets_ && buckets_->populated) buckets_->invalidate();
       if (state_) state_->starts = state_->bias = state_->begin = 0;
     }
 
    private:
     State* state_;
+    CacheHints* buckets_;
   };
 
  private:

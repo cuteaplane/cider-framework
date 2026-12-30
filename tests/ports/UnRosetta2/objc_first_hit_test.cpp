@@ -71,6 +71,8 @@ struct Cases : Machine {
     std::memcpy(target + 0x100, probes, sizeof(probes));
     constexpr uint32_t round[]{0x1e67c020, svc};  // frinti d0,d1
     std::memcpy(target + 0x180, round, sizeof(round));
+    constexpr uint32_t replace[]{0xf9000064, 0xd61f0040};  // str x4,[x3]; br x2
+    std::memcpy(target + 0x1a0, replace, sizeof(replace));
     protect(imp, rx);
     start();
   }
@@ -103,14 +105,19 @@ struct Cases : Machine {
     return cpu;
   }
 
-  Result run(Cpu cpu, size_t budget) {
-    // No message send here writes guest memory. Snapshot each accessible
-    // data page including the bytes outside the probed bucket.
+  Result run(Cpu cpu, size_t budget, bool expect_store = false) {
+    // Check every accessible data page, including bytes outside the probe.
+    // Only the synthetic method at imp + 0x1a0 may write a cache word.
     constexpr uint64_t pages[]{object, cls, buckets, buckets + kPageSize};
     std::array<std::array<uint8_t, kPageSize>, std::size(pages)> before;
     for (size_t i = 0; i < std::size(pages); ++i)
       if (auto* p = guest.translate(pages[i], kPageSize, Read))
         std::memcpy(before[i].data(), p, kPageSize);
+    if (expect_store) {
+      assert(cpu.x[3] == slot || cpu.x[3] == slot + 8 || cpu.x[3] == cls + 16);
+      const size_t i = cpu.x[3] == cls + 16 ? 1 : 2;
+      put(before[i].data() + (cpu.x[3] - pages[i]), cpu.x[4]);
+    }
     const auto r = engine->run(guest, cpu, budget);
     for (size_t i = 0; i < std::size(pages); ++i)
       if (auto* p = guest.translate(pages[i], kPageSize, Read))
@@ -418,7 +425,42 @@ struct Cases : Machine {
     constexpr auto other = buckets + kPageSize;
     static_assert(index(selector, 255) == index(second, 255));
     static_assert(index(selector, mask) != 0);
-    auto cpu = prepare();
+    // Two sends in one JIT run. The first method replaces itself and
+    // dispatches again with the same selector and class cache word.
+    // A cached IMP would re-enter the first method instead of taking SVC.
+    auto cpu = prepare(selector, imp + 0x1a0);
+    cpu.fpcr = 0;
+    cpu.x[2] = entry;
+    cpu.x[3] = slot;
+    cpu.x[4] = imp;
+    const auto changed = run(cpu, 43, true);
+    assert(changed.stop == RunStop::Syscall && changed.pc == imp + 4);
+    protect(buckets, 0);
+    assert(run(cpu, 20).stop == RunStop::Fault);
+    protect(buckets, rw);
+
+    // Same selector, different bucket page before returning to the
+    // scheduler. A hash-only hit would read the old, still accessible page.
+    store(other, imp + 8);
+    store(other + 8, selector);
+    store(slot, imp + 0x1a0);
+    cpu.x[3] = cls + 16;
+    cpu.x[4] = other;
+    assert(run(cpu, 43, true).pc == imp + 12);
+    store(cls + 16, buckets | (mask << 48));
+    protect(other, 0);
+    assert(run(cpu, 43, true).stop == RunStop::Fault);
+    protect(other, rw);
+
+    // A translation hit must also reload the live selector. The first
+    // slot now collides and the previous slot contains the new method.
+    store(cls + 16, buckets | (mask << 48));
+    store(slot - 16, imp + 12);
+    store(slot - 8, selector);
+    cpu.x[3] = slot + 8;
+    cpu.x[4] = second;
+    assert(run(cpu, 49, true).pc == imp + 16);
+    cpu = prepare();
     cpu.fpcr = 0;
     store(cls + 64 + 16, other | (mask << 48));
     const auto alternate = other + index(second, mask) * 16;

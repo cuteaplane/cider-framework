@@ -15,7 +15,7 @@
 +#endif
  #include <optional>
  #include <tuple>
-@@ -435,4 +441,384 @@
+@@ -435,4 +441,417 @@
  #undef Axx
 
 +// 26B131, slide zero. Only use the executing address space's code reader.
@@ -244,6 +244,7 @@
 +    if (hints) {
 +        code.movzx(mask.cvt32(), index.cvt8());
 +        code.mov(bias, reinterpret_cast<u64>(hints));
++        if (view) code.lea(imp, ptr[bias + mask * 8]);
 +        code.mov(sel, qword[bias + mask * 8 + offsetof(Hints, words)]);
 +        code.cmp(sel, table);
 +        code.jne(retrain, code.T_NEAR);
@@ -263,10 +264,29 @@
 +    code.shr(index.cvt32(), 4);
 +    code.mov(reg(11), mask);
 +    code.mov(reg(12), index);
-+    code.test(base.cvt8(), 15);
-+    code.jnz(pair_check, code.T_NEAR);
-+    code.L(pair_lookup);
-+    lookup(base, pair_slow);
++#ifdef CIDER_DYNARMIC_OBJC_WINDOW
++    // The hash can collide. Compare the entire recomputed guest VA,
++    // never just the selector or cache word. Only a previous checked
++    // pair in this JIT run grants access to both words. Keep the same
++    // bias register live for same-page collision probes.
++    Xbyak::Label trained, different;
++    if (view && hints) {
++        code.mov(bias, qword[imp + offsetof(Hints, biases)]);
++        code.cmp(base, qword[imp + offsetof(Hints, addresses)]);
++        code.jne(different, code.T_NEAR);
++        if (window->tracing_hints()) {
++            code.mov(sel, reinterpret_cast<u64>(hints));
++            code.inc(qword[sel + offsetof(Hints, direct)]);
++        }
++        code.L(trained);
++    } else
++#endif
++    {
++        code.test(base.cvt8(), 15);
++        code.jnz(pair_check, code.T_NEAR);
++        code.L(pair_lookup);
++        lookup(base, pair_slow);
++    }
 +    const auto address = bias + base;
 +    code.mov(sel, qword[address + 8]);
 +    code.mov(imp, qword[address]);
@@ -323,10 +343,23 @@
 +    }
 +
 +#ifdef CIDER_DYNARMIC_OBJC_WINDOW
++    if (view && hints) {
++        code.L(different);
++        code.test(base.cvt8(), 15);
++        code.jnz(pair_check, code.T_NEAR);
++        code.L(pair_lookup);
++        lookup(base, pair_slow);
++        code.mov(qword[imp + offsetof(Hints, biases)], bias);
++        code.mov(qword[imp + offsetof(Hints, addresses)], base);
++        code.mov(sel, reinterpret_cast<u64>(hints));
++        code.mov(byte[sel + offsetof(Hints, populated)], 1);
++        if (window->tracing_hints()) code.inc(qword[sel + offsetof(Hints, trained)]);
++        code.jmp(trained, code.T_NEAR);
++    }
 +    if (hints) {
 +        code.L(retrain);
 +        // R9 still holds the word we actually read. Do not reload it
-+        // or retain a selector, IMP, host page bias or branch target.
++        // or retain a selector, IMP or branch target in the prediction.
 +        code.mov(qword[bias + mask * 8 + offsetof(Hints, words)], table);
 +        if (window->tracing_hints()) code.inc(qword[bias + offsetof(Hints, misses)]);
 +        code.jmp(use_cache, code.T_NEAR);

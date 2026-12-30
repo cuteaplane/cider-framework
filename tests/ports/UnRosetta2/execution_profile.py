@@ -368,6 +368,10 @@ def check_cache_hints(runner):
         for row in rows:
             fields = dict(field.split("=") for field in row.split()[1:])
             assert int(fields["matches"]) and int(fields["misses"]), row
+            # Separate JIT runs cannot train each other. The replacement
+            # case sends twice before exiting, so direct reuse must occur.
+            assert (int(fields["direct"]) > 0) == (window == "1"), row
+            assert (int(fields["trained"]) > 0) == (window == "1"), row
         print(window, p.stdout.strip(), *rows)
     return 0
 
