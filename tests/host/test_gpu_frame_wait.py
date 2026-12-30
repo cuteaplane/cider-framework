@@ -25,6 +25,76 @@ READY = f"22 6 pready 1229210448 {SEQ}"
 
 
 class FrameWaitTest(unittest.TestCase):
+    def test_rpc_partition_without_device_trace(self):
+        data = REPORT([FRAME, REPLY], [BOOT], timeline=True)
+        d = data["timeline"][0]["intervals_ns"]
+        self.assertEqual(d["rpc_edges"], 22)
+        self.assertEqual(d["rpc_edges"], d["call_to_start"] + d["end_to_rpc_return"])
+        self.assertEqual(d["rpc_outside_wait"], sum(d[k] for k in (
+            "rpc_edges", "start_to_locked", "locked_to_post", "observed_to_end")))
+        self.assertEqual(d["entry_to_rpc_return"],
+                         d["entry_to_call"] + d["rpc_outside_wait"] + d["post_to_observed"])
+        self.assertNotIn("adjacent_lane_ms", data)
+
+    def test_adjacent_lane_surface_and_dependency_evidence(self):
+        lane = (" lane_pid=1 lane_tid=2 entry_cpu_ns=1 return_cpu_ns=8"
+                " engine_ns=0 engine_cpu_ns=0 compile_ns=0 runs=0")
+        first = BOOT + lane
+        second = BOOT.replace("swap_id=7", "swap_id=8").replace(
+            "entry_ns=1 call_ns=9 return_ns=101", "entry_ns=110 call_ns=119 return_ns=205")
+        second += lane.replace("entry_cpu_ns=1 return_cpu_ns=8", "entry_cpu_ns=14 return_cpu_ns=18")
+        later = FRAME.replace(str(SEQ), str(SEQ+1)).replace("swap_id=7", "swap_id=8").replace(
+            "10,11,12,15,60,70,80", "120,121,122,125,170,180,190")
+        reply = f"frame-reply: seq={SEQ+1} kind=idcp seen_ns=165 notify_ns=168"
+        host = [FRAME, REPLY, later, reply]
+        device = [f"126 1 r0take 6 {SEQ+1} {4 << 32}", f"127 2 r0job 6 {SEQ+1}",
+                  f"128 2 pqueue {SEQ+1} 0 0 0 0", f"129 2 r0jobdone {SEQ+1}",
+                  f"130 2 pcheck {SEQ+1} 1 0 0 0", f"131 2 pshow {SEQ+1}",
+                  f"132 2 pready 1229210448 {SEQ+1}", f"133 2 r0post 1229210448 {SEQ+1} 1"]
+        same = REPORT(host, [second, first], device)["adjacent_lane_ms"]["same_surface"]
+        self.assertEqual(same["return_to_entry"]["total_ns"], 9)
+        self.assertEqual(same["gap_thread_cpu"]["total_ns"], 6)
+        # The surface ID survives backing block replacement. Never infer
+        # registration reuse from the ID or a repeated writer sequence.
+        source = (f"frame-source: seq={SEQ} serial=1 cpu_gen=0 registrations=2 "
+                  "writer_queue=7 writer_seq=8 registered_ns=9")
+        later_source = source.replace(str(SEQ), str(SEQ + 1))
+        for record, name in [(later_source, "unchanged_counters_gap"),
+                             (later_source.replace("serial=1", "serial=2"), "reallocated_gap"),
+                             (later_source.replace("cpu_gen=0", "cpu_gen=1"), "changed_counters_gap"),
+                             (later_source.replace("registrations=2", "registrations=3"),
+                              "changed_counters_gap")]:
+            data = REPORT([record, *host, source], [second, first])
+            self.assertEqual(data["counts"]["matched_source"], 2)
+            self.assertEqual(data["adjacent_lane_ms"]["same_surface"][name]["total_ns"], 9)
+        key = "empty_queue_no_dependencies_rpc"
+        self.assertEqual(same[key]["total_ns"], 86)
+        device[2] = f"128 2 pqueue {SEQ+1} 0 1 0 0"
+        # A writer can already be ready at the first check.
+        self.assertNotIn(key, REPORT(host, [first, second], device)["adjacent_lane_ms"]["same_surface"])
+        other = [FRAME, REPLY, later.replace("surface=4", "surface=5"), reply]
+        changed = REPORT(other, [first, second.replace("surface=4", "surface=5")])
+        self.assertNotIn(key, changed["adjacent_lane_ms"]["changed_surface"])
+        interrupted = first.replace("entry_ns=1 call_ns=9 return_ns=101",
+                                    "entry_ns=102 call_ns=103 return_ns=104")
+        for boot, windows, extra in [
+                ([first, second], [(80, 81), (190, 191)], []),
+                ([first, second.replace("lane_tid=2", "lane_tid=3")], (), []),
+                ([first, interrupted, second], (), []),
+                ([first, second], (), [FRAME.replace(str(SEQ), "9").replace(",80 ", ",105 ")])]:
+            self.assertNotIn("adjacent_lane_ms", REPORT(host + extra, boot, windows=windows))
+
+    def test_ambiguous_source_does_not_hide_a_valid_reply(self):
+        source = (f"frame-source: seq={SEQ} serial=1 cpu_gen=0 registrations=2 "
+                  "writer_queue=7 writer_seq=8 registered_ns=9")
+        for lines, reason in [([source, source], "duplicate_source"),
+                              ([source.replace("serial=1", "serial=0")], "malformed_source"),
+                              ([source.replace("registered_ns=9", "registered_ns=16")],
+                               "registration_after_post")]:
+            data = REPORT([FRAME, REPLY, *lines], timeline=True)
+            self.assertEqual(data["counts"][reason], 1)
+            self.assertNotIn("source", data["timeline"][0])
+
     def test_present_checks_partition_the_wait_and_keep_writer_identity(self):
         device = DEVICE + [f"18 2 pqueue {SEQ} 1 2 1 1",
                            f"20 3 pcheck {SEQ} 1 1 0 0",

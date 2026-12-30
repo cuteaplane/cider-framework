@@ -335,6 +335,19 @@ each distribution's `n`. Older logs can lack entire stages.
   taking the present lock. `frame-reply:` supplies `seen_ns` under that lock
   and `notify_ns` before notification. The vector is shared. Coverage
   establishes visibility, without identifying the cause of the interrupt.
+* For a cached surface, `frame-source:` records its backing block serial,
+  CPU generation and last GPU write registration at post time. Match by
+  present sequence even when lines arrive out of order. The registration
+  timestamp can predate several presents. It does not measure GPU duration.
+  Unchanged counters alone cannot establish that pixels are identical.
+* `adjacent_lane_ms` measures the interval from one RPC return to the next
+  SwapEnd entry on the same executor. Both the host requests and guest
+  SwapEnds must be consecutive within a selected interval. For repeated
+  surface IDs, the report separates changed counters, unchanged counters
+  and backing block replacement when both snapshots are available.
+  `rpc_edges` sums the time before and after the host request inside the
+  synchronous call. `rpc_outside_wait` also includes host work outside
+  the post-to-observation interval. These two measurements overlap.
 * The optional device breakdown follows the pinned Vulkan backend's
   `r0take` → `r0job` → `r0jobdone` → matching `r0post` for display 0.
   `take_to_job` includes queueing for the present worker. `job` covers its

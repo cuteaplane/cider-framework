@@ -5,6 +5,10 @@
 Optionally join the same run's REIMS_VGPU_TRACE and translated boot.log.
 All stages use Linux CLOCK_MONOTONIC. Output is JSON, with durations in ms
 and optional per-frame timestamps and intervals in ns.
+rpc_edges includes scheduling and host work outside the frame stamps.
+rpc_outside_wait includes those edges. Neither measures pure IPC cost.
+Adjacent samples charge only the second call. A reused surface ID and
+an empty writer list cannot establish that pixels are unchanged.
 """
 
 import argparse
@@ -23,6 +27,8 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 ledger = SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/unrosetta2-frame-report.py")))
 RING = re.compile(r"(?:^|\s)frame-ring:\s*")
+SOURCE = re.compile(r"(?:^|\s)frame-source:\s*")
+SOURCE_FIELDS = ("serial", "cpu_gen", "registrations", "writer_queue", "writer_seq", "registered_ns")
 RING_FIELDS = ("irq_ns", "service_ns", "read_ns", "dispatch_ns")
 PRESENT, COMPLETE, IDCP = 6, 256, 0x49444350  # reims_graphics_wire.h, Host::kPresentCopied
 REPLY_TYPES = {IDCP: "idcp", COMPLETE: "complete"}
@@ -37,9 +43,21 @@ def unique(table, key, value, counts, error):
     table[key] = value
 
 
-def host_lines(lines, rings, counts):
+def host_lines(lines, rings, sources, counts):
     for line in lines:
-        yield line  # The ledger ignores frame-ring. Preserve its diagnostic line numbers.
+        yield line  # Preserve the ledger's diagnostic line numbers.
+        marker = SOURCE.search(line)
+        if marker:
+            try:
+                fields = ledger.fields_of(line, marker)
+                seq = ledger.uint(fields["seq"])
+                row = {k: ledger.uint(fields[k]) for k in SOURCE_FIELDS}
+                if not seq or not row["serial"] or bool(row["registrations"]) != bool(row["registered_ns"]):
+                    raise ValueError
+                unique(sources, seq, row, counts, "duplicate_source")
+            except (ValueError, KeyError):
+                counts["malformed_source"] += 1
+            continue
         marker = RING.search(line)
         if not marker:
             continue
@@ -195,6 +213,14 @@ def split(frame, rings, events, counts):
         counts["matched_swap_end"] += 1
         result["adapter"] = call
         durations["entry_to_rpc_return"] = call["return_ns"] - call["entry_ns"]
+        outbound = frame["start_ns"] - call["call_ns"]
+        inbound = call["return_ns"] - frame["end_ns"]
+        durations.update(entry_to_call=call["call_ns"] - call["entry_ns"],
+                         call_to_start=outbound, end_to_rpc_return=inbound,
+                         rpc_edges=outbound + inbound,
+                         start_to_locked=locked - frame["start_ns"],
+                         locked_to_post=post - locked, observed_to_end=frame["end_ns"] - observed,
+                         rpc_outside_wait=call["return_ns"] - call["call_ns"] - (observed - post))
     notify = reply["notify_ns"]
     if seen <= notify <= observed:
         durations.update(seen_to_notify=notify - seen, notify_to_observed=observed - notify)
@@ -299,9 +325,46 @@ def shares(rows):
             for key, total in totals.items() if key != "entry_to_rpc_return"}
 
 
+def adjacent_sample(groups, previous, row):
+    """Require consecutive host requests AND consecutive SwapEnds on one lane."""
+    if not previous or not row or previous.get("drag_index") != row.get("drag_index"):
+        return
+    a, b = previous.get("adapter"), row.get("adapter")
+    if not a or not b or previous["seq"] >= row["seq"] or a["return_ns"] > b["entry_ns"]:
+        return
+    gap = ledger.lane_gap(a, b)
+    if gap is None:
+        return
+    group = "same_surface" if previous["surface"] == row["surface"] else "changed_surface"
+    times = groups[group]
+    interval = b["entry_ns"] - a["return_ns"]
+    times["return_to_entry"].append(interval)
+    before, after = previous.get("source"), row.get("source")
+    if before and after and group == "same_surface":
+        if before["serial"] != after["serial"]:
+            times["reallocated_gap"].append(interval)
+        elif before == after:
+            times["unchanged_counters_gap"].append(interval)
+        else:
+            times["changed_counters_gap"].append(interval)
+    if "cpu" in gap:
+        times["gap_thread_cpu"].append(gap["cpu"]["thread_cpu"])
+    for name in ("engine", "outside_engine", "compile"):
+        if "engine" in gap:
+            times["gap_" + name].append(gap["engine"][name])
+    durations = row["intervals_ns"]
+    for name in ("entry_to_rpc_return", "rpc_edges", "post_to_observed", "check_writer"):
+        if name in durations:
+            times[name].append(durations[name])
+    if "readiness" in row:
+        ready = row["readiness"]
+        if not ready["ahead"] and not ready["writers"] and not ready["fill"] and not ready["signal"]:
+            times["empty_queue_no_dependencies_rpc"].append(b["return_ns"] - b["call_ns"])
+
+
 def report(host, boot=(), device=None, windows=(), timeline=False):
-    rings, counts = {}, Counter()
-    frames, records, _ = ledger.read_log(host_lines(host, rings, counts), None, None, boot)
+    rings, sources, counts = {}, {}, Counter()
+    frames, records, _ = ledger.read_log(host_lines(host, rings, sources, counts), None, None, boot, adjacent=True)
     if windows:
         frames = ledger.select_drags(frames, "end_ns", windows)
     candidates = [f for f in frames if f["surface"] and ledger.confirmed(f)]
@@ -312,8 +375,22 @@ def report(host, boot=(), device=None, windows=(), timeline=False):
         events = device_stages(device, {f["seq"] for f in candidates}, counts)
     samples = defaultdict(lambda: defaultdict(list))
     rows, paired = [], []
-    for frame in candidates:
+    groups = defaultdict(lambda: defaultdict(list))
+    previous = None
+    for frame in frames:
+        if not frame["surface"] or not ledger.confirmed(frame):
+            previous = None
+            continue
         row = split(frame, rings, None if events is None else events.get(frame["seq"], {}), counts)
+        source = sources.get(frame["seq"])
+        if row and source:
+            if source["registered_ns"] <= frame["posted_ns"]:
+                row["source"] = source
+                counts["matched_source"] += 1
+            else:
+                counts["registration_after_post"] += 1
+        adjacent_sample(groups, previous, row)
+        previous = row
         if row:
             for key, duration in row["intervals_ns"].items():
                 samples[row["kind"]][key].append(duration)
@@ -324,6 +401,10 @@ def report(host, boot=(), device=None, windows=(), timeline=False):
     result = dict(records=records, counts=counts, wait_ms={
         kind: {key: ledger.distribution(values) for key, values in stages.items()}
         for kind, stages in samples.items()})
+    if groups:
+        result["adjacent_lane_ms"] = {
+            group: {key: dict(ledger.distribution(values), total_ns=sum(values))
+                    for key, values in stages.items()} for group, stages in groups.items()}
     if paired:
         paired.sort(key=lambda r: r["entry_to_rpc_return"], reverse=True)
         tail = (len(paired) + 9) // 10
