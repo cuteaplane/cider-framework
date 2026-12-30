@@ -6,6 +6,7 @@
 #include "upstream/threads/guest_thread_directory.h"
 #include "upstream/threads/ulock_completion_abi.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -156,6 +157,12 @@ class Scheduler {
   std::optional<uint64_t> next_deadline() const {
     return waits_.deadline_floor ? directory_.next_deadline() : std::nullopt;
   }
+  // Wake/cancel may leave the floor too early, never too late. Scan
+  // only if a deadline could shorten this idle interval.
+  uint64_t idle_until(uint64_t poll_at) const {
+    if (!waits_.deadline_floor || waits_.deadline_floor >= poll_at) return poll_at;
+    return std::min(poll_at, directory_.next_deadline().value_or(poll_at));
+  }
   size_t wake_semaphore(uint32_t name, bool all) {
     expire_waits();
     const auto key = directory_.key_from_validated_address({name, 1, kSemaphoreDomain});
@@ -257,7 +264,7 @@ class Scheduler {
   };
   // Conservative hints for the three scans at a stopped guest boundary.
   // Only park_wait can add a wait. Wake/cancel may leave stale positives,
-  // so the idle caller always gets its actual deadline from the directory.
+  // so only the directory can supply a precise deadline.
   struct WaitHints {
     uint64_t deadline_floor = 0;  // zero rules out any pending deadline
     bool private_words = false;

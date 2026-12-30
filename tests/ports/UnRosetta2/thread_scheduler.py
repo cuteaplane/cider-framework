@@ -431,11 +431,15 @@ void virtual_waits() {
   CHECK(parking.kind==t::BoundaryKind::Resume && parking.switched &&
         f.state.thread_port==kChildPort);
   CHECK(f.state.scheduler.next_deadline()==1300);
+  CHECK(f.state.scheduler.idle_until(1299)==1299);
+  CHECK(f.state.scheduler.idle_until(1300)==1300);
+  CHECK(f.state.scheduler.idle_until(1301)==1300);
   // Child wakes the guest-local word, no invented successful wait on the
   // second wake. The waiting CPU gets the exact result only at restoration.
   f.put<uint32_t>(kMask,0x11);
   CHECK(!f.call(B_ulock_wake,{1,kMask}).err);
   CHECK(f.call(B_ulock_wake,{1,kMask}).err==d::ENOENT_);
+  CHECK(f.state.scheduler.idle_until(1400)==1400);  // stale floor after wake
   CHECK(f.boundary(true).switched && f.state.thread_port==kMainPort);
   CHECK(f.cpu.x[0]==0 && f.cpu.x[1]==0 && !(f.cpu.nzcv&carry) &&
         f.cpu.pc==main.pc && f.cpu.q==main.q);
@@ -446,6 +450,7 @@ void virtual_waits() {
   auto idle=f.park(f.call(B_ulock_wait,{1,kMask,0x11,20}));
   CHECK(idle.kind==t::BoundaryKind::Idle && f.state.scheduler.live_count()==2 &&
         f.state.scheduler.next_deadline()==340);
+  CHECK(f.state.scheduler.idle_until(600)==340);
   fake_counter=339;
   CHECK(f.resume_idle().kind==t::BoundaryKind::Idle);
   fake_counter=340;
@@ -808,6 +813,8 @@ void mixed_waits() {
   // An early wake leaves a suspended completion, not an active deadline.
   CHECK(!scheduler.change_suspend_count(kChildPort + 1, true));
   CHECK(scheduler.wake_semaphore(7, false) == 1 && scheduler.next_deadline() == 200);
+  CHECK(scheduler.idle_until(175) == 175);  // ignore the stale earlier semaphore
+  CHECK(scheduler.idle_until(225) == 200);  // preserve the next genuine timeout
   const int before = polls;
   for (auto now : {149, 150, 199}) {
     fake_counter = now;
@@ -839,17 +846,17 @@ uint64_t cpu_ns() {
 
 void benchmark() {
   fake_counter = 100;
-  enum Mode { runnable, semaphore, timer, queue, mixed };
+  enum Mode { runnable, semaphore, timer, queue, mixed, idle };
   for (size_t count : {size_t{1}, size_t{16}, t::Scheduler::kMaxThreads}) {
-    for (auto mode : {runnable, semaphore, timer, queue, mixed}) {
+    for (auto mode : {runnable, semaphore, timer, queue, mixed, idle}) {
       if (count == 1 && mode != runnable) continue;
       Fixture f;
       f.enable(true);
       add_children(f, count - 1);
-      // Keep one runnable CPU. Mixed includes a private word, an ordinary
+      // Keep one runnable CPU except during idle. Mixed includes a private word, an ordinary
       // queue and timed semaphores. No host clock or actual I/O in the polls.
       for (size_t i = 1; mode != runnable && i < count; ++i) {
-        const uint64_t deadline = mode == timer || mode == mixed ? 200 : 0;
+        const uint64_t deadline = mode == timer || mode == mixed || mode == idle ? 200 : 0;
         t::Result wait{.deferred=t::DeferredWait{{42,1,t::kSemaphoreDomain},deadline}};
         if ((mode == queue || mode == mixed) && i == 1) {
           auto poll = std::make_shared<t::OrdinaryQueuePoll>();
@@ -860,16 +867,25 @@ void benchmark() {
         }
         CHECK(f.park(wait).switched);
       }
+      if (mode == idle)
+        CHECK(f.park({.deferred=t::DeferredWait{{42,1,t::kSemaphoreDomain},200}}).kind ==
+              t::BoundaryKind::Idle);
       constexpr size_t iterations = 30'000;
       std::array<uint64_t,7> times{};
       for (auto& elapsed : times) {
         const auto start = cpu_ns();
-        for (size_t i = 0; i < iterations; ++i)
-          CHECK(f.boundary(true).kind == t::BoundaryKind::Resume);
+        for (size_t i = 0; i < iterations; ++i) {
+          if (mode == idle) {
+            CHECK(f.state.scheduler.idle_until(150) == 150);
+            CHECK(f.resume_idle().kind == t::BoundaryKind::Idle);
+          } else {
+            CHECK(f.boundary(true).kind == t::BoundaryKind::Resume);
+          }
+        }
         elapsed = cpu_ns() - start;
       }
       std::sort(times.begin(), times.end());
-      constexpr const char* names[] = {"runnable","semaphore","timer","queue","mixed"};
+      constexpr const char* names[] = {"runnable","semaphore","timer","queue","mixed","idle"};
       std::cout << count << " threads " << names[mode] << " "
                 << double(times[times.size()/2]) / iterations << " ns/boundary\n";
     }

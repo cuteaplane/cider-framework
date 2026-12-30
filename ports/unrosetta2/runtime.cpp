@@ -4415,7 +4415,6 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
     bool first_poll = true;
     uint64_t trim_at = 0;
     while (boundary.kind == thread::BoundaryKind::Idle) {
-      const auto deadline = state.scheduler.next_deadline();
       // Bound the host sleep, not the guest timeout. Even a long timed
       // wait must not prevent a Mach or workqueue event from waking its owner.
       const auto now = counter_ticks();
@@ -4439,10 +4438,9 @@ int run_machine(std::unique_ptr<Guest> guest, RuntimeServices& services,
         state.scheduler.trace_parked(*guest, process.pid);
         next_park_trace = now + 3 * kCounterHz;
       }
-      if (!deadline || *deadline > now) {
+      const auto until = state.scheduler.idle_until(now + kCounterHz / 500);
+      if (until > now) {
         upstream::threads::WorkqueueWait wake;
-        const uint64_t poll_at = now + kCounterHz / 500;
-        const auto until = deadline ? std::min(*deadline, poll_at) : poll_at;
         if (!poll_idle_workloops(*guest, state, std::exchange(first_poll, false)) &&
             !runtime_wait::idle_wait_until(until, [&](const timespec& ts) {
               const int err = wake.wait_until(ts);
