@@ -289,6 +289,25 @@ int main() {
   assert(h.call(SendMsg|ReceiveMsg|ReceiveTimeout,m,port,1,1)==i::MACH_MSG_SUCCESS);
   h.received(Receive,102); assert(h.get<Message>(Send)==m && !queued(port));
 
+  // A complete header at the mapping edge does not make the body readable.
+  // Reject before publishing a message or writing the receive buffer.
+  constexpr uint64_t edge = Base + 6 * Page - 24;
+  assert(h.memory.copy_out(edge,&m,24,h.error)==S::ok);
+  h.put(Receive,sentinel);
+  h.put(Vectors,Vector{edge,Receive,sizeof(Message),Capacity});
+  assert(h.call(SendMsg|ReceiveMsg|ReceiveTimeout,m,port,1,1)==1);  // KERN_INVALID_ADDRESS
+  assert((!queued(port) && h.get<std::array<uint8_t,Capacity>>(Receive)==sentinel));
+
+  // Both legacy traps still source the header from guest memory. The
+  // request straddles two mappings and carries no register-side header.
+  for (int trap : {31,32}) {
+    m = h.prepare(port,200+trap);
+    const std::array<uint64_t,8> args{Send,SendMsg,sizeof(Message)};
+    assert(r::mach::dispatch(h.guest,h.state,trap,args.data())==i::MACH_MSG_SUCCESS);
+    assert(h.receive(port)==i::MACH_MSG_SUCCESS && !queued(port));
+    h.received(Receive,m.id);
+  }
+
   // Send-only and receive-only, without a receive-side interpretation of the
   // send vector's size. No message is implicitly replayed.
   m = h.prepare(port,103);

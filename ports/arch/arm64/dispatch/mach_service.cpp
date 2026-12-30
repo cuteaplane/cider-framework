@@ -199,11 +199,13 @@ uint64_t forward_message(Guest& guest, const State& state, int trap, const uint6
       return idroid::ipc::MACH_SEND_INVALID_HEADER;
   }
 
-  uint32_t header[6]{};
-  if ((msg.options & 1) && msg.send_size >= sizeof header) {
-    if (memory.copy_in(header, msg.buf, sizeof header, error) != api::VmStatus::ok)
-      return kKernInvalidAddress;
+  if ((msg.options & 1) && msg.send_size >= 6 * sizeof(uint32_t)) {
+    // mach_msg2 passes the header in registers. The full send range was
+    // checked above and shared IPC snapshots it before transferring rights.
     if (trap != kTrapMachMsg2) {
+      uint32_t header[6];
+      if (memory.copy_in(header, msg.buf, sizeof header, error) != api::VmStatus::ok)
+        return kKernInvalidAddress;
       msg.bits = header[0];
       msg.remote = header[2];
       msg.local = header[3];
