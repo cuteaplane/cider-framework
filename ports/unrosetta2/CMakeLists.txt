@@ -203,6 +203,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     # Keep the checked callback and its fault exit together after instrumentation.
     list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-thunks.patch")
     list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-regalloc.patch")
+    list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-exclusive-read.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
     foreach(_file IN LISTS _files)
       configure_file("${dynarmic_SOURCE_DIR}/src/dynarmic/${_file}"
@@ -375,6 +376,8 @@ if(CIDER_BUILD_TESTS)
     cider_add_arm_synthetic_test(unrosetta2_branch_budget
       "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/branch_budget_test.cpp")
     if(_x64_sources)
+      cider_add_arm_synthetic_test(unrosetta2_engine_pair
+        "${CIDER_REPO_ROOT}/tests/ports/UnRosetta2/engine_pair_test.cpp")
       add_test(NAME unrosetta2_compact_dispatch COMMAND unrosetta2_branch_budget)
       set_tests_properties(unrosetta2_compact_dispatch PROPERTIES
         ENVIRONMENT "CIDER_COMPACT_DISPATCH=1" TIMEOUT 30)

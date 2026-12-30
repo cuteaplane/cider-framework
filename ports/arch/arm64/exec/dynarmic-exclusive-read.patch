@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Copyright (c) 2018, 2022 MerryMage
+
+--- a/dynarmic/interface/A64/config.h
++++ b/dynarmic/interface/A64/config.h
+@@ -92,4 +92,7 @@
+ struct UserCallbacks {
+     virtual ~UserCallbacks() = default;
++
++    // Invoked before taking the global monitor in the callback backend.
++    virtual void BeforeExclusiveRead() {}
+
+     // All reads through this callback are 4-byte aligned.
+--- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -447,4 +447,13 @@
+ }
+
++namespace {
++template<class Config>
++void BeforeExclusiveRead(Config& conf) {
++    if constexpr (requires { conf.callbacks->BeforeExclusiveRead(); }) {
++        conf.callbacks->BeforeExclusiveRead();
++    }
++}
++}  // namespace
++
+ template<std::size_t bitsize, auto callback>
+ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -466,4 +475,5 @@
+         code.CallLambda(
+             [](AxxUserConfig& conf, Axx::VAddr vaddr) -> T {
++                BeforeExclusiveRead(conf);
+                 return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
+                     return (conf.callbacks->*callback)(vaddr);
+@@ -486,4 +496,5 @@
+         code.CallLambda(
+             [](AxxUserConfig& conf, Axx::VAddr vaddr, Vector& ret) {
++                BeforeExclusiveRead(conf);
+                 ret = conf.global_monitor->ReadAndMark<Vector>(conf.processor_id, vaddr, [&]() -> Vector {
+                     return (conf.callbacks->*callback)(vaddr);

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Design reference: teamCreating/wsm (x86sim/dynarmic A64 callbacks, 24 MHz
-// counter, single-CPU exclusive monitor and an inline page table for writable
+// counter, exclusive monitor and an inline page table for writable
 // guest pages). WSM's Rust bridge is replaced by direct C++ callbacks.
 
-#include "backend.h"
+#include "dynarmic_pair.h"
 #ifdef CIDER_DYNARMIC_OBJC_WINDOW
 #include "arch/arm64/objc/class_window.h"
 #endif
@@ -32,7 +32,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -217,13 +219,75 @@ bool compare_half(a64::Jit& jit, uint32_t insn) {
   return true;
 }
 
+// A CAS alone cannot tell an unchanged word from an intervening store
+// followed by restoration. Quiesce only the other CPU of this VM before
+// LDXR, outside Dynarmic's monitor lock. A second upgrader must stop
+// counting as a reader before waiting. Never hold the mutex in guest code.
+class PairGate {
+ public:
+  void enter(a64::Jit* cpu) {
+    std::unique_lock lock(mutex_);
+    ready_.wait(lock, [&] { return !writer_ && !waiting_; });
+    // Resume a budget-split LDXR only if no peer entered since it stopped.
+    if (reservation_ == cpu) {
+      writer_ = cpu;
+    } else {
+      cpu->ClearExclusiveState();
+      reservation_ = nullptr;
+    }
+    ++active_;
+  }
+
+  void reserve(a64::Jit* cpu) {
+    std::unique_lock lock(mutex_);
+    if (writer_ == cpu) return;
+    --active_;
+    ++waiting_;
+    ready_.wait(lock, [&] { return !active_; });
+    --waiting_;
+    ++active_;
+    writer_ = cpu;
+  }
+
+  void leave(a64::Jit* cpu, bool retain) {
+    std::lock_guard lock(mutex_);
+    --active_;
+    if (writer_ == cpu) {
+      writer_ = nullptr;
+      reservation_ = retain ? cpu : nullptr;
+    }
+    ready_.notify_all();
+  }
+
+  struct Lease {
+    PairGate& gate;
+    a64::Jit* cpu;
+    bool retain = false;
+    Lease(PairGate& gate, a64::Jit* cpu) : gate(gate), cpu(cpu) { gate.enter(cpu); }
+    ~Lease() { gate.leave(cpu, retain); }
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+  };
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  unsigned active_ = 0;
+  unsigned waiting_ = 0;
+  a64::Jit* writer_ = nullptr;
+  a64::Jit* reservation_ = nullptr;
+};
+
+using Jits = std::array<a64::Jit*, 2>;
+
 class Callbacks final : public a64::UserCallbacks
 #ifdef CIDER_DYNARMIC_OBJC_WINDOW
                       , public objc::ClassWindow
 #endif
 {
  public:
-  Callbacks(Guest& guest, void** table) : guest_(guest), table_(table) {}
+  Callbacks(Guest& guest, void** table, const Jits& cpus)
+      : guest_(guest), table_(table), cpus_(cpus) {}
 
   // No guest mapping changes while a quantum executes. A fresh tag
   // invalidates every previous host pointer at the next entry.
@@ -236,9 +300,20 @@ class Callbacks final : public a64::UserCallbacks
   }
 
   a64::Jit* jit = nullptr;
+  PairGate* gate = nullptr;
+  bool reserved = false;
+
+#ifdef CIDER_DYNARMIC_SPLIT_TABLES
+  void BeforeExclusiveRead() override {
+    if (gate) {
+      gate->reserve(jit);
+      reserved = true;
+    }
+  }
+#endif
   const char* fault = nullptr;
   char fault_storage[128]{};
-  uint64_t fault_pc = 0;
+  std::optional<uint64_t> fault_pc;
   uint64_t ticks = kInstructionLimit;
 
   std::optional<uint32_t> MemoryReadCode(uint64_t address) override {
@@ -370,10 +445,15 @@ class Callbacks final : public a64::UserCallbacks
 
   void InstructionCacheOperationRaised(a64::InstructionCacheOperation op,
                                        uint64_t address) override {
-    if (op == a64::InstructionCacheOperation::InvalidateByVAToPoU)
-      jit->InvalidateCacheRange(address & ~uint64_t{63}, 64);
-    else
-      jit->ClearCache();
+    // Invalidation requests are synchronized by each JIT. Do not touch
+    // the other CPU's registers here. It can still be executing.
+    for (auto* cpu : cpus_) {
+      if (!cpu) continue;
+      if (op == a64::InstructionCacheOperation::InvalidateByVAToPoU)
+        cpu->InvalidateCacheRange(address & ~uint64_t{63}, 64);
+      else
+        cpu->ClearCache();
+    }
   }
 
   void AddTicks(uint64_t elapsed) override { ticks -= std::min(ticks, elapsed); }
@@ -383,6 +463,7 @@ class Callbacks final : public a64::UserCallbacks
  private:
   Guest& guest_;
   void** table_;
+  const Jits& cpus_;
 
   struct ReadPage {
     uint64_t tag;
@@ -429,7 +510,13 @@ class Callbacks final : public a64::UserCallbacks
             static_assert(count && kPageSize == (count << kFastPageShift));
             if (table_ && first <= kFastEntries - count) {
               const uintptr_t bias = reinterpret_cast<uintptr_t>(base) - (va - offset);
-              std::fill_n(table_ + first, count, reinterpret_cast<void*>(bias));
+              // Two CPUs may fault in the same read slot. The x64 emitter
+              // reads one aligned pointer. The mapping is fixed until both
+              // CPUs stop, so concurrent fills always publish the same bias.
+              static_assert(std::atomic_ref<void*>::is_always_lock_free);
+              for (size_t i = 0; i < count; ++i)
+                std::atomic_ref<void*>(table_[first + i]).store(
+                    reinterpret_cast<void*>(bias), std::memory_order_relaxed);
             }
           }
           transfer(base + offset, data, size);
@@ -473,28 +560,39 @@ class Callbacks final : public a64::UserCallbacks
   }
 
   template <class T> bool exclusive(uint64_t address, T value, T expected) {
+    reserved = false;
     return MemoryAtomicCompareExchange(address, sizeof(T), &expected, &value) ==
            AtomicResult::Exchanged;
   }
 };
 
+void** allocate_page_table() {
+  void* table = mmap(nullptr, kTableBytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  return table == MAP_FAILED ? nullptr : static_cast<void**>(table);
+}
+
 // Only fully readable and writable pages enter the store table. Without
 // separate tables, this same restriction applies to loads.
 class FastTable final : public MemoryObserver {
  public:
-  FastTable(Guest& guest, void** table) : guest_(guest), table_(table) {}
-  ~FastTable() override {
-    if (table_) munmap(table_, kTableBytes);
-  }
-
-  void set_jit(a64::Jit* jit) { jit_ = jit; }
-
-  void populate() {
+  FastTable(Guest& guest, size_t count)
+      : monitor(count), guest_(guest), table_(allocate_page_table()) {
     for (const Mapping& m : guest_.mappings) {
       if ((m.protection & (Read | Write)) == (Read | Write))
         write_range(m.begin, m.end, m.protection, m.host);
     }
   }
+
+  ~FastTable() override {
+    if (guest_.observer == this) guest_.observer = nullptr;
+    if (table_) munmap(table_, kTableBytes);
+  }
+
+  void** entries() const { return table_; }
+  Dynarmic::ExclusiveMonitor monitor;
+  Jits cpus{};
+  std::unique_ptr<PairGate> gate;
 
   bool map(const Mapping& m) override {
     write_range(m.begin, m.end, m.protection, m.host);
@@ -518,7 +616,6 @@ class FastTable final : public MemoryObserver {
  private:
   Guest& guest_;
   void** table_;
-  a64::Jit* jit_ = nullptr;
 
   const Mapping* find(uint64_t address) const {
     for (const Mapping& m : guest_.mappings)
@@ -577,33 +674,27 @@ class FastTable final : public MemoryObserver {
   }
 
   void invalidate(uint64_t address, uint64_t size) {
-    if (!jit_ || !size) return;
-    // The same VA and bytes may now designate a different backing.
-    jit_->ClearExclusiveState();
-    jit_->InvalidateCacheRange(address, size);
+    if (!size) return;
+    for (auto* cpu : cpus) {
+      if (!cpu) continue;
+      // The same VA and bytes may now designate a different backing.
+      cpu->ClearExclusiveState();
+      cpu->InvalidateCacheRange(address, size);
+    }
   }
 };
 
 }  // namespace
 
-void* allocate_page_table() {
-  void* table = mmap(nullptr, kTableBytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  return table == MAP_FAILED ? nullptr : table;
-}
-
 class DynarmicEngine final : public Engine {
  public:
-  explicit DynarmicEngine(Guest& guest)
-      : guest_(guest),
-        page_table_(static_cast<void**>(allocate_page_table())),
-        callbacks_(guest, page_table_),
-        fast_table_(guest, page_table_),
-        monitor_(1) {
+  DynarmicEngine(Guest& guest, std::shared_ptr<FastTable> vm, size_t id)
+      : guest_(guest), vm_(std::move(vm)), id_(id),
+        callbacks_(guest, vm_->entries(), vm_->cpus) {
     a64::UserConfig config{};
     config.callbacks = &callbacks_;
-    config.global_monitor = &monitor_;
-    config.processor_id = 0;
+    config.global_monitor = &vm_->monitor;
+    config.processor_id = id_;
     config.tpidr_el0 = &tpidr_el0_;
     config.tpidrro_el0 = &tpidrro_el0_;
     config.cntfrq_el0 = kCounterHz;
@@ -626,10 +717,11 @@ class DynarmicEngine final : public Engine {
     // sets. Linux faults code pages in on demand for smaller services.
     config.code_cache_size = 64 * 1024 * 1024;
 #if defined(__linux__) && defined(__x86_64__)
-    if (guest.cache_size) config.code_cache_size = 384 * 1024 * 1024;
+    // Keep a secondary CPU on the smaller cache budget.
+    if (guest.cache_size && id_ == 0) config.code_cache_size = 384 * 1024 * 1024;
 #endif
-    if (page_table_) {
-      config.page_table = page_table_;
+    if (vm_->entries()) {
+      config.page_table = vm_->entries();
 #ifdef CIDER_DYNARMIC_SPLIT_TABLES
       config.page_table_16k = true;
       config.writable_page_table_offset = kWriteOffset * sizeof(void*);
@@ -652,7 +744,8 @@ class DynarmicEngine final : public Engine {
 #endif
     }
 #ifdef CIDER_DYNARMIC_NATIVE_LOOPS
-    loops_ = native::LoopRuntime::create(guest);
+    // Native and AOT helpers currently assume one running CPU per VM.
+    if (!vm_->gate) loops_ = native::LoopRuntime::create(guest);
     if (loops_) {
       for (size_t i = 0; i < loops_->guards.size(); ++i) {
         auto& guard = loops_->guards[i];
@@ -663,16 +756,16 @@ class DynarmicEngine final : public Engine {
     jit_ = std::make_unique<a64::Jit>(config);
 #ifdef CIDER_UNROSETTA2_AOT
     // A compiler failure can replace this JIT. Publish only the final one.
-    aot::pretranslate_from_env(guest_, jit_, config);
+    if (!vm_->gate) aot::pretranslate_from_env(guest_, jit_, config);
 #endif
     callbacks_.jit = jit_.get();
-    fast_table_.set_jit(jit_.get());
-    fast_table_.populate();
-    guest_.observer = &fast_table_;
+    callbacks_.gate = vm_->gate.get();
+    vm_->cpus[id_] = jit_.get();
+    guest_.observer = vm_.get();
   }
 
   ~DynarmicEngine() override {
-    if (guest_.observer == &fast_table_) guest_.observer = nullptr;
+    vm_->cpus[id_] = nullptr;
   }
 
   const char* prepare_context(const thread::CpuContext& context) override {
@@ -686,6 +779,7 @@ class DynarmicEngine final : public Engine {
     // Dynarmic tests the local flag before consulting the global monitor.
     // The next LDXR replaces this slot's address and saved bytes.
     jit_->ClearExclusiveState();
+    callbacks_.reserved = false;
   }
 
   size_t trim_idle_cache() override {
@@ -706,7 +800,7 @@ class DynarmicEngine final : public Engine {
       return {api::ExecutionStop::Fault, "guest VM backend rollback failed", context.pc};
     load(context);
     callbacks_.fault = nullptr;
-    callbacks_.fault_pc = 0;
+    callbacks_.fault_pc.reset();
     callbacks_.fault_storage[0] = '\0';
     callbacks_.begin_quantum();
     callbacks_.ticks = budget;
@@ -719,8 +813,10 @@ class DynarmicEngine final : public Engine {
       if (callbacks_.fault) {
         clear_exclusive();
         save(context);
-        return {api::ExecutionStop::Fault, callbacks_.fault,
-                callbacks_.fault_pc ? callbacks_.fault_pc : jit_->GetPC()};
+        // A failed instruction fetch may leave the JIT PC one word past
+        // the reported address. Retrying the saved context must not skip it.
+        context.pc = callbacks_.fault_pc.value_or(context.pc);
+        return {api::ExecutionStop::Fault, callbacks_.fault, context.pc};
       }
       if (Dynarmic::Has(reason, kSvc)) {
         clear_exclusive();
@@ -761,6 +857,12 @@ class DynarmicEngine final : public Engine {
 #ifdef CIDER_DYNARMIC_OBJC_WINDOW
     const objc::ClassWindow::Lease lease(callbacks_, guest_);
 #endif
+    if (callbacks_.gate) {
+      PairGate::Lease run(*callbacks_.gate, jit_.get());
+      const auto reason = jit_->Run();
+      run.retain = callbacks_.reserved && !callbacks_.fault && !Dynarmic::Has(reason, kSvc);
+      return reason;
+    }
 #ifdef CIDER_DYNARMIC_NATIVE_LOOPS
     if (loops_ && loops_->tracing()) {
       const auto start = native::LoopRuntime::thread_ns();
@@ -798,10 +900,9 @@ class DynarmicEngine final : public Engine {
   }
 
   Guest& guest_;
-  void** page_table_;
+  std::shared_ptr<FastTable> vm_;
+  size_t id_;
   Callbacks callbacks_;
-  FastTable fast_table_;
-  Dynarmic::ExclusiveMonitor monitor_;
   uint64_t tpidr_el0_ = 0, tpidrro_el0_ = 0;
 #ifdef CIDER_DYNARMIC_NATIVE_LOOPS
   std::unique_ptr<native::LoopRuntime> loops_;
@@ -809,7 +910,7 @@ class DynarmicEngine final : public Engine {
   std::unique_ptr<a64::Jit> jit_;
 };
 
-std::unique_ptr<Engine> create_engine(Guest& guest) {
+static void configure_dispatch() {
 #ifdef CIDER_DYNARMIC_SPLIT_TABLES
   // Dynarmic takes the size from a process-wide setting when it creates
   // each emitter. Set it once before any engine can construct its JIT.
@@ -821,7 +922,29 @@ std::unique_ptr<Engine> create_engine(Guest& guest) {
       a64::Jit::SetFastDispatchEntries(32 * 1024);
   });
 #endif
-  return std::make_unique<DynarmicEngine>(guest);
+}
+
+std::unique_ptr<Engine> create_engine(Guest& guest) {
+  if (guest.observer) return {};
+  configure_dispatch();
+  return std::make_unique<DynarmicEngine>(guest, std::make_shared<FastTable>(guest, 1), 0);
+}
+
+std::array<std::unique_ptr<Engine>, 2> create_engine_pair(Guest& guest) {
+#ifdef CIDER_DYNARMIC_SPLIT_TABLES
+  // Process-wide instrumentation uses single-writer counters. Refuse to
+  // start a second writer or to replace another backend's registrations.
+  if (guest.observer || !guest.memory_consistent() || std::getenv("UNROSETTA2_PROFILE") ||
+      std::getenv("X86SIM_A64_BLOCKCOUNT") || std::getenv("X86SIM_A64_PROFILE"))
+    return {};
+  configure_dispatch();
+  auto vm = std::make_shared<FastTable>(guest, 2);
+  vm->gate = std::make_unique<PairGate>();
+  return {std::make_unique<DynarmicEngine>(guest, vm, 0),
+          std::make_unique<DynarmicEngine>(guest, vm, 1)};
+#else
+  return {};
+#endif
 }
 
 }  // namespace cider::unrosetta2
