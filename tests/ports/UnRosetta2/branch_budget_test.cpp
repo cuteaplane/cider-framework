@@ -347,6 +347,13 @@ void indirect_rounding() {
         cpu.q[1][0] = 0x3ff4000000000000ULL;  // 1.25
         cpu.fpcr = mode << 22;
         cpu.nzcv = 0x90000000;
+        // A probe compares a tag-free descriptor. An exhausted slice
+        // must still expose the original (possibly tagged) guest PC.
+        auto stopped = cpu;
+        const auto exit = engine->run(guest, stopped, 1);
+        assert(exit.stop == api::ExecutionStop::Budget && exit.pc == cpu.x[reg]);
+        assert(stopped.pc == exit.pc && stopped.x == expected && stopped.q == cpu.q);
+        assert(stopped.nzcv == cpu.nzcv && stopped.fpcr == cpu.fpcr && stopped.fpsr == 0);
         const auto run = engine->run(guest, cpu, 3);
         assert(run.stop == api::ExecutionStop::Syscall && run.pc == code + 8);
         assert(cpu.pc == run.pc && cpu.x == expected && cpu.nzcv == 0x90000000);
@@ -357,8 +364,8 @@ void indirect_rounding() {
   }
 }
 
-// BR, BLR and RET publish their destination before the dispatcher probes
-// its cache. Even a hit must return to the scheduler at the slice boundary.
+// BR, BLR and RET must expose their destination at a slice boundary,
+// even when the target translation is already in the dispatcher cache.
 void indirect_budget() {
   constexpr uint64_t target = code + 8;
   constexpr uint32_t blr = 0xd63f0040;

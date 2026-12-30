@@ -128,7 +128,10 @@ struct Cases : Machine {
 
   void hits() {
     for (unsigned n = 0; n < 512; ++n) {
-      const auto sel = random() | 1, target = imp + 4 * (n % 16);
+      // A tagged IMP must survive in X17 and at the budget boundary.
+      // Only the descriptor used to enter the method ignores its tag.
+      const auto sel = random() | 1, method = imp + 4 * (n % 16);
+      const uint64_t target = method | (n < 256 ? 0 : uint64_t{0xa5} << 56);
       const auto bits = (1ull << (n % 11)) - 1;
       auto cpu = prepare(sel, target, bits);
       if (n & 1) cpu.pc += 8;  // resumed probe
@@ -156,7 +159,7 @@ struct Cases : Machine {
         cpu.pc = target;
       }
       const bool svc_taken = budget > prefix + 18;
-      if (svc_taken) cpu.pc += 4;
+      if (svc_taken) cpu.pc = method + 4;
       assert(same(cpu, r.cpu) && cpu.pc == r.pc && r.reason.empty());
       assert(r.stop == (svc_taken ? RunStop::Syscall : RunStop::Budget));
     }
