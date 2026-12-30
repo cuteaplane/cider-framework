@@ -154,11 +154,6 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
     }
   }
 
-  struct PendingSignal {
-    uint64_t name = 0;
-    uint64_t value = 0;
-  };
-
   bool power(bool on) override {
     if (!on) {
       cursor_image_.invalidate();
@@ -167,7 +162,6 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
         g_mobile_picture = {};
         g_mobile_active = false;
         g_mobile_surface = 0;
-        signals_.clear();
       }
       hide_host();
     }
@@ -184,7 +178,6 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
       g_mobile_picture = {};
       g_mobile_active = false;
       g_mobile_surface = 0;
-      signals_.clear();
     }
     hide_host();
     idroid::hostlink::cursor_pos(0, 0, 0, 0, panel_width(), panel_height(), false);
@@ -194,16 +187,12 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
 
   void color_matrix(const float m[9]) override { idroid::hostlink::color_matrix(m); }
 
-  bool process_events(const dd::mobile::MobileSwap& swap) override {
-    signals_.clear();
+  bool wait_events(const dd::mobile::MobileSwap& swap) override {
     for (const auto& wait : swap.waits) {
       const uint64_t name = event_name(wait.port);
       if (!name) continue;
       const uint64_t start = timing_.entry_ns ? dd::trace::now_ns() : 0;
-      if (!idroid::gpu::event_wait(name, wait.value, 1000)) {
-        signals_.clear();
-        return false;
-      }
+      if (!idroid::gpu::event_wait(name, wait.value, 1000)) return false;
       if (start) {
         const uint64_t end = dd::trace::now_ns();
         if (end >= start) {
@@ -212,11 +201,14 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
         }
       }
     }
+    return true;
+  }
+
+  void signal_events(const dd::mobile::MobileSwap& swap) override {
     for (const auto& signal : swap.signals) {
       const uint64_t name = event_name(signal.port);
-      if (name) signals_.push_back({name, signal.value});
+      if (name) idroid::gpu::event_signal(name, signal.value);
     }
-    return true;
   }
 
   bool present(const dd::mobile::MobileSwap& swap, uint32_t surface,
@@ -290,9 +282,6 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
       hide_host();
       idroid::hostlink::changed();
     }
-    for (const auto& signal : signals_)
-      idroid::gpu::event_signal(signal.name, signal.value);
-    signals_.clear();
     return true;
   }
 
@@ -332,7 +321,6 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
     g_mobile_picture = {};
     g_mobile_active = false;
     g_mobile_surface = 0;
-    signals_.clear();
   }
 
  private:
@@ -357,7 +345,6 @@ class HostLinkMobileSink final : public dd::mobile::MobileSink {
     return data & ~idroid::gpu::kEventPortTag;
   }
   dd::mobile::CursorImage cursor_image_;
-  std::vector<PendingSignal> signals_;
   struct {
     uint64_t entry_ns = 0, wait_ns = 0;
     uint64_t entry_cpu_ns = 0;

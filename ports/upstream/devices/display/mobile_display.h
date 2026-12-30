@@ -159,7 +159,10 @@ class MobileSink {
   virtual bool power(bool on) = 0;
   virtual bool blank() = 0;
   virtual void color_matrix(const float m[9]) = 0;
-  virtual bool process_events(const MobileSwap& swap) = 0;
+  // Wait before consuming any layer. Release only after the entire swap
+  // succeeds, including swaps that leave the front unchanged.
+  virtual bool wait_events(const MobileSwap& swap) = 0;
+  virtual void signal_events(const MobileSwap& swap) = 0;
   // surface is the id of the picture that becomes the front (the layer the
   // guest named, not necessarily the first nonzero id in swap.layer_ids).
   virtual bool present(const MobileSwap& swap, uint32_t surface,

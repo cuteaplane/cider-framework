@@ -317,6 +317,11 @@ bool MobileDisplay::swap_end(const MobileSwap& swap, MobileSink* sink,
     return false;
   }
 
+  if (!swap.waits.empty() && !sink->wait_events(swap)) {
+    out.ret = kIOReturnUnsupported;
+    return false;
+  }
+
   // Cursor layer: mac OS layer 1, destination rect at 0x11c + delta.
   if (config_.mac && (swap.active_mask & kCursorLayerMask)) {
     const bool visible = swap.cursor_surface != 0 && swap.cursor_dst.width > 0 &&
@@ -339,14 +344,6 @@ bool MobileDisplay::swap_end(const MobileSwap& swap, MobileSink* sink,
     }
   }
 
-  // Waits/signals are kernel event ports; delegate their resolution and wait to
-  // the sink before changing the displayed front.
-  if (!swap.waits.empty() || !swap.signals.empty()) {
-    if (!sink->process_events(swap)) {
-      out.ret = kIOReturnUnsupported;
-      return false;
-    }
-  }
   if (swap.cursor_only) return true;
 
   MobilePicture chosen{};
@@ -764,7 +761,10 @@ bool MobileDisplay::method(const MobileCall& call, MobileSink* sink,
         }
       }
       const bool ok = swap_end(swap, sink, source, out);
-      if (ok && swap.id) complete(swap.id);
+      if (ok) {
+        if (!swap.signals.empty()) sink->signal_events(swap);
+        if (swap.id) complete(swap.id);
+      }
       static const bool trace = std::getenv("UNROSETTA2_TRACE_DISPLAY") != nullptr;
       if (trace) {
         std::fprintf(stderr, "mobile swap: size=%#zx id=%u mask=%#x layers=%u/%u/%u/%u events=%zu/%zu ok=%d\n",

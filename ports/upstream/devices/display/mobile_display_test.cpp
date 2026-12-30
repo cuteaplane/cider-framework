@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace cider;
@@ -298,13 +299,21 @@ class TestSink final : public MobileSink {
   void color_matrix(const float m[9]) override {
     for (int i = 0; i < 9; ++i) matrix[i] = m[i];
   }
-  bool process_events(const MobileSwap& swap) override {
+  std::string order;
+  std::vector<MobileEvent> released;
+  void signal_events(const MobileSwap& swap) override {
+    order += 'S';
+    last_signals = swap.signals.size();
+    released.insert(released.end(), swap.signals.begin(), swap.signals.end());
+  }
+  bool wait_events(const MobileSwap& swap) override {
+    order += 'W';
     ++event_calls;
     last_waits = swap.waits.size();
-    last_signals = swap.signals.size();
     return allow_events;
   }
   bool present(const MobileSwap& swap, uint32_t surface, const MobilePicture& picture) override {
+    order += 'P';
     ++present_calls;
     last_swap = swap.id;
     last_surface = surface;
@@ -316,6 +325,7 @@ class TestSink final : public MobileSink {
   bool cursor(const MobileSwap& swap, uint32_t surface, const MobileRect& dst,
               const MobilePicture* picture) override {
     (void)swap;
+    order += 'C';
     ++cursor_calls;
     last_cursor_surface = surface;
     last_cursor_rect = dst;
@@ -940,6 +950,49 @@ void test_frame_info_queue_exchange(Fixture& f) {
   }
 }
 
+void test_swap_event_lifetime() {
+  Fixture f;
+  f.source.add(7, 32, 32);
+  auto* cursor = f.source.add(9, 4, 4);
+  MobileReply r;
+  auto& sink = f.sink;
+  auto end = [&](uint32_t id, uint32_t mask, uint32_t front, uint32_t pointer,
+                 uint32_t wait, uint32_t signal, int32_t expected) {
+    sink.order.clear();
+    const uint32_t ids[5] = {id, front, pointer, 0, 0};
+    const int32_t dst[4] = {0, 0, 4, 4};
+    auto state = swap_state(0x2d0, false, ids, mask, dst, 0, true, wait, signal);
+    return call_method(f, method_wire(kSelSwapEnd, {}, state, 0, 0), r) && r.ret == expected;
+  };
+  check(end(1, 2, 0, 9, 41, 42, kIOReturnSuccess) && sink.order == "WCS" &&
+            cursor->holds == 0 && sink.released.size() == 1 &&
+            sink.released[0].port == 42 && sink.released[0].value == 22,
+        "cursor-only swap waits before reading pixels and releases once without present");
+  sink.allow_events = false;
+  check(end(2, 2, 0, 9, 41, 43, kIOReturnUnsupported) && sink.order == "W",
+        "failed wait suppresses cursor publication and release");
+  check(call_method(f, method_wire(kSelSwapWait, {2, 0x80000000, 0}, {}, 0, 0), r) &&
+            r.ret == kIOReturnNotReady, "failed wait leaves swap incomplete");
+  sink.allow_events = true;
+  sink.allow_cursor = false;
+  check(end(8, 2, 0, 9, 41, 48, kIOReturnUnsupported) && sink.order == "WC" &&
+            cursor->holds == 0, "failed cursor update drops its release and unpins the image");
+  sink.allow_cursor = true;
+  sink.allow_present = false;
+  check(end(3, 1, 7, 0, 41, 44, kIOReturnUnsupported) && sink.order == "WP",
+        "failed present does not release");
+  sink.allow_present = true;
+  check(end(4, 1, 7, 0, 0, 0, kIOReturnSuccess) && sink.order == "P" &&
+            sink.released.size() == 1, "eventless frame cannot inherit failed releases");
+  check(end(5, 2, 0, 0, 0, 45, kIOReturnSuccess) && sink.order == "CS",
+        "cursor hide releases even without waits");
+  check(end(6, 0, 0, 0, 0, 46, kIOReturnSuccess) && sink.order == "S",
+        "preserving the current front still releases");
+  check(end(7, 3, 7, 9, 41, 47, kIOReturnSuccess) && sink.order == "WCPS" &&
+            sink.released.size() == 4, "mixed swap releases only after present");
+  f.display.reset(&f.source, &sink);
+}
+
 void test_delayed_swap_wait() {
   Fixture f;
   f.source.add(7, 32, 32);
@@ -1018,6 +1071,7 @@ int main() {
   test_events_power_matrix_and_frames(f);
   test_swaps_and_display(f);
   test_frame_info_queue_exchange(f);
+  test_swap_event_lifetime();
   test_delayed_swap_wait();
   test_reset(f);
 
