@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 # Linux x86-64 private split-table JIT only.
 --- a/dynarmic/backend/x64/block_of_code.h
@@ -21,15 +21,15 @@
      // Select at emission time. The dispatcher and every block must use the
 --- a/dynarmic/backend/x64/a64_interface.cpp
 +++ b/dynarmic/backend/x64/a64_interface.cpp
-@@ -18,4 +18,6 @@
+@@ -21,4 +21,6 @@
  #include <unistd.h>
  #include <xmmintrin.h>
 +#include <asm/prctl.h>
 +#include <sys/syscall.h>
 
  #include <boost/icl/interval_set.hpp>
-@@ -64,4 +66,24 @@
- using namespace Backend::X64;
+@@ -82,4 +84,24 @@
+ }
 
 +static bool CountedCallsAvailable(const A64::UserConfig& conf) {
 +    const char* enable = std::getenv("CIDER_COUNTED_CALLS");
@@ -39,7 +39,7 @@
 +        conf.inline_objc_msgsend || conf.very_verbose_debugging_output ||
 +        !conf.HasOptimization(OptimizationFlag::BlockLinking) ||
 +        !conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) ||
-+        std::any_of(conf.pinned_regs.begin(), conf.pinned_regs.end(), [](int r) { return r >= 0; }))
++        conf.pinned_regs.size() != 0)
 +        return false;
 +    // A slice exit can discard guest calls without executing matching RETs.
 +    // Never change host shadow stack settings. Unknown status means opt out.
@@ -53,7 +53,7 @@
 +
  static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*LookupBlock)(void* lookup_block_arg), void* arg, const A64::UserConfig& conf) {
      return RunCodeCallbacks{
-@@ -92,4 +114,5 @@
+@@ -100,4 +122,5 @@
          conf.page_table && conf.writable_page_table_offset &&
              !conf.shared_translations && !conf.interpret_threshold,
 +        CountedCallsAvailable(conf),
@@ -61,60 +61,60 @@
  }
 --- a/dynarmic/backend/x64/block_of_code.cpp
 +++ b/dynarmic/backend/x64/block_of_code.cpp
-@@ -507,4 +507,6 @@
+@@ -525,4 +525,6 @@
      }
 
 +    if (CountedCalls())
 +        mov(r13, rsp);
      rcp(*this);
      if (cb.host_call_stack) {
-@@ -541,4 +543,6 @@
+@@ -560,4 +562,6 @@
      }
 
 +    if (CountedCalls())
 +        mov(r13, rsp);
      rcp(*this);
      if (cb.host_call_stack) {
-@@ -573,4 +577,8 @@
-         jng(return_to_caller);
+@@ -592,4 +596,8 @@
+         jng(return_to_caller, T_NEAR);
      }
 +    // A lookup may evict the entire private code cache, including
 +    // every suspended return site. Discard them before entering C++.
 +    if (CountedCalls())
 +        mov(rsp, r13);
-     cb.LookupBlock->EmitCall(*this);
+     LookupBlock();
      jmp(ABI_RETURN);
-@@ -588,4 +596,8 @@
+@@ -607,4 +615,8 @@
      }
      SwitchMxcsrOnEntry();
 +    // A lookup may evict the entire private code cache, including
 +    // every suspended return site. Discard them before entering C++.
 +    if (CountedCalls())
 +        mov(rsp, r13);
-     cb.LookupBlock->EmitCall(*this);
+     LookupBlock();
      jmp(ABI_RETURN);
-@@ -600,4 +612,6 @@
+@@ -619,4 +631,6 @@
      return_from_run_code[MXCSR_ALREADY_EXITED | FORCE_RETURN] = getCurr<const void*>();
      L(return_to_caller_mxcsr_already_exited);
 +    if (CountedCalls())
 +        mov(rsp, r13);
      if (cb.exit_hook) {
          cb.exit_hook(*this);
-@@ -636,4 +650,6 @@
+@@ -655,4 +669,6 @@
 
  void BlockOfCode::SwitchMxcsrOnExit() {
 +    if (CountedCalls())
 +        mov(rsp, r13);
      if (cb.host_call_stack) {
          ResetCallStack();
-@@ -659,5 +675,5 @@
+@@ -678,5 +694,5 @@
 
      cb.AddTicks->EmitCall(*this, [this](RegList param) {
 -        mov(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
 +        mov(param[0], qword[FrameBase() + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
          WithRemainingCycles([&](const auto& remaining) {
              sub(param[0], remaining);
-@@ -666,5 +682,5 @@
+@@ -685,5 +701,5 @@
 
      cb.GetTicksRemaining->EmitCall(*this);
 -    mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], ABI_RETURN);
@@ -134,32 +134,30 @@
  }
 --- a/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/dynarmic/backend/x64/a64_emit_x64.h
-@@ -238,6 +238,8 @@
+@@ -398,4 +398,5 @@
      const void* terminal_handler_pop_rsb_hint;
      const void* terminal_handler_call_stack_miss = nullptr;
 +    const void* counted_return_exit = nullptr;
      const void* terminal_handler_br_check = nullptr;
+     // the same with the guest PC in the register of this number, and not stored
+@@ -405,4 +406,5 @@
+     const IR::Inst* set_in_place = nullptr;  // the SetX that EmitInPlace did
      const void* terminal_handler_call_check = nullptr;
 +    std::optional<u64> counted_lr;
      std::optional<u64> x30_stored;  // the constant the block being emitted stored to x30 last
      const void* terminal_handler_fast_dispatch_hint = nullptr;
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -383,4 +383,6 @@
-             std::erase(gprs, HostLoc::R12);
-         }
-+        if (code.CountedCalls())
-+            std::erase(gprs, HostLoc::R13);
-         // Perf 14: pinned guest registers own r12/r13/r14
-         const HostLoc pinned_hosts[4] = {HostLoc::R12, HostLoc::R13, HostLoc::R14, HostLoc::RBP};
-@@ -404,4 +406,5 @@
-     flag_lookahead.clear();
+@@ -479,3 +479,3 @@
+     }
+-    if (conf.fastmem_pointer && !FastmemUnchecked(conf)) {
++    if (code.CountedCalls() || (conf.fastmem_pointer && !FastmemUnchecked(conf))) {
+         std::erase(r.gprs, HostLoc::R13);
+@@ -560,2 +560,3 @@
      x30_stored.reset();
 +    counted_lr.reset();
      if (code.HostCallStack() && !ctx.IsSingleStep() && !conf.very_verbose_debugging_output) {
-         FindUnreadFlags(ctx);
-@@ -644,3 +647,10 @@
-     reg_alloc.AssertNoMoreUses();
+@@ -868,2 +869,9 @@
 
 +    if (counted_lr) {
 +        // SetPC consumed the original target (including BLR X30).
@@ -169,34 +167,22 @@
 +        code.mov(qword[r15 + JSO(reg) + 30 * sizeof(u64)], rcx);
 +    }
      if (conf.enable_cycle_counting && !link_cycles) {
-@@ -648,8 +658,8 @@
--        // BR/BLR and RET already stored the destination PC. Their cache
--        // hit paths bypass the normal budget check. Use the flags from
-+        // Indirect hits bypass the normal budget check. A final counted
-+        // RET can still have its PC in RAX. Use the flags from
-         // EmitAddCycles before the indirect lookup clobbers them.
-         if (boost::get<IR::Term::FastDispatchHint>(&block.TerminalRef()) ||
+@@ -875,3 +883,3 @@
              boost::get<IR::Term::PopRSBHint>(&block.TerminalRef())) {
 -            code.jle(code.GetForceReturnFromRunCodeAddress());
 +            code.jle(code.CountedCalls() && pc_in_rax ? counted_return_exit : code.GetForceReturnFromRunCodeAddress());
          }
-         host_flags_hold_nzcv = false;  // its sub changed the host flags
-@@ -658,4 +668,6 @@
-     }
+@@ -882,2 +890,4 @@
      block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
 +    if (code.CountedCalls() && block_sets_fpcr)
 +        code.mov(rsp, r13);  // saved links used the old FPCR
      if (code.HostCallStack() && block_sets_fpcr) {
-         code.ResetCallStack();  // the return sites pushed so far go on with the old FPCR
-@@ -2724,4 +2736,6 @@
-         code.jmp(ptr[rdx + offsetof(FastDispatchEntry, code_ptr)]);
+@@ -3572,2 +3582,4 @@
          code.L(fast_dispatch_cache_miss);
 +        if (code.CountedCalls())
 +            code.mov(rsp, r13);  // LookupBlock may clear the cache
          code.not_(rbx);
-         code.mov(qword[rdx + offsetof(FastDispatchEntry, location_descriptor)], rbx);
-@@ -2760,4 +2774,10 @@
-     }
+@@ -3608,2 +3620,8 @@
 
 +    if (code.CountedCalls()) {
 +        counted_return_exit = code.getCurr<const void*>();
@@ -205,9 +191,7 @@
 +    }
 +
      // x86Sim Load 1: the tails of shared (AOT image) link sites. An unlinked site is `mov rax, pc` (its patchable head)
-     // then one jcc/jmp here; these store rax as the guest PC and go on to the fast dispatch probe or out of the run
-@@ -2778,4 +2798,11 @@
-         return;
+@@ -3637,2 +3655,9 @@
      }
 +    if (code.CountedCalls()) {
 +        if (!static_cast<A64EmitContext&>(ctx).IsSingleStep() &&
@@ -217,16 +201,12 @@
 +        return;
 +    }
      if (code.HostCallStack()) {
-         if (!static_cast<A64EmitContext&>(ctx).IsSingleStep()) {
-@@ -2799,5 +2826,5 @@
-         return;
+@@ -3657,3 +3682,3 @@
      }
 -    code.mov(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
 +    code.mov(code.byte[code.FrameBase() + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
  }
-
-@@ -3134,4 +3161,18 @@
-     if (inst->GetArg(0).GetA64RegRef() == A64::Reg::R30) {
+@@ -4041,2 +4066,16 @@
          x30_stored = args[1].IsImmediate() ? std::optional{args[1].GetImmediateU64()} : std::nullopt;
 +        if (code.CountedCalls() && x30_stored && !ctx.IsSingleStep()) {
 +            // Only cross PushRSB (metadata) and an optional final SetPC.
@@ -243,9 +223,7 @@
 +            }
 +        }
      }
-     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
-@@ -3259,4 +3300,13 @@
-     } else {
+@@ -4327,2 +4366,11 @@
          const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[0]);
 +        if (code.CountedCalls() && !ctx.IsSingleStep() && inst == &ctx.block.back() &&
 +            boost::get<IR::Term::PopRSBHint>(&ctx.block.TerminalRef())) {
@@ -257,11 +235,8 @@
 +            return;
 +        }
          code.mov(addr, to_store);
-         // Keep the store for slice exits and misses. A final SetPC can also
-@@ -3465,4 +3515,51 @@
-     const IR::LocationDescriptor next = *pending_call;
-     const u64 next_pc = A64::LocationDescriptor{next}.PC();
-+
+@@ -4567,2 +4615,52 @@
+
 +    if (code.CountedCalls()) {
 +        const auto* direct = boost::get<IR::Term::LinkBlock>(&terminal);
 +        if (direct) {
@@ -302,16 +277,18 @@
 +        }
 +        code.pop(rcx);  // pop the expected guest PC after the host RET
 +        EmitRel32Link(kJmp, next);
++        if (final_jump) {
++            final_jump->after_call = true;  // the callee may invalidate the return site
++        }
 +        if (!direct) {
 +            code.L(body);
 +            EmitX64::EmitTerminal(terminal, initial_location, false);
 +        }
 +        return;
 +    }
-
++
      if (const auto* halt = boost::get<IR::Term::CheckHalt>(&terminal); halt && boost::get<IR::Term::PopRSBHint>(&halt->else_)) {
-@@ -4013,4 +4110,21 @@
-     }
+@@ -5417,2 +5515,19 @@
 
 +    if (code.CountedCalls()) {
 +        // Never RET on an empty stack or a guest-directed mismatch.
@@ -331,11 +308,8 @@
 +        return;
 +    }
      if (code.HostCallStack()) {
-         if (!pc_in_rax) {
-@@ -4171,5 +4285,5 @@
-         code.jnc(fail);
+@@ -5543,3 +5658,3 @@
      } else {
 -        code.cmp(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
 +        code.cmp(code.byte[code.FrameBase() + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
          code.jz(fail);
-     }

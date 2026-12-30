@@ -355,7 +355,7 @@ Status warm(const Guest& guest, std::unique_ptr<a64::Jit>& jit, const a64::UserC
       jit->Pretranslate(location.UniqueHash());
       ++result.requested;
     } catch (...) {
-      // f976415e does not reset pretranslating on exception. Never use
+      // b2be671d does not reset pretranslating on exception. Never use
       // possibly incomplete links or attempt to repair that JIT in place.
       jit.reset();
       jit = std::make_unique<a64::Jit>(config);

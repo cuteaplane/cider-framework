@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2022 MerryMage
 
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -13,4 +13,32 @@
+@@ -12,5 +12,33 @@
+
  namespace {
 +// Allocate two distinct labels together. Each deferred emitter keeps its
 +// label's address stable by sharing ownership of the enclosing pair.
@@ -37,21 +38,21 @@
 +
  }
 
-@@ -124,5 +152,5 @@
-     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+@@ -163,5 +191,5 @@
 
--    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
-+    const auto [abort, end] = MemoryLabels();
-     bool end_bound = false;
+     const bool checks = ChecksAddress(ctx) || !fastmem_marker || conf.check_halt_on_memory_access;
+-    SharedLabel abort = checks ? GenSharedLabel() : nullptr, end = checks ? GenSharedLabel() : nullptr;
++    const auto [abort, end] = checks ? MemoryLabels() : std::pair<SharedLabel, SharedLabel>{};
+     Xbyak::Label unused;
 
-@@ -166,4 +194,5 @@
+@@ -204,4 +232,5 @@
          // Use page table
          ASSERT(conf.page_table);
 +        const bool cold = BeginTableFallback(code, ctx);
          // Ordered 128-bit loads use a locked compare-exchange, which needs write access.
          const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, !(ordered && bitsize == 128));
-@@ -174,5 +203,9 @@
-             code.call(wrapped_fn);
+@@ -212,5 +241,9 @@
+             CallFallback(wrapped_fn);
              EmitCheckMemoryAbort(ctx, inst, end.get());
 -            code.jmp(*end, code.T_NEAR);
 +            if (cold) {
@@ -61,21 +62,21 @@
 +            }
          });
      }
-@@ -236,5 +269,5 @@
-     const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+@@ -297,5 +330,5 @@
 
--    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
-+    const auto [abort, end] = MemoryLabels();
-     bool end_bound = false;
+     const bool checks = ChecksAddress(ctx) || !fastmem_marker || conf.check_halt_on_memory_access;
+-    SharedLabel abort = checks ? GenSharedLabel() : nullptr, end = checks ? GenSharedLabel() : nullptr;
++    const auto [abort, end] = checks ? MemoryLabels() : std::pair<SharedLabel, SharedLabel>{};
+     Xbyak::Label unused;
 
-@@ -278,4 +311,5 @@
+@@ -338,4 +371,5 @@
          // Use page table
          ASSERT(conf.page_table);
 +        const bool cold = BeginTableFallback(code, ctx);
          const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
          EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
-@@ -285,5 +319,9 @@
-             code.call(wrapped_fn);
+@@ -345,5 +379,9 @@
+             CallFallback(wrapped_fn);
              EmitCheckMemoryAbort(ctx, inst, end.get());
 -            code.jmp(*end, code.T_NEAR);
 +            if (cold) {
@@ -85,3 +86,11 @@
 +            }
          });
      }
+@@ -509,5 +547,6 @@
+         bool require_abort_handling = false;
+
+-        const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
++        const auto src_ptr = EmitFastmemVAddr(code, ctx, abort ? *abort : unused, vaddr, require_abort_handling);
++        ASSERT(checks || !require_abort_handling);
+
+         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);

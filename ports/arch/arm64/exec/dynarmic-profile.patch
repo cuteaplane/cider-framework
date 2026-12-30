@@ -1,31 +1,37 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 
 --- a/dynarmic/backend/x64/a64_interface.cpp
 +++ b/dynarmic/backend/x64/a64_interface.cpp
-@@ -37,4 +37,6 @@
+@@ -40,4 +40,6 @@
  #include "dynarmic/ir/basic_block.h"
  #include "dynarmic/ir/opt/passes.h"
 +#include "dynarmic/cider_profile.h"
 +namespace cider_profile = cider::unrosetta2::profile;
 
  namespace Dynarmic::A64 {
-@@ -804,4 +806,5 @@
+@@ -1040,4 +1042,5 @@
              _mm_setcsr(0x1f80);  // masked exceptions, round to nearest
              SCOPE_EXIT { _mm_setcsr(saved_mxcsr); };
 +            cider_profile::Scope compiling(cider_profile::Phase::Compile);
 
              const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
-@@ -927,5 +930,6 @@
-             const auto start_code = block_of_code.getCurr<const u8*>();
-             // Emit may re-enter GetBlock via LookupBlock (block linking); recursive_mutex allows that.
--            const CodePtr entrypoint = emitter.Emit(ir_block).entrypoint;
+@@ -1183,9 +1186,10 @@
+                 for (IR::Block& b : loop->blocks) {
+                     if (!emitter.GetBasicBlock(b.Location())) {
+-                        emitter.Emit(b, &loop->map);
++                        emitter.Emit(b, &loop->map, nullptr);
+                     }
+                 }
+             }
+-            const CodePtr entrypoint = emitter.Emit(ir_block, loop ? &loop->map : nullptr).entrypoint;
 +            size_t hot_size = 0;
-+            const CodePtr entrypoint = emitter.Emit(ir_block, &hot_size).entrypoint;
++            const CodePtr entrypoint = emitter.Emit(ir_block, loop ? &loop->map : nullptr, &hot_size).entrypoint;
              timespec t1;
              clock_gettime(CLOCK_MONOTONIC, &t1);
-@@ -942,4 +946,9 @@
+@@ -1201,4 +1205,9 @@
+                 shared->stats.translate_lock_ns += lock_ns;
              }
 +            if (!conf.shared_translations) {
 +                const A64::LocationDescriptor location{current_location};
@@ -34,34 +40,32 @@
 +            }
              LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
              return entrypoint;
-         }
-@@ -958,4 +967,6 @@
+@@ -1264,4 +1273,6 @@
              jit_state.ResetRSB();
              if (invalidate_entire_cache) {
 +                if (!conf.shared_translations)
 +                    cider_profile::reset_cache();
                  block_of_code.ClearCache();
                  emitter.ClearCache();
-
 --- a/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/dynarmic/backend/x64/a64_emit_x64.h
-@@ -72,5 +72,5 @@
-      * @note block is modified.
-      */
--    BlockDescriptor Emit(IR::Block& block);
-+    BlockDescriptor Emit(IR::Block& block, size_t* hot_size = nullptr);
-
-     /// x86Sim: emit a hand-written x86 objc_msgSend cache probe for conf.inline_objc_*.
+@@ -103,5 +103,5 @@
+     BlockDescriptor Emit(IR::Block& block) { return Emit(block, nullptr); }
+     /// map: of the loop that the block is one of (LocationDescriptor::LoopHead), or goes into
+-    BlockDescriptor Emit(IR::Block& block, const LoopMap* map);
++    BlockDescriptor Emit(IR::Block& block, const LoopMap* map, size_t* hot_size = nullptr);
+     bool HasLoopMaps() const;
+     /// Whether the loop that starts there may have a map of its own: not after accesses in it faulted often
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -267,5 +267,5 @@
+@@ -419,5 +419,5 @@
  }
 
--A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
-+A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, size_t* hot_size) {
-     if (conf.very_verbose_debugging_output) {
-         std::puts(IR::DumpBlock(block).c_str());
-@@ -537,4 +537,9 @@
+-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* map) {
++A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* map, size_t* hot_size) {
+     loop = map;
+     in_loop = A64::LocationDescriptor{block.Location()}.LoopHead().has_value() && map;
+@@ -769,4 +769,9 @@
      code.int3();
 
 +    // A deferred fragment can allocate a cold slab whose remaining

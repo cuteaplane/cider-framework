@@ -1,21 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 # Stage backend/x64/emit_x64.h for all users of the private x64 emitter.
 
 --- a/dynarmic/backend/x64/emit_x64.h
 +++ b/dynarmic/backend/x64/emit_x64.h
-@@ -16,6 +16,7 @@
-
+@@ -18,4 +18,5 @@
  #include <sys/mman.h>
  #include "dynarmic/common/vma_name.h"
 +#include "dynarmic/cider_link_sites.h"
  #include <new>
 
- #include <mcl/bitsizeof.hpp>
-@@ -250,59 +251,61 @@
-     struct PatchInformation {
-         enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, REL32 = 4 };  // x86Sim: REL32 (shared translations): the site is the 4-byte displacement of a jump or call
+@@ -329,50 +330,36 @@
+         // to know that nothing reads a compare's flags (see A64EmitX64::flag_pages)
      };
 -    // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
 -    // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
@@ -32,21 +29,30 @@
 -            decltype(sites){}.swap(sites);
 -            decltype(next){}.swap(next);
 -            decltype(stubs){}.swap(stubs);
--        }
--        // stub: REL32: where the unlinked site goes, from the site
 +            sites = {};
-+        }
+         }
+-        // stub: REL32: where the unlinked site goes, from the site
          void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site, s32 stub = 0) {
 -            u32& head = heads[target.Value()];
 -            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 61));
 -            next.push_back(head);
 -            stubs.push_back(stub);
 -            head = static_cast<u32>(sites.size());
--        }
--        bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
 +            u32& head = heads[Target{target.Value()}];
 +            head = sites.add(reinterpret_cast<u64>(site), kind, head, stub);
-+        }
+         }
+-        /// Takes back the last Add, which was for target.
+         void DropLast(const IR::LocationDescriptor& target) {
+-            u32& head = heads[target.Value()];
+-            ASSERT(head == sites.size());
+-            head = next.back();
+-            sites.pop_back();
+-            next.pop_back();
+-            stubs.pop_back();
++            u32& head = heads[Target{target.Value()}];
++            head = sites.drop_last(head);
+         }
+-        bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
 +        bool count(const IR::LocationDescriptor& target) const { return heads.count(Target{target.Value()}) != 0; }
          template<typename F>
          void ForEachSite(const IR::LocationDescriptor& target, F&& f) const {
@@ -71,7 +77,7 @@
 +                });
              }
          }
-         void clear() {
+@@ -380,15 +367,26 @@
              heads.clear();
              sites.clear();
 -            next.clear();
@@ -105,4 +111,3 @@
 +        cider::unrosetta2::LinkSites<LinkAlloc> sites;
      };
      void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-     virtual void Unpatch(const IR::LocationDescriptor& target_desc);

@@ -68,6 +68,13 @@ void site_storage() {
     add(0, 0, 0);
     add(0, first + 3, 3);
     check();
+    // Join the next block, then reuse the slot on a different chain.
+    // A stale high word or stub would redirect a later relink.
+    heads[0] = sites.drop_last(heads[0]);
+    expected[0].pop_back();
+    check();
+    add(1, first + 448 * mib + 9, 5, 47);
+    check();
     sites.clear();
   }
   sites = {};

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2022 MerryMage
 
 --- a/dynarmic/backend/x64/emit_x64_memory.h
@@ -61,7 +61,7 @@
      }
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -43,2 +43,25 @@
+@@ -83,2 +83,25 @@
      if constexpr (std::is_same_v<Context, A64EmitContext>) {
 +        // Select the experimental lookup before the scalar shortcut.
 +        // Unselected PCs keep the same scalar code and fallback.
@@ -75,7 +75,7 @@
 +            (ctx.conf.detect_misaligned_access_via_page_table & 64) &&
 +            ctx.conf.only_detect_misalignment_via_page_table_on_page_boundary &&
 +            !ctx.IsSingleStep() && !ctx.conf.very_verbose_debugging_output && !code.HostCallStack() &&
-+            std::none_of(ctx.conf.pinned_regs.begin(), ctx.conf.pinned_regs.end(), [](int reg) { return reg >= 0; }) &&
++            ctx.conf.pinned_regs.size() == 0 &&
 +            inst->GetArg(2).GetAccType() == IR::AccType::NORMAL) {
 +            // Survey the runner's 16 KiB tables as well. Only Window owns
 +            // the extra descriptor before a dedicated 4 KiB table.

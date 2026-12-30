@@ -68,7 +68,7 @@ void check(bool split, bool pinned) {
   config.page_table_address_space_bits = 16;
   config.writable_page_table_offset = split ? sizeof(pages) / 2 : 0;
   config.code_cache_size = 32 * 1024 * 1024;
-  if (pinned) config.pinned_regs[0] = 12;
+  if (pinned) config.pinned_regs.Add(12);
   a64::Jit jit(config);
   jit.SetPC(start);
   jit.SetRegister(0, data);

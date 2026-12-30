@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 
 --- a/dynarmic/backend/x64/block_of_code.h
 +++ b/dynarmic/backend/x64/block_of_code.h
-@@ -39,4 +39,5 @@
-     bool host_call_stack = false;  // x86Sim: guest calls are host calls (A64EmitX64::EmitCallTerminal)
+@@ -41,4 +41,5 @@
+     std::function<void(BlockOfCode&, bool)> pinned_around_call;
      bool register_cycles = false;
 +    bool private_block_index = false;
  };
 
-@@ -127,4 +128,6 @@
+@@ -133,4 +134,6 @@
      void UpdateTicks();
 
 +    bool PrivateBlockIndex() const { return cb.private_block_index; }
@@ -19,9 +19,9 @@
      // same operand, including single-step, callback and early return paths.
 --- a/dynarmic/backend/x64/a64_interface.cpp
 +++ b/dynarmic/backend/x64/a64_interface.cpp
-@@ -85,4 +85,8 @@
+@@ -93,4 +93,8 @@
          conf.enable_cycle_counting && conf.page_table && conf.writable_page_table_offset &&
-             !conf.shared_translations && conf.pinned_regs[0] < 0,
+             !conf.shared_translations && conf.pinned_regs.size() == 0,
 +        // Private split-table JITs always dispatch through GetBasicBlock.
 +        // The shared dispatcher and interpreter can use LookupEntrypoint.
 +        conf.page_table && conf.writable_page_table_offset &&

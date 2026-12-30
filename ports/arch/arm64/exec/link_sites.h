@@ -29,6 +29,17 @@ class LinkSites {
     return static_cast<uint32_t>(sites_.size());
   }
 
+  // The live linker can remove the last jump when its target becomes
+  // the next block. Return the former head of this exact target chain.
+  uint32_t drop_last([[maybe_unused]] uint32_t head) {
+    assert(head && head == sites_.size());
+    const auto next = sites_.back().next;
+    sites_.pop_back();
+    if (!high_.empty()) high_.pop_back();
+    if (!stubs_.empty()) stubs_.pop_back();
+    return next;
+  }
+
   template <class F>
   void for_each(uint32_t head, F&& visit) const {
     while (head) {

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 
 --- a/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/dynarmic/backend/x64/a64_emit_x64.h
-@@ -243,4 +243,5 @@
+@@ -407,4 +407,5 @@
      // x86Sim: the return location of the call the block being emitted ends in (its PushRSB)
      std::optional<IR::LocationDescriptor> pending_call;
 +    std::optional<size_t> link_cycles;
      // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
-     std::vector<std::function<void()>> terminal_links, terminal_cold;
+     struct LinkStub {
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
 @@ -354,6 +354,19 @@

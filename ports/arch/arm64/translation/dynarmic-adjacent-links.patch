@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 # Apply last in the private Linux x64 stage, after optional profiling.
 
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -536,3 +536,22 @@
+@@ -812,3 +812,22 @@
      }
 -    if (pending_call) {
 +    // link_cycles requires cycle counting, block linking, no single step
@@ -28,8 +28,8 @@
 +        patch_information.Add(direct->next, PatchInformation::JG, site, stub);
 +        PatchSite(PatchInformation::JG, site, direct->next, next ? next->entrypoint : nullptr, stub);
 +    } else if (pending_call) {
-         EmitCallTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
-@@ -546,3 +565,5 @@
+         const auto call = [&] { EmitCallTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep()); };
+@@ -826,3 +845,5 @@
      host_cf_is_check_bit = false;
 -    code.int3();
 +    if (!adjacent_link) {

@@ -1,16 +1,43 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 
 --- a/dynarmic/backend/x64/a64_interface.cpp
 +++ b/dynarmic/backend/x64/a64_interface.cpp
-@@ -840,4 +840,8 @@
-             Optimization::NamingPass(ir_block);
--            if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
-+            // In this fork A64GetSetElimination keeps every register write
-+            // visible at an intervening memory access. Forwarding later reads
-+            // is still legal on the non-faulting path. Keep all abort checks.
-+            if (conf.HasOptimization(OptimizationFlag::GetSetElimination) &&
-+                (!conf.check_halt_on_memory_access || conf.page_table)) {
-                 Optimization::A64GetSetElimination(ir_block);
-                 Optimization::DeadCodeElimination(ir_block);
+@@ -1173,6 +1173,7 @@
+         }
+         Optimization::NamingPass(ir_block);
+-        if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
+-            Optimization::A64GetSetElimination(ir_block);
++        if (conf.HasOptimization(OptimizationFlag::GetSetElimination) &&
++            (!conf.check_halt_on_memory_access || conf.page_table)) {
++            Optimization::A64GetSetElimination(ir_block, conf.check_halt_on_memory_access);
+             Optimization::DeadCodeElimination(ir_block);
+         }
+--- a/dynarmic/ir/opt/passes.h
++++ b/dynarmic/ir/opt/passes.h
+@@ -37,5 +37,5 @@
+ void A32GetSetElimination(IR::Block& block, A32GetSetEliminationOptions opt);
+ void A64CallbackConfigPass(IR::Block& block, const A64::UserConfig& conf);
+-void A64GetSetElimination(IR::Block& block);
++void A64GetSetElimination(IR::Block& block, bool precise_faults = false);
+ void A64MergeInterpretBlocksPass(IR::Block& block, A64::UserCallbacks* cb);
+ void A64StubLinkPass(IR::Block& block, A64::UserCallbacks* cb);
+--- a/dynarmic/ir/opt/a64_get_set_elimination_pass.cpp
++++ b/dynarmic/ir/opt/a64_get_set_elimination_pass.cpp
+@@ -28,5 +28,5 @@
+ }
+
+-void A64GetSetElimination(IR::Block& block) {
++void A64GetSetElimination(IR::Block& block, bool precise_faults) {
+     using Iterator = IR::Block::iterator;
+
+@@ -149,5 +149,7 @@
+             TakeEach(pending_set, [&](size_t i) {
+                 RegisterInfo& r = info_at(i);
+-                if (i < 31 && load && r.set_instruction_present && r.last_set_instruction->GetArg(1).IsImmediate()) {
++                // The checked callback can stop at this load. Its destination
++                // must still hold the preceding constant on that exit.
++                if (!precise_faults && i < 31 && load && r.set_instruction_present && r.last_set_instruction->GetArg(1).IsImmediate()) {
+                     r.constant_set = r.last_set_instruction;
+                     r.before = &*inst;

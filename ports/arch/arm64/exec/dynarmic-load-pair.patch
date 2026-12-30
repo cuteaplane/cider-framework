@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016, 2022 MerryMage
 
 --- a/dynarmic/backend/x64/a64_emit_x64.h
@@ -12,10 +12,10 @@
      void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2);
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -448,5 +448,14 @@
+@@ -609,5 +609,14 @@
 
          // Call the relevant Emit* member function.
--        switch (inst->GetOpcode()) {
+-        if (!flags_before && EmitInPlace(ctx, iter)) {
 +        if (op == IR::Opcode::A64ReadMemory64 && std::next(iter) != block.end() &&
 +            EmitPair(ctx, inst, &*std::next(iter), nullptr)) {
 +            inst = &*++iter;
@@ -25,12 +25,12 @@
 +                   EmitPair(ctx, &*std::next(iter, 2), inst, &*std::next(iter))) {
 +            std::advance(iter, 2);
 +            inst = &*iter;
-+        } else switch (inst->GetOpcode()) {
- #define OPCODE(name, type, ...)            \
-     case IR::Opcode::name:                 \
++        } else if (!flags_before && EmitInPlace(ctx, iter)) {
+             flags_of_result = nullptr;  // its instruction sets them, also for an add that KeepsHostFlags (as an lea)
+         } else switch (inst->GetOpcode()) {
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -435,4 +435,103 @@
+@@ -761,4 +761,103 @@
  }
 
 +// Integer LDP reads high first. Integer STP and SIMD pairs access low,
@@ -96,8 +96,8 @@
 +    const int hi = value(hi_args);
 +    const int lo = value(lo_args);
 +    const auto& callbacks = store ? write_fallbacks : read_fallbacks;
-+    const auto high_fn = callbacks.at(std::make_tuple(false, bits, upper.getIdx(), hi));
-+    const auto low_fn = callbacks.at(std::make_tuple(false, bits, base.getIdx(), lo));
++    const auto high_fn = callbacks[std::make_tuple(false, bits, upper.getIdx(), hi)];
++    const auto low_fn = callbacks[std::make_tuple(false, bits, base.getIdx(), lo)];
 +    const auto [abort, end] = MemoryLabels();
 +    ctx.deferred_emits.emplace_back([this] { code.BeginCold(160); });
 +    const auto address = EmitVAddrLookup(code, ctx, bits * 2, *abort, base, !store);
@@ -123,9 +123,9 @@
 +    // A fault on the second store must leave the first store visible.
 +    ctx.deferred_emits.emplace_back([=, this, &ctx] {
 +        code.L(*abort);
-+        code.call(low_first ? low_fn : high_fn);
++        CallFallback(low_first ? low_fn : high_fn);
 +        EmitCheckMemoryAbort(ctx, low_first ? low : high);
-+        code.call(low_first ? high_fn : low_fn);
++        CallFallback(low_first ? high_fn : low_fn);
 +        EmitCheckMemoryAbort(ctx, low_first ? high : low, end.get());
 +        code.EndCold();
 +    });
@@ -133,4 +133,54 @@
 +}
 +
  void A64EmitX64::EmitA64ReadMemory64(A64EmitContext& ctx, IR::Inst* inst) {
-     EmitMemoryRead<64, &A64::UserCallbacks::MemoryRead64>(ctx, inst);
+     if (!EmitPairMove(ctx, inst, true)) {
+--- a/dynarmic/backend/x64/a64_interface.cpp
++++ b/dynarmic/backend/x64/a64_interface.cpp
+@@ -1059,5 +1059,6 @@
+             topts.side_exit_stop_pc = conf.inline_objc_msgsend;
+             topts.sha1_instructions = block_of_code.HasHostFeature(HostFeature::SHA | HostFeature::AVX);
+-            topts.split_pairs = !block_of_code.HasHostFeature(HostFeature::AVX);  // (Intel and AMD promise it with AVX)
++            // A checked callback can halt between halves, even on an AVX host.
++            topts.split_pairs = conf.check_halt_on_memory_access || !block_of_code.HasHostFeature(HostFeature::AVX);
+             const auto translate = [&](IR::LocationDescriptor location) {
+                 IR::Block ir_block = A64::Translate(A64::LocationDescriptor{location}, get_code, topts);
+--- a/dynarmic/frontend/A64/translate/impl/load_store_register_pair.cpp
++++ b/dynarmic/frontend/A64/translate/impl/load_store_register_pair.cpp
+@@ -92,10 +92,13 @@
+         const auto set = [&](Reg reg, const IR::U32U64& data) { signed_ ? X(64, reg, SignExtend(data, 64)) : X(datasize, reg, data); };
+         const IR::U32U64 data2 = Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL);
+-        if (Rt2 != Rn) {
++        // A checked LDP commits neither destination if the low read
++        // faults. Keep the high-first order for Objective-C caches.
++        const bool early = !options.split_pairs && Rt2 != Rn;
++        if (early) {
+             set(Rt2, data2);
+         }
+         const IR::U32U64 data1 = Mem(address, dbytes, IR::AccType::NORMAL);
+         set(Rt, data1);
+-        if (Rt2 == Rn) {
++        if (!early) {
+             set(Rt2, data2);
+         }
+@@ -107,5 +110,9 @@
+
+     if (wback) {
+-        address = ir.Add(base, ir.Imm64(offset));
++        // Checked table lookups already materialized the pre-index
++        // address. Keep that SSA value for SP writeback and later pairs.
++        if (postindex || !options.split_pairs) {
++            address = ir.Add(base, ir.Imm64(offset));
++        }
+
+         if (Rn == Reg::SP) {
+@@ -176,5 +183,9 @@
+
+     if (wback) {
+-        address = ir.Add(base, ir.Imm64(offset));
++        // Checked table lookups already materialized the pre-index
++        // address. Keep that SSA value for SP writeback and later pairs.
++        if (postindex || !options.split_pairs) {
++            address = ir.Add(base, ir.Imm64(offset));
++        }
+
+         if (Rn == Reg::SP) {

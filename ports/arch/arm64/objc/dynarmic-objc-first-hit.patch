@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2022 MerryMage
 
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -8,4 +8,10 @@
+@@ -9,4 +9,10 @@
  #include <initializer_list>
  #include <map>
 +#include <cstdlib>
@@ -15,7 +15,7 @@
 +#endif
  #include <optional>
  #include <tuple>
-@@ -435,4 +441,417 @@
+@@ -751,4 +757,415 @@
  #undef Axx
 
 +// 26B131, slide zero. Only use the executing address space's code reader.
@@ -59,9 +59,7 @@
 +        !ctx.HasOptimization(OptimizationFlag::BlockLinking) || !ctx.HasOptimization(OptimizationFlag::FastDispatch)) {
 +        return false;
 +    }
-+    for (const int pinned : ctx.conf.pinned_regs) {
-+        if (pinned >= 0) return false;
-+    }
++    if (ctx.conf.pinned_regs.size() != 0) return false;
 +    // Require the same guest-visible effects at each fault boundary.
 +    // Never discard an extra side exit, store or system-register write.
 +    constexpr std::array<unsigned, 11> writes{14, 16, 10, 15, 10, 11, 12, 13, 17, 9, 13};
@@ -186,7 +184,7 @@
 +        code.jz(slow, code.T_NEAR);
 +    };
 +    const auto read = [&](size_t i, const Xbyak::Reg64& va, const Xbyak::Reg64& dst) {
-+        code.call(read_fallbacks.at(std::make_tuple(false, 64, va.getIdx(), dst.getIdx())));
++        CallFallback(read_fallbacks[std::make_tuple(false, 64, va.getIdx(), dst.getIdx())]);
 +        EmitCheckMemoryAbort(ctx, reads[i]);
 +    };
 +
@@ -307,7 +305,7 @@
 +        code.mov(reg(13), base);
 +    };
 +    publish();
-+    code.mov(dword[r15 + JSO(cpsr_nzcv)], NZCV::ToX64(0x60000000));
++    code.mov(dword[r15 + JSO(cpsr_nzcv)], NZCV::ToX64(0x60000000) ^ NZCV::x64_borrow);
 +    code.xor_(table, key);
 +    code.xor_(table, klass);
 +    code.mov(reg(10), table);
@@ -419,7 +417,7 @@
 +    publish();
 +    code.mov(reg(10), table);
 +    code.cmp(sel, key);
-+    code.cmc();  // ARM C = no borrow
++    // A64JitState stores the x86 borrow bit directly.
 +    code.lahf();
 +    code.seto(al);
 +    code.mov(dword[r15 + JSO(cpsr_nzcv)], eax);

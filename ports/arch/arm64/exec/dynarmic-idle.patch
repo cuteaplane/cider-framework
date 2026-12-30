@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 
 --- a/dynarmic/interface/A64/a64.h
@@ -29,11 +29,9 @@
      void UnlinkAll();
 --- a/dynarmic/backend/x64/a64_interface.cpp
 +++ b/dynarmic/backend/x64/a64_interface.cpp
-@@ -369,4 +369,27 @@
+@@ -593,4 +593,27 @@
+     }
 
-         return hr;
-+    }
-+
 +    size_t TrimPrivateCache(size_t minimum, size_t maximum) {
 +        if (is_executing || run_depth || shared.use_count() != 1 ||
 +            conf.shared_translations || conf.fastmem_pointer || conf.interpret_threshold ||
@@ -55,9 +53,11 @@
 +        PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
 +        emitter.ReleaseEmptyIndices();
 +        return madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED) == 0 ? hi - lo : 0;
-     }
-
-@@ -1137,4 +1160,8 @@
++    }
++
+     void ClearCache() {
+         if (conf.shared_translations) {
+@@ -1445,4 +1468,8 @@
  }
 
 +std::size_t Jit::TrimPrivateCache(std::size_t minimum, std::size_t maximum) {

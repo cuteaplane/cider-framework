@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016 MerryMage
 
 --- a/dynarmic/backend/x64/a64_interface.cpp
 +++ b/dynarmic/backend/x64/a64_interface.cpp
-@@ -17,4 +17,5 @@
+@@ -20,4 +20,5 @@
 
  #include <unistd.h>
 +#include <xmmintrin.h>
 
  #include <boost/icl/interval_set.hpp>
-@@ -789,4 +790,12 @@
+@@ -1001,4 +1002,12 @@
                  return block->entrypoint;
              }
 +            // A dispatcher miss can enter the compiler under guest MXCSR.
@@ -22,4 +22,4 @@
 +            SCOPE_EXIT { _mm_setcsr(saved_mxcsr); };
 +
              const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
-             if (conf.shared_translations) {
+             const u64 invalidations_at_miss = shared->invalidations;

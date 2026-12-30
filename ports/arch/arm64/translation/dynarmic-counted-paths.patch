@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016, 2018 MerryMage
 # Private Linux x64 A64 stage only.
 --- a/dynarmic/interface/A64/config.h
 +++ b/dynarmic/interface/A64/config.h
-@@ -11,4 +11,5 @@
+@@ -12,4 +12,5 @@
  #include <memory>
  #include <optional>
 +#include <unordered_map>
+ #include <utility>
 
- #include "dynarmic/interface/optimization_flags.h"
-@@ -346,4 +347,6 @@
+@@ -403,4 +404,6 @@
      /// x86Sim: conditional branches become side exits, up to this many per block (A64::TranslationOptions::max_side_exits)
      std::size_t max_side_exits = 0;
 +    // Optional compile-time hints. Never used by generated code.
@@ -79,7 +79,7 @@
          return true;
 --- a/dynarmic/backend/x64/a64_interface.cpp
 +++ b/dynarmic/backend/x64/a64_interface.cpp
-@@ -876,5 +876,40 @@
+@@ -1122,4 +1122,31 @@
              topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;
              topts.side_exit_stop_pc = conf.inline_objc_msgsend;
 +            // With tick-backed counters MRS can force a zero-length
@@ -109,7 +109,11 @@
 +                    topts.counted_next = hit->second;
 +                }
 +            }
-             IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, topts);
+             topts.sha1_instructions = block_of_code.HasHostFeature(HostFeature::SHA | HostFeature::AVX);
+             // A checked callback can halt between halves, even on an AVX host.
+@@ -1131,4 +1158,12 @@
+             const A64::LocationDescriptor where{current_location};
+             IR::Block ir_block = translate(current_location);
 +            if (ir_block.ConditionFailedCycleCount()) {
 +                const char* trace = std::getenv("CIDER_COUNTED_PATHS_TRACE");
 +                if (trace && !std::strcmp(trace, "1")) {
@@ -118,11 +122,11 @@
 +                                 ir_block.ConditionFailedCycleCount(), ir_block.CycleCount());
 +                }
 +            }
-             Optimization::PolyfillPass(ir_block, polyfill_options);
-             Optimization::A64CallbackConfigPass(ir_block, conf);
+             // x86Sim: a loop with a register map of its own (LoopMap): its blocks have locations that say so, which nobody asks for: they
+             // come with the block here, which is what goes there from everywhere else
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -91,4 +91,53 @@
+@@ -94,4 +94,53 @@
  }
 
 +// Delay one SSA use until the counted branch. An explicit Get of the
@@ -176,7 +180,7 @@
 +
  static size_t g_fd_entries = 0x40000;
 
-@@ -445,4 +494,12 @@
+@@ -611,4 +660,12 @@
      };
      private_pc_in_rbx = false;
 +    // A counted side exit charges the prefix on both arms. The normal
@@ -189,16 +193,16 @@
 +    IR::Inst* pending_set = nullptr;
      link_cycles.reset();
      if (conf.enable_cycle_counting && conf.HasOptimization(OptimizationFlag::BlockLinking) &&
-@@ -451,5 +508,5 @@
+@@ -617,5 +674,5 @@
           both_direct(boost::get<IR::Term::If>(&block.TerminalRef())) ||
           both_direct(boost::get<IR::Term::CheckBit>(&block.TerminalRef())))) {
 -        link_cycles = block.CycleCount();
 +        link_cycles = terminal_cycles;
      }
      // Only conditional blocks with two checked direct links pay for two
-@@ -497,4 +554,9 @@
-                 check_bit_flag_only = ends_in_check_bit && inst->UseCount() == 1 && next != block.end() && std::next(next) == block.end() &&
+@@ -666,4 +723,9 @@
                                        next->GetOpcode() == IR::Opcode::A64SetCheckBit && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
+                 guarded_link = before_pc && check_bit_flag_only;
 +                if (block.ConditionFailedCycleCount() && inst->UseCount() == 1 && next != block.end() &&
 +                    next->GetOpcode() == IR::Opcode::A64SideExitIfBit && !next->GetArg(0).IsImmediate() &&
 +                    next->GetArg(0).GetInst() == inst) {
@@ -206,7 +210,7 @@
 +                }
              } else if (op == IR::Opcode::A64SetCheckBit) {
                  check_bit_flag_only = ends_in_check_bit && (zf_after || cf_after) && next == block.end();
-@@ -506,4 +568,7 @@
+@@ -675,4 +737,7 @@
          host_cf_is_check_bit = false;
          // x86Sim: ... and a bit side exit of the IsZero right before it: ZF is the bit
 +        side_exit_cf_is_bit = op == IR::Opcode::A64SideExitIfBit && !inst->GetArg(0).IsImmediate() &&
@@ -214,31 +218,29 @@
 +                              prev_inst->GetOpcode() == IR::Opcode::TestBit;
          side_exit_zf_is_bit = inst->GetOpcode() == IR::Opcode::A64SideExitIfBit && !inst->GetArg(0).IsImmediate() &&
                                prev_inst && inst->GetArg(0).GetInst() == prev_inst &&
-@@ -529,4 +594,12 @@
+@@ -740,4 +805,12 @@
              std::advance(iter, 2);
              inst = &*iter;
 +        } else if (counted_prefix && (op == IR::Opcode::A64SideExitIf || op == IR::Opcode::A64SideExitIfBit)) {
 +            EmitCountedExit(ctx, inst, pending_set);
 +            counted_prefix = false;
-+        } else if (counted_prefix && defer && !pending_set && (op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetW) &&
++        } else if (counted_prefix && defer && !pending_set && inst != set_in_place && (op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetW) &&
 +                   !PinnedHost(static_cast<int>(inst->GetArg(0).GetA64RegRef())) && OverwrittenAcrossExit(block, iter)) {
 +            // Do not consume the operand here. Its original use count
 +            // keeps it live (including across spills) until the exit.
 +            pending_set = inst;
-         } else switch (inst->GetOpcode()) {
- #define OPCODE(name, type, ...)            \
-@@ -572,5 +645,5 @@
+         } else if (!flags_before && EmitInPlace(ctx, iter)) {
+             flags_of_result = nullptr;  // its instruction sets them, also for an add that KeepsHostFlags (as an lea)
+@@ -795,5 +868,5 @@
 
      if (conf.enable_cycle_counting && !link_cycles) {
 -        EmitAddCycles(block.CycleCount());
 +        EmitAddCycles(terminal_cycles);
          // BR/BLR and RET already stored the destination PC. Their cache
          // hit paths bypass the normal budget check. Use the flags from
-@@ -2772,4 +2845,77 @@
-     host_cf_is_check_bit = false;
-     EmitTerminal(IR::Term::LinkBlock{target}, ctx.Location().SetSingleStepping(false), false);
-+}
-+
+@@ -3616,4 +3689,88 @@
+ }
+
 +void A64EmitX64::EmitCountedExit(A64EmitContext& ctx, IR::Inst* inst, IR::Inst* pending) {
 +    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 +    const bool bit_exit = inst->GetOpcode() == IR::Opcode::A64SideExitIfBit;
@@ -258,7 +260,7 @@
 +    } else {
 +        ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
 +        cc = EmitHostCond(args[0].GetImmediateCond());
-+        ASSERT(cc >= 0 && cc < 16);
++        ASSERT(cc >= 0);
 +    }
 +
 +    // Snapshot the allocation after any RAX eviction for B.cond.
@@ -289,7 +291,18 @@
 +    const auto prefix = ctx.block.ConditionFailedCycleCount();
 +    ASSERT(code.RegisterCycles() && prefix && prefix < ctx.block.CycleCount());
 +    const auto taken = GenSharedLabel(), stop = GenSharedLabel();
-+    code.JCC(cc, *taken, code.T_NEAR);
++    // Match EmitCond: unordered FP comparisons set both PF and ZF.
++    if (cc == kFpEqual) {
++        Xbyak::Label unordered;
++        code.jp(unordered);
++        code.je(*taken, code.T_NEAR);
++        code.L(unordered);
++    } else if (cc == kFpNotEqual) {
++        code.jp(*taken, code.T_NEAR);
++        code.jne(*taken, code.T_NEAR);
++    } else {
++        code.JCC(cc, *taken, code.T_NEAR);
++    }
 +    EmitAddCycles(prefix);
 +    code.jle(*stop, code.T_NEAR);
 +    const auto pc = ctx.Location().AdvancePC(static_cast<int>(prefix * 4)).PC();
@@ -310,8 +323,10 @@
 +        code.mov(qword[r15 + JSO(pc)], rax);
 +        code.ForceReturnFromRunCode();
 +    });
- }
-
++}
++
+ void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 --- a/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/dynarmic/backend/x64/a64_emit_x64.h
 @@ -352,4 +352,6 @@

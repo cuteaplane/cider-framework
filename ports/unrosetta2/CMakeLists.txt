@@ -69,7 +69,7 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
   include(FetchContent)
   FetchContent_Declare(dynarmic
     GIT_REPOSITORY https://github.com/x86sim/dynarmic.git
-    GIT_TAG f976415eabc050c0610832597b86c18de9671ae6
+    GIT_TAG b2be671ded15e404bbcf68e4fa4ed990e6061fe9
     GIT_SUBMODULES externals/fmt externals/mcl externals/robin-map
                    externals/xbyak externals/zycore externals/zydis
     GIT_SUBMODULES_RECURSE FALSE)
@@ -106,10 +106,6 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-casp-inputs.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-budget-links.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-register-cycles.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-broadcast.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-horizontal-minmax.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-exclusive-state.patch"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-fallbacks.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-private-index.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-compact-exits.patch"
         "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-constant-slots.patch"
@@ -141,10 +137,10 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     set(_memory_emitter backend/x64/a64_emit_x64_memory.cpp)
     set(_interface backend/x64/a64_interface.cpp)
     set(_x64_sources ${_emitter} ${_memory_emitter} ${_interface}
-                     frontend/A64/translate/impl/simd_across_lanes.cpp
-                     backend/x64/emit_x64_vector.cpp
-                     backend/x64/block_of_code.cpp backend/x64/emit_x64.cpp)
-    list(APPEND _files ${_x64_sources} backend/x64/block_of_code.h)
+                     backend/x64/block_of_code.cpp backend/x64/emit_x64.cpp
+                     frontend/A64/translate/impl/load_store_register_pair.cpp
+                     ir/opt/a64_get_set_elimination_pass.cpp)
+    list(APPEND _files ${_x64_sources} backend/x64/block_of_code.h ir/opt/passes.h)
     set(_stage "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-stage")
     set(_include "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-include")
     if(CIDER_UNROSETTA2_LEAN_CACHE)
@@ -202,7 +198,6 @@ if(CIDER_UNROSETTA2_BACKEND STREQUAL "dynarmic")
     endif()
     # Keep the checked callback and its fault exit together after instrumentation.
     list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-table-thunks.patch")
-    list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-regalloc.patch")
     list(APPEND _patches "${CMAKE_CURRENT_SOURCE_DIR}/../arch/arm64/exec/dynarmic-exclusive-read.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_patches})
     foreach(_file IN LISTS _files)

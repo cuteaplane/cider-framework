@@ -127,7 +127,9 @@ void check_writeback_shape() {
     assert(!setenv("CIDER_COUNTED_PATHS_WRITEBACK", enabled ? "1" : "0", 1));
     for (bool load : {false, true}) {
       Machine m(true, 0, {.next = a + 8});
-      m.install(a, {add(0), cbz, load ? 0xf9400120u : add(0, 7), branch(a + 12, a), svc});
+      // ADD X0, X1, #1 keeps a distinct source. ADD X0, X0, #1 can
+      // now update the state in place without a separate writeback.
+      m.install(a, {0x91000420, cbz, load ? 0xf9400120u : add(0, 7), branch(a + 12, a), svc});
       m.jit->Pretranslate(a);
       const auto lines = m.jit->Disassemble();
       const auto budget = std::find_if(lines.begin(), lines.end(), [](const auto& line) {

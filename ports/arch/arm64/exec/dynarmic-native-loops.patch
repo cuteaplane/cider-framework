@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016, 2018 MerryMage
 --- a/dynarmic/interface/A64/config.h
 +++ b/dynarmic/interface/A64/config.h
@@ -22,17 +22,17 @@
      bool very_verbose_debugging_output = false;
 --- a/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/dynarmic/backend/x64/a64_emit_x64.h
-@@ -244,4 +244,6 @@
+@@ -419,4 +419,6 @@
      std::optional<IR::LocationDescriptor> pending_call;
      std::optional<size_t> link_cycles;
 +    const u8* bulk_loop_body = nullptr;
 +    bool compare_entry = false;
      // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
-     std::vector<std::function<void()>> terminal_links, terminal_cold;
+     struct LinkStub {
 --- a/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64.cpp
-@@ -336,4 +336,39 @@
-     code.align(4);
+@@ -494,4 +494,39 @@
+     emitting = block.Location();
      const u8* const entrypoint = code.getCurr();
 +    bulk_loop_body = nullptr;
 +    compare_entry = false;
@@ -71,10 +71,9 @@
 +    }
      if (g_bc_on && !ctx.IsSingleStep()) {
          if (!g_bc_counts) {
-@@ -3615,9 +3650,40 @@
+@@ -5031,9 +5066,40 @@
          }
--
-+
+
 -        patch_information.Add(terminal.next, PatchInformation::JG, code.getCurr());
 -        if (const auto next_bb = GetBasicBlock(terminal.next)) {
 -            EmitPatchJg(terminal.next, next_bb->entrypoint);

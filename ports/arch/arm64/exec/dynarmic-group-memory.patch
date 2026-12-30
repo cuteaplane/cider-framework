@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2016, 2022 MerryMage
 
 --- a/dynarmic/backend/x64/a64_emit_x64.h
@@ -42,7 +42,7 @@
 +#include "dynarmic/frontend/A64/a64_types.h"
  #include "dynarmic/ir/opcodes.h"
  #include "dynarmic/ir/basic_block.h"
-@@ -447,4 +449,281 @@
+@@ -761,4 +763,288 @@
  }
 
 +namespace {
@@ -99,8 +99,12 @@
 +            if (store && type != first_type) break;
 +            if (i->GetArg(1).IsImmediate()) break;
 +            const auto addr = i->GetArg(1).GetInst();
-+            if (addr != base && (!plain_add(addr) || addr->GetArg(0).GetInst() != base)) break;
-+            const auto diff = static_cast<s64>((addr == base ? 0 : addr->GetArg(1).GetU64()) - offset);
++            // After a pre-index store, later SP offsets can be relative
++            // to the first address instead of the original base.
++            const bool relative = plain_add(addr) && addr->GetArg(0).GetInst() == origin;
++            if (!relative && addr != base && (!plain_add(addr) || addr->GetArg(0).GetInst() != base)) break;
++            const u64 disp = addr == base ? 0 : addr->GetArg(1).GetU64();
++            const auto diff = static_cast<s64>(relative ? disp : disp - offset);
 +            // Differences wrap like A64 adds. A common residue modulo
 +            // the access size lets one alignment test cover the whole run.
 +            if (diff <= -max_span || diff >= max_span || diff % bytes) break;
@@ -112,7 +116,8 @@
 +            actions[n++] = {i, static_cast<int>(diff), 0};
 +            count = n;
 +            ++accesses;
-+        } else if (kind == Op::Add64 && plain_add(i) && i->GetArg(0).GetInst() == base &&
++        } else if (kind == Op::Add64 && plain_add(i) &&
++                   (i->GetArg(0).GetInst() == base || i->GetArg(0).GetInst() == origin) &&
 +                   i->UseCount() == 1 && !i->HasAssociatedPseudoOperation()) {
 +            continue;  // Check its only use before folding below.
 +        } else if (store && kind == get) {
@@ -163,9 +168,7 @@
 +        first->GetArg(1).IsImmediate()) {
 +        return nullptr;
 +    }
-+    for (const auto reg : conf.pinned_regs) {
-+        if (reg >= 0) return nullptr;
-+    }
++    if (conf.pinned_regs.size() != 0) return nullptr;
 +    const auto op = first->GetOpcode();
 +    const bool store = op == Op::A64WriteMemory64 || op == Op::A64WriteMemory32 || op == Op::A64WriteMemory128;
 +    const bool vec = op == Op::A64ReadMemory128 || op == Op::A64WriteMemory128;
@@ -208,6 +211,10 @@
 +        if (a.inst->GetOpcode() != op) {
 +            alloc.GetArgumentInfo(a.inst);
 +            if (!store) {
++                // Direct writeback below bypasses EmitA64Set*. Evict
++                // aliases of the old destination before any branch.
++                if (vec) alloc.FreeStored(a.inst->GetArg(0).GetA64VecRef());
++                else alloc.FreeStored(static_cast<size_t>(a.inst->GetArg(0).GetA64RegRef()));
 +                a.reg = group.actions[a.reg].reg;
 +                if (!vec && a.inst->GetArg(0).GetA64RegRef() == A64::Reg::R30) x30_stored.reset();
 +            }
@@ -275,7 +282,7 @@
 +            } else if (slow) {
 +                const auto& callbacks = store ? write_fallbacks : read_fallbacks;
 +                if (a.disp) code.lea(tmp, ptr[va + a.disp]);
-+                code.call(callbacks.at(std::make_tuple(false, bits, (a.disp ? tmp : va).getIdx(), a.reg)));
++                CallFallback(callbacks[std::make_tuple(false, bits, (a.disp ? tmp : va).getIdx(), a.reg)]);
 +                EmitCheckMemoryAbort(ctx, a.inst, k + 1 == group.count ? done.get() : nullptr);
 +            } else if (store) {
 +                if (vec) code.movups(xword[host + a.disp], Xbyak::Xmm{a.reg});

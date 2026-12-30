@@ -1,29 +1,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cider adaptation of x86sim/dynarmic f976415e, 0BSD
+# Cider adaptation of x86sim/dynarmic b2be671d, 0BSD
 # Copyright (c) 2022 MerryMage
 
 --- a/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/dynarmic/backend/x64/a64_emit_x64.h
-@@ -228,4 +228,6 @@
-     FallbackMap exclusive_write_fallbacks;
-     void GenFastmemFallbacks();
+@@ -395,4 +395,6 @@
+         code.call(function);
+     }
 +    std::array<const void*, 1u << (39 - 32)> private_abort_exits{};
 +    void EmitTableAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
 
      const void* terminal_handler_pop_rsb_hint;
 --- a/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -265,13 +265,58 @@
-         return idx == 4 || idx == 15 || (compact && (idx == 14 || (idx == 12 && code.RegisterCycles())));
-     };
-+    // A private split table reserves R14. Pass the original guest address
-+    // through that register so all address registers can share the same
-+    // save/call/restore body. Preserve the table pointer and keep the
-+    // original ABI alignment, including inside counted guest calls.
-+    const bool share_address = compact && conf.pinned_regs[2] < 0;
+@@ -608,4 +608,15 @@
+         }
+     }
 +    // A cold table access only has to supply the low PC word on a
 +    // fault. These exits live in the prelude and survive cache clears.
-+    if (share_address && conf.check_halt_on_memory_access) {
++    if (code.PrivateBlockIndex() && !conf.fastmem_pointer && conf.check_halt_on_memory_access) {
 +        for (size_t high = 0; high < private_abort_exits.size(); ++high) {
 +            private_abort_exits[high] = code.getCurr<const void*>();
 +            code.mov(rdx, static_cast<u64>(high) << 32);
@@ -32,124 +27,21 @@
 +            code.ForceReturnFromRunCode();
 +        }
 +    }
-+    const auto finish = [&] {
-+        if (share_address) {
-+            code.pop(r14);
-+            code.add(rsp, 8);
-+            if (conf.check_halt_on_memory_access) {
-+                // RET preserves ZF for the caller's EmitTableAbort.
-+                code.test(dword[r15 + JSO(halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
-+            }
-+        }
-+        code.ret();
-+    };
-     for (bool ordered : {false, true}) {
-         for (int vaddr_idx : idxes) {
--            if (reserved_gpr(vaddr_idx)) {
-+            if (share_address ? vaddr_idx != r14.getIdx() : reserved_gpr(vaddr_idx)) {
-                 continue;
-             }
+ }
 
-             for (int value_idx : idxes) {
--                code.align();
--                read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-+                const auto begin_body = [&](auto& entries, size_t bits) {
-+                    code.align();
-+                    const auto begin = code.getCurr<void (*)()>();
-+                    if (!share_address) {
-+                        entries[std::make_tuple(ordered, bits, vaddr_idx, value_idx)] = begin;
-+                        return begin;
-+                    }
-+                    Xbyak::Label body;
-+                    for (int src : idxes) {
-+                        if (reserved_gpr(src)) continue;
-+                        entries[std::make_tuple(ordered, bits, src, value_idx)] = code.getCurr<void (*)()>();
-+                        code.push(Xbyak::Reg64{src});
-+                        code.push(r14);
-+                        code.jmp(body, code.T_SHORT);
-+                    }
-+                    code.L(body);
-+                    code.mov(r14, qword[rsp + 8]);
-+                    return begin;
-+                };
-+                const auto read_begin = begin_body(read_fallbacks, 128);
-                 save_except(HostLocXmmIdx(value_idx));
-                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-@@ -288,9 +333,8 @@
-                 }
-                 restore_except(HostLocXmmIdx(value_idx));
--                code.ret();
--                PerfMapRegister(read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_read_fallback_128");
--
--                code.align();
--                write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-+                finish();
-+                PerfMapRegister(read_begin, code.getCurr(), "a64_read_fallback_128");
-+
-+                const auto write_begin = begin_body(write_fallbacks, 128);
-                 save_all();
-                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-@@ -307,6 +351,6 @@
-                 }
-                 restore_all();
--                code.ret();
--                PerfMapRegister(write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_write_fallback_128");
-+                finish();
-+                PerfMapRegister(write_begin, code.getCurr(), "a64_write_fallback_128");
-
-                 if (!compact) {
-@@ -341,6 +385,5 @@
-
-                 for (const auto& [bitsize, callback] : read_callbacks) {
--                    code.align();
--                    read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-+                    const auto begin = begin_body(read_fallbacks, bitsize);
-                     save_except(HostLocRegIdx(value_idx));
-                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-@@ -358,13 +401,12 @@
-                     restore_except(HostLocRegIdx(value_idx));
-                     code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
--                    code.ret();
-+                    finish();
-                     if (PerfMapEnabled()) {
--                        PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
-+                        PerfMapRegister(begin, code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
-                     }
-                 }
-
-                 for (const auto& [bitsize, callback] : write_callbacks) {
--                    code.align();
--                    write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-+                    const auto begin = begin_body(write_fallbacks, bitsize);
-                     save_all();
-                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
-@@ -391,7 +433,7 @@
-                     }
-                     restore_all();
--                    code.ret();
-+                    finish();
-                     if (PerfMapEnabled()) {
--                        PerfMapRegister(write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
-+                        PerfMapRegister(begin, code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
-                     }
-                 }
-@@ -1207,7 +1249,7 @@
+@@ -1614,7 +1625,7 @@
          code.L(*abort);
-         code.call(low_first ? low_fn : high_fn);
+         CallFallback(low_first ? low_fn : high_fn);
 -        EmitCheckMemoryAbort(ctx, low_first ? low : high);
 +        EmitTableAbort(ctx, low_first ? low : high);
-         code.call(low_first ? high_fn : low_fn);
+         CallFallback(low_first ? high_fn : low_fn);
 -        EmitCheckMemoryAbort(ctx, low_first ? high : low, end.get());
 +        EmitTableAbort(ctx, low_first ? high : low, end.get());
          code.EndCold();
      });
-@@ -1325,4 +1367,25 @@
-         EmitExclusiveWriteMemory<128, &A64::UserCallbacks::MemoryWriteExclusive128>(ctx, inst);
-     }
-+}
-+
-+// Only call immediately after a read or write table thunk. Other users
-+// of the same thunks can keep testing halt_reason independently.
+@@ -1740,4 +1751,26 @@
+ }
+
 +void A64EmitX64::EmitTableAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end) {
 +    const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{inst->GetArg(0).GetU64()}}.PC();
 +    const u64 high = pc >> 32;
@@ -158,6 +50,9 @@
 +        return;
 +    }
 +
++    // Lazy fallbacks restore host flags with POPFQ. Test the abort bit
++    // here instead of consuming the flags from the table lookup.
++    code.test(dword[r15 + JSO(halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
 +    Xbyak::Label skip;
 +    if (end) {
 +        code.jz(*end, code.T_NEAR);
@@ -167,17 +62,19 @@
 +    code.mov(eax, static_cast<u32>(pc));
 +    code.jmp(private_abort_exits[high]);
 +    code.L(skip);
- }
-
++}
++
+ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
+     if (!conf.check_halt_on_memory_access) {
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -317,3 +317,3 @@
-             code.call(wrapped_fn);
+@@ -367,3 +367,3 @@
+             CallFallback(wrapped_fn);
 -            EmitCheckMemoryAbort(ctx, inst, end.get());
 +            EmitTableAbort(ctx, inst, end.get());
              if (cold) {
-@@ -435,3 +435,3 @@
-             code.call(wrapped_fn);
+@@ -507,3 +507,3 @@
+             CallFallback(wrapped_fn);
 -            EmitCheckMemoryAbort(ctx, inst, end.get());
 +            EmitTableAbort(ctx, inst, end.get());
              if (cold) {
