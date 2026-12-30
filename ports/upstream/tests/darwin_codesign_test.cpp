@@ -107,19 +107,20 @@ std::vector<uint8_t> binary_entitlement(bool enabled) {
 }
 
 std::vector<uint8_t> signed_image(const std::vector<uint8_t>& xml, bool with_der,
-                                  const char* team, uint8_t platform, uint32_t flags) {
+                                  const char* team, uint8_t platform, uint32_t flags,
+                                  uint32_t version = 0x20400, bool bad_linkage = false) {
   const auto xml_blob = blob(0xfade7171, xml);
   const auto der_blob = blob(0xfade7172, der_entitlement(true));
   const auto cms_blob = blob(0xfade0c01, {1, 2, 3, 4});
   constexpr char identifier[] = "com.cider.lv-test";
-  constexpr size_t cd_header = 88;
+  const uint32_t cd_header = version >= 0x20600 ? 108 : version >= 0x20500 ? 96 : 88;
   const uint32_t special_slots = with_der ? 7 : 5;
   const size_t hash_offset = cd_header + sizeof(identifier) + std::strlen(team) + 1 +
                              special_slots * 32;
   std::vector<uint8_t> cd(hash_offset + 32, 0);
   be32(cd, 0, 0xfade0c02);
   be32(cd, 4, static_cast<uint32_t>(cd.size()));
-  be32(cd, 8, 0x20400);
+  be32(cd, 8, version);
   be32(cd, 12, flags);
   be32(cd, 16, static_cast<uint32_t>(hash_offset));
   be32(cd, 20, cd_header);
@@ -131,6 +132,12 @@ std::vector<uint8_t> signed_image(const std::vector<uint8_t>& xml, bool with_der
   cd[38] = platform;
   cd[39] = 12;
   be32(cd, 48, cd_header + sizeof(identifier));
+  if (bad_linkage) {
+    assert(version >= 0x20600);
+    cd[96] = 2;
+    be32(cd, 100, static_cast<uint32_t>(cd.size()));
+    be32(cd, 104, 1);
+  }
   std::memcpy(cd.data() + cd_header, identifier, sizeof(identifier));
   std::memcpy(cd.data() + cd_header + sizeof(identifier), team, std::strlen(team) + 1);
   uint8_t digest[32]{};
@@ -277,6 +284,24 @@ int main() {
   assert(main_fd.get() >= 0 && c::probe_macho_signature(main_fd.get(), parsed) == 0 &&
          parsed.disable_library_validation);
   main_fd.reset();
+  // The 0x20500 layout places the identifier at byte 96, where 0x20600
+  // starts its linkage fields. Both must verify the actual code pages.
+  for (const auto version : {0x20500u, 0x20600u}) {
+    auto image = signed_image(xml_entitlement(false), false, "MAINTEAM", 27, 0, version);
+    const auto path = root_path + std::to_string(version);
+    write_file(path, image);
+    b::OwnedFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    assert(fd.get() >= 0 && c::probe_macho_signature(fd.get(), parsed) == 0);
+    assert(std::string(parsed.identifier) == "com.cider.lv-test");
+    if (version == 0x20600u) {
+      write_file(path, signed_image(xml_entitlement(false), false, "MAINTEAM", 27, 0,
+                                    version, true));
+      assert(c::probe_macho_signature(fd.get(), parsed) != 0);
+    }
+    image[255] ^= 1;
+    write_file(path, image);
+    assert(c::probe_macho_signature(fd.get(), parsed) != 0);
+  }
   std::error_code ignored;
   std::filesystem::remove_all(top, ignored);
   assert(!ignored);

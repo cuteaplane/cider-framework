@@ -382,7 +382,9 @@ bool parse_code_directory(const uint8_t* p, size_t length, ParsedCodeDirectory& 
         std::memchr(p + cd.team_offset, 0, cd.length - cd.team_offset) == nullptr)
       return false;
   }
-  if (cd.version >= kCsVersionSupportsRuntime) {
+  // The runtime header ends at byte 96. Before linkage was introduced,
+  // the signing identifier can start there (including on macOS 27).
+  if (cd.version >= kCsVersionSupportsLinkage) {
     const uint8_t linkage_type = p[96];
     if (linkage_type) {
       const uint32_t linkage_offset = be32(p + 100);
