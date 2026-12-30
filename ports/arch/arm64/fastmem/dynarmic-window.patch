@@ -61,7 +61,7 @@
      }
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -43,2 +43,23 @@
+@@ -43,2 +43,25 @@
      if constexpr (std::is_same_v<Context, A64EmitContext>) {
 +        // Select the experimental lookup before the scalar shortcut.
 +        // Unselected PCs keep the same scalar code and fallback.
@@ -70,14 +70,16 @@
 +            code.PrivateBlockIndex() && !ctx.conf.shared_translations &&
 +            ctx.conf.absolute_offset_page_table && !ctx.conf.silently_mirror_page_table &&
 +            ctx.conf.page_table_address_space_bits == 39 && !ctx.conf.page_table_pointer_mask_bits &&
-+            ctx.conf.writable_page_table_offset == Window::write_offset &&
++            ctx.conf.writable_page_table_offset == (sizeof(void*) << (39 - ctx.conf.PageTableShift())) &&
 +            ctx.conf.check_halt_on_memory_access && !ctx.conf.fastmem_pointer &&
 +            (ctx.conf.detect_misaligned_access_via_page_table & 64) &&
 +            ctx.conf.only_detect_misalignment_via_page_table_on_page_boundary &&
 +            !ctx.IsSingleStep() && !ctx.conf.very_verbose_debugging_output && !code.HostCallStack() &&
 +            std::none_of(ctx.conf.pinned_regs.begin(), ctx.conf.pinned_regs.end(), [](int reg) { return reg >= 0; }) &&
 +            inst->GetArg(2).GetAccType() == IR::AccType::NORMAL) {
-+            const auto* owner = dynamic_cast<const Window*>(ctx.conf.callbacks);
++            // Survey the runner's 16 KiB tables as well. Only Window owns
++            // the extra descriptor before a dedicated 4 KiB table.
++            const auto* owner = ctx.conf.page_table_16k ? nullptr : dynamic_cast<const Window*>(ctx.conf.callbacks);
 +            const A64::LocationDescriptor site{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
 +            cider::unrosetta2::fastmem::emit_survey(code, inst->GetArg(1), site.PC(), vaddr);
 +            if (owner && owner->selected(ctx.conf.page_table, site.PC())) {

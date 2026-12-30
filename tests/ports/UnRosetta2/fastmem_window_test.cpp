@@ -65,8 +65,10 @@ struct Machine final : a64::UserCallbacks, Window {
   Block code;
   std::optional<Fault> fault;
   uint64_t calls = 0, budget = 0, ticks = 0;
+  unsigned shift;
 
-  Machine(Guest& g, std::vector<uint64_t> pcs) : Window(g, std::move(pcs)), guest(g) {
+  Machine(Guest& g, std::vector<uint64_t> pcs, bool large_pages = false)
+      : Window(g, std::move(pcs)), guest(g) {
     assert(table());
     a64::UserConfig c{};
     c.callbacks = this;
@@ -77,7 +79,9 @@ struct Machine final : a64::UserCallbacks, Window {
     c.check_halt_on_memory_access = c.enable_cycle_counting = true;
     c.page_table = table();
     c.absolute_offset_page_table = true;
-    c.writable_page_table_offset = write_offset;
+    c.page_table_16k = large_pages;
+    shift = c.PageTableShift();
+    c.writable_page_table_offset = (limit >> shift) * sizeof(void*);
     c.page_table_address_space_bits = 39;
     c.silently_mirror_page_table = false;
     c.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
@@ -111,9 +115,9 @@ struct Machine final : a64::UserCallbacks, Window {
   void populate(bool enabled = true) {
     for (const auto& m : guest.mappings) {
       auto* bias = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(m.host) - m.begin);
-      for (auto va = m.begin; va < m.end; va += 4096) {
-        table()[va >> 12] = enabled && (m.protection & Read) ? bias : nullptr;
-        table()[entries + (va >> 12)] = enabled && m.protection == rw ? bias : nullptr;
+      for (auto va = m.begin; va < m.end; va += 1ull << shift) {
+        table()[va >> shift] = enabled && (m.protection & Read) ? bias : nullptr;
+        table()[(limit >> shift) + (va >> shift)] = enabled && m.protection == rw ? bias : nullptr;
       }
     }
   }
@@ -505,7 +509,7 @@ void coverage() {
 
 // Test the actual emitted buffer stores, both saturated and disabled,
 // without a Window selection. Cold and warm table paths must agree.
-void survey() {
+void survey(bool large_pages) {
   using fastmem::Survey;
   assert(!Survey::emitting);
   for (bool control : {false, true}) {
@@ -516,7 +520,7 @@ void survey() {
     put(g, data, data + 16);
     put(g, data + 24, data + 32);
     put(g, data + 32, data);
-    Machine m(g, {});
+    Machine m(g, {}, large_pages);
     m.install({chase, 0xf9400508, chase});  // x8 = *x8, *(x8+8), *x8
     for (bool warm : {false, true}) {
       m.populate(warm);
@@ -626,7 +630,8 @@ int main(int argc, char** argv) {
   differential();
   lifecycle();
   coverage();
-  survey();
+  survey(false);  // Independent 4 KiB window.
+  survey(true);   // Runner's 16 KiB split tables.
   if (argc == 2 && std::string_view(argv[1]) == "--bench") {
     benchmark(4096, 4096, 8);
     benchmark(65536, 4096, 8);
