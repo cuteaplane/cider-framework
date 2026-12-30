@@ -219,6 +219,10 @@ if [[ "$ENABLE_GPU" == "1" && "$GPU_DIRECT" == "1" ]]; then
   fi
 fi
 if [[ -n "$SESSION" ]]; then
+  if [[ -L "$SESSION/.ikernel-shm" ]]; then
+    echo "ERROR: session shared-memory directory must not be a symlink" >&2
+    exit 2
+  fi
   mkdir -p "$SESSION/root" "$SESSION/sockets" "$SESSION/.ikernel-shm"
   chmod 0700 "$SESSION" "$SESSION/root" "$SESSION/sockets" "$SESSION/.ikernel-shm"
 fi
@@ -327,6 +331,12 @@ wrap+=(
   --dev /dev
   --bind "$STATE" "$STATE"
 )
+if [[ -n "$SESSION" ]]; then
+  # All guest processes share this mount. Keep mem-* and IOSurface files
+  # out of the persistent overlay so even a killed boot releases them when
+  # its mount namespace and the last open handles disappear.
+  wrap+=(--perms 0700 --tmpfs "$SESSION/.ikernel-shm")
+fi
 # In bwrap an --overlay-src listed later takes precedence; extra layers go
 # before the main root so the root wins any overlapping path.
 for layer in "${EXTRA_LOWERS[@]}"; do
