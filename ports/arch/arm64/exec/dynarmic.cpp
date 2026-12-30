@@ -77,6 +77,35 @@ constexpr auto kSvc = HaltReason::UserDefined1;
 constexpr auto kInterpreted = HaltReason::UserDefined3;
 constexpr uint64_t kTopByteMask = 0x00ffffffffffffffULL;
 
+#if defined(__x86_64__)
+// Like iBolo64's GuestCpu::exchange, synchronize with native operations
+// on the backing bytes. A process-local lock cannot serialize against a
+// peer's inlined LSE or a different host mapping of the same shared page.
+template <class T>
+AtomicResult locked_exchange(uint8_t* host, void* expected, const void* desired) {
+  T old, next;
+  std::memcpy(&old, expected, sizeof(T));
+  std::memcpy(&next, desired, sizeof(T));
+  bool swapped;
+  if constexpr (sizeof(T) == 16) {
+    // Use the same instruction as Dynarmic's x64 fastmem CASP. In
+    // particular, do not let libatomic substitute a private lock.
+    asm volatile("lock cmpxchg16b (%[p])"
+                 : "=@ccz"(swapped), "+a"(old[0]), "+d"(old[1])
+                 : [p] "r"(host), "b"(next[0]), "c"(next[1]) : "memory");
+  } else {
+    // The callback can receive an unaligned scalar. Keep it byte-addressed
+    // rather than forming an incorrectly aligned T*.
+    asm volatile("lock cmpxchg %[next], (%[p])"
+                 : "=@ccz"(swapped), "+a"(old)
+                 : [p] "r"(host), [next] "q"(next) : "memory");
+  }
+  if (swapped) return AtomicResult::Exchanged;
+  std::memcpy(expected, &old, sizeof(T));
+  return AtomicResult::Mismatch;
+}
+#endif
+
 using Halves = std::array<uint16_t, 8>;
 
 // Dynarmic reports scalar SCVTF/UCVTF Hd,Wn|Xn as unallocated rather
@@ -240,19 +269,51 @@ class Callbacks final : public a64::UserCallbacks
 
   AtomicResult MemoryAtomicCompareExchange(uint64_t address, size_t size, void* expected,
                                            const void* desired) override {
-    uint8_t* p = guest_.translate(address & kTopByteMask, size, Read | Write);
+    const uint64_t va = address & kTopByteMask;
+    uint8_t* p = nullptr;
+#if defined(__x86_64__)
+    // The writable table contains only complete RW pages. Reuse it for
+    // retrying RMW operations, exclusive stores and top-byte callbacks.
+    const auto index = va >> kFastPageShift;
+    constexpr uint64_t fast_page = uint64_t{1} << kFastPageShift;
+    if (table_ && index < kFastEntries && size <= fast_page - va % fast_page) {
+      if (auto* entry = table_[kWriteOffset + index]) {
+        p = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(entry) +
+                                       (kUsePageBias ? va : va % fast_page));
+      }
+    }
+#endif
+    if (!p) p = guest_.translate(va, size, Read | Write);
     if (!p) {
       // Abort ends the CAS retry loop. The JIT also needs MemoryAbort
       // to stop before writing the result or executing the next instruction.
       memory_fault(address, size, Write);
       return AtomicResult::Abort;
     }
+#if defined(__x86_64__)
+    // Do not issue a split lock (potential host SIGBUS) or an unaligned
+    // CMPXCHG16B. Report the original tagged VA before any store.
+    if ((reinterpret_cast<uintptr_t>(p) & 63) + size <= 64) {
+      switch (size) {
+        case 1: return locked_exchange<uint8_t>(p, expected, desired);
+        case 2: return locked_exchange<uint16_t>(p, expected, desired);
+        case 4: return locked_exchange<uint32_t>(p, expected, desired);
+        case 8: return locked_exchange<uint64_t>(p, expected, desired);
+        case 16:
+          if (!(reinterpret_cast<uintptr_t>(p) & 15))
+            return locked_exchange<Vector>(p, expected, desired);
+      }
+    }
+    memory_fault(address, size, Write);
+    return AtomicResult::Abort;
+#else
     if (std::memcmp(p, expected, size) != 0) {
       std::memcpy(expected, p, size);
       return AtomicResult::Mismatch;
     }
     std::memcpy(p, desired, size);
     return AtomicResult::Exchanged;
+#endif
   }
 
   void CallSVC(uint32_t immediate) override {

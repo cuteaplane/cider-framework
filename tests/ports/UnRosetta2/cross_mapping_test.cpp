@@ -3,10 +3,19 @@
 #include "arch/arm64/threads/thread_scheduler.h"
 
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include <sched.h>
 #include <span>
+#include <sys/wait.h>
+#include <unistd.h>
 
 using namespace cider;
 using namespace cider::unrosetta2;
@@ -401,6 +410,136 @@ void table_atomics() {
     }
   }
 }
+
+#if defined(__x86_64__)
+constexpr uint32_t caspal = 0x4864fc06;  // caspal x4,x5,x6,x7,[x0]
+
+// A split lock or misaligned CMPXCHG16B must not terminate the host.
+void atomic_alignment() {
+  constexpr uint64_t data = code + page;
+  constexpr std::array<uint32_t, 4> ops{ldadd, svc, caspal, svc};
+  Guest guest;
+  std::string error;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute},
+      {data, page, rw, {}, -1, 0, rw}};
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  auto engine = create_engine(guest);
+  assert(engine);
+  const std::array<uint8_t, 80> zero{};
+  auto* bytes = guest.translate(data, zero.size(), rw);
+  assert(bytes);
+  for (bool pair : {false, true}) {
+    thread::CpuContext cpu{};
+    cpu.pc = code + (pair ? 8 : 0);
+    cpu.x[0] = (data + (pair ? 1 : 63)) | (0xabULL << 56);
+    cpu.x[2] = cpu.x[6] = 1;
+    const auto pc = cpu.pc;
+    const auto run = engine->run(guest, cpu, 2);
+    assert(run.stop == api::ExecutionStop::Fault && cpu.pc == pc && run.pc == pc);
+    assert(run.error && std::strstr(run.error, pair ? "0xab00000100004001" : "0xab0000010000403f"));
+    assert(!std::memcmp(bytes, zero.data(), zero.size()));
+  }
+}
+
+// Each round awards exactly two tickets. Neither process can issue its
+// next request until both have finished, so CASP needs at most one retry.
+void atomic_contention(bool pair) {
+  constexpr uint64_t data = code + page;
+  constexpr unsigned rounds = 16384;
+  const std::array<uint32_t, 2> ops{pair ? caspal : ldadd, svc};
+  struct Shared {
+    uint64_t low;
+    uint64_t high;
+    alignas(64) std::atomic<unsigned> arrivals;
+    alignas(64) uint64_t tickets[2][rounds];
+  };
+  static_assert(offsetof(Shared, high) == 8);
+  static_assert(std::atomic<unsigned>::is_always_lock_free);
+  Guest guest;
+  std::string error;
+  std::vector<Segment> segments{
+      {code, page, Read | Execute, std::as_bytes(std::span(ops)), -1, 0, Read | Execute}};
+  assert(guest.install(segments, error));
+  guest.pc = code;
+  uint64_t out = 0;
+  // MAP_SHARED before fork. Only the coordination word uses host atomics.
+  assert(!guest.map_anonymous(data, sizeof(Shared), rw, true, &out, true) && out == data);
+  auto* bytes = guest.translate(data, sizeof(Shared), rw);
+  assert(bytes);
+  auto* shared = new (bytes) Shared{};
+  shared->high = UINT64_MAX;
+
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::seconds(5);
+  const pid_t child = fork();
+  assert(child >= 0);
+  const unsigned side = child == 0;
+  auto compete = [&] {
+    auto engine = create_engine(guest);
+    assert(engine);
+    thread::CpuContext cpu{};
+    // Untagged LDADD uses the writable table. Force the other LDADD and
+    // both CASPALs through the top-byte callback on the same backing.
+    cpu.x[0] = data | (side ? 0xabULL << 56 : pair ? 0xcdULL << 56 : 0);
+    cpu.x[2] = 1;
+    for (unsigned i = 0; i < rounds; ++i) {
+      shared->arrivals.fetch_add(1, std::memory_order_acq_rel);
+      for (unsigned spins = 0; shared->arrivals.load(std::memory_order_acquire) < 2 * (i + 1);
+           ++spins) {
+        if (spins % 64 == 63) {
+          if (Clock::now() >= deadline) return false;
+          sched_yield();
+        }
+      }
+      const uint64_t first = 2 * i;
+      for (uint64_t expected = first; ; ++expected) {
+        cpu.pc = code;
+        cpu.x[4] = pair ? expected : UINT64_MAX;
+        cpu.x[5] = ~expected;
+        cpu.x[6] = expected + 1;
+        cpu.x[7] = ~(expected + 1);
+        const auto run = engine->run(guest, cpu, 2);
+        if (run.stop != api::ExecutionStop::Syscall || cpu.pc != code + 8) return false;
+        const uint64_t old = cpu.x[4];
+        if (pair && cpu.x[5] != ~old) return false;
+        if (!pair || old == expected) {
+          shared->tickets[side][i] = old;
+          break;
+        }
+        if (expected != first || old != first + 1) return false;
+      }
+    }
+    return true;
+  };
+  if (!child) {
+    alarm(6);
+    _exit(compete() ? 0 : 1);
+  }
+  const bool ok = compete();
+  int status = 0;
+  for (;;) {
+    const pid_t result = waitpid(child, &status, WNOHANG);
+    if (result == child) break;
+    assert(result == 0 || (result < 0 && errno == EINTR));
+    if (!ok || Clock::now() >= deadline) {
+      kill(child, SIGKILL);
+      while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+      assert(false && "atomic contention failed or timed out");
+    }
+    usleep(1000);
+  }
+  assert(ok && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(shared->low == 2 * rounds);
+  assert(shared->high == (pair ? ~shared->low : UINT64_MAX));
+  for (unsigned i = 0; i < rounds; ++i) {
+    const auto a = shared->tickets[0][i], b = shared->tickets[1][i];
+    assert((a == 2 * i && b == a + 1) || (b == 2 * i && a == b + 1));
+  }
+}
+
+#endif
 
 void exercise(uint64_t boundary) {
   // LDR/STR W1, X1 and Q1, then LDRH/STRH W1 at [X0], each followed by SVC.
@@ -1019,6 +1158,11 @@ int main() {
   integer_reductions();
   exclusive_stores();
   table_atomics();
+#if defined(__x86_64__)
+  atomic_alignment();
+  atomic_contention(false);
+  atomic_contention(true);
+#endif
   for (bool tagged : {false, true})
     for (uint32_t op : {ldr_zero, str_q3, ldxr, ldadd, cas}) fault_registers(op, tagged);
   exercise(0x300004000);
