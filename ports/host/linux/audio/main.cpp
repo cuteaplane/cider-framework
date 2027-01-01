@@ -14,6 +14,7 @@
 // Exit codes follow the Phase 2 audit contract: 0 success, 1 error, 77 BLOCKED
 // for a missing backend/development package or an unavailable runtime.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -239,7 +240,20 @@ int run_socket(const std::string& unix_path, const std::string& tcp_host, int tc
   AudioLink link(cfg, ring);
   link.start();
 
-  if (!link.wait_for_format(wait_ms)) {
+  // Desktop boot and first playback can be minutes apart. Bound shutdown
+  // latency even when CoreAudio never starts or the HAL stays idle.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+  while (!g_stop && !link.has_format()) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (wait_ms >= 0 && left <= 0) break;
+    link.wait_for_format(wait_ms < 0 || left > 100 ? 100 : static_cast<int>(left));
+  }
+  if (g_stop) {
+    link.stop();
+    return kExitOk;
+  }
+  if (!link.has_format()) {
     link.stop();
     std::fprintf(stderr,
                  "77 BLOCKED: no audio stream within %d ms (could not reach %s and read an IDAU "
@@ -307,7 +321,7 @@ void usage() {
       stderr,
       "usage: cider-audio-linux [--probe] [--demo] [--input FILE | --socket PATH | --tcp HOST:PORT]\n"
       "       [--backend auto|null|file|pipewire|alsa|pipewire-cli|alsa-cli] [--out FILE.wav]\n"
-      "       [--ring-ms N] [--seconds N] [--wait-ms N]\n");
+      "       [--ring-ms N] [--seconds N] [--wait-ms N|forever]\n");
 }
 
 }  // namespace
@@ -351,9 +365,10 @@ int main(int argc, char** argv) {
       ring_ms = std::atoi(next("--ring-ms").c_str());
     else if (a == "--seconds")
       seconds = std::atof(next("--seconds").c_str());
-    else if (a == "--wait-ms")
-      wait_ms = std::atoi(next("--wait-ms").c_str());
-    else if (a == "-h" || a == "--help") {
+    else if (a == "--wait-ms") {
+      const auto value = next("--wait-ms");
+      wait_ms = value == "forever" ? -1 : std::max(0, std::atoi(value.c_str()));
+    } else if (a == "-h" || a == "--help") {
       usage();
       return kExitOk;
     } else {
@@ -372,7 +387,6 @@ int main(int argc, char** argv) {
   // Naming a WAV output selects the file backend.
   if (!out_path.empty() && requested == BackendKind::kAuto) requested = BackendKind::kFile;
 
-  if (wait_ms < 0) wait_ms = 0;
   std::signal(SIGINT, handle_stop_signal);
   std::signal(SIGTERM, handle_stop_signal);
 

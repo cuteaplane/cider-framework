@@ -267,9 +267,11 @@ class CliToolBackend final : public AudioBackend {
 }  // namespace
 
 AudioBackend* create_pipewire_cli_backend() {
-  return new CliToolBackend(
-      "pipewire-cli", "pw-play",
-      {"--raw", "--format", "s16", "--rate", "{rate}", "--channels", "2", "-"});
+  std::vector<std::string> args{"--raw", "--format", "s16", "--rate", "{rate}", "--channels", "2"};
+  const char* target = std::getenv("CIDER_PIPEWIRE_TARGET");
+  if (target && *target) args.push_back(std::string("--target=") + target);
+  args.push_back("-");
+  return new CliToolBackend("pipewire-cli", "pw-play", std::move(args));
 }
 
 AudioBackend* create_alsa_cli_backend() {

@@ -397,7 +397,8 @@ bool case_boot_mode_pid(std::string& detail) {
       return false;
     }
     if (opts.has_session_dir || opts.has_panel_socket || opts.has_audio_socket ||
-        opts.has_gpu_socket || opts.has_battery_socket || !opts.battery_socket.empty()) {
+        opts.has_gpu_socket || opts.has_wifi_socket || !opts.wifi_socket.empty() ||
+        opts.has_battery_socket || !opts.battery_socket.empty()) {
       detail = "default session/socket flags unexpectedly set";
       return false;
     }
@@ -416,6 +417,16 @@ bool case_boot_mode_pid(std::string& detail) {
       return false;
     }
   }
+  {
+    CliOptions opts;
+    int code = 0;
+    const auto wifi = sockets + "/wifi.sock";
+    if (!parse({"--session-dir", session, "--wifi-socket", wifi, "--dyld", "--",
+                "/usr/bin/hello"}, opts, code) || !opts.has_wifi_socket || opts.wifi_socket != wifi) {
+      detail = "Intel Wi-Fi socket parse failed";
+      return false;
+    }
+  }
   for (const auto& bad : std::vector<std::pair<std::vector<std::string>, std::string>>{
            {{"--boot-mode", "launchd", "--root", root, "--dyld", "--", "/bin/sh"},
             "launchd accepted non-/sbin/launchd"},
@@ -425,6 +436,15 @@ bool case_boot_mode_pid(std::string& detail) {
             "bogus boot mode accepted"},
            {{"--panel-socket", "/tmp/x.sock", "--root", root, "--dyld", "--", "/usr/bin/x"},
             "socket without session dir accepted"},
+           {{"--wifi-socket", "/tmp/x.sock", "--root", root, "--dyld", "--", "/usr/bin/x"},
+            "wifi without session dir accepted"},
+           {{"--session-dir", session, "--wifi-socket", g_tmp + "/outside.sock", "--dyld", "--", "/usr/bin/x"},
+            "wifi outside session accepted"},
+           {{"--session-dir", session, "--wifi-socket", sockets + "/./panel.sock",
+             "--panel-socket", panel_socket, "--dyld", "--", "/usr/bin/x"},
+            "wifi alias of panel socket accepted"},
+           {{"--arch", "arm64e", "--session-dir", session, "--wifi-socket", panel_socket,
+             "--dyld", "--", "/usr/bin/x"}, "Intel wifi socket accepted for ARM64e"},
            {{"--battery-socket", "/tmp/x.sock", "--root", root, "--dyld", "--", "/usr/bin/x"},
             "battery socket without session dir accepted"},
            {{"--session-dir", session, "--root", root, "--dyld", "--battery-socket"},

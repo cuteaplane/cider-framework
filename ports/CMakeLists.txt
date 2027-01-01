@@ -130,6 +130,12 @@ if(CIDER_BUILD_TESTS)
   include("${CIDER_PORTS_DIR}/upstream/tests/bsd_file_abi.cmake")
   if(TARGET cider AND CIDER_UPSTREAM_MOUNT_ADAPTERS)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(TARGET cider-audio-linux)
+      add_test(NAME cider_x86_hardware
+        COMMAND "${CMAKE_COMMAND}" -E env "CIDER_TEST_AUDIO=$<TARGET_FILE:cider-audio-linux>"
+                "${Python3_EXECUTABLE}" -B "${CIDER_REPO_ROOT}/tests/host/test_x86_hardware.py")
+      set_tests_properties(cider_x86_hardware PROPERTIES TIMEOUT 15)
+    endif()
     add_test(NAME cider_guest_arch_entry
       COMMAND "${Python3_EXECUTABLE}" -B "${CIDER_PORTS_DIR}/runner/arm64e_entry_test.py"
               --runner $<TARGET_FILE:cider> --arm $<IF:$<BOOL:${CIDER_BUILD_UNROSETTA2}>,ON,OFF>

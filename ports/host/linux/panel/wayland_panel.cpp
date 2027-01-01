@@ -45,6 +45,22 @@
 
 namespace {
 
+// Never block presentation on a slow sysfs/logind write. Only the desktop
+// launcher that opted in to host backlight control supplies this endpoint.
+void send_brightness(uint32_t slider_plus_one) {
+  const char* path = std::getenv("CIDER_BACKLIGHT_SOCKET");
+  if (!path || !slider_plus_one || slider_plus_one > 65537) return;
+  sockaddr_un target{};
+  target.sun_family = AF_UNIX;
+  if (std::strlen(path) >= sizeof(target.sun_path)) return;
+  std::strcpy(target.sun_path, path);
+  const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return;
+  sendto(fd, &slider_plus_one, sizeof(slider_plus_one), MSG_NOSIGNAL,
+         reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+  close(fd);
+}
+
 using cider::panel::ContentRect;
 using cider::panel::FrameDecoder;
 using cider::panel::FrameDescriptor;
@@ -391,6 +407,10 @@ class PanelWindow {
     explicit SinkImpl(PanelWindow& owner) : window(owner) {}
     void on_frame(const FrameDescriptor& frame) override { window.on_frame(frame); }
     void on_power(const cider::panel::PowerMessage& power) override {
+      if (power.brightness_slider_plus1 != last_brightness_) {
+        last_brightness_ = power.brightness_slider_plus1;
+        send_brightness(last_brightness_);
+      }
       window.screen_on_ = power.on;
       window.shm_force_full_ = true;
       window.dirty_ = true;
@@ -403,6 +423,7 @@ class PanelWindow {
     void on_shm_frame(const cider::panel::ShmFrameMessage& frame) override {
       window.on_shm_frame(frame);
     }
+    uint32_t last_brightness_ = 0;
     PanelWindow& window;
   };
 

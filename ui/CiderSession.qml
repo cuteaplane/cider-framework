@@ -55,6 +55,8 @@ Scope {
         mode: options.mode, rootDir: options.rootDir, runner: options.runner,
         stateDir: options.stateDir, command: options.command, resolution: options.resolution,
         graphics: options.graphics, audio: options.audio, network: options.network, battery: options.battery,
+        wifi: options.wifi, bluetooth: options.bluetooth, brightness: options.brightness,
+        usbInterface: options.usbInterface,
         refreshHz: options.refreshHz, windowTitle: options.windowTitle, keepSession: options.keepSession,
         timeoutMinutes: options.timeoutMinutes, profile: options.profile, seedDir: options.seedDir,
         components: options.components, verbose: options.verbose, screenScale: root.screenScale,
@@ -82,6 +84,11 @@ Scope {
         property bool audio: false
         property bool battery: false
         property bool network: false
+        onNetworkChanged: if (!network) wifi = false
+        property bool wifi: false
+        property bool bluetooth: false
+        property bool brightness: false
+        property string usbInterface: ""
         property bool dark: Qt.styleHints.colorScheme === Qt.Dark
         property string command: "/usr/bin/uname -m"
         property int refreshHz: 0

@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# One request per connection. The server closes after the JSON reply.
+if [ "$#" -eq 0 ]; then
+    echo 'cider-hw wifi [scan] | bluetooth [connect|disconnect ADDRESS] | brightness [1..100]'
+    echo 'cider-hw usb [transfer EP LENGTH|HEX | control TYPE REQUEST VALUE LENGTH|HEX]'
+    exit 0
+fi
+reply=$(printf '%s\n' "$*" | /usr/bin/nc -U /CiderHardware/control.sock) || exit 1
+case "$reply" in
+    ''|'{"error":'*) printf '%s\n' "${reply:-no response}" >&2; exit 1 ;;
+    *) printf '%s\n' "$reply" ;;
+esac

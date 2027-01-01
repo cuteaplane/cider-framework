@@ -209,6 +209,18 @@ class LauncherTest(unittest.TestCase):
             str(self.tmp / "build" / "host" / "linux" / "audio" / "cider-audio-linux"),
         )
 
+    def test_hardware_permissions(self):
+        cfg, env, repo, _, _ = self.make_desktop()
+        write_executable(self.root / "usr/bin/nc")
+        write_executable(repo / "build/guest-dns/idroid-dns-x86_64")
+        opts = dict(cfg, network=True, wifi=True, bluetooth=True, brightness=True, usbInterface="001:007:0")
+        issues, preview, cmd, _ = launcher.prepare(opts, env, repo)
+        self.assertEqual(issues, [])
+        self.assertEqual(cmd[1:], ["--wifi", "--bluetooth", "--brightness", "--usb", "001:007:0"])
+        self.assertEqual(shlex.split(preview)[-len(cmd):], cmd)
+        for invalid in (dict(network=False), dict(wifi="1"), dict(usbInterface="/dev/bus/usb")):
+            self.assertTrue(launcher.prepare(dict(opts, **invalid), env, repo)[0])
+
     def test_desktop_preview_and_path_protection(self):
         cfg, env, repo, panel, audio_bin = self.make_desktop()
         cfg["stateDir"] = str(self.tmp / "state with spaces")

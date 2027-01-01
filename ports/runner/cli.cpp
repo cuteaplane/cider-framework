@@ -28,7 +28,7 @@ constexpr const char* kUsage =
     "       cider --root <rootfs-dir> --dyld [--load-only] -- <guest-path> [args...]\n"
     "       cider [--boot-mode cli|launchd] [--session-dir <dir>]\n"
     "             [--panel-socket <path>] [--audio-socket <path>]\n"
-    "             [--battery-socket <path>]\n"
+    "             [--battery-socket <path>] [--wifi-socket <path>]\n"
     "             --root <rootfs-dir> --dyld -- <guest-path> [args...]\n"
     "       cider --arch arm64e --root <rootfs-dir> --dyld -- /guest/program [args...]\n"
     "       cider --arch arm64e --session-dir <private-dir> -- /static-arm64.macho [args...]\n"
@@ -41,6 +41,7 @@ constexpr const char* kUsage =
     "                      the writable guest root copy, shm, logs and sockets\n"
     "  --panel-socket PATH Unix panel socket inside the session directory\n"
     "  --audio-socket PATH Unix audio socket inside the session directory\n"
+    "  --wifi-socket PATH Intel Wi-Fi socket inside the session directory\n"
     "  --battery-socket PATH Unix battery socket inside the session directory\n"
     "  --panel WxH[@PPI]   guest framebuffer resolution and physical PPI\n";
 
@@ -283,6 +284,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   std::string panel_socket_arg;
   bool has_audio_socket = false;
   std::string audio_socket_arg;
+  bool has_wifi_socket = false;
+  std::string wifi_socket_arg;
   bool has_battery_socket = false;
   std::string battery_socket_arg;
   bool has_gpu_socket = false;
@@ -304,6 +307,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
       {"--session-dir", &session_dir_arg, &has_session_dir},
       {"--panel-socket", &panel_socket_arg, &has_panel_socket},
       {"--audio-socket", &audio_socket_arg, &has_audio_socket},
+      {"--wifi-socket", &wifi_socket_arg, &has_wifi_socket},
       {"--battery-socket", &battery_socket_arg, &has_battery_socket},
       {"--gpu", &gpu_socket_arg, &has_gpu_socket},
       {"--log", &log_arg, &has_log},
@@ -524,10 +528,15 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   }
 
   // Device sockets are only accepted inside a prepared session directory.
-  if (has_panel_socket || has_audio_socket || has_battery_socket) {
+  if (has_wifi_socket && arch != GuestArch::kX86_64) {
+    std::fprintf(stderr, "cider: --wifi-socket requires --arch x86_64\n");
+    exit_code = kExitUsage;
+    return false;
+  }
+  if (has_panel_socket || has_audio_socket || has_battery_socket || has_wifi_socket) {
     if (!has_session_dir) {
       std::fprintf(stderr,
-                   "cider: --panel-socket/--audio-socket/--battery-socket "
+                   "cider: --panel-socket/--audio-socket/--battery-socket/--wifi-socket "
                    "require --session-dir\n");
       print_usage(stderr);
       exit_code = kExitUsage;
@@ -541,6 +550,7 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
     const SocketOption socket_options[] = {
         {"--panel-socket", &panel_socket_arg, has_panel_socket},
         {"--audio-socket", &audio_socket_arg, has_audio_socket},
+        {"--wifi-socket", &wifi_socket_arg, has_wifi_socket},
         {"--battery-socket", &battery_socket_arg, has_battery_socket},
     };
     const std::size_t socket_option_count =
@@ -673,6 +683,8 @@ bool prepare_cli(int argc, char** argv, CliOptions& out, int& exit_code) {
   out.panel_socket = std::move(panel_socket_arg);
   out.has_audio_socket = has_audio_socket;
   out.audio_socket = std::move(audio_socket_arg);
+  out.has_wifi_socket = has_wifi_socket;
+  out.wifi_socket = std::move(wifi_socket_arg);
   out.has_battery_socket = has_battery_socket;
   out.battery_socket = std::move(battery_socket_arg);
   out.has_gpu_socket = has_gpu_socket;

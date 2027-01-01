@@ -672,7 +672,7 @@ bool prepare_session_view(const std::string& session_dir_in, bool allow_identity
 // Phase 2: Intel device links. `hostlink::g_port` always starts at 0 so the
 // TCP panel (27042) and audio (27043) listeners stay off; Unix sockets are only
 // accepted when they validate inside the prepared session directory. Without
-// --panel-socket/--audio-socket/--battery-socket no listener is created at all.
+// --panel-socket/--audio-socket/--battery-socket/--wifi-socket no listener is created at all.
 std::string g_panel_socket_storage;
 std::string g_audio_socket_storage;
 std::string g_battery_socket_storage;
@@ -693,11 +693,11 @@ bool apply_device_links(const cider::runner::CliOptions& options, std::string& e
     }
   }
   if (!options.has_panel_socket && !options.has_audio_socket &&
-      !options.has_battery_socket) {
+      !options.has_battery_socket && !options.has_wifi_socket) {
     return true;
   }
   if (!options.has_session_dir || options.session_dir.empty()) {
-    error = "--panel-socket/--audio-socket/--battery-socket require --session-dir";
+    error = "--panel-socket/--audio-socket/--battery-socket/--wifi-socket require --session-dir";
     return false;
   }
   if (options.has_panel_socket) {
@@ -715,6 +715,10 @@ bool apply_device_links(const cider::runner::CliOptions& options, std::string& e
     }
     g_audio_socket_storage = options.audio_socket;
     idroid::hostlink::g_audio_socket = g_audio_socket_storage.c_str();
+  }
+  if (options.has_wifi_socket &&
+      !cider::session::validate_socket_path(options.session_dir, options.wifi_socket, error)) {
+    return false;
   }
   if (options.has_battery_socket) {
     if (!cider::session::validate_socket_path(options.session_dir, options.battery_socket,
@@ -952,6 +956,7 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::cpu_topo::init();
   idroid::shm::init();
   idroid::sandbox::init();
+  if (options.has_panel_socket) idroid::hostlink::init_brightness();
   idroid::hostlink::init();
   // 必须在 shm::init() 之后、iokit::init() 之前连接 gpu-host：
   // gpu::use_host() 依赖共享内存分配 GonePorts，且 iokit::init() 根据 gpu::present() 发布 RgfxAccelerator。
@@ -971,6 +976,14 @@ int boot_main(const cider::runner::CliOptions& options) {
   idroid::cellular::init();
   idroid::sensors::init();
   idroid::wifi::init();
+  if (options.has_wifi_socket) {
+    idroid::wifi::enable();
+    if (!idroid::hostlink::serve_wifi(options.wifi_socket.c_str())) {
+      std::fprintf(stderr, "cider: failed to serve --wifi-socket: %s\n",
+                   options.wifi_socket.c_str());
+      return cider::runner::kExitExecutionError;
+    }
+  }
   // Serve the battery link before iokit::init() (upstream kernel/main.cpp order)
   // so the first report can arrive before MobileGestalt/powerd read
   // BatteryInstalled. A requested socket that cannot be served aborts boot
@@ -1009,9 +1022,12 @@ int boot_main(const cider::runner::CliOptions& options) {
   // 6. A4 address-space reservation, B3 Commpage, signal entry.
   idroid::vm::reserve_all();
   idroid::commpage::install();
-  if (battery_link_started) {
+  if (battery_link_started || options.has_wifi_socket) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    if (!idroid::battery::wait_for_report_until(deadline)) {
+    if (options.has_wifi_socket && !idroid::wifi::wait_for_report_until(deadline)) {
+      idroid::logf("cider: Wi-Fi link: no initial reading before guest start");
+    }
+    if (battery_link_started && !idroid::battery::wait_for_report_until(deadline)) {
       idroid::logf("cider: battery link: no initial reading before guest start");
     }
   }

@@ -674,6 +674,40 @@ sys.exit(0)
                 self.assertIn(needle, result.stderr)
                 self.assertEqual(self.bwrap_calls(), [])
 
+    def test_hardware_options_preserve_offline_default(self):
+        for args in (("--wifi",), ("--usb", "/dev/bus/usb"), ("--usb", "001:002:0", "--usb", "001:003:0")):
+            result = self.run_launcher(*args)
+            self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse((self.log / "bwrap.jsonl").exists())
+
+    def test_hardware_bridge_is_session_local(self):
+        hw = self.repo / "ports/host/linux/hardware"
+        hw.mkdir(parents=True)
+        (hw / "cider-hw").write_text("#!/bin/sh\n")
+        self._write_exec(hw / "service.py", """
+import socket, sys
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(sys.argv[2])
+sock.listen()
+""" + self._recorder("hw.args", pid="hw.pid"))
+        (self.fr / "usr/bin").mkdir(parents=True, exist_ok=True)
+        self._write_exec(self.fr / "usr/bin/nc", "")
+        dns = self.root / "dns"
+        self._write_exec(dns, "")
+        result = self.run_launcher("--net", "--wifi", "--bluetooth", "--brightness",
+                                   "--usb", "001:002:0", env={"CIDER_IDROID_DNS_BIN": dns,
+                                   "MOCK_EXPECT_FILES": "hw.args", "CIDER_HEADLESS": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wrap, cmd = self.cider_call()
+        session = Path(self.opt(cmd, "--session-dir"))
+        self.assertEqual(self.opt(cmd, "--wifi-socket"), str(session / "sockets/wifi.sock"))
+        self.assertIn(str(session / "root/CiderHardware"), wrap)
+        self.assertNotIn("/dev/bus/usb", wrap)
+        self.assertEqual(self.read_json("hw.args"), [
+            "--socket", str(session / "hw/control.sock"), "--bluetooth", "--brightness",
+            "--usb", "001:002:0", "--wifi-socket", str(session / "sockets/wifi.sock")])
+        self.assert_no_process("hw.pid")
+
     def test_audio_wires_hal_only_into_session_overlay_and_cleans_up(self):
         existing_hal_file = self.fr_hal / "Existing.plist"
         existing_hal_file.write_text("keep existing HAL contents\n")
@@ -693,7 +727,7 @@ sys.exit(0)
         audio_args = self.read_json("audio.args")
         self.assertEqual(
             audio_args,
-            ["--socket", str(session / "sockets" / "audio.sock"), "--backend", "auto"],
+            ["--socket", str(session / "sockets" / "audio.sock"), "--backend", "auto", "--wait-ms", "forever"],
         )
         self.assert_no_process("audio.pid")
         self.assertTrue((session / "logs" / "cider-audio.log").exists())

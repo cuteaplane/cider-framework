@@ -85,6 +85,8 @@ struct CliOptions {
   std::string panel_socket;
   bool has_audio_socket = false;
   std::string audio_socket;
+  bool has_wifi_socket = false;
+  std::string wifi_socket;
   bool has_battery_socket = false;
   std::string battery_socket;
   bool has_gpu_socket = false;
