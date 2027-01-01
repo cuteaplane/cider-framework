@@ -14,6 +14,12 @@ cpu_set_t mask(const char* cpus) {
 
 int main() {
   using cider::upstream::boot::hybrid_masks;
+  using cider::upstream::boot::intel_p_core_programs;
+  assert(!intel_p_core_programs(nullptr));
+  assert(!intel_p_core_programs("0"));
+  assert(!intel_p_core_programs("ipc,other"));
+  assert(std::strcmp(intel_p_core_programs("1"), "WindowServer") == 0);
+  assert(std::strcmp(intel_p_core_programs("ipc"), "WindowServer,launchservicesd") == 0);
   auto info = idroid::cpu_topo::classify(16, nullptr, 0);
   assert(hybrid_masks(info, mask("0-5"), mask("6-13"), mask("14-15")));
   assert(info.heterogeneous && info.p_cpus == 6 && info.e_cpus == 10);

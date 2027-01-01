@@ -30,7 +30,7 @@ python3 scripts/intel-frame-report.py "$session" --start-ns "$begin" --end-ns "$
 - 以 GPU 请求的结束时刻选取半开区间。频率分母包含两端的空闲时间。只计非空图层、成功且已确认的 present。逐帧时间线也保留清屏、失败和待处理请求，标出是否计入。
 - 1% Low 取最慢的 1% 帧间隔的平均值再求倒数，向上取整选样，少于 100 个间隔时留空。25 和 50 毫秒都按严格大于计算。
 - 连续动作还需检查 `window_max_gap_ms`、`window_over_50ms` 和 `window_low_1pct_hz`。这三项把首帧前和末帧后的等待也纳入统计，按可观测时长计算，1% 的样本数仍根据完整帧间隔确定。全程没有帧时，整段只计一个空档，1% Low 留空。静态桌面不适用。
-- 一次 60 秒拖窗在末尾连续 45.59 秒没有新确认。仅用相邻确认计算的 1% Low 仍有 18.13 FPS，纳入边界后为 0.15 FPS。排查时观察到IOSurface 释放等待与 WindowServer 提交争用同一条有序连接。原生 Intel 构建现在先等待之前的有序请求，再通过独立连接等待宿主确认释放映射。该改动允许其他提交继续，设备为何迟迟未回包仍需排查。
+- 一次 60 秒拖窗在末尾连续 45.59 秒没有新确认。仅用相邻确认计算的 1% Low 仍有 18.13 FPS，纳入边界后为 0.15 FPS。排查时观察到 IOSurface 释放等待与 WindowServer 提交争用同一条有序连接。原生 Intel 构建现在先等待之前的有序请求，再通过独立连接等待宿主确认释放映射。该改动允许其他提交继续，设备为何迟迟未回包仍需排查。
 - `long_gaps` 将确认间隔超过 25 毫秒的帧对与对应的 swap 时间比较，缺失或逆序的时间单列在有效配对数之外。`logs/boot.err` 中的 DisplayPipe 数据为分段汇总，不能直接对应单帧。
 - Linux GPU 宿主的 `note_drawn` 使用本地时钟记录结果。即使状态是 shown，也无法证明合成器已把该帧送到屏幕。需要单独采集 wp_presentation 的呈现与丢弃事件，检查时钟域和输出设备。
 - `CIDER_TRACE_SUD=1` 按 WindowServer 和 Finder 汇总陷入。分派 CPU 时间包含处理 Darwin 请求的工作，墙钟时间还包含阻塞。跨采样边界的等待可能只记录入口或返回。并发线程的时间不能直接相加作为帧延迟。由 commpage 在用户态完成的时间查询不会进入计数器。对照跑应关闭该选项，评估计时本身的成本。
@@ -41,9 +41,10 @@ python3 scripts/intel-frame-report.py "$session" --start-ns "$begin" --end-ns "$
 启动时可额外设置 `CIDER_INTEL_WS_P_CORES=1`。默认关闭。Linux 的
 `cpu_core`、`cpu_atom` 和可选的 `cpu_lowpower` PMU 必须给出互斥、完整的 CPU 集合。
 启用后客体性能等级使用这些核数，普通和低功耗效率核合为一组。
-沿用上游进程亲和性逻辑，只对 WindowServer 请求性能核，受原进程允许的 CPU 集合约束。
+取值 `1` 时只对 WindowServer 请求性能核。取值 `ipc` 时也包括 launchservicesd。
+两种模式都沿用上游进程亲和性逻辑，受原进程允许的 CPU 集合约束。
 可用性能核不足两个时不绑核。该开关不调整宿主电源模式或 GPU 进程。
-核对启动日志与 WindowServer 各线程的 Cpus_allowed_list 后再做比较。
+核对启动日志与两个进程各线程的 Cpus_allowed_list 后再做比较。
 
 ### 首轮后台数据
 

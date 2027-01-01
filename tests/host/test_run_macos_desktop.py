@@ -616,6 +616,14 @@ sys.exit(0)
         i = wrap.index("CIDER_TRACE_SUD")
         self.assertEqual(wrap[i-1:i+2], ["--setenv", "CIDER_TRACE_SUD", "1"])
 
+    def test_intel_ipc_affinity_is_explicit(self):
+        result = self.run_launcher("--gpu-direct", env={
+            "MOCK_EXPECT_FILES": "gpu-host.args", "CIDER_INTEL_WS_P_CORES": "ipc"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        wrap, _ = self.cider_call()
+        i = wrap.index("CIDER_INTEL_WS_P_CORES")
+        self.assertEqual(wrap[i-1:i+2], ["--setenv", "CIDER_INTEL_WS_P_CORES", "ipc"])
+
     def test_edid_pixel_clock_caps_guest_refresh(self):
         result = self.run_launcher(
             "--3k60", "--refresh-hz", "120",

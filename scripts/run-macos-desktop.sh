@@ -136,7 +136,7 @@ while (($#)); do
       echo "--gpu-direct 启用 GPU 加速并由 gpu-host 直接打开 Wayland/Vulkan 窗口（不启动 cider-panel-wayland；等价于 CIDER_GPU=1 CIDER_GPU_DIRECT=1）。"
       echo "--trace-frames 记录 GPU 逐帧时间戳和 DisplayPipe 统计到 logs/gpu-host.log 与 logs/boot.err。用 CIDER_KEEP_SESSION=1 在退出后保留日志。"
       echo "        CIDER_TRACE_SUD=1 额外统计 WindowServer 和 Finder 的陷入次数与分派耗时，写入会话目录下的 sud.bin。"
-      echo "        CIDER_INTEL_WS_P_CORES=1 实验性地按 Linux 混合核分组报告拓扑，并请求 WindowServer 使用 P 核。"
+      echo "        CIDER_INTEL_WS_P_CORES=1 实验性地按 Linux 混合核分组报告拓扑，并请求 WindowServer 使用 P 核。取值 ipc 时也包括 launchservicesd。"
       echo "--3k60  一键 3K 60 直出验收入口：等价于 --gpu-direct 且默认 2880x1800、刷新率目标 60 Hz（不保证实测帧率）。"
       echo "        CIDER_WIDTH/CIDER_HEIGHT（如 3072x1920）与 --refresh-hz/CIDER_REFRESH_HZ 可覆盖预设；"
       echo "        CIDER_FPS_FILE 指定实时上屏 FPS 文件，未指定时写入本次会话日志 fps.txt。"
@@ -1116,9 +1116,9 @@ wrap+=(
 if [[ "${CIDER_TRACE_SUD:-0}" == 1 ]]; then
   wrap+=(--setenv CIDER_TRACE_SUD 1)
 fi
-if [[ "${CIDER_INTEL_WS_P_CORES:-0}" == 1 ]]; then
-  wrap+=(--setenv CIDER_INTEL_WS_P_CORES 1)
-fi
+case "${CIDER_INTEL_WS_P_CORES:-0}" in
+  1|ipc) wrap+=(--setenv CIDER_INTEL_WS_P_CORES "$CIDER_INTEL_WS_P_CORES") ;;
+esac
 wrap+=(
   --chdir "$S"
   --

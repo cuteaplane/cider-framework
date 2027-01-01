@@ -7,6 +7,14 @@
 
 namespace cider::upstream::boot {
 
+// WindowServer synchronously consults LaunchServices during window moves.
+// Only opt the peer in for an explicit IPC experiment.
+inline const char* intel_p_core_programs(const char* mode) {
+  if (mode && std::strcmp(mode, "1") == 0) return "WindowServer";
+  if (mode && std::strcmp(mode, "ipc") == 0) return "WindowServer,launchservicesd";
+  return nullptr;
+}
+
 // The lowest cpufreq policy can be a separate low-power cluster. In that
 // case the upstream frequency heuristic puts the other efficiency CPUs in
 // the performance mask. Use Linux hybrid PMU membership for this experiment.
