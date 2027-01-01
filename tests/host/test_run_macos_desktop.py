@@ -675,7 +675,7 @@ sys.exit(0)
                 self.assertEqual(self.bwrap_calls(), [])
 
     def test_hardware_options_preserve_offline_default(self):
-        for args in (("--wifi",), ("--usb", "/dev/bus/usb"), ("--usb", "001:002:0", "--usb", "001:003:0")):
+        for args in (("--wifi",), ("--wifi-control",), ("--usb", "/dev/bus/usb"), ("--usb", "001:002:0", "--usb", "001:003:0")):
             result = self.run_launcher(*args)
             self.assertEqual(result.returncode, 2, result.stderr)
         self.assertFalse((self.log / "bwrap.jsonl").exists())
@@ -694,17 +694,26 @@ sock.listen()
         self._write_exec(self.fr / "usr/bin/nc", "")
         dns = self.root / "dns"
         self._write_exec(dns, "")
-        result = self.run_launcher("--net", "--wifi", "--bluetooth", "--brightness",
+        pane = self.root / "Cider Hardware.prefPane"
+        (pane / "Contents/MacOS").mkdir(parents=True)
+        (pane / "Contents/Info.plist").touch()
+        self._write_exec(pane / "Contents/MacOS/CiderHardware", "")
+        result = self.run_launcher("--net", "--wifi-control", "--usb-enumerate", "--bluetooth", "--brightness",
                                    "--usb", "001:002:0", env={"CIDER_IDROID_DNS_BIN": dns,
+                                   "CIDER_HARDWARE_PANE": pane,
                                    "MOCK_EXPECT_FILES": "hw.args", "CIDER_HEADLESS": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
         wrap, cmd = self.cider_call()
         session = Path(self.opt(cmd, "--session-dir"))
         self.assertEqual(self.opt(cmd, "--wifi-socket"), str(session / "sockets/wifi.sock"))
         self.assertIn(str(session / "root/CiderHardware"), wrap)
+        self.assertIn(str(session / "root/Library/PreferencePanes"), wrap)
+        self.assertIn("CIDER_INTEL_HARDWARE", wrap)
+        self.assertIn("CIDER_INTEL_WIFI_CONTROL", wrap)
         self.assertNotIn("/dev/bus/usb", wrap)
         self.assertEqual(self.read_json("hw.args"), [
-            "--socket", str(session / "hw/control.sock"), "--bluetooth", "--brightness",
+            "--socket", str(session / "hw/control.sock"), "--wifi-control", "--usb-enumerate",
+            "--bluetooth", "--brightness",
             "--usb", "001:002:0", "--wifi-socket", str(session / "sockets/wifi.sock")])
         self.assert_no_process("hw.pid")
 

@@ -33,6 +33,8 @@ CONFIG_KEYS = frozenset(
         "audio",
         "network",
         "wifi",
+        "wifiControl",
+        "usbEnumerate",
         "bluetooth",
         "brightness",
         "usbInterface",
@@ -349,6 +351,8 @@ def prepare(config, environ=None, repo_root=None):
         ("audio", "音频"),
         ("network", "网络"),
         ("wifi", "Wi-Fi"),
+        ("wifiControl", "Wi-Fi 控制"),
+        ("usbEnumerate", "USB 枚举"),
         ("bluetooth", "蓝牙"),
         ("brightness", "亮度"),
         ("battery", "电池"),
@@ -382,6 +386,12 @@ def prepare(config, environ=None, repo_root=None):
     for key in ("wifi", "bluetooth", "brightness"):
         if config.get(key) is True:
             cmd.append("--" + key)
+    if config.get("usbEnumerate") is True:
+        cmd.append("--usb-enumerate")
+    if config.get("wifiControl") is True:
+        if config.get("wifi") is not True:
+            issues.append("Wi-Fi 控制需要开启 Wi-Fi 同步")
+        cmd.append("--wifi-control")
     if config.get("wifi") is True and config.get("network") is not True:
         issues.append("Wi-Fi 同步需要开启共享网络")
     usb = config.get("usbInterface", "")

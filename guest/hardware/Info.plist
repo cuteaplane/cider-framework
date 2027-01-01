@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>dev.cider.Hardware</string>
+    <key>CFBundleName</key><string>Cider Hardware</string>
+    <key>CFBundleDisplayName</key><string>Cider 硬件</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleExecutable</key><string>CiderHardware</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>NSPrincipalClass</key><string>CiderHardwarePane</string>
+    <key>NSPrefPaneIconLabel</key><string>Cider 硬件</string>
+</dict>
+</plist>

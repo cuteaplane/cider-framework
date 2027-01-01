@@ -11,7 +11,9 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
+import native_registry
 import radios
 from usbfs import UsbInterface, interfaces
 
@@ -27,6 +29,22 @@ class Backlight:
         if self.maximum < 1:
             raise ValueError("invalid backlight range")
         self.lock = threading.Lock()
+        self.mirror = None
+
+    def watch(self, directory):
+        # Keep IODisplayParameters in sync with host hotkeys and panel events.
+        self.mirror = (directory / "brightness").open("wb", buffering=0)
+        self.command([])
+
+        def refresh():
+            while True:
+                time.sleep(.5)
+                try:
+                    self.command([])
+                except (OSError, ValueError):
+                    os.pwrite(self.mirror.fileno(), b"\xff", 0)
+
+        threading.Thread(target=refresh, daemon=True).start()
 
     def command(self, args):
         with self.lock:
@@ -42,7 +60,10 @@ class Backlight:
                     subprocess.run(["brightnessctl", "-q", "-c", "backlight", "-d",
                                     self.node.name, "set", str(raw)], timeout=2, check=True)
             raw = int(path.read_text())
-            return dict(device=self.node.name, percent=round(raw * 100 / self.maximum))
+            percent = round(raw * 100 / self.maximum)
+            if self.mirror:
+                os.pwrite(self.mirror.fileno(), bytes([percent]), 0)
+            return dict(device=self.node.name, percent=percent)
 
 
 def panel_updates(sock, backlight):
@@ -67,9 +88,17 @@ class Command(socketserver.StreamRequestHandler):
             if not line.endswith(b"\n"):
                 raise ValueError("expected a single bounded line")
             name, *args = line.decode("ascii").split()
+            apply = name == "apply"
+            if apply:
+                name, *args = args
+                if not ((name == "brightness" and len(args) == 1) or
+                        (name == "wifi" and args in (["power", "on"], ["power", "off"]))):
+                    raise ValueError("unsupported setter")
             if name not in self.server.devices:
                 raise ValueError("unknown or disabled device")
             result = self.server.devices[name](args)
+            if apply:
+                result = True
         except Exception as exc:
             result = {"error": str(exc)}
         try:
@@ -85,6 +114,8 @@ def main():
     parser.add_argument("--bluetooth", action="store_true")
     parser.add_argument("--brightness", action="store_true")
     parser.add_argument("--usb")
+    parser.add_argument("--usb-enumerate", action="store_true")
+    parser.add_argument("--wifi-control", action="store_true")
     parser.add_argument("--list-usb", action="store_true")
     args = parser.parse_args()
     if args.list_usb:
@@ -94,27 +125,37 @@ def main():
     if not args.socket:
         parser.error("--socket required")
     os.umask(0o077)
+    directory = Path(args.socket).parent
+    nodes = []
     devices = {}
     if args.wifi_socket or args.bluetooth:
         import dbus
         bus = dbus.SystemBus()
         if args.bluetooth:
-            radios.bluetooth(bus, [])  # preflight before binding the readiness socket
+            nodes = native_registry.bluetooth_nodes(radios.objects(bus, radios.BLUEZ, "/"))
+            if not nodes:
+                raise RuntimeError("no BlueZ adapter")
             devices["bluetooth"] = lambda argv: radios.bluetooth(bus, argv)
         if args.wifi_socket:
             radios.snapshot(bus)
-            devices["wifi"] = lambda argv: radios.wifi_command(bus, argv)
+            devices["wifi"] = lambda argv: radios.wifi_command(bus, argv, args.wifi_control)
             threading.Thread(target=radios.wifi_worker, args=(args.wifi_socket,), daemon=True).start()
     if args.brightness:
         light = Backlight()
+        light.watch(directory)
         devices["brightness"] = light.command
         updates = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         updates.bind(args.socket + ".panel")
         threading.Thread(target=panel_updates, args=(updates, light), daemon=True).start()
     if args.usb:
         devices["usb"] = UsbInterface(args.usb).command
-    if not devices:
+    if args.usb or args.usb_enumerate:
+        nodes.extend(native_registry.usb_nodes(None if args.usb_enumerate else args.usb))
+    if not devices and not args.usb_enumerate:
         parser.error("no hardware selected")
+    native_registry.publish(directory, nodes, args.brightness)
+    devices["capabilities"] = lambda _: {"brightness": args.brightness,
+                                         "wifi": bool(args.wifi_socket and args.wifi_control)}
     with socketserver.UnixStreamServer(args.socket, Command) as server:
         server.devices = devices
         server.serve_forever()

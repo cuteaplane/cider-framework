@@ -55,7 +55,8 @@ Scope {
         mode: options.mode, rootDir: options.rootDir, runner: options.runner,
         stateDir: options.stateDir, command: options.command, resolution: options.resolution,
         graphics: options.graphics, audio: options.audio, network: options.network, battery: options.battery,
-        wifi: options.wifi, bluetooth: options.bluetooth, brightness: options.brightness,
+        wifi: options.wifi, wifiControl: options.wifiControl, usbEnumerate: options.usbEnumerate,
+        bluetooth: options.bluetooth, brightness: options.brightness,
         usbInterface: options.usbInterface,
         refreshHz: options.refreshHz, windowTitle: options.windowTitle, keepSession: options.keepSession,
         timeoutMinutes: options.timeoutMinutes, profile: options.profile, seedDir: options.seedDir,
@@ -86,6 +87,9 @@ Scope {
         property bool network: false
         onNetworkChanged: if (!network) wifi = false
         property bool wifi: false
+        onWifiChanged: if (!wifi) wifiControl = false
+        property bool wifiControl: false
+        property bool usbEnumerate: false
         property bool bluetooth: false
         property bool brightness: false
         property string usbInterface: ""

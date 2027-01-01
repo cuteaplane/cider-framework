@@ -72,6 +72,7 @@ HARDWARE="$REPO_ROOT/ports/host/linux/hardware"
 hw_args=()
 wifi_args=()
 wifi=0
+wifi_control=0
 brightness=0
 backlight_socket=""
 usb=""
@@ -116,6 +117,8 @@ while (($#)); do
     --3k60) DIRECT_3K60=1; shift ;;
     --audio) ENABLE_AUDIO=1; shift ;;
     --wifi) wifi=1; shift ;;
+    --wifi-control) wifi=1; wifi_control=1; hw_args+=(--wifi-control); shift ;;
+    --usb-enumerate) hw_args+=(--usb-enumerate); shift ;;
     --bluetooth) hw_args+=(--bluetooth); shift ;;
     --brightness) brightness=1; hw_args+=(--brightness); shift ;;
     --list-usb) exec python3 -B "$HARDWARE/service.py" --list-usb ;;
@@ -162,6 +165,8 @@ while (($#)); do
       echo "--audio 启用 x86_64 iDroidAudio HAL（CIDER_AUDIO_HAL）与 Linux 音频端（CIDER_AUDIO_BIN）；仅本次会话挂载到 /Library/Audio/Plug-Ins/HAL（等价于 CIDER_AUDIO=1）。"
       echo "        CIDER_AUDIO_BACKEND 选择 auto、pipewire、pipewire-cli、alsa 或 alsa-cli，CIDER_PIPEWIRE_TARGET / CIDER_ALSA_DEVICE 指定输出。"
       echo "--wifi  配合 --net 同步 NetworkManager 的连接与扫描结果。"
+      echo "--wifi-control  配合 --net 允许在系统设置中开关宿主 Wi-Fi 并切换已保存网络。"
+      echo "--usb-enumerate  仅将本次启动时的 USB 设备信息发布到 IORegistry。"
       echo "--bluetooth 允许客体列出、连接与断开 BlueZ 已配对设备。"
       echo "--brightness 允许客体调节 Linux 背光，CIDER_BACKLIGHT 可指定设备名。"
       echo "--list-usb 列出 USB 接口。--usb BUS:DEVICE:INTERFACE 独占一个未被占用的接口，允许读写。"
@@ -1146,6 +1151,32 @@ if ((${#hw_args[@]})); then
   mkdir "$S/hw"
   install -m 0755 "$HARDWARE/cider-hw" "$S/hw/cider-hw"
   wrap+=(--ro-bind "$S/hw" "$R/CiderHardware")
+  if ((brightness || wifi_control)); then
+    pane="${CIDER_HARDWARE_PANE:-$REPO_ROOT/build/hardware/Cider Hardware.prefPane}"
+    sdk="${CIDER_MACOS_SDK:-$FR/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
+    if [[ -z "${CIDER_HARDWARE_PANE:-}" && -d "$sdk" && ! -f "$pane/Contents/Info.plist" ]]; then
+      pane="$S/pane/Cider Hardware.prefPane"
+      CIDER_MACOS_SDK="$sdk" "$SCRIPT_DIR/build-hardware-pane.sh" "$S/pane" ||
+        echo "WARNING: Cider 硬件面板构建失败" >&2
+    fi
+    if [[ -f "$pane/Contents/Info.plist" && -x "$pane/Contents/MacOS/CiderHardware" ]]; then
+      mkdir -p "$S/prefs.upper" "$S/prefs.work"
+      cp -R "$pane" "$S/prefs.upper/Cider Hardware.prefPane"
+      set_audio_overlay_permissions "$S/prefs.upper"
+      wrap+=(--overlay-src "$FR/Library/PreferencePanes"
+             --overlay "$S/prefs.upper" "$S/prefs.work" "$R/Library/PreferencePanes")
+    elif [[ -n "${CIDER_HARDWARE_PANE:-}" ]]; then
+      echo "ERROR: CIDER_HARDWARE_PANE 无效" >&2; exit 2
+    else
+      echo "WARNING: 未安装 Cider 硬件面板。请先运行 scripts/build-hardware-pane.sh" >&2
+    fi
+  fi
+fi
+
+hw_env=()
+if ((${#hw_args[@]})); then
+  hw_env+=(--setenv CIDER_INTEL_HARDWARE "$S/hw")
+  if ((wifi_control)); then hw_env+=(--setenv CIDER_INTEL_WIFI_CONTROL 1); fi
 fi
 
 # 隐私与运行时隔离层（叠加在统一 overlay 之上）
@@ -1157,6 +1188,7 @@ wrap+=(
   --bind "$O/iso-dslocal" "$R/private/var/db/dslocal"
   --bind "$O/iso-fseventsd" "$R/.fseventsd"
   --clearenv
+  "${hw_env[@]}"
   --setenv PATH /usr/bin:/bin
   --chdir "$S"
   --

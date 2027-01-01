@@ -218,7 +218,13 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(cmd[1:], ["--wifi", "--bluetooth", "--brightness", "--usb", "001:007:0"])
         self.assertEqual(shlex.split(preview)[-len(cmd):], cmd)
-        for invalid in (dict(network=False), dict(wifi="1"), dict(usbInterface="/dev/bus/usb")):
+        more = dict(opts, wifiControl=True, usbEnumerate=True)
+        issues, _, cmd, _ = launcher.prepare(more, env, repo)
+        self.assertEqual(issues, [])
+        self.assertIn("--wifi-control", cmd)
+        self.assertIn("--usb-enumerate", cmd)
+        for invalid in (dict(network=False), dict(wifi="1"), dict(usbInterface="/dev/bus/usb"),
+                        dict(wifiControl=True, wifi=False), dict(usbEnumerate="1")):
             self.assertTrue(launcher.prepare(dict(opts, **invalid), env, repo)[0])
 
     def test_desktop_preview_and_path_protection(self):

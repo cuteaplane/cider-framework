@@ -3,6 +3,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "../ports/upstream/memory/device_guest_access.h"
+#include "../ports/upstream/devices/hardware_control.h"
 #ifdef CIDER_TRANSLATED_DISPLAY
 #include "../ports/upstream/devices/display/display_kernel_adapter.h"
 #include "../ports/upstream/devices/display/translated_gpu_wait.h"
@@ -547,7 +548,7 @@ struct Node {
   std::string name, cls;
   std::vector<std::string> chain;
   uint64_t id = 0;
-  int planes = 0;  // 1 IOService, 2 IODeviceTree
+  int planes = 0;  // 1 IOService, 2 IODeviceTree, 4 IOUSB
   Value props;
   int parent = -1;
   int keyboard = -1;  // slot on the panel link, or not a keyboard
@@ -1364,6 +1365,8 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+#include "../ports/upstream/devices/intel_hardware.inc"
+
 void sync_display_timing() {
   if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
@@ -1838,6 +1841,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  intel_hardware::attach();
   // Reserve a separate slot after the built-in services so their IDs stay
   // unchanged. The slot only matches while airplayd has an attached display.
   if (int touch = identity::phone() ? hid_node_of(0x0d, 4) : -1; touch >= 0 && g_nodes[touch].parent >= 0) {
@@ -2206,6 +2210,11 @@ std::string volume_label(const Node& n) {
 const Value& node_properties(int node, Value& snapshot, const uint32_t* generation = nullptr,
                              bool sample_gpu = true) {
   const Value& props = g_nodes[node].props;
+  if (node == intel_hardware::display) {
+    snapshot = props;
+    intel_hardware::parameters(snapshot);
+    return snapshot;
+  }
   if (auto label = volume_label(g_nodes[node]); !label.empty()) {
     snapshot = props;
     Value name;
@@ -2354,11 +2363,12 @@ bool conforms(const Node& n, const std::string& cls) {
   return n.cls == cls;
 }
 
-int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : 1; }
+int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : plane == "IOUSB" ? 4 : 1; }
 
 int registered_plane_bit(const std::string& plane) {
   if (plane == "IOService") return 1;
   if (plane == "IODeviceTree") return 2;
+  if (plane == "IOUSB") return 4;
   return 0;
 }
 
@@ -5083,7 +5093,7 @@ bool apply_hid_params(const Value& v) {
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
-void service_properties(int node, uint32_t generation, const Request& rq) {
+void service_properties(int node, uint32_t generation, const Request& rq, int32_t* result) {
   if (!(rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) || rq.size < 24 + 4 + 16) return;
   uint32_t count = 0;
   memcpy(&count, rq.body, 4);
@@ -5097,6 +5107,10 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
   Value v;
   if (!trap::copy_in(raw.data(), addr, size) || !parse_matching(raw, &v, true))
     return;
+  if (node == intel_hardware::display) {
+    *result = intel_hardware::set_parameters(v);
+    return;
+  }
   if (conforms(g_nodes[node], "IOHIDSystem")) {
     (void)apply_hid_params(v);
     return;
@@ -7381,7 +7395,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       int bit = plane_bit(plane);
       std::vector<int> items;
       if (rq.id == 2813 && node >= 0) items = children_in(node, bit);
-      if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0) items.push_back(g_nodes[node].parent);
+      if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0 &&
+          (bit != 4 || (g_nodes[node].planes & bit))) items.push_back(g_nodes[node].parent);
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
@@ -7710,7 +7725,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" ||
+        int32_t result = 0;
+        if (n >= 0 && (n == intel_hardware::display || g_nodes[n].cls == "AppleARMBacklight" ||
                        conforms(g_nodes[n], "IOHIDEventService") ||
                        conforms(g_nodes[n], "IOHIDSystem"))) {
           // The legacy mutable device-property handler consumes a raw
@@ -7721,9 +7737,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             return true;
           }
           uint32_t generation = rq.id == 2828 ? rq.kobj_data >> 32 : conn->generation;
-          service_properties(n, generation, rq);
+          if (n == intel_hardware::display) result = kIOReturnBadArgument;
+          service_properties(n, generation, rq, &result);
         }
-        out.u32(0);  // result
+        out.u32(result);
       }
       return true;
     case 2831:  // io_service_get_busy_state

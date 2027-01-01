@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import plistlib
 import socket
 import struct
 import subprocess
@@ -12,10 +13,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HW = Path(__file__).resolve().parents[2] / "ports/host/linux/hardware"
 sys.path.insert(0, str(HW))
+import native_registry
 import radios
 import service
 import usbfs
@@ -87,6 +89,98 @@ class Hardware(unittest.TestCase):
             proxy.return_value.Connect.assert_called_once()
             radios.bluetooth(None, ["disconnect", "AA"])
             proxy.return_value.Disconnect.assert_called_once()
+
+    def test_settings_bundle(self):
+        repo = HW.parents[3]
+        guest = repo / "guest/hardware"
+        info = plistlib.loads((guest / "Info.plist").read_bytes())
+        source = (guest / "CiderHardware.m").read_text()
+        self.assertIn("@interface " + info["NSPrincipalClass"] + " : NSPreferencePane", source)
+        self.assertEqual(info["CFBundlePackageType"], "BNDL")
+        script = (repo / "scripts/build-hardware-pane.sh").read_text()
+        self.assertIn("MacOS/" + info["CFBundleExecutable"], script)
+        self.assertIn("/CiderHardware/control.sock", source)
+
+    def test_usb_registry_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for dev, name in enumerate(["1-3", "1-3.2"], 1):
+                d = root / name
+                d.mkdir()
+                for key, value in dict(busnum="1", devnum=str(dev), product="A/B", serial="private",
+                                       idVendor="a012", idProduct="00ff", bcdDevice="0100", speed="480",
+                                       bDeviceClass="00", bDeviceSubClass="00", bDeviceProtocol="00",
+                                       bNumConfigurations="1").items():
+                    (d / key).write_text(value)
+                for index in range(2):
+                    interface = root / f"{name}:1.{index}"
+                    interface.mkdir()
+                    (interface / "bInterfaceNumber").write_text(f"{index:02x}")
+                    for field in ["bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol", "bNumEndpoints"]:
+                        (interface / field).write_text("01")
+            bus, = native_registry.usb_nodes(root=root)
+            parent = bus["children"][0]["children"][0]
+            child = parent["children"][2]["children"][0]
+            self.assertEqual(child["name"], "A_B")
+            self.assertEqual(child["props"]["locationID"], 0x01320000)
+            self.assertEqual(child["props"]["Device Speed"], 2)
+            self.assertEqual(child["planes"], 5)
+            self.assertEqual(child["children"][0]["planes"], 1)
+            self.assertIn("IOUSBDevice", child["chain"])
+            bus, = native_registry.usb_nodes("001:002:1", root)
+            interface, = bus["children"][0]["children"][0]["children"]
+            self.assertEqual(interface["props"]["bInterfaceNumber"], 1)
+            native_registry.publish(root, [bus], False)
+            raw = (root / "registry.bin").read_bytes()
+            self.assertEqual(raw[:4], b"\xd3\0\0\0")
+            self.assertNotIn(b"private", raw)
+            with self.assertRaises(ValueError):
+                native_registry.usb_nodes("001:007:0", root)
+
+    def test_bluetooth_registry_scope(self):
+        state = {"/a": {radios.ADAPTER: {"Powered": True, "Address": "01:02:03:04:05:06"}},
+                 "/a/p": {radios.DEVICE: {"Paired": True, "Adapter": "/a", "Alias": "耳机",
+                                          "Address": "01:02:03:04:05:07", "Connected": False}},
+                 "/a/x": {radios.DEVICE: {"Paired": False, "Adapter": "/a"}},
+                 "/b/p": {radios.DEVICE: {"Paired": True, "Adapter": "/b"}}}
+        controller, = native_registry.bluetooth_nodes(state)
+        self.assertEqual(controller["class"], "IOBluetoothHCIController")
+        device, = controller["children"]
+        self.assertEqual(device["class"], "IOBluetoothDevice")
+        self.assertEqual(device["props"]["Name"], "耳机")
+        self.assertEqual(device["props"]["BluetoothAddress"], bytes([1, 2, 3, 4, 5, 7]))
+        self.assertFalse(device["props"]["Connected"])
+
+    def test_wifi_write_requires_control_and_available_profile(self):
+        state = network()
+        state["/dev"][radios.NM + ".Device"]["AvailableConnections"] = ["/wlan", "/wired"]
+        bus = Mock()
+        dbus = Mock(Boolean=lambda v, **kw: v, ObjectPath=str)
+        profiles = {"/wlan": "802-11-wireless", "/wired": "802-3-ethernet"}
+
+        def proxy(_, name, path, iface):
+            if path == radios.ROOT:
+                return bus
+            settings = {"connection": {"id": "saved", "type": profiles[path], "uuid": path[1:]}}
+            connection = Mock()
+            connection.GetSettings.return_value = settings
+            return connection
+
+        with patch.dict(sys.modules, dbus=dbus), patch.object(radios, "objects", return_value=state), \
+                patch.object(radios, "interface", side_effect=proxy):
+            for args in [["power", "off"], ["networks"], ["join", "wlan"]]:
+                with self.assertRaises(ValueError):
+                    radios.wifi_command(None, args)
+            bus.Set.assert_not_called()
+            self.assertEqual(radios.wifi_command(None, ["networks"], True), [{"name": "saved", "uuid": "wlan"}])
+            for uuid in ["wired", "unknown", "/wlan"]:
+                with self.assertRaises(ValueError):
+                    radios.wifi_command(None, ["join", uuid], True)
+            bus.ActivateConnection.assert_not_called()
+            radios.wifi_command(None, ["join", "wlan"], True)
+            bus.ActivateConnection.assert_called_once_with("/wlan", "/dev", "/", timeout=3)
+            radios.wifi_command(None, ["power", "off"], True)
+            bus.Set.assert_called_once_with(radios.NM, "WirelessEnabled", False, timeout=3)
 
     def test_brightness_bounds(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CIDER_BACKLIGHT="screen"):

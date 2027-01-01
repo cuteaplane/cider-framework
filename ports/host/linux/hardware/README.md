@@ -1,10 +1,10 @@
 # Intel 桌面的 Linux 设备桥
 
-在图形启动器的「会话设置」中按需开启「宿主连接」或填写 USB 接口。Wi-Fi、蓝牙、背光和 USB 权限不写入启动器配置。开启后，本次客体内能访问套接字的进程都可使用相应功能，包括断开已配对设备、修改物理背光和向指定 USB 接口写数据。请只为可信客体开启。
+在图形启动器的「会话设置」中按需开启「宿主连接」或填写 USB 接口。Wi-Fi、蓝牙、背光和 USB 权限不写入启动器配置。Wi-Fi 控制会影响宿主网络，可能中断远程会话。开启后，本次客体内能访问套接字的进程都可使用相应功能，包括关闭宿主 Wi-Fi、断开已配对设备、修改物理背光和向指定 USB 接口写数据。请只为可信客体开启。
 
 ## 启动
 
-先按仓库说明准备只读 Intel macOS 根目录和 fwprep。以下示例从仓库根目录执行，使用本工作目录的构建。音频 HAL 和 DNS 桥需要外部 macOS SDK，脚本默认从 `CIDER_FULLROOT` 下的 Command Line Tools 查找。
+先按仓库说明准备只读 Intel macOS 根目录和 fwprep。以下示例从仓库根目录执行，使用本工作目录的构建。音频 HAL、设置面板和 DNS 桥需要外部 macOS SDK，脚本默认从 `CIDER_FULLROOT` 下的 Command Line Tools 查找。
 
 ```bash
 export CIDER_FULLROOT=/path/to/fullroot
@@ -14,13 +14,37 @@ export CIDER_AUDIO_BIN="$PWD/build/ports/host/linux/audio/cider-audio-linux"
 export CIDER_AUDIO_HAL_OUT="$PWD/build/hal"
 export CIDER_AUDIO_HAL="$CIDER_AUDIO_HAL_OUT/iDroidAudio.driver"
 ./scripts/cider-audio/build-x86_64-hal.sh
-./scripts/run-macos-desktop.sh --profile default --audio --net --wifi --bluetooth --brightness
+./scripts/build-hardware-pane.sh
+./scripts/run-macos-desktop.sh --profile default --audio --net --wifi-control --bluetooth --brightness --usb-enumerate
 ```
 
 - `--audio` 将本次构建的输出 HAL 挂载到会话中。播放器会等待 CoreAudio 打开设备，退出会话可中断等待。用 `CIDER_AUDIO_BACKEND` 选择 `auto`、`pipewire`、`pipewire-cli`、`alsa` 或 `alsa-cli`。默认自动选择，可用 `CIDER_PIPEWIRE_TARGET` 指定 PipeWire 节点名或序列号，用 `CIDER_ALSA_DEVICE` 指定 ALSA PCM 名。要求固定输出时同时指定对应后端。CLI 后端依赖 `pw-play` 或 `aplay`。不采集麦克风。
-- `--wifi` 需要显式开启 `--net`。NetworkManager 提供连接状态和扫描数据。运行器通过私有 `--wifi-socket` 接收 IDWF、IDWS，处理 en0 上的 Apple80211 查询和扫描请求。每两秒检查一次连接变化，信号强度由质量百分比估算。多网卡时优先选已关联的网卡。扫描受限时返回缓存。网络选择、认证与物理无线开关由宿主管理。
-- `--bluetooth` 使用 BlueZ，配对在 Linux 完成。蓝牙耳机的音频经宿主的音频服务输出。Wi-Fi 和蓝牙依赖 Python 3 的 `dbus` 模块及系统总线。蓝牙控制通过下面的客体命令提供，不模拟 Intel HCI 控制器。
+- `--wifi` 需要显式开启 `--net`。NetworkManager 提供连接状态和扫描数据。运行器通过私有 `--wifi-socket` 接收 IDWF、IDWS，处理 en0 上的 Apple80211 查询和扫描请求。每两秒检查一次连接变化，信号强度由质量百分比估算。多网卡时优先选已关联的网卡。扫描受限时返回缓存。默认只同步与扫描，不改变宿主连接。
+- `--bluetooth` 使用 BlueZ，配对在 Linux 完成。蓝牙耳机的音频经宿主的音频服务输出。Wi-Fi 和蓝牙依赖 Python 3 的 `dbus` 模块及系统总线。IOKit 显示控制器及已配对设备，连接操作通过客体命令提供。
 - `--brightness` 选择 `/sys/class/backlight` 下按名称排序的第一块背光，`CIDER_BACKLIGHT` 可指定名称。写权限不足时尝试 `brightnessctl`。Wayland 面板收到有效 IDPW 亮度消息时也会转发，最低设为 1%。Intel 固件未发出该消息或使用 GPU 直出时，可用客体命令调节。退出不回滚物理亮度。
+
+## macOS 系统设置
+
+启用 `--brightness` 或 `--net --wifi-control` 后，启动器将 `Cider Hardware.prefPane` 放入本次会话的 `/Library/PreferencePanes` 临时叠加层。默认使用 `build/hardware` 下的构建，也可设置 `CIDER_HARDWARE_PANE` 指向预编译的 `.prefPane` 目录。未预编译时，有 SDK 的 Linux 主机会尝试在临时目录中用 Clang 和 ld64.lld 构建。缺少 SDK 时仍可使用 IOKit 和命令行。
+
+在系统设置中选择「Cider 硬件」，也可尝试 `open "/Library/PreferencePanes/Cider Hardware.prefPane"`。这是独立的 AppKit 面板。尚未验证系统设置的侧栏发现及 Apple 自带 Wi-Fi、显示器页面的完整交互。
+
+- 亮度滑块调节 1–100%。原生 `AppleBacklightDisplay` 提供 `IODisplayParameters`，支持 `IODisplayGetFloatParameter` 和 `IODisplaySetFloatParameter`。在宿主修改后，点「刷新」获取最新值。
+- `--wifi-control` 包含 `--wifi`。可开关 NetworkManager Wi-Fi 和选择当前网卡可用的已保存无线配置。连接异步完成，可刷新查看实际 SSID。服务不接收密码，不读取密钥。新网络请先在 Linux 上配置。原生 Apple80211 对 en0 的 POWER 写请求也会传到宿主，包括客体后台服务的请求。NetworkManager 权限和物理射频开关仍然有效。退出会话不恢复网络。
+- 仅开启启动器的「Wi-Fi 同步」不授予写权限。需要控制时，在「共享网络」和「Wi-Fi 同步」下再打开「Wi-Fi 控制」。
+
+## 原生枚举
+
+使用 `--usb-enumerate` 在启动时只读枚举 USB 拓扑和接口。仅用 `--usb BUS:DEVICE:INTERFACE` 时只发布选中的设备和接口。枚举不读取 USB 序列号，不打开设备文件。蓝牙使用 `--bluetooth`，仅发布 BlueZ 控制器与已配对设备。设备名、地址、连接状态等快照位于会话目录，保留会话时注意隐私。热插拔和配对变更需要重启会话刷新注册表。
+
+```sh
+/usr/sbin/ioreg -p IOUSB -w 0
+/usr/sbin/ioreg -r -c IOUSBHostInterface -w 0
+/usr/sbin/ioreg -r -c IOBluetoothHCIController -w 0
+/usr/sbin/system_profiler SPUSBDataType
+```
+
+原生 `IOServiceMatching` 支持 `IOUSBHostDevice`、`IOUSBHostInterface`、旧式 USB 类名以及 `IOBluetoothDevice`。USB 数据传输仍通过下方的接口桥。蓝牙没有接管宿主 HCI 或实现 Apple 的 `bluetoothd` / `CBController` 服务，系统信息的蓝牙报告和 CoreBluetooth 应用可能仍看不到设备。
 
 ## 在 macOS 中使用
 
@@ -29,6 +53,9 @@ export CIDER_AUDIO_HAL="$CIDER_AUDIO_HAL_OUT/iDroidAudio.driver"
 ```sh
 /CiderHardware/cider-hw wifi
 /CiderHardware/cider-hw wifi scan
+/CiderHardware/cider-hw wifi networks
+/CiderHardware/cider-hw wifi join UUID
+/CiderHardware/cider-hw wifi power on
 /CiderHardware/cider-hw bluetooth
 /CiderHardware/cider-hw bluetooth connect AA:BB:CC:DD:EE:FF
 /CiderHardware/cider-hw bluetooth disconnect AA:BB:CC:DD:EE:FF
@@ -49,7 +76,7 @@ export CIDER_AUDIO_HAL="$CIDER_AUDIO_HAL_OUT/iDroidAudio.driver"
 | `usb control TYPE REQUEST VALUE LENGTH` | 读取接口类或厂商请求，TYPE 为 0xa1 或 0xc1 |
 | `usb control TYPE REQUEST VALUE HEX` | 写接口类或厂商请求，TYPE 为 0x21 或 0x41 |
 
-数值可使用十进制或 `0x` 前缀。HEX 为连续的十六进制字节，空载荷用 `-`。控制请求的 wIndex 固定为选定接口号。每次最多 16 KiB，超时一秒。返回实际字节数 `count` 和读取的 `hex`。请按设备协议选择请求。暂不支持等时传输、切换配置、macOS 原生 IOUSBHost 枚举或自动加载驱动。
+数值可使用十进制或 `0x` 前缀。HEX 为连续的十六进制字节，空载荷用 `-`。控制请求的 wIndex 固定为选定接口号。每次最多 16 KiB，超时一秒。返回实际字节数 `count` 和读取的 `hex`。请按设备协议选择请求。暂不支持等时传输、切换配置、原生 IOUSBHost 数据传输或自动加载驱动。
 
 ## 测试
 

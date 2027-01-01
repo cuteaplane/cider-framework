@@ -164,7 +164,41 @@ def wifi_worker(path):
         time.sleep(.25)
 
 
-def wifi_command(bus, args):
+def wifi_control(bus, args):
+    import dbus
+    if args in (["power", "on"], ["power", "off"]):
+        interface(bus, NM, ROOT, "org.freedesktop.DBus.Properties").Set(
+            NM, "WirelessEnabled", dbus.Boolean(args[1] == "on", variant_level=1), timeout=3)
+        return {"ok": True}
+    if args != ["networks"] and not (len(args) == 2 and args[0] == "join"):
+        raise ValueError("wifi networks | join UUID | power on|off")
+    state = objects(bus, NM, "/org/freedesktop")
+    device = wifi_snapshot(state)[0]
+    profiles = []
+    deadline = time.monotonic() + 2
+    for path in state[device][NM + ".Device"]["AvailableConnections"][:64]:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out reading saved Wi-Fi profiles")
+        try:
+            settings = interface(bus, NM, path, NM + ".Settings.Connection").GetSettings(timeout=1)
+        except dbus.DBusException:
+            continue  # private or removed since enumeration
+        info = settings["connection"]
+        if info["type"] == "802-11-wireless":
+            profiles.append((path, {"name": str(info["id"]), "uuid": str(info["uuid"])}))
+    if args == ["networks"]:
+        return [info for _, info in profiles]
+    for path, info in profiles:
+        if info["uuid"] == args[1]:
+            interface(bus, NM, ROOT, NM).ActivateConnection(
+                dbus.ObjectPath(path), dbus.ObjectPath(device), dbus.ObjectPath("/"), timeout=3)
+            return {"pending": True}
+    raise ValueError("expected an available saved Wi-Fi profile")
+
+
+def wifi_command(bus, args, control=False):
+    if control and args not in ([], ["scan"]):
+        return wifi_control(bus, args)
     if args not in ([], ["scan"]):
         raise ValueError("wifi [scan]")
     _, report, points, _ = snapshot(bus, bool(args))

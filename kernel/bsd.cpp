@@ -96,6 +96,7 @@
 #include "gen/trap_names.inc"
 #include "../ports/upstream/bsd/wall_clock.h"
 #include "../ports/upstream/bsd/host_result.h"
+#include "../ports/upstream/devices/intel_wifi.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -4609,6 +4610,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return host(ioctl(fd, 0x5410u, &hpgrp));
       }
       Sys net_res;
+      if (cider::upstream::intel_hardware::set_wifi_power(req, a[2], &net_res)) return net_res;
       if (wifi::handle_ioctl(fd, req, a[2], &net_res)) return net_res;
       if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
       switch (req) {

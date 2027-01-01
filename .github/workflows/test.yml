@@ -14,6 +14,9 @@ on:
       - 'tests/host/test_run_macos_desktop.py'
       - 'tests/host/test_x86_hardware.py'
       - 'ports/host/linux/hardware/**'
+      - 'guest/hardware/**'
+      - 'ports/upstream/devices/intel_*'
+      - 'ports/upstream/devices/hardware_control.h'
       - 'tests/host/test_event_signal_lifetime.py'
       - 'tests/host/*.cpp'
       - 'ports/api/**'
@@ -65,7 +68,7 @@ jobs:
               .github/workflows/test.yml|scripts/test_ci_plan.py) all ;;
               tools/fwprep/*|scripts/build-fwprep.sh|scripts/test_build_fwprep.py) fwprep=true ;;
               ui/*|scripts/cider-ui.sh) ui=true ;;
-              tests/host/*|ports/host/linux/hardware/*|gpu/host/*|gpu/sources.lock|gpu/patches/reims-vgpu/*|gpu/env.sh|scripts/gpu-sources.sh) host_py=true ;;
+              tests/host/*|ports/host/linux/hardware/*|guest/hardware/*|ports/upstream/devices/intel_*|ports/upstream/devices/hardware_control.h|gpu/host/*|gpu/sources.lock|gpu/patches/reims-vgpu/*|gpu/env.sh|scripts/gpu-sources.sh) host_py=true ;;
               kernel/*|ports/api/*|ports/upstream/devices/display/*|scripts/*desktop.sh|scripts/restore-dev-env.sh|scripts/*battery.py) host_py=true ;;
             esac
             case "$f" in

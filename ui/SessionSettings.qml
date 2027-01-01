@@ -48,7 +48,7 @@ Item {
         || keepSession || timeoutMinutes !== 0 || profile !== "" || seedDir !== ""
         || config.graphics !== "panel" || config.resolution !== "1440x900" || root.renderScale !== 0
         || config.audio || config.battery || config.network
-        || config.wifi || config.bluetooth || config.brightness || config.usbInterface !== ""
+        || config.wifi || config.wifiControl || config.usbEnumerate || config.bluetooth || config.brightness || config.usbInterface !== ""
     readonly property var dimensions: ["1280x800", "1440x900", "1920x1080", "2560x1600", "2880x1800"]
     readonly property var refreshRates: [0, 60, 90, 120, 144]
     readonly property var refreshLabels: refreshRates.map(v => v === 0 ? "自动" : v + " Hz")
@@ -76,6 +76,7 @@ Item {
         setField("keepSession", false); setField("timeoutMinutes", 0);
         setField("profile", ""); setField("seedDir", "");
         setField("resolution", "1440x900"); setField("renderScale", 0); setField("graphics", "panel");
+        setField("wifiControl", false); setField("usbEnumerate", false);
         setField("wifi", false); setField("bluetooth", false);
         setField("brightness", false); setField("usbInterface", "");
         setField("audio", false); setField("network", false); setField("battery", false);
@@ -259,6 +260,10 @@ Item {
                     field: "wifi"; title: "Wi-Fi 同步"; enabled: root.config.network
                     hint: root.config.network ? "向客体提供当前连接和附近网络列表。" : "请先开启共享网络。"
                 }
+                SwitchRow {
+                    field: "wifiControl"; title: "Wi-Fi 控制"; enabled: root.config.wifi
+                    hint: "允许在 macOS 系统设置中开关宿主 Wi-Fi 或切换已保存的网络，可能中断连接。"
+                }
                 SwitchRow { field: "bluetooth"; title: "蓝牙"; hint: "允许客体连接和断开宿主已配对的蓝牙设备。" }
                 SwitchRow { field: "brightness"; title: "屏幕亮度"; hint: "允许客体修改宿主内置屏幕背光。" }
                 SwitchRow { field: "battery"; title: "电池"; hint: "同步宿主电量，需要支持电池的设备注册表。" }
@@ -266,6 +271,7 @@ Item {
 
             GroupCard {
                 icon: "usb"; heading: "USB 接口直通"
+                SwitchRow { field: "usbEnumerate"; title: "枚举所有 USB 设备"; hint: "启动时在 macOS 中显示设备和接口信息，读写仍需单独指定接口。" }
                 Hint { text: "在宿主运行 scripts/run-macos-desktop.sh --list-usb 查看接口。客体可独占读写指定的空闲接口。" }
                 DTextField {
                     id: usbField
