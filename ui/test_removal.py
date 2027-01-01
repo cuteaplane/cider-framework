@@ -43,6 +43,9 @@ class RemovalTest(unittest.TestCase):
             self.assertFalse(launcher.runtime_defaults(cfg))
         put(local, "cider-desktop-data/.cider-managed", b"")
         put(local, "cider-desktop-data/iso-Users/saved", b"test")
+        work = local / "cider-desktop-data/private.work/work"
+        work.mkdir(parents=True)
+        work.chmod(0)
         with patch.object(removal, "mountpoints", return_value=[local / "mount"]):
             self.assertFalse(removal.inventory())
         items = removal.inventory()

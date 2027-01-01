@@ -158,6 +158,21 @@ def token(found):
     return hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
 
 
+def writable_tree(fd):
+    # Overlay work/work can have mode 000. Make children traversable before
+    # fwalk descends, using pinned directory handles and never following links.
+    for _, dirs, _, sub in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+        for name in dirs:
+            mode = os.stat(name, dir_fd=sub, follow_symlinks=False).st_mode
+            if not stat.S_ISDIR(mode) or mode & stat.S_IRWXU == stat.S_IRWXU:
+                continue
+            child = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=sub)
+            try:
+                os.chmod(f"/proc/self/fd/{child}", stat.S_IMODE(mode) | stat.S_IRWXU)
+            finally:
+                os.close(child)
+
+
 def remove(found, expected):
     if token(found) != expected or not shutil.rmtree.avoids_symlink_attacks:
         raise ValueError("system list changed or safe deletion unavailable")
@@ -169,14 +184,12 @@ def remove(found, expected):
             if ((st.st_dev, st.st_ino) != directories[0]
                     or candidate(path, list(mountpoints())) != identity):
                 raise ValueError("system changed during removal")
-            # Extracted system directories can be read-only. Change directory
-            # permissions only inside this private copy, without following links.
-            for _, _, _, sub in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
-                mode = os.fstat(sub).st_mode
-                if not mode & stat.S_IWUSR:
-                    os.fchmod(sub, stat.S_IMODE(mode) | stat.S_IWUSR)
+            writable_tree(fd)
             if has_local:
-                shutil.rmtree(local_state(path))
+                local = local_state(path)
+                with locked(local, exclusive=True) as local_fd:
+                    writable_tree(local_fd)
+                    shutil.rmtree(local)
             for child in ("state", "root", ".root.cider-view"):
                 if child in os.listdir(fd):
                     shutil.rmtree(child, dir_fd=fd)
