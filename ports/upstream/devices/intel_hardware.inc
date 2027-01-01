@@ -3,33 +3,43 @@
 namespace intel_hardware {
 int display = -1;
 std::string directory;
+bool live = false;
 
-void attach() {
-  const char* path = std::getenv("CIDER_INTEL_HARDWARE");
-  if (!path || !*path || dm::translated() || !identity::mac()) return;
-  directory = path;
-  int fd = open((directory + "/registry.bin").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) return;
+struct Revision {
+  ino_t inode = 0;
+  time_t seconds = 0;
+  long nanos = 0;
+  bool operator==(const Revision&) const = default;
+};
+
+bool read_registry(Value& root, Revision& current) {
+  const std::string path = directory + "/registry.bin";
   struct stat st{};
+  if (stat(path.c_str(), &st)) return false;
+  auto revision = [&] { return Revision{st.st_ino, st.st_mtim.tv_sec, st.st_mtim.tv_nsec}; };
+  if (revision() == current) return false;
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
   std::vector<uint8_t> buf;
   if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20))
     buf.resize(st.st_size);
   ssize_t size = read(fd, buf.data(), buf.size());
   close(fd);
-  Value root;
   if (size <= 0 || size_t(size) != buf.size() || !BinParser(buf.data(), buf.size()).parse(&root))
-    return;
-  if (const Value* devices = root.get("devices")) {
-    size_t first = g_nodes.size();
-    uint64_t last = 0;
-    for (const auto& n : g_nodes) last = std::max(last, n.id);
-    for (const Value& item : devices->arr) {
-      int idx = add_node(item, 0);
-      g_nodes[0].children.push_back(idx);
-      g_nodes[0].planes |= g_nodes[idx].planes & 4;
-    }
-    for (size_t i = first; i < g_nodes.size(); ++i) g_nodes[i].id = ++last;
-  }
+    return false;
+  current = revision();
+  return true;
+}
+
+void attach() {
+  const char* path = std::getenv("CIDER_INTEL_HARDWARE");
+  if (!path || !*path || dm::translated() || !identity::mac()) return;
+  directory = path;
+  Value root;
+  Revision revision;
+  if (!read_registry(root, revision)) return;
+  if (const Value* enabled = root.get("live")) live = enabled->b;
+  if (live) g_nodes[0].planes |= 4;
   const Value* backlight = root.get("backlight");
   if (!backlight || !backlight->b) return;
   for (size_t i = 0; i < g_nodes.size(); ++i) {

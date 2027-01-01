@@ -5,6 +5,8 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import select
+import threading
 import stat
 import struct
 
@@ -96,7 +98,80 @@ class UsbInterface:
         except Exception:
             os.close(fd)
             raise
-        self.fd = fd  # close on service exit releases claim. Never reopen on unplug.
+        self.fd = fd
 
     def command(self, args):
         return transfer(self.fd, self.info, args) if args else self.info
+
+
+class SelectedUsb:
+    """Track the selected physical port without transferring a claim to a different device."""
+    def __init__(self, selector, root=SYS):
+        self.lock = threading.Lock()
+        bus, dev, interface = map(int, selector.split(":"))
+        self.interface = interface
+        self.port = None
+        for port in root.glob("*-*"):
+            if ":" in port.name:
+                continue
+            try:
+                if number(port / "busnum") == bus and number(port / "devnum") == dev:
+                    self.port = port
+                    break
+            except OSError:
+                continue
+        if self.port is None:
+            raise ValueError("USB port disappeared")
+        self.identity = self._identity()
+        self.device = UsbInterface(selector)
+        self.endpoints = self.device.info["endpoints"]
+        if not self._same_device(self.device):
+            os.close(self.device.fd)
+            raise ValueError("USB device changed during initial claim")
+
+    def _identity(self):
+        # Kept in host memory only. A replacement without a serial is never auto-claimed.
+        serial = self.port / "serial"
+        return (number(self.port / "idVendor", 16), number(self.port / "idProduct", 16),
+                serial.read_bytes().strip() if serial.exists() else b"")
+
+    def _selector(self):
+        bus, dev = number(self.port / "busnum"), number(self.port / "devnum")
+        return f"{bus:03}:{dev:03}:{self.interface}"
+
+    def _same_device(self, device):
+        try:
+            return (self._selector() == device.info["id"] and self._identity() == self.identity and
+                    device.info["endpoints"] == self.endpoints and
+                    (device.info["vendor"], device.info["product"]) == self.identity[:2])
+        except (OSError, ValueError):
+            return False
+
+    def refresh(self):
+        with self.lock:
+            if self.device:
+                poller = select.poll()
+                poller.register(self.device.fd, 0)  # HUP/ERR even with an empty event mask
+                if not poller.poll(0) and self._same_device(self.device):
+                    return self.device.info["id"]
+                os.close(self.device.fd)
+                self.device = None
+            if not self.identity[2]:
+                return None
+            try:
+                if self._identity() != self.identity:
+                    return None
+                candidate = UsbInterface(self._selector())
+            except (OSError, ValueError):
+                return None
+            if not self._same_device(candidate):
+                os.close(candidate.fd)
+                return None
+            self.device = candidate
+            return candidate.info["id"]
+
+    def command(self, args):
+        with self.lock:
+            if not self.device:
+                raise ValueError("selected USB interface is disconnected")
+            return self.device.command(args)

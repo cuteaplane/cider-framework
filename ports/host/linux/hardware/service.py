@@ -15,7 +15,7 @@ import time
 
 import native_registry
 import radios
-from usbfs import UsbInterface, interfaces
+from usbfs import SelectedUsb, interfaces
 
 
 class Backlight:
@@ -132,9 +132,13 @@ def main():
         import dbus
         bus = dbus.SystemBus()
         if args.bluetooth:
-            nodes = native_registry.bluetooth_nodes(radios.objects(bus, radios.BLUEZ, "/"))
-            if not nodes:
-                raise RuntimeError("no BlueZ adapter")
+            try:
+                nodes = native_registry.bluetooth_nodes(radios.objects(bus, radios.BLUEZ, "/"))
+            except dbus.DBusException as exc:
+                if exc.get_dbus_name() not in ("org.freedesktop.DBus.Error.ServiceUnknown",
+                                              "org.freedesktop.DBus.Error.NameHasNoOwner"):
+                    raise
+                # A USB adapter may start BlueZ only after the session is up.
             devices["bluetooth"] = lambda argv: radios.bluetooth(bus, argv)
         if args.wifi_socket:
             radios.snapshot(bus)
@@ -147,13 +151,26 @@ def main():
         updates = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         updates.bind(args.socket + ".panel")
         threading.Thread(target=panel_updates, args=(updates, light), daemon=True).start()
-    if args.usb:
-        devices["usb"] = UsbInterface(args.usb).command
-    if args.usb or args.usb_enumerate:
-        nodes.extend(native_registry.usb_nodes(None if args.usb_enumerate else args.usb))
+    selected = SelectedUsb(args.usb) if args.usb else None
+    if selected:
+        devices["usb"] = selected.command
+
+    def inventory():
+        selector = selected.refresh() if selected else None
+        if args.usb_enumerate:
+            return native_registry.usb_nodes()
+        return native_registry.usb_nodes(selector, missing_ok=True) if selector else []
+
+    usb = inventory if args.usb_enumerate or selected else None
+    if usb:
+        nodes.extend(usb())
     if not devices and not args.usb_enumerate:
         parser.error("no hardware selected")
-    native_registry.publish(directory, nodes, args.brightness)
+    live = bool(args.bluetooth or usb)
+    registry = native_registry.Registry(directory, args.brightness, live)
+    registry.update(nodes)
+    if live:
+        threading.Thread(target=native_registry.watch, args=(registry, args.bluetooth, usb), daemon=True).start()
     with socketserver.UnixStreamServer(args.socket, Command) as server:
         server.devices = devices
         server.serve_forever()

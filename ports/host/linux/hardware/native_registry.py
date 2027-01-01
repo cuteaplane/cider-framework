@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Translate the selected Linux devices into a boot-time IOKit subtree."""
+"""Publish atomic snapshots of the selected Linux devices for live IOKit clients."""
 from pathlib import Path
 import struct
 
@@ -62,7 +62,7 @@ def location(bus, ports):
     return loc
 
 
-def usb_nodes(selected=None, root=usbfs.SYS):
+def usb_nodes(selected=None, root=usbfs.SYS, missing_ok=False):
     """Enumerate information only. No driver detach, device open or serial number read."""
     trees = {}
     devices = {}
@@ -106,6 +106,8 @@ def usb_nodes(selected=None, root=usbfs.SYS):
         except (OSError, ValueError):
             continue  # unplug or incomplete sysfs entry
         if selected and not device["children"]:
+            if missing_ok:
+                continue
             raise ValueError("selected USB interface disappeared")
         if bus not in trees:
             trees[bus] = node(f"USB Bus {bus}", "AppleUSBHostController",
@@ -118,7 +120,7 @@ def usb_nodes(selected=None, root=usbfs.SYS):
         port["children"].append(device)
         parent["children"].append(port)
         devices[path.name] = device
-    if selected and not trees:
+    if selected and not trees and not missing_ok:
         raise ValueError("selected USB device disappeared")
     return list(trees.values())
 
@@ -152,9 +154,82 @@ def bluetooth_nodes(state):
     return controllers
 
 
+class Registry:
+    """Stable cross-process slots, with a new generation on every replacement."""
+    def __init__(self, directory, brightness, live=True):
+        self.live = live
+        self.directory = Path(directory)
+        self.brightness = brightness
+        self.previous = None
+        self.slots = {}
+        self.generation = 0
+
+    def update(self, nodes):
+        # Key by topology and device identity, never by list position. Removed
+        # ports are reusable, but a stale Mach right must not name a replacement.
+        entries = []
+
+        def visit(item, parent):
+            props = item["props"]
+            key = (parent, item["class"], *(props.get(k) for k in (
+                "locationID", "port", "USB Address", "bInterfaceNumber", "idVendor", "idProduct",
+                "ControllerAddress", "Address", "Connected")))
+            entries.append((key, item))
+            for child in item["children"]:
+                visit(child, key)
+
+        for item in nodes:
+            visit(item, None)
+        keep = {key: self.slots[key] for key, _ in entries if key in self.slots}
+        used = {slot for slot, _ in keep.values()}
+        free = iter(i for i in range(1024) if i not in used)
+        for key, item in entries:
+            if key not in keep:
+                slot = next(free, None)
+                if slot is None:
+                    raise ValueError("hardware registry exceeds 1024 services")
+                self.generation += 1
+                keep[key] = slot, self.generation
+            item["slot"], item["generation"] = keep[key]
+
+        if len(keep) != len(entries):
+            raise ValueError("duplicate hardware identity")
+        if nodes == self.previous:
+            return False
+        snapshot = serialize({"devices": nodes, "live": self.live, "backlight": self.brightness})
+        if len(snapshot) > 2**20:
+            raise ValueError("hardware registry exceeds 1 MiB")
+        tmp = self.directory / "registry.tmp"
+        tmp.write_bytes(snapshot)
+        tmp.replace(self.directory / "registry.bin")
+        self.slots = keep
+        self.previous = nodes
+        return True
+
+
 def publish(directory, nodes, brightness):
-    # Never modify the prepared seed or the persistent Data overlay.
-    snapshot = serialize({"devices": nodes, "backlight": brightness})
-    if len(snapshot) > 2**20:
-        raise ValueError("hardware registry exceeds 1 MiB")
-    (Path(directory) / "registry.bin").write_bytes(snapshot)
+    registry = Registry(directory, brightness)
+    registry.update(nodes)
+    return registry
+
+
+def watch(registry, bluetooth, usb, interval=.4):
+    import sys
+    import time
+    if bluetooth:
+        import dbus
+        bus = dbus.SystemBus(private=True)
+    while True:
+        time.sleep(interval)
+        try:
+            nodes = []
+            if bluetooth:
+                try:
+                    nodes = bluetooth_nodes(radios.objects(bus, radios.BLUEZ, "/"))
+                except dbus.DBusException:
+                    pass  # a stopped BlueZ service has no active controller
+            if usb:
+                nodes.extend(usb())
+            registry.update(nodes)
+        except (OSError, KeyError, ValueError) as exc:
+            print("hardware registry:", exc, file=sys.stderr)

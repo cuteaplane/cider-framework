@@ -166,7 +166,7 @@ while (($#)); do
       echo "        CIDER_AUDIO_BACKEND 选择 auto、pipewire、pipewire-cli、alsa 或 alsa-cli，CIDER_PIPEWIRE_TARGET / CIDER_ALSA_DEVICE 指定输出。"
       echo "--wifi  配合 --net 同步 NetworkManager 的连接与扫描结果。"
       echo "--wifi-control  配合 --net 允许在系统设置中开关宿主 Wi-Fi 并切换已保存网络。"
-      echo "--usb-enumerate  仅将本次启动时的 USB 设备信息发布到 IORegistry。"
+      echo "--usb-enumerate  只读枚举 USB 设备及接口，热插拔时更新 IORegistry。"
       echo "--bluetooth 允许客体列出、连接与断开 BlueZ 已配对设备。"
       echo "--brightness 允许客体调节 Linux 背光，CIDER_BACKLIGHT 可指定设备名。"
       echo "--list-usb 列出 USB 接口。--usb BUS:DEVICE:INTERFACE 独占一个未被占用的接口，允许读写。"

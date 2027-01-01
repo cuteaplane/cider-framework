@@ -271,7 +271,7 @@ Item {
 
             GroupCard {
                 icon: "usb"; heading: "USB 接口直通"
-                SwitchRow { field: "usbEnumerate"; title: "枚举所有 USB 设备"; hint: "启动时在 macOS 中显示设备和接口信息，读写仍需单独指定接口。" }
+                SwitchRow { field: "usbEnumerate"; title: "枚举所有 USB 设备"; hint: "在 macOS 中同步设备和接口的插拔，读写仍需单独指定接口。" }
                 Hint { text: "在宿主运行 scripts/run-macos-desktop.sh --list-usb 查看接口。客体可独占读写指定的空闲接口。" }
                 DTextField {
                     id: usbField

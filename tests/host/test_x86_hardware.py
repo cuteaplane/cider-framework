@@ -102,6 +102,63 @@ class Hardware(unittest.TestCase):
         self.assertNotIn("NSPreferencePane", source)
         self.assertIn("/CiderHardware/control.sock", source)
 
+    def test_live_registry_generation_and_atomic_replace(self):
+        def device(address, connected=False):
+            return native_registry.node("fixture", "IOBluetoothDevice",
+                                        {"Address": address, "Connected": connected})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "registry.bin"
+            a, b = device("01"), device("02")
+            registry = native_registry.publish(tmp, [a, b], False)
+            with path.open("rb") as original:
+                self.assertFalse(registry.update([device("01"), device("02")]))
+                self.assertTrue(registry.update([device("02")]))
+                self.assertNotEqual(original.read(), path.read_bytes())
+            new, existing = device("01"), device("02")
+            self.assertTrue(registry.update([existing, new]))
+            self.assertEqual(existing["generation"], b["generation"])
+            self.assertEqual(existing["slot"], b["slot"])
+            self.assertNotEqual(new["generation"], a["generation"])
+            linked = device("01", True)
+            self.assertTrue(registry.update([linked]))
+            self.assertNotEqual(linked["generation"], new["generation"])
+            latest = path.read_bytes()
+            with self.assertRaises(ValueError):
+                registry.update([device("01"), device("01")])
+            self.assertEqual(latest, path.read_bytes())
+
+    def test_usb_reclaim_only_original(self):
+        for serial in ("fixture", ""):
+            with self.subTest(serial=serial), tempfile.TemporaryDirectory() as tmp:
+                port = Path(tmp) / "1-4"
+                port.mkdir()
+                for key, value in dict(busnum="1", devnum="2", idVendor="abcd",
+                                       idProduct="0001", serial=serial).items():
+                    (port / key).write_text(value)
+
+                def claim(selector):
+                    return Mock(fd=55, info=dict(id=selector, vendor=0xabcd, product=1,
+                                                endpoints={1: "Bulk"}))
+
+                with patch.object(usbfs, "UsbInterface", side_effect=claim) as create, \
+                        patch.object(usbfs.os, "close") as close, patch.object(usbfs.select, "poll") as poll:
+                    poll.return_value.poll.return_value = []
+                    usb = usbfs.SelectedUsb("001:002:0", Path(tmp))
+                    self.assertEqual(usb.refresh(), "001:002:0")
+                    (port / "devnum").unlink()
+                    self.assertIsNone(usb.refresh())
+                    close.assert_called_once_with(55)
+                    with self.assertRaises(ValueError):
+                        usb.command(["transfer", "1", "00"])
+                    (port / "devnum").write_text("3")
+                    (port / "serial").write_text("other")
+                    self.assertIsNone(usb.refresh())
+                    create.assert_called_once()
+                    (port / "serial").write_text(serial)
+                    self.assertEqual(usb.refresh(), "001:003:0" if serial else None)
+                    self.assertEqual(create.call_count, 2 if serial else 1)
+
     def test_usb_registry_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
