@@ -76,7 +76,9 @@ cider-ui --install
 | 26.6.2 (25G83) | x86_64 | 19.8 GB | 桌面 |
 | 27.2.1 (26B131) | ARM64e | 25.6 GB | `uname -m` |
 
-建议每个系统预留 60 GB，使用支持 Linux 权限、符号链接和扩展属性的文件系统。默认系统库位于 `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/systems`。「更换位置」会在所选目录使用 `Cider Systems` 子目录，原库保留。取消后重新选择同一版本可以续传。安装成功会清除本次下载缓存。本地导入支持[清单](ui/releases.json)中的 IPSW、已合并目录和兼容的 Intel APFS 容器镜像，后者需要 FUSE 3。每次安装使用独立目录。
+建议每个系统预留 60 GB，使用支持 Linux 权限、符号链接和扩展属性的文件系统。默认系统库位于 `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/systems`。「更换位置」会在所选目录使用 `Cider Systems` 子目录，原库保留。安装成功会清除本次下载缓存。本地导入支持[清单](ui/releases.json)中的 IPSW、已合并目录和兼容的 Intel APFS 容器镜像，后者需要 FUSE 3。每次安装使用独立目录。
+
+默认使用 aria2 多线程下载。若未安装，启动器会先询问。选择「安装并下载」会通过系统认证安装 aria2，也可以直接用 wget（缺少时用 curl）。「暂停」保留进度，「取消并删除」经确认后清除该版本的镜像缓存和分片。已暂停的下载会显示在原系统库中，可单独继续或清除。aria2 的分段文件和普通下载器的缓存会分开保存。
 
 打开「设备与共享」或运行 `cider-ui --devices`，选择一个专用文件夹。Intel 系统可在 `/Users/Shared/Cider` 访问它。默认只读，允许写入后客体也能删除宿主文件。切换系统或重启启动器需重新授权。网络默认关闭。Intel 网络和音频分别需要额外提供 DNS 桥和音频驱动，ARM64e 桌面需要匹配的 GPU 组件。
 

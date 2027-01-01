@@ -471,52 +471,12 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    CiderDialog {
         id: confirmStop
-        anchors.centerIn: parent
-        modal: true
-        focus: true
-        padding: 24
-        background: Rectangle {
-            radius: 22
-            color: Style.surfaceContainer
-            border.width: 1
-            border.color: Style.outlineVariant
-        }
-        contentItem: ColumnLayout {
-            spacing: 16
-            StyledText {
-                Layout.fillWidth: true
-                text: "停止 Cider 桌面？"
-                font.pixelSize: 19
-                font.weight: Font.DemiBold
-                color: Style.surfaceText
-            }
-            StyledText {
-                Layout.fillWidth: true
-                Layout.preferredWidth: 360
-                text: "macOS 桌面正在运行。停止后 Cider 会话将结束，未保存的内容可能会丢失。"
-                color: Style.surfaceVariantText
-                font.pixelSize: 14
-                wrapMode: Text.Wrap
-            }
-            RowLayout {
-                Layout.alignment: Qt.AlignRight
-                spacing: 8
-                DButton {
-                    text: "取消"
-                    variant: "text"
-                    onClicked: confirmStop.close()
-                }
-                DButton {
-                    text: "停止 Cider"
-                    danger: true
-                    onClicked: {
-                        confirmStop.close();
-                        window.session.stop();
-                    }
-                }
-            }
-        }
+        heading: "停止 Cider 桌面？"
+        message: "停止后 Cider 会话将结束，未保存的内容可能会丢失。"
+        action: "停止 Cider"
+        destructive: true
+        onConfirmed: window.session.stop()
     }
 }

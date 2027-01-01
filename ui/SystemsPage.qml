@@ -20,7 +20,17 @@ Item {
     property bool failed: false
     property bool cancelling: false
     property real percent: -1
-    readonly property bool locked: session.running || installer.running || listing.running
+    property var tools: []
+    property var unfinished: []
+    property string currentBuild: ""
+    property string discardBuild: ""
+    property bool discardOnStop: false
+    property bool skipOffer: false
+    property bool canInstall: false
+    readonly property string fallback: tools.find(tool => tool !== "aria2c") || ""
+    readonly property bool busy: installer.running || apt.running || cleaner.running
+    readonly property bool locked: session.running || busy || listing.running
+    onBusyChanged: session.installing = busy
     readonly property var command: ["python3", "-B", "-u", session.repo + "/ui/systems.py"]
         .concat(session.config.libraryDir ? ["--library", session.config.libraryDir] : [])
 
@@ -41,8 +51,33 @@ Item {
         failed = false;
         cancelling = false;
         percent = -1;
+        discardOnStop = false;
+        currentBuild = args[0] === "download" ? args[1] : "";
         activity = "正在准备…";
         installer.exec(command.concat(args));
+    }
+    function download(build) {
+        if (locked) return;
+        currentBuild = build;
+        if (tools.includes("aria2c") || skipOffer)
+            start(["download", build]);
+        else
+            offer.open();
+    }
+    function confirmDiscard(build) {
+        discardBuild = build;
+        discardDialog.open();
+    }
+    function stop(discard) {
+        if (!installer.running || cancelling) return;
+        discardOnStop = discard;
+        cancelling = true;
+        activity = "正在停止…";
+        installer.signal(15);
+    }
+    function clearCache(build) {
+        activity = "正在清除下载文件…";
+        cleaner.exec(command.concat(["discard", build]));
     }
     function importPath(url) {
         const path = String(url);
@@ -60,6 +95,9 @@ Item {
                 const data = JSON.parse(catalog.text);
                 page.systems = data.systems;
                 page.releases = data.releases;
+                page.tools = data.tools;
+                page.unfinished = data.pending;
+                page.canInstall = data.canInstall;
                 page.location = data.path;
                 page.free = data.free;
             } catch (e) {
@@ -68,9 +106,67 @@ Item {
             }
         }
     }
+    CiderDialog {
+        id: offer
+        heading: "安装 aria2 下载器？"
+        message: page.canInstall
+            ? "aria2 可以同时下载多个分片。安装需要系统授权。" +
+              (page.fallback ? "也可以直接使用 " + page.fallback + " 下载。" : "")
+            : "未找到图形授权工具。可运行 sudo apt install aria2 安装下载器。"
+        action: page.canInstall ? "安装并下载" : "知道了"
+        alternative: page.fallback ? "使用 " + page.fallback : ""
+        onConfirmed: {
+            if (!page.canInstall) return;
+            page.failed = false;
+            page.activity = "正在安装 aria2，请在系统窗口完成认证…";
+            apt.exec(["/usr/bin/pkexec", "/usr/bin/apt-get", "-y", "--no-remove", "install", "aria2"]);
+        }
+        onChoseAlternative: {
+            page.skipOffer = true;
+            page.start(["download", page.currentBuild]);
+        }
+    }
+    Process {
+        id: apt
+        stdout: SplitParser { onRead: line => page.session.log(line, "info") }
+        stderr: SplitParser { onRead: line => page.session.log(line, "info") }
+        onExited: (code, status) => {
+            if (code || status) {
+                page.skipOffer = !!page.fallback;
+                if (!page.fallback) {
+                    page.failed = true;
+                    page.activity = "未安装 aria2。请先安装 aria2、wget 或 curl。";
+                    return;
+                }
+                page.session.log("未安装 aria2，改用 " + page.fallback, "info");
+            }
+            Qt.callLater(() => page.start(["download", page.currentBuild]));
+        }
+    }
+    CiderDialog {
+        id: discardDialog
+        heading: installer.running ? "取消并删除下载？" : "删除下载缓存？"
+        message: "将清除 " + page.discardBuild + " 的镜像缓存和下载分片。下次需要重新下载。已安装的系统和本地镜像会保留。"
+        action: "确认删除"
+        destructive: true
+        onConfirmed: {
+            if (installer.running && page.currentBuild === page.discardBuild)
+                page.stop(true);
+            else if (!page.locked)
+                page.clearCache(page.discardBuild);
+        }
+    }
+    Process {
+        id: cleaner
+        stderr: StdioCollector { id: cleanupError }
+        onExited: (code, status) => {
+            page.failed = !!code || !!status;
+            page.activity = page.failed ? cleanupError.text.trim() || "清理失败" : "已清除下载缓存。";
+            listing.exec(page.command.concat(["list"]));
+        }
+    }
     Process {
         id: installer
-        onRunningChanged: page.session.installing = running
         stdout: StdioCollector { id: result }
         stderr: SplitParser {
             onRead: line => {
@@ -88,8 +184,13 @@ Item {
         }
         onExited: (code, status) => {
             page.failed = !!code || !!status;
-            if (page.cancelling) {
-                page.activity = "已停止。重新选择同一版本可以继续下载。";
+            discardDialog.close();
+            if (page.cancelling && page.failed) {
+                if (page.discardOnStop && page.currentBuild) {
+                    page.clearCache(page.currentBuild);
+                    return;
+                }
+                page.activity = page.currentBuild ? "已暂停。可在下方继续下载或清理缓存。" : "已取消导入。";
                 page.failed = false;
             } else if (!page.failed) {
                 try {
@@ -140,43 +241,54 @@ Item {
             id: body
             width: scroll.width
             spacing: 14
-            StyledText { text: "安装 macOS"; font.pixelSize: 24; font.weight: Font.Bold }
+            RowLayout {
+                Layout.fillWidth: true
+                StyledText { Layout.fillWidth: true; text: "安装 macOS"; font.pixelSize: 24; font.weight: Font.Bold }
+                DIcon { name: "download"; color: Style.primary; size: 18 }
+                Note { Layout.fillWidth: false; text: page.tools.includes("aria2c") ? "aria2 · 多线程" : "下载器 · " + (page.fallback || "待安装") }
+            }
             Note { text: "从 Apple 下载，自动校验、解包并配置。建议每套预留 60 GB。更换系统库不会移动已安装的系统。" }
             RowLayout {
                 spacing: 12
                 Layout.fillWidth: true
                 Repeater {
                     model: page.releases
-                    delegate: Rectangle {
+                    delegate: DCard {
                         id: card
                         required property var modelData
                         required property int index
                         Layout.fillWidth: true
                         Layout.preferredWidth: 220
                         implicitHeight: 206
-                        radius: Style.cornerRadiusXL
+                        restRadius: Style.cornerRadiusXL
+                        pad: 0
                         color: Style.surfaceContainer
-                        readonly property color accent: ["#245f50", "#255789", "#804052"][index]
-                        Rectangle {
+                        readonly property bool cached: page.unfinished.some(file => file.buildid === modelData.buildid)
+                        readonly property color accent: ["#255e50", "#305786", "#803e56"][index]
+                        DCard {
                             width: parent.width - 16
                             x: 8; y: 8; height: 91
-                            radius: Style.cornerRadiusL
+                            pad: 0
+                            restRadius: Style.cornerRadiusL
                             color: card.accent
-                            clip: true
-                            Repeater {
-                                model: 3
-                                delegate: Rectangle {
-                                    required property int index
-                                    width: 75; height: width; radius: width / 2
-                                    x: parent.width - 119 + index * 18
-                                    y: 8
-                                    color: "#18ffffff"
+                            DMaterialShape {
+                                anchors.right: parent.right; anchors.rightMargin: 9
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.min(72, parent.width * 0.34); height: width
+                                shape: ["cookie9", "softBurst", "pentagon"][card.index]
+                                color: ["#8ce2bc", "#9cd1ff", "#ffb4cb"][card.index]
+                                rotation: [10, 0, 15][card.index]
+                                DIcon {
+                                    anchors.centerIn: parent
+                                    rotation: -parent.rotation
+                                    name: ["forest", "water_drop", "mountain_flag"][card.index]
+                                    color: card.accent; size: parent.width * 0.46
                                 }
                             }
                             Column {
-                                x: 14; y: 15; spacing: 5
+                                x: 14; y: 17; spacing: 5
                                 StyledText { text: page.archName(card.modelData.arch); color: "white"; font.pixelSize: 12; font.weight: Font.DemiBold }
-                                StyledText { text: "macOS " + card.modelData.version.split(".")[0]; color: "white"; font.pixelSize: 24; font.weight: Font.Bold }
+                                StyledText { text: "macOS " + card.modelData.version.split(".")[0]; color: "white"; font.pixelSize: card.width < 230 ? 20 : 24; font.weight: Font.Bold }
                             }
                         }
                         StyledText {
@@ -187,10 +299,10 @@ Item {
                         DButton {
                             anchors.horizontalCenter: parent.horizontalCenter
                             y: 145
-                            iconName: "download"
-                            text: "下载并安装"
+                            iconName: card.cached ? "resume" : "download"
+                            text: card.cached ? "继续安装" : "下载并安装"
                             enabled: !page.locked
-                            onClicked: page.start(["download", card.modelData.buildid])
+                            onClicked: page.download(card.modelData.buildid)
                         }
                     }
                 }
@@ -198,21 +310,51 @@ Item {
             RowLayout {
                 visible: installer.running || page.activity.length > 0
                 Layout.fillWidth: true
-                DSpinner { visible: installer.running; running: visible; size: 20; strokeWidth: 2; color: Style.primary }
+                DLoadingIndicator { visible: page.busy; running: visible; size: 28; color: Style.primary }
                 Note { text: page.activity; color: page.failed ? Style.error : Style.surfaceText }
                 DButton {
                     visible: installer.running
                     enabled: !page.cancelling
                     variant: "tonal"
-                    text: page.cancelling ? "正在停止" : "取消"
-                    onClicked: { page.cancelling = true; installer.signal(15); }
+                    text: page.cancelling ? "正在停止" : page.currentBuild ? "暂停" : "取消导入"
+                    onClicked: page.stop(false)
+                }
+                DButton {
+                    visible: installer.running && !!page.currentBuild
+                    enabled: !page.cancelling
+                    text: "取消并删除"; danger: true; variant: "text"
+                    onClicked: page.confirmDiscard(page.currentBuild)
                 }
             }
-            Rectangle {
-                Layout.fillWidth: true; implicitHeight: 6; radius: 3
+            DLinearProgress {
+                Layout.fillWidth: true
                 visible: installer.running && page.percent >= 0
-                color: Style.surfaceContainerHighest
-                Rectangle { width: parent.width * Math.max(0, page.percent) / 100; height: parent.height; radius: 3; color: Style.primary }
+                value: Math.max(0, page.percent) / 100
+                thickness: 7
+            }
+            Repeater {
+                model: page.busy ? [] : page.unfinished
+                delegate: DCard {
+                    id: partial
+                    required property var modelData
+                    Layout.fillWidth: true
+                    pad: 12
+                    implicitHeight: cacheRow.implicitHeight + pad * 2
+                    restRadius: Style.cornerRadiusL
+                    RowLayout {
+                        id: cacheRow
+                        anchors.fill: parent
+                        spacing: 10
+                        DIcon { name: "download_for_offline"; color: Style.primary; size: 22 }
+                        Note {
+                            text: "macOS " + partial.modelData.version + "  ·  下载缓存  " +
+                                  (partial.modelData.bytes >= 1e9 ? (partial.modelData.bytes / 1e9).toFixed(2) + " GB"
+                                                                : (partial.modelData.bytes / 1e6).toFixed(1) + " MB")
+                        }
+                        DButton { enabled: !page.locked; text: "继续"; variant: "tonal"; onClicked: page.download(partial.modelData.buildid) }
+                        DButton { enabled: !page.locked; text: "清除"; variant: "text"; danger: true; onClicked: page.confirmDiscard(partial.modelData.buildid) }
+                    }
+                }
             }
             RowLayout {
                 Layout.fillWidth: true

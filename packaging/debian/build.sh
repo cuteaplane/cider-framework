@@ -83,8 +83,9 @@ Maintainer: Cider Framework contributors <noreply@localhost>
 Section: utils
 Priority: optional
 Installed-Size: $(du -sk "$stage/usr" | cut -f1)
-Depends: bash, debconf (>= 0.5) | debconf-2.0, bubblewrap (>= 0.11), python3 (>= 3.11), quickshell, ca-certificates, coreutils, util-linux, ${libs#shlibs:Depends=}, libqt6svg6, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-effects, qml6-module-qtquick-layouts, qml6-module-qtquick-shapes, qml6-module-qtquick-window, qml6-module-qtwayland-compositor
+Depends: bash, wget | curl, debconf (>= 0.5) | debconf-2.0, bubblewrap (>= 0.11), python3 (>= 3.11), quickshell, ca-certificates, coreutils, util-linux, ${libs#shlibs:Depends=}, libqt6svg6, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-effects, qml6-module-qtquick-layouts, qml6-module-qtquick-shapes, qml6-module-qtquick-window, qml6-module-qtwayland-compositor
 Recommends: fuse3
+Suggests: aria2, pkexec
 Description: Cider Framework desktop launcher and Linux runtime
  Native Intel and translated ARM64e guest support, a graphical system
  library, firmware preparation and host integrations. No guest OS included.

@@ -221,11 +221,12 @@ Item {
             }
 
             // Launch options card
-            Rectangle {
+            DCard {
+                pad: 0
                 width: parent.width
                 implicitHeight: cardColumn.implicitHeight + 40
                 height: implicitHeight
-                radius: Style.cornerRadiusXL
+                restRadius: Style.cornerRadiusXL
                 color: Style.surfaceContainer
 
                 Column {

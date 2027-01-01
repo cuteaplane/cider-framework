@@ -76,7 +76,9 @@ In the system library (系统库), choose a version and click 下载并安装. T
 | 26.6.2 (25G83) | x86_64 | 19.8 GB | Desktop |
 | 27.2.1 (26B131) | ARM64e | 25.6 GB | `uname -m` |
 
-Allow around 60 GB per installation on a filesystem supporting Linux permissions, symlinks and extended attributes. The library defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/systems`. Changing location uses a `Cider Systems` subdirectory and leaves the previous library in place. Select the same release again to resume. Successful installation clears its cached download. You can also import [listed IPSWs](ui/releases.json), merged roots and compatible Intel APFS container images (requires FUSE 3). Each installation gets its own directory.
+Allow around 60 GB per installation on a filesystem supporting Linux permissions, symlinks and extended attributes. The library defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/systems`. Changing location uses a `Cider Systems` subdirectory and leaves the previous library in place. Successful installation clears its cached download. You can also import [listed IPSWs](ui/releases.json), merged roots and compatible Intel APFS container images (requires FUSE 3). Each installation gets its own directory.
+
+Downloads prefer aria2. If missing, the launcher offers to install it with system authorization or use wget (curl if wget is unavailable). Pause keeps progress. Cancel and delete removes the selected archive and its download control files after confirmation. Resume or clear previous downloads in the original library. Sequential transfers use a separate file when an incomplete segmented transfer exists.
 
 Open Devices (设备与共享) or run `cider-ui --devices` to share a dedicated folder with an Intel guest at `/Users/Shared/Cider`. Sharing defaults to read-only. Write permission also allows deleting host files. Switching systems or restarting the launcher clears the grant. Networking starts disabled. Intel networking and audio need a DNS helper and an audio driver respectively. The ARM64e desktop needs separate GPU components.
 

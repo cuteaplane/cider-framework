@@ -152,11 +152,13 @@ ShellRoot {
                     }
                     Repeater {
                         model: [0, 3, 4, 1, 2].map(i => Object.assign({ page: i }, shell.pages[i]))
-                        delegate: StyledButton {
+                        delegate: DListItem {
                             id: nav
                             required property int index
                             required property var modelData
                             readonly property bool current: stack.currentIndex === modelData.page
+                            isSelected: current
+                            surfaceColor: "transparent"
                             Layout.fillWidth: true
                             Layout.preferredHeight: 48
                             Accessible.name: modelData.name
@@ -164,7 +166,8 @@ ShellRoot {
                             Accessible.selected: current
                             onClicked: stack.currentIndex = modelData.page
                             radius: pressed ? Style.cornerRadiusM : 24
-                            color: current ? Style.primaryContainer : hovered ? Style.surfaceContainerHigh : "transparent"
+                            topLeftRadius: radius; bottomLeftRadius: radius
+                            color: current ? Style.primaryContainer : "transparent"
                             Behavior on radius {
                                 enabled: !Style.reduceMotion
                                 DAnim { easing.bezierCurve: Style.expressiveCurves.expressiveFastSpatial }
@@ -366,29 +369,15 @@ ShellRoot {
             }
         }
 
-        Dialog {
+        CiderDialog {
             id: confirmClose
-            anchors.centerIn: parent
-            modal: true
-            padding: 24
-            background: Rectangle { radius: 22; color: Style.surfaceContainer }
-            contentItem: ColumnLayout {
-                spacing: 16
-                StyledText { text: "停止会话并退出？"; font.pixelSize: 19; font.weight: Font.DemiBold }
-                StyledText { text: "正在运行的程序将被终止，未保存的更改可能会丢失。"; color: Style.surfaceVariantText }
-                RowLayout {
-                    Layout.alignment: Qt.AlignRight
-                    DButton { text: "取消"; variant: "text"; onClicked: confirmClose.close() }
-                    DButton {
-                        text: "停止并退出"
-                        danger: true
-                        onClicked: {
-                            window.quitAfterStop = true;
-                            confirmClose.close();
-                            controller.stop();
-                        }
-                    }
-                }
+            heading: "停止会话并退出？"
+            message: "正在运行的程序将被终止，未保存的更改可能会丢失。"
+            action: "停止并退出"
+            destructive: true
+            onConfirmed: {
+                window.quitAfterStop = true;
+                controller.stop();
             }
         }
     }

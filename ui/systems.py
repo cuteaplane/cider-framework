@@ -252,6 +252,7 @@ def main():
     commands = parser.add_subparsers(required=True, dest="action")
     commands.add_parser("list")
     commands.add_parser("download").add_argument("build")
+    commands.add_parser("discard").add_argument("build")
     local = commands.add_parser("install")
     local.add_argument("arch", choices=ARCHES)
     local.add_argument("source", type=Path)
@@ -262,7 +263,11 @@ def main():
     if args.action == "list":
         volume = next(p for p in (base, *base.parents) if p.exists())
         return dict(systems=list(systems()), releases=firmware.RELEASES, path=str(base),
-                    free=shutil.disk_usage(volume).free)
+                    free=shutil.disk_usage(volume).free, tools=firmware.downloaders(),
+                    pending=firmware.pending(base),
+                    canInstall=all(os.access(p, os.X_OK) for p in ("/usr/bin/pkexec", "/usr/bin/apt-get")))
+    if args.action == "discard":
+        return firmware.discard(base, firmware.release(args.build))
     if args.action == "download":
         return firmware.download(firmware.release(args.build), base, progress, install)
     return install(args.source, args.arch)

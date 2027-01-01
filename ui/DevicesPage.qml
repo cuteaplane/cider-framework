@@ -47,17 +47,22 @@ Item {
             width: scroll.width
             spacing: 14
             StyledText { text: "文件共享"; font.pixelSize: 22; font.weight: Font.Bold }
-            Rectangle {
+            DCard {
+                pad: 0
                 Layout.fillWidth: true
                 implicitHeight: share.implicitHeight + 36
                 color: Style.surfaceContainer
-                radius: Style.cornerRadiusXL
+                restRadius: Style.cornerRadiusXL
                 ColumnLayout {
                     id: share
                     anchors { left: parent.left; top: parent.top; right: parent.right; margins: 18 }
                     spacing: 12
                     RowLayout {
-                        DIcon { name: "folder_shared"; color: Style.primary; size: 26 }
+                        DMaterialShape {
+                            implicitWidth: 44; implicitHeight: 44
+                            shape: "cookie9"; color: Style.primaryContainer
+                            DIcon { anchors.centerIn: parent; name: "folder_shared"; color: Style.onPrimaryContainer; size: 23 }
+                        }
                         StyledText { Layout.fillWidth: true; text: "Linux → macOS"; font.pixelSize: 16; font.weight: Font.DemiBold }
                         DButton {
                             text: page.config.shareDir ? "更换文件夹" : "选择文件夹"
@@ -89,32 +94,47 @@ Item {
                 StyledText { Layout.fillWidth: true; text: "桌面设备"; font.pixelSize: 20; font.weight: Font.DemiBold }
                 DButton { text: "配置组件路径"; variant: "text"; iconName: "tune"; onClicked: page.session.environment() }
             }
-            Repeater {
-                model: page.bridges
-                delegate: Rectangle {
-                    id: adapter
-                    required property var modelData
-                    readonly property bool supported: !modelData.intelOnly || page.intel
-                    Layout.fillWidth: true
-                    implicitHeight: row.implicitHeight + 26
-                    radius: Style.cornerRadiusL
-                    color: Style.surfaceContainer
-                    RowLayout {
-                        id: row
-                        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 16 }
-                        spacing: 16
-                        DIcon { name: adapter.modelData.icon; color: Style.primary; size: 24 }
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            StyledText { text: adapter.modelData.name; font.pixelSize: 15; font.weight: Font.DemiBold }
-                            Detail { text: adapter.supported ? adapter.modelData.hint : "当前仅支持 Intel 桌面。" }
-                        }
-                        DToggle {
-                            hideText: true
-                            enabled: !page.locked && adapter.supported
-                            checked: adapter.supported && page.config[adapter.modelData.key]
-                            Accessible.name: adapter.modelData.name
-                            onToggled: checked => page.config[adapter.modelData.key] = checked
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 3
+                Repeater {
+                    model: page.bridges
+                    delegate: DCard {
+                        pad: 0
+                        id: adapter
+                        required property var modelData
+                        required property int index
+                        readonly property bool supported: !modelData.intelOnly || page.intel
+                        Layout.fillWidth: true
+                        implicitHeight: row.implicitHeight + 26
+                        restRadius: Style.cornerRadiusS
+                        topLeftRadius: index === 0 ? Style.cornerRadiusXL : restRadius
+                        topRightRadius: topLeftRadius
+                        bottomLeftRadius: index === page.bridges.length - 1 ? Style.cornerRadiusXL : restRadius
+                        bottomRightRadius: bottomLeftRadius
+                        color: Style.surfaceContainer
+                        RowLayout {
+                            id: row
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 16 }
+                            spacing: 16
+                            DMaterialShape {
+                                implicitWidth: 42; implicitHeight: 42
+                                shape: adapter.modelData.key === "battery" ? "pill" : adapter.modelData.key === "network" ? "cookie9" : "pentagon"
+                                color: adapter.supported && page.config[adapter.modelData.key] ? Style.primaryContainer : Style.surfaceContainerHighest
+                                DIcon { anchors.centerIn: parent; name: adapter.modelData.icon; color: Style.surfaceText; size: 21 }
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                StyledText { text: adapter.modelData.name; font.pixelSize: 15; font.weight: Font.DemiBold }
+                                Detail { text: adapter.supported ? adapter.modelData.hint : "当前仅支持 Intel 桌面。" }
+                            }
+                            DToggle {
+                                hideText: true
+                                enabled: !page.locked && adapter.supported
+                                checked: adapter.supported && page.config[adapter.modelData.key]
+                                Accessible.name: adapter.modelData.name
+                                onToggled: checked => page.config[adapter.modelData.key] = checked
+                            }
                         }
                     }
                 }

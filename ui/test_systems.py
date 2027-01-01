@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise installation and recovery offline with synthetic files."""
 import hashlib
-import io
 import os
 from pathlib import Path
 import plistlib
@@ -136,13 +135,16 @@ class SystemsTest(unittest.TestCase):
         item = dict(self.item, filesize=len(data), sha256sum=hashlib.sha256(data).hexdigest())
         path = self.base / ".downloads/24G90.ipsw"
         put(self.base, ".downloads/24G90.ipsw", data[:4])
-        reply = io.BytesIO(data[4:])
-        reply.url, reply.status, reply.headers = item["url"], 206, {"Content-Range": "bytes 4-8/9"}
+        def resume(release, target, report, name):
+            self.assertEqual(name, "aria2c")
+            self.assertEqual(target.read_bytes(), data[:4])
+            target.write_bytes(data)
+
         install = Mock(side_effect=[ValueError("failed"), "complete"])
-        with patch.object(firmware.urllib.request, "urlopen", return_value=reply) as fetch:
+        with patch.object(firmware, "downloaders", return_value=["aria2c"]), \
+                patch.object(firmware, "transfer", side_effect=resume) as fetch:
             with self.assertRaisesRegex(ValueError, "failed"):
                 firmware.download(item, self.base, Mock(), install)
-            self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=4-")
             self.assertEqual(path.read_bytes(), data)
             self.assertEqual(firmware.download(item, self.base, Mock(), install), "complete")
             fetch.assert_called_once()
@@ -157,3 +159,56 @@ class SystemsTest(unittest.TestCase):
             firmware.download(item, self.base, Mock(), install)
         install.assert_not_called()
         self.assertFalse((self.base / ".downloads/24G90.ipsw").exists())
+
+    def test_backend_order_and_resume_flags(self):
+        path = self.base / "folder with spaces/firmware.ipsw"
+        for tools in (["aria2c", "wget", "curl"], ["wget", "curl"], ["curl"], []):
+            with patch.object(firmware.shutil, "which", side_effect=lambda name: name in tools):
+                self.assertEqual(firmware.downloaders(), tools)
+        for tool, flag in (("aria2c", "--continue=true"), ("wget", "--continue"), ("curl", "--continue-at")):
+            cmd = firmware.arguments(tool, self.item["url"], path)
+            self.assertIn(flag, cmd)
+            self.assertEqual(cmd[-1], self.item["url"])
+            with self.assertRaises(ValueError):
+                firmware.arguments(tool, "http://example.invalid", path)
+
+    def test_old_and_segmented_downloads_can_be_discarded(self):
+        targets = firmware.files(self.base, self.item)
+        for target in targets:
+            put(target.parent, target.name, b"partial")
+        other = targets[0].parent / "26B131.ipsw"
+        other.write_bytes(b"another download")
+        self.assertEqual(len(firmware.pending(self.base)), 2)
+        with firmware.cache_lock(self.base), self.assertRaises(ValueError):
+            firmware.discard(self.base, self.item)
+        self.assertTrue(all(t.exists() for t in targets))
+        firmware.discard(self.base, self.item)
+        self.assertFalse(any(t.exists() for t in targets))
+        self.assertEqual(other.read_bytes(), b"another download")
+
+    def test_discard_rejects_external_links(self):
+        self.source.write_bytes(b"external")
+        main = firmware.files(self.base, self.item)[0]
+        main.parent.mkdir()
+        main.symlink_to(self.source)
+        with self.assertRaises(ValueError):
+            firmware.discard(self.base, self.item)
+        self.assertEqual(self.source.read_bytes(), b"external")
+        self.assertTrue(main.is_symlink())
+
+    def test_fallback_never_resumes_a_sparse_aria_file_by_size(self):
+        data = b"test"
+        item = dict(self.item, filesize=len(data), sha256sum=hashlib.sha256(data).hexdigest())
+        main, control, _, alternate = firmware.files(self.base, item)
+        main.parent.mkdir()
+        main.write_bytes(b"xxxx")
+        control.touch()
+
+        def fallback(release, target, report, name):
+            self.assertEqual((target, name), (alternate, "wget"))
+            target.write_bytes(data)
+
+        with patch.object(firmware, "downloaders", return_value=["wget"]), \
+                patch.object(firmware, "transfer", side_effect=fallback):
+            firmware.download(item, self.base, Mock(), Mock())
+        self.assertFalse(firmware.pending(self.base))

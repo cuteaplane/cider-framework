@@ -122,17 +122,18 @@ Item {
         }
     }
 
-    component GroupCard: Rectangle {
+    component GroupCard: DCard {
+        pad: 0
         id: card
         property string icon: ""
         property string heading: ""
-        default property alias content: body.data
+        default property alias rows: body.data
         Layout.fillWidth: true; implicitHeight: body.implicitHeight + 32
-        radius: Style.cornerRadiusXL; color: Style.surfaceContainer
+        restRadius: Style.cornerRadiusXL; color: Style.surfaceContainer
         border.width: Style.layerOutlineWidth; border.color: Style.outlineMedium
         Accessible.role: Accessible.Pane; Accessible.name: card.heading
 
-        ColumnLayout {
+        content: ColumnLayout {
             id: body
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16
             spacing: 12
