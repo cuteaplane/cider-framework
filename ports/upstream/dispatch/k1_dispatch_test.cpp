@@ -25,6 +25,7 @@
 #include "signals.h"
 #include "trap.h"
 #include "upstream/dispatch/dispatch_bridge.h"
+#include "upstream/dispatch/sud_profile.h"
 
 namespace {
 
@@ -883,7 +884,30 @@ bool write_gs_base(uint64_t base, int* host_errno, GsBackend /*requested*/) noex
 
 }  // namespace cider::arch::x86_64::tsd
 
+static void test_sud_profile() {
+  namespace profile = cider::upstream::sud_profile;
+  using namespace idroid::gen;
+  constexpr auto mach = cider::api::kSyscallClassMach << 24;
+  constexpr auto bsd = cider::api::kSyscallClassBsd << 24;
+  CHECK(profile::counters == nullptr);
+  profile::Counters data{};
+  profile::counters = &data;
+  CHECK(profile::select("/usr/bin/FinderHelper", mach | M_mach_msg2_trap, 0) == nullptr);
+  CHECK(profile::select("WindowServer", mach | M_mach_msg2_trap, 0) ==
+        &data.process[0][profile::Msg2]);
+  CHECK(profile::select("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+                        bsd, B_kevent_qos) == &data.process[1][profile::Kevent]);
+  CHECK(profile::bucket(mach | M_thread_switch, 0) == profile::Switch);
+  CHECK(profile::bucket(mach | M_semaphore_wait_signal_trap, 0) == profile::Semaphore);
+  CHECK(profile::bucket(bsd | B_ulock_wait2, 0) == profile::UlockWait);
+  CHECK(profile::bucket(bsd | B_ulock_wake, 0) == profile::UlockWake);
+  CHECK(profile::bucket(bsd | B_read, B_kevent) == profile::OtherBsd);
+  CHECK(profile::bucket(0, 0) == profile::Other);
+  profile::counters = nullptr;
+}
+
 int main() {
+  test_sud_profile();
   test_names_and_frame_pointer();
   test_bsd_direct_success_and_error();
   test_bsd_stack_args_direct_and_indirect();

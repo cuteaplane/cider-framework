@@ -26,6 +26,7 @@
 #endif
 
 #include "upstream/boot/boot.h"
+#include "upstream/dispatch/sud_profile.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -41,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -925,6 +927,24 @@ int boot_main(const cider::runner::CliOptions& options) {
                    shm_dir == nullptr ? "(null)" : shm_dir);
       return cider::runner::kExitExecutionError;
     }
+  }
+
+  const char* sud_trace = std::getenv("CIDER_TRACE_SUD");
+  if (session_mode && sud_trace && std::strcmp(sud_trace, "1") == 0) {
+    using namespace cider::upstream::sud_profile;
+    const auto path = options.session_dir + "/sud.bin";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    void* map = MAP_FAILED;
+    if (fd >= 0) {
+      if (ftruncate(fd, sizeof(Counters)) == 0)
+        map = mmap(nullptr, sizeof(Counters), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      close(fd);
+    }
+    if (map == MAP_FAILED) {
+      std::fprintf(stderr, "cider: cannot create SUD counters at %s\n", path.c_str());
+      return cider::runner::kExitExecutionError;
+    }
+    counters = new (map) Counters{};
   }
 
   // 3. macOS identity, SSV policy and build platform must agree.
