@@ -70,6 +70,22 @@ class IntelReportTest(unittest.TestCase):
             self.assertEqual([f["counted"] for f in trace], [False, False, True])
             self.assertEqual(trace[-1]["end_ns"], 11)
 
+    def test_tail_pairs_preserve_signed_changes_and_missing_swaps(self):
+        def frame(t, queue=3, service=2):
+            return dict(swap_ns=t*10**6, start_ns=(t+queue)*10**6,
+                        end_ns=(t+queue+service)*10**6)
+        frames = [frame(t) for t in range(10, 1010, 10)]
+        self.assertIsNone(intel.completion_tail(frames))
+        frames.append(frame(1050, queue=1, service=6))
+        self.assertEqual(intel.completion_tail(frames), dict(
+            pairs=1, ordered_swap_pairs=1,
+            matched_mean_ms=dict(completion=52, swap=50, queue_delta=-2, service_delta=4)))
+        frames[-1]["swap_ns"] = 0
+        self.assertEqual(intel.completion_tail(frames), dict(
+            pairs=1, ordered_swap_pairs=0, matched_mean_ms=None))
+        frames.append(frame(1100))
+        self.assertEqual(intel.completion_tail(frames)["pairs"], 2)
+
     def test_completion_gaps_require_ordered_swaps(self):
         def frame(swap, end):
             return dict(swap_ns=swap*10**6, start_ns=(end-1)*10**6, end_ns=end*10**6)

@@ -73,6 +73,38 @@ def cadence(stamps, start, end):
                 trailing_ms=(end-times[-1])/1e6 if times else None)
 
 
+def ordered_swaps(prev, cur):
+    return (0 < prev["swap_ns"] <= prev["start_ns"] and
+            prev["swap_ns"] < cur["swap_ns"] <= cur["start_ns"])
+
+
+def completion_tail(done):
+    # Select the same pairs as low_hz *before* checking swap timestamps.
+    # For a matched pair, the completion gap equals the swap gap plus
+    # signed changes in queue and service times, including any catch-up.
+    n = len(done) - 1
+    if n < 100:
+        return None
+    pairs = sorted(zip(done, done[1:]), reverse=True,
+                   key=lambda pair: pair[1]["end_ns"] - pair[0]["end_ns"])[:(n+99)//100]
+    totals = dict(completion=0, swap=0, queue_delta=0, service_delta=0)
+    valid = 0
+    for prev, cur in pairs:
+        if not ordered_swaps(prev, cur):
+            continue
+        valid += 1
+        swap = cur["swap_ns"] - prev["swap_ns"]
+        start = cur["start_ns"] - prev["start_ns"]
+        end = cur["end_ns"] - prev["end_ns"]
+        totals["completion"] += end
+        totals["swap"] += swap
+        totals["queue_delta"] += start - swap
+        totals["service_delta"] += end - start
+    return dict(pairs=len(pairs), ordered_swap_pairs=valid,
+                matched_mean_ms={k: round(v/valid/1e6, 6) for k, v in totals.items()}
+                if valid else None)
+
+
 def completion_gaps(done):
     # Compare consecutive confirmed frames in completion order. A longer
     # swap interval is evidence of uneven delivery to the host, but cannot
@@ -82,8 +114,7 @@ def completion_gaps(done):
         if cur["end_ns"] - prev["end_ns"] <= 25_000_000:
             continue
         long += 1
-        if not (0 < prev["swap_ns"] <= prev["start_ns"] and
-                prev["swap_ns"] < cur["swap_ns"] <= cur["start_ns"]):
+        if not ordered_swaps(prev, cur):
             continue
         valid += 1
         slow_swap += cur["swap_ns"] - prev["swap_ns"] > 25_000_000
@@ -104,7 +135,7 @@ def report(session, start, end, *, timeline=False):
     data = dict(start_ns=start, end_ns=end, seconds=(end-start)/1e9,
                 submit_interval_ms=gpu.distribution(b-a for a, b in zip(submitted, submitted[1:])),
                 host_completion=cadence((f["end_ns"] for f in done), start, end),
-                long_gaps=completion_gaps(done),
+                long_gaps=completion_gaps(done), completion_tail=completion_tail(done),
                 outcomes=stats["outcomes"], log=records,
                 stage_ms={k: v for k, v in stats["confirmed_ms"].items() if v["n"]},
                 note="GPU host confirmations only. No inference of distinct pixels or scanout.")
