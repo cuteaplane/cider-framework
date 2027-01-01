@@ -901,7 +901,11 @@ struct GuestService::Impl {
                        static_cast<uint32_t>(args[1]), static_cast<uint32_t>(args[protected_open ? 4 : 2]));
       }
       case B_close: case B_close_nocancel: return fs.close(a[0]);
-      case B_sync: ::sync(); return {};
+      // Match ikernel and x86sim/iDroid ddf792f2 kernel/bsd_fs.cpp.
+      // The guest owns no host filesystem. Linux sync() would block the
+      // whole guest executor on unrelated host writeback. Descriptor-based
+      // fsync and fdatasync still go through the guest VFS below.
+      case B_sync: return {};
       case B_coalition: {
         // WSM-style guest coalition creation for PID 1; no host policy is
         // changed. Non-create/readback probes remain explicit unsupported.

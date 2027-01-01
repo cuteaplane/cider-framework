@@ -34,6 +34,11 @@ constexpr uint64_t Base=0x60000000ULL, Path=Base+128, Data=Base+Block-37;
 constexpr uint8_t GuardByte=0x5d;
 
 unsigned checks=0;
+// Interpose only in this test executable. A regression must never actually
+// sync the host's filesystems, even when the test is run on a busy machine.
+static unsigned host_sync_calls;
+extern "C" void sync() noexcept { ++host_sync_calls; }
+
 void check(bool ok,const char* operation,int line) {
   ++checks;
   if(!ok) {std::fprintf(stderr,"FAIL line %d: %s\n",line,operation); std::abort();}
@@ -152,6 +157,18 @@ struct Service {
   void seek(uint64_t fd,uint64_t pos){OK(call(B_lseek,{fd,pos,SEEK_SET}),pos);}
   void position(uint64_t fd,uint64_t pos){OK(call(B_lseek,{fd,0,SEEK_CUR}),pos);}
 };
+
+void sync_scope(Service& s) {
+  OK(s.call(B_sync,{}),0);
+  CHECK(host_sync_calls==0);
+  const auto fd=s.open("/tmp/sync",d::O_RDWR_|d::O_CREAT_|d::O_EXCL_);
+  OK(s.call(B_fsync,{fd}),0);
+  OK(s.call(B_fsync_nocancel,{fd}),0);
+  OK(s.call(B_fdatasync,{fd}),0);
+  s.close(fd);
+  ERR(s.call(B_fsync,{fd}),d::EBADF_);
+  ERR(s.call(B_fdatasync,{fd}),d::EBADF_);
+}
 
 void source_reads(Service& s,Memory& m,Root& root,Bytes sample) {
   const auto fd=s.open("/sample",d::O_RDONLY_);
@@ -282,6 +299,7 @@ void perf(Service& s,Memory& m,Root& root,Bytes data) {
 int main(){
   auto data=pattern(Cap+Extra);const auto sample=Bytes(data).first(CacheLike+1024);
   {Root root(sample);Memory m;Service s(m,root);
+   sync_scope(s);
    source_reads(s,m,root,sample);read_write_and_position(s,m,root,data);append(s,m,root,data);
    safe_error_paths(s,m,root,data);bounded_request(s,m,root,data);perf(s,m,root,data);
    root.verify(root.root.get(),"sample",sample);}
