@@ -41,16 +41,23 @@ def downloaders():
     return [name for name in ("aria2c", "wget", "curl") if shutil.which(name)]
 
 
-def aria_connections(directory):
-    # Even with file-allocation=none, ntfs3 can zero-fill the gap to a
-    # distant piece synchronously. Avoid seeking ahead on such volumes.
+def filesystem_type(directory):
     try:
         fs = subprocess.check_output(
             ["findmnt", "--first-only", "--noheadings", "--raw", "--output", "FSTYPE",
              "--target", directory], stderr=subprocess.DEVNULL, timeout=3).strip()
     except (FileNotFoundError, subprocess.SubprocessError):
-        return 1
-    return 1 if fs in (b"", b"ntfs", b"ntfs3", b"fuseblk", b"exfat", b"vfat", b"msdos") else 8
+        return b""
+    return fs
+
+
+NON_NATIVE = (b"ntfs", b"ntfs3", b"fuseblk", b"exfat", b"vfat", b"msdos")
+
+
+def aria_connections(directory):
+    # ntfs3 can zero-fill gaps synchronously even with file-allocation=none.
+    fs = filesystem_type(directory)
+    return 1 if not fs or fs in NON_NATIVE else 8
 
 
 def arguments(name, url, path):

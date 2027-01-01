@@ -131,6 +131,27 @@ class LauncherTest(unittest.TestCase):
                 output = subprocess.check_output([script], env={**env, **overrides}, text=True)
                 self.assertEqual(output.strip(), str(expected))
 
+    def test_installed_runtime_migrates_only_development_defaults(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        old = "/tmp/cider-ports-build/"
+        cfg.update(runner=old + "upstream/cider", components={
+            "CIDER_PANEL_BIN": old + launcher.PANEL_REL, "CIDER_AUDIO_HAL": "/chosen/hal"})
+        self.assertFalse(launcher.runtime_defaults(cfg, repo))
+        info = repo / "share/cider/build.txt"
+        info.parent.mkdir(parents=True)
+        info.write_text("panel=wayland")
+        runner = write_executable(repo / "bin/cider")
+        panel = write_executable(repo / "bin/cider-panel-wayland")
+        cfg.update(launcher.runtime_defaults(cfg, repo))
+        self.assertEqual(cfg["runner"], str(runner))
+        self.assertEqual(cfg["components"], {"CIDER_AUDIO_HAL": "/chosen/hal"})
+        issues, _, _, child = launcher.prepare(cfg, env, repo)
+        self.assertFalse(issues)
+        self.assertEqual(child["CIDER_PANEL_BIN"], str(panel))
+        self.assertFalse(launcher.runtime_defaults(cfg, repo))
+        cfg.update(runner="/custom/cider", components={"CIDER_PANEL_BIN": "/custom/panel"})
+        self.assertFalse(launcher.runtime_defaults(cfg, repo))
+
     def test_installed_runtime_companions(self):
         cfg, env, repo, *_ = self.make_desktop()
         prefix = self.tmp / "installed"

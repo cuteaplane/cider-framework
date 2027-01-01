@@ -166,6 +166,15 @@ Scope {
             }
             try {
                 const data = JSON.parse(result.text);
+                // Recheck the corrected request before allowing automatic launch.
+                if (data.defaults && Object.keys(data.defaults).length) {
+                    for (const key of ["runner", "components", "stateDir"]) {
+                        if (data.defaults[key] !== undefined)
+                            options[key] = data.defaults[key];
+                    }
+                    root.check();
+                    return;
+                }
                 root.issues = data.issues;
                 root.restoreDevice = data.restoreDevice;
                 root.preview = data.preview;

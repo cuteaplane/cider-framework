@@ -21,6 +21,11 @@ def default_library():
     return Path.home() / ".local/share/cider-framework/systems"
 
 
+def local_state(folder):
+    key = hashlib.sha256(os.fsencode(folder.resolve())).hexdigest()
+    return Path.home() / ".local/state/cider-framework/desktops" / key
+
+
 def index():
     # APT does not inherit the user's XDG paths. Keep a per-user record of
     # alternate libraries even after the launcher switches back to the default.
@@ -104,6 +109,17 @@ def candidate(folder, mounts):
     parts = [folder, folder / "root", folder / "state"]
     if (folder / ".root.cider-view").exists():
         parts.append(folder / ".root.cider-view")
+    local = local_state(folder)
+    has_local = local.exists() or local.is_symlink()
+    if has_local:
+        data = local / "cider-desktop-data"
+        marker = data / ".cider-managed"
+        if (local.is_symlink() or local.parent.is_symlink() or data.is_symlink()
+                or marker.is_symlink() or not marker.is_file()
+                or any(m.is_relative_to(local.resolve()) for m in mounts)
+                or set(os.listdir(local)) - {"cider-desktop-data", ".cider-desktop.lock"}):
+            return None
+        parts.extend([local, data])
     stats = [p.lstat() for p in parts]
     if any(s.st_uid != os.getuid() or not stat.S_ISDIR(s.st_mode) for s in stats):
         return None
@@ -114,7 +130,7 @@ def candidate(folder, mounts):
             or not all(isinstance(info.get(k), str) and info[k] for k in ("version", "build"))
             or not (folder / "root/usr/lib/dyld").is_file()):
         return None
-    return [(s.st_dev, s.st_ino) for s in stats]
+    return [(s.st_dev, s.st_ino) for s in stats], has_local
 
 
 def inventory():
@@ -147,9 +163,10 @@ def remove(found, expected):
         raise ValueError("system list changed or safe deletion unavailable")
     for name, identity in found.items():
         path = Path(name)
+        directories, has_local = identity
         with locked(path, exclusive=True) as fd:
             st = os.fstat(fd)
-            if ((st.st_dev, st.st_ino) != identity[0]
+            if ((st.st_dev, st.st_ino) != directories[0]
                     or candidate(path, list(mountpoints())) != identity):
                 raise ValueError("system changed during removal")
             # Extracted system directories can be read-only. Change directory
@@ -158,6 +175,8 @@ def remove(found, expected):
                 mode = os.fstat(sub).st_mode
                 if not mode & stat.S_IWUSR:
                     os.fchmod(sub, stat.S_IMODE(mode) | stat.S_IWUSR)
+            if has_local:
+                shutil.rmtree(local_state(path))
             for child in ("state", "root", ".root.cider-view"):
                 if child in os.listdir(fd):
                     shutil.rmtree(child, dir_fd=fd)

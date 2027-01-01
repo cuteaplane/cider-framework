@@ -19,9 +19,9 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from . import removal
+    from . import firmware, removal
 else:
-    import removal
+    import firmware, removal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_KEYS = frozenset(
@@ -246,6 +246,43 @@ def restore_device(config, env):
         return ""
     device = env.get("CIDER_APFS_DEV") or "/dev/nvme0n1p5"
     return device if os.access(device, os.R_OK) else ""
+
+
+def runtime_defaults(config, repo=REPO_ROOT):
+    """Repair only known defaults. Never replace an arbitrary configured path."""
+    changes = {}
+    if not isinstance(config, dict):
+        return changes
+    legacy = "/tmp/cider-ports-build/"
+    installed = repo / "bin/cider"
+    if (repo / "share/cider/build.txt").is_file() and _executable(str(installed)):
+        if config.get("runner") in ("", legacy + "upstream/cider"):
+            changes["runner"] = str(installed)
+        components = config.get("components")
+        if isinstance(components, dict):
+            clean = components.copy()
+            for key, relative in (("CIDER_PANEL_BIN", PANEL_REL), ("CIDER_AUDIO_BIN", AUDIO_REL)):
+                if clean.get(key) == legacy + relative:
+                    del clean[key]
+            if clean != components:
+                changes["components"] = clean
+
+    # NTFS cannot reliably copy up or whiteout files in the desktop overlay.
+    # Only redirect empty, automatically assigned state for a managed Intel root.
+    root = config.get("rootDir")
+    if (config.get("mode") == "desktop" and config.get("arch", "x86_64") == "x86_64"
+            and isinstance(root, str) and os.path.isabs(root) and Path(root).name == "root"):
+        folder = Path(root).parent
+        state = folder / "state"
+        if (config.get("stateDir") == str(state) and removal.SYSTEM.fullmatch(folder.name)
+                and (folder / "system.json").is_file() and state.is_dir() and not state.is_symlink()
+                and firmware.filesystem_type(state) in firmware.NON_NATIVE):
+            try:
+                if not any(state.iterdir()):
+                    changes["stateDir"] = str(removal.local_state(folder))
+            except OSError:
+                pass
+    return changes
 
 
 def prepare(config, environ=None, repo_root=None):
@@ -527,11 +564,15 @@ def main():
         print("用法: launcher.py check|restore|run <json-string>", file=sys.stderr)
         return 2
     config = None
+    changes = {}
     try:
         config = json.loads(sys.argv[2])
     except json.JSONDecodeError as exc:
         issues, preview = [f"配置 JSON 无效: {exc}"], ""
     else:
+        changes = runtime_defaults(config)
+        if changes:
+            config.update(changes)
         issues, preview, cmd, env = prepare(config)
     if sys.argv[1] == "check":
         from system_facts import facts
@@ -540,7 +581,7 @@ def main():
         details = facts(root if isinstance(root, str) and os.path.isabs(root) else "")
         device = restore_device(config, os.environ) if issues else ""
         display = display_metrics_for(config)
-        print(json.dumps({"issues": issues, "preview": preview, "facts": details,
+        print(json.dumps({"issues": issues, "preview": preview, "defaults": changes, "facts": details,
                           "restoreDevice": device, "guestScale": display["scale"],
                           "display": display}))
         return 0

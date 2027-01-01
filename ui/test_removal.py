@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ui import firmware, removal, systems
+from ui import firmware, launcher, removal, systems
 from ui.test_systems import make_system, put
 
 DEBIAN = Path(__file__).resolve().parents[1] / "packaging/debian"
@@ -29,6 +29,27 @@ class RemovalTest(unittest.TestCase):
 
     def install(self):
         return Path(systems.install(self.source, "x86_64")["root"]).parent
+
+    def test_ntfs_managed_state_is_local_and_included_in_confirmed_removal(self):
+        folder = self.install()
+        state = folder / "state"
+        cfg = dict(rootDir=str(folder / "root"), mode="desktop", stateDir=str(state))
+        with patch.object(firmware, "filesystem_type", return_value=b"ntfs3"):
+            local = removal.local_state(folder)
+            self.assertEqual(launcher.runtime_defaults(cfg), {"stateDir": str(local)})
+            self.assertFalse(launcher.runtime_defaults(dict(cfg, stateDir="/explicit")))
+            self.assertFalse(launcher.runtime_defaults(dict(cfg, arch="arm64e")))
+            put(state, "existing", b"saved")
+            self.assertFalse(launcher.runtime_defaults(cfg))
+        put(local, "cider-desktop-data/.cider-managed", b"")
+        put(local, "cider-desktop-data/iso-Users/saved", b"test")
+        with patch.object(removal, "mountpoints", return_value=[local / "mount"]):
+            self.assertFalse(removal.inventory())
+        items = removal.inventory()
+        self.assertIn(str(folder), items)
+        removal.remove(items, removal.token(items))
+        self.assertFalse(local.exists())
+        self.assertFalse(folder.exists())
 
     def test_only_managed_copies(self):
         self.assertFalse(removal.inventory())
