@@ -22,6 +22,24 @@ class IntelReportTest(unittest.TestCase):
         self.assertIsNone(intel.cadence([], 1, 2)["over_25ms_pct"])
         self.assertEqual(intel.cadence([i*ms for i in range(101)], 0, 102*ms)["low_1pct_hz"], 1000)
 
+    def test_window_tail_includes_incomplete_stalls(self):
+        ms = 1_000_000
+        frames = [i*16*ms for i in range(101)]
+        normal = intel.cadence(frames, 0, 1616*ms)
+        self.assertEqual(normal["window_low_1pct_hz"], 62.5)
+        stuck = intel.cadence(frames, 0, 61600*ms)
+        self.assertEqual(stuck["low_1pct_hz"], 62.5)
+        self.assertAlmostEqual(stuck["window_low_1pct_hz"], 1/60, places=6)
+        self.assertEqual(stuck["window_max_gap_ms"], 60000)
+        self.assertEqual(stuck["window_over_50ms"], 1)
+        both = intel.cadence([51*ms], 0, 101*ms)
+        self.assertEqual(both["window_over_50ms"], 1)
+        self.assertIsNone(both["window_low_1pct_hz"])
+        idle = intel.cadence([], 0, 500*ms)
+        self.assertEqual(idle["window_over_50ms"], 1)
+        self.assertEqual(idle["window_max_gap_ms"], 500)
+        self.assertIsNone(idle["window_low_1pct_hz"])
+
     def test_sud_blocked_and_returned_across_snapshot(self):
         before = bytearray(704)
         after = bytearray(before)

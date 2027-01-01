@@ -56,10 +56,19 @@ def cadence(stamps, start, end):
     times = sorted(t for t in stamps if start <= t < end)
     gaps = [b-a for a, b in zip(times, times[1:])]
     slow = sum(g > 25_000_000 for g in gaps)
+    # An unfinished stall at either boundary has no second completion.
+    # Treat its visible duration as a lower bound. Keep the original tail
+    # sample size so crossing a multiple of 100 cannot improve the score.
+    edges = [times[0]-start, end-times[-1]] if times else [end-start]
+    window = gaps + edges
+    worst = sorted(window, reverse=True)[:len(gaps)]
     return dict(count=len(times), hz=len(times)*1e9/(end-start),
                 low_1pct_hz=gpu.low_hz(gaps), interval_ms=gpu.distribution(gaps),
                 over_25ms_pct=100*slow/len(gaps) if gaps else None,
                 over_50ms=sum(g > 50_000_000 for g in gaps),
+                window_max_gap_ms=max(window)/1e6,
+                window_over_50ms=sum(g > 50_000_000 for g in window),
+                window_low_1pct_hz=gpu.low_hz(worst),
                 leading_ms=(times[0]-start)/1e6 if times else None,
                 trailing_ms=(end-times[-1])/1e6 if times else None)
 
