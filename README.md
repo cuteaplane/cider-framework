@@ -80,6 +80,12 @@ cider-ui --install
 
 打开「设备与共享」或运行 `cider-ui --devices`，选择一个专用文件夹。Intel 系统可在 `/Users/Shared/Cider` 访问它。默认只读，允许写入后客体也能删除宿主文件。切换系统或重启启动器需重新授权。网络默认关闭。Intel 网络和音频分别需要额外提供 DNS 桥和音频驱动，ARM64e 桌面需要匹配的 GPU 组件。
 
+### 卸载时保留或删除 macOS
+
+在终端运行 `sudo apt remove cider-framework` 或 `sudo apt purge cider-framework`。如果检测到你在 Cider 系统库中安装的空闲系统，卸载程序会询问是否删除，并显示数量和用户 UID。默认选「否」。只有明确选择「是」才会永久删除这些安装副本和其中的用户数据。请先备份需要的文件并关闭客体。
+
+升级、无人值守卸载、无法确认发起用户或未获得明确答复时保留数据。其他用户的系统、原始镜像、外部根目录、共享文件夹、下载缓存和启动器配置都会保留。未挂载的系统盘和正在被启动器使用的系统会跳过。
+
 ### 自行构建 Debian 包
 
 在下面的构建环境基础上准备 Go（版本见 `tools/fwprep/go.mod`）、CGO、zlib 开发文件、dpkg-dev、DCommon 及对应许可证。DCommon 不在默认位置时，设置 `CIDER_DCOMMON_DIR` 和 `CIDER_DCOMMON_LICENSE`。产物和校验文件位于 `build/deb/`。
@@ -251,7 +257,7 @@ CIDER_UI_CONFIG=/path/to/config.json ./scripts/cider-ui.sh
 改了哪一部分，就先跑哪一部分的测试。如果你改的是启动器，下面这条命令就可以跑单元测试，连 Qt、图形环境和 macOS 根文件系统都不用准备。
 
 ```bash
-python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py
+python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py ui/test_removal.py
 ```
 
 如果你改到了 ikernel 或移植层，下面几条命令应该会用得上。各项检查具体做了什么，见[开发文档索引](docs/README.md)。

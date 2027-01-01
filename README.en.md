@@ -80,6 +80,12 @@ Allow around 60 GB per installation on a filesystem supporting Linux permissions
 
 Open Devices (设备与共享) or run `cider-ui --devices` to share a dedicated folder with an Intel guest at `/Users/Shared/Cider`. Sharing defaults to read-only. Write permission also allows deleting host files. Switching systems or restarting the launcher clears the grant. Networking starts disabled. Intel networking and audio need a DNS helper and an audio driver respectively. The ARM64e desktop needs separate GPU components.
 
+### Keeping or removing macOS
+
+Run `sudo apt remove cider-framework` or `sudo apt purge cider-framework` in a terminal. When Cider finds idle installations in your libraries, it asks whether to delete them and shows their count and your user ID. The default is **No**. Choosing **Yes** permanently deletes those copies and their saved data. Back up important files and stop guests first.
+
+Upgrades, unattended removal, an unknown requesting user or no explicit answer leave the systems in place. Other users’ systems, original images, external roots, shared folders, cached downloads and launcher settings are kept. Disconnected drives and installations in use by the launcher are skipped.
+
 ### Building a Debian package
 
 In addition to the build requirements below, install Go (see `tools/fwprep/go.mod`), CGO support, zlib development headers and dpkg-dev. Provide DCommon and its license using `CIDER_DCOMMON_DIR` and `CIDER_DCOMMON_LICENSE` if outside the default paths. The package and checksum appear in `build/deb/`.
@@ -249,7 +255,7 @@ Minimizing the window keeps the macOS session running.
 Start with the tests for whatever you changed. If you worked on the launcher, you can run its unit tests without Qt, a display or a macOS root filesystem.
 
 ```bash
-python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py
+python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py ui/test_removal.py
 ```
 
 If you touched ikernel or the port, these commands should come in handy. See the [documentation index](docs/README.md) for what each check covers.

@@ -18,6 +18,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from . import removal
+else:
+    import removal
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_KEYS = frozenset(
     (
@@ -550,7 +555,11 @@ def main():
     if sys.argv[1] == "restore":
         return 0
     try:
-        return _run_process(cmd, env)
+        with removal.session(config.get("rootDir")):
+            return _run_process(cmd, env)
+    except BlockingIOError:
+        print("系统库正在清理，请稍后再试。", file=sys.stderr)
+        return 2
     except OSError as exc:
         print(f"错误: 无法执行: {exc}", file=sys.stderr)
         return 2

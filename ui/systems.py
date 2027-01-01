@@ -18,10 +18,11 @@ import zipfile
 from contextlib import contextmanager
 
 if __package__:
-    from . import firmware
+    from . import firmware, removal
     from .system_facts import _guest, UNKNOWN
 else:
     import firmware
+    import removal
     from system_facts import _guest, UNKNOWN
 
 REPO = Path(__file__).resolve().parents[1]
@@ -223,6 +224,7 @@ def install(source, arch, item=None):
         if (stage / "media").exists():
             shutil.rmtree(stage / "media")
         stage.rename(folder)
+        removal.remember(base)
         return dict(info, root=str(folder / "root"), state=str(folder / "state"))
 
 

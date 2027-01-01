@@ -34,7 +34,9 @@ install -m755 scripts/{cider-ui.sh,run-macos-desktop.sh,run-macos27-arm64e-deskt
 # Use the root selected by the launcher. Do not ship a developer's fallback path.
 sed -i -e 's|^ROOT=.*CIDER_MACOS_ROOT.*|ROOT="${CIDER_MACOS_ROOT:-}"|' \
     -e '/(default \/run\/media\//d' "$app/scripts/run-macos27-arm64e-desktop.sh"
-install -m644 ui/*.qml ui/{firmware,systems,launcher,system_facts}.py ui/releases.json "$app/ui/"
+install -m755 packaging/debian/prerm "$stage/DEBIAN/prerm"
+install -m644 packaging/debian/templates "$stage/DEBIAN/templates"
+install -m644 ui/*.qml ui/{firmware,systems,launcher,system_facts,removal}.py ui/releases.json "$app/ui/"
 install -m644 assets/cider-logo.svg "$app/assets/"
 install -Dm644 assets/cider-logo.svg "$stage/usr/share/icons/hicolor/scalable/apps/cider-framework.svg"
 install -Dm644 packaging/debian/cider-framework.desktop "$stage/usr/share/applications/cider-framework.desktop"
@@ -81,7 +83,7 @@ Maintainer: Cider Framework contributors <noreply@localhost>
 Section: utils
 Priority: optional
 Installed-Size: $(du -sk "$stage/usr" | cut -f1)
-Depends: bash, bubblewrap (>= 0.11), python3 (>= 3.11), quickshell, ca-certificates, coreutils, util-linux, ${libs#shlibs:Depends=}, libqt6svg6, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-effects, qml6-module-qtquick-layouts, qml6-module-qtquick-shapes, qml6-module-qtquick-window, qml6-module-qtwayland-compositor
+Depends: bash, debconf (>= 0.5) | debconf-2.0, bubblewrap (>= 0.11), python3 (>= 3.11), quickshell, ca-certificates, coreutils, util-linux, ${libs#shlibs:Depends=}, libqt6svg6, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-effects, qml6-module-qtquick-layouts, qml6-module-qtquick-shapes, qml6-module-qtquick-window, qml6-module-qtwayland-compositor
 Recommends: fuse3
 Description: Cider Framework desktop launcher and Linux runtime
  Native Intel and translated ARM64e guest support, a graphical system

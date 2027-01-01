@@ -1,0 +1,11 @@
+Template: cider-framework/remove-systems
+Type: boolean
+Default: false
+Description: Permanently delete ${COUNT} macOS installation(s) for user ID ${UID}?
+ This deletes the installed systems and their saved data in Cider libraries.
+ Original images, shared folders and external roots are kept.
+ Choose No to keep the installations for a future reinstall.
+Description-zh_CN.UTF-8: 是否永久删除用户 UID ${UID} 在 Cider 中安装的 ${COUNT} 套 macOS？
+ 这将删除系统库中的 macOS 及其保存的用户数据，无法恢复。
+ 原始镜像、共享文件夹和外部系统目录会保留。
+ 选择“否”可在重装 Cider 后继续使用这些系统。

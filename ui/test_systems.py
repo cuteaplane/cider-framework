@@ -37,7 +37,7 @@ class SystemsTest(unittest.TestCase):
         self.base = Path(tmp.name)
         self.source = self.base / "test mac"
         self.item = firmware.release("24G90")
-        self.start_patch = patch.dict(os.environ, XDG_DATA_HOME=str(self.base), CIDER_SYSTEMS_DIR="")
+        self.start_patch = patch.dict(os.environ, HOME=str(self.base), XDG_DATA_HOME=str(self.base), CIDER_SYSTEMS_DIR="")
         self.start_patch.start()
         self.addCleanup(self.start_patch.stop)
         self.log = patch.object(systems, "progress")
