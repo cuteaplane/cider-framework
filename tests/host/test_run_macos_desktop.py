@@ -586,10 +586,43 @@ sys.exit(0)
         self.assertFalse((self.log / "panel.args").exists())
         gpu_args = self.read_json("gpu-host.args")["args"]
         self.assertEqual(gpu_args[gpu_args.index("--mode") + 1], "1440x900")
+        self.assertNotIn("--trace-frames", gpu_args)
+        self.assertNotIn("CIDER_INTEL_WS_P_CORES", self.cider_call()[0])
         _, cmd = self.cider_call()
         self.assertEqual(self.opt(cmd, "--panel"), "1440x900@140")
         self.assertNotIn("--refresh", cmd)
         self.assertNotIn("refresh_target_hz=", result.stdout)
+
+    def test_trace_frames_requires_gpu_and_only_reaches_gpu_host(self):
+        result = self.run_launcher("--trace-frames")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--trace-frames", result.stderr)
+        result = self.run_launcher(
+            "--trace-frames", "--gpu-direct", "--refresh-hz", "60",
+            env={"MOCK_EXPECT_FILES": "gpu-host.args", "CIDER_TRACE_SUD": "1",
+                 "CIDER_INTEL_WS_P_CORES": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        gpu_args = self.read_json("gpu-host.args")["args"]
+        self.assertEqual(gpu_args.count("--trace-frames"), 1)
+        self.assertEqual(gpu_args[gpu_args.index("--mode") + 1], "1440x900")
+        _, cmd = self.cider_call()
+        self.assertEqual(self.opt(cmd, "--refresh"), "60")
+        self.assertNotIn("--trace-frames", cmd)
+        self.assertEqual(self.opt(cmd, "--log"), "frames")
+        wrap, _ = self.cider_call()
+        i = wrap.index("CIDER_INTEL_WS_P_CORES")
+        self.assertEqual(wrap[i-1:i+2], ["--setenv", "CIDER_INTEL_WS_P_CORES", "1"])
+        i = wrap.index("CIDER_TRACE_SUD")
+        self.assertEqual(wrap[i-1:i+2], ["--setenv", "CIDER_TRACE_SUD", "1"])
+
+    def test_intel_ipc_affinity_is_explicit(self):
+        result = self.run_launcher("--gpu-direct", env={
+            "MOCK_EXPECT_FILES": "gpu-host.args", "CIDER_INTEL_WS_P_CORES": "ipc"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        wrap, _ = self.cider_call()
+        i = wrap.index("CIDER_INTEL_WS_P_CORES")
+        self.assertEqual(wrap[i-1:i+2], ["--setenv", "CIDER_INTEL_WS_P_CORES", "ipc"])
 
     def test_edid_pixel_clock_caps_guest_refresh(self):
         result = self.run_launcher(

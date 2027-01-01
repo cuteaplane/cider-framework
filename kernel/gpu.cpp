@@ -1496,8 +1496,10 @@ bool can_send_one_way_locked(gpulink::Op op, uint32_t selector, std::span<const 
 
 // Ensures all pending one-way packets on g_ordered_fd have been processed by gpu-host before
 // a long-blocking call runs on a separate pooled connection.
-bool drain_ordered(bool require_open) {
-  if (!g_ordered_dirty.load(std::memory_order_acquire)) return true;
+bool drain_ordered(bool require_open, bool join_in_flight) {
+  // A release must also wait for a synchronous submit or an enqueue that
+  // has not published its dirty flag yet. Keep the usual fast path otherwise.
+  if (!join_in_flight && !g_ordered_dirty.load(std::memory_order_acquire)) return true;
   std::lock_guard<std::mutex> order(g_ordered_lock);
   if (!g_ordered_dirty.load(std::memory_order_acquire)) return true;
   uint32_t generation = 0;
@@ -1751,11 +1753,22 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   }
   // A surface release belongs to the block mapped at this offset when the call begins. A later
   // block that reuses the offset gets a new map_id, so this release's reply must not unmap it.
-  uint64_t release_map_id = 0;
+  uint64_t release_map_id = 0, release_owner = 0;
+  uint32_t release_gen = 0;
   if (selector == kRgfxSelSurfaceBlockRelease && in.size() == 1) {
     std::lock_guard<std::mutex> hold(g_lock);
     auto it = g_blocks.find(in[0]);
-    if (it != g_blocks.end()) release_map_id = it->second.map_id;
+    if (it != g_blocks.end()) {
+      release_map_id = it->second.map_id;
+#if defined(__x86_64__) && defined(__linux__) && !defined(CIDER_TRANSLATED_DISPLAY)
+      // The last hold can wait on a device writeback. Keep the caller
+      // synchronous, but let unrelated doorbells pass during that wait.
+      if (op == gpulink::kMethod && it->second.surface_holds && release_map_id) {
+        release_gen = g_generation;
+        release_owner = g_client;
+      }
+#endif
+    }
   }
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
@@ -1767,7 +1780,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   rq.struct_out_max = struct_out_max;
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
 
-  const bool pooled =
+  const bool pooled = release_owner != 0 ||
       selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, struct_in);
   uint32_t generation = 0;
   uint64_t owner = 0;
@@ -1842,11 +1855,14 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       std::lock_guard<std::mutex> hold(g_lock);
       pool_watch_flush_pending_locked();
     }
-    if (selector != kRgfxSelWaitCompletions && !drain_ordered(require_open)) {
+    if (selector != kRgfxSelWaitCompletions && !drain_ordered(require_open, release_owner != 0)) {
       std::lock_guard<std::mutex> hold(g_lock);
       return (require_open && g_opens == 0) ? kIOReturnNotOpen : kIOReturnAborted;
     }
-    const int fd = take_connection(&generation, &owner, require_open);
+    const int fd = take_connection(&generation, &owner, require_open,
+                                   release_owner ? &release_gen : nullptr,
+                                   release_owner ? &release_owner : nullptr);
+    if (fd == -3) return kIOReturnAborted;
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
     answered = exchange(fd, rq, struct_in.data(), rp, struct_out,

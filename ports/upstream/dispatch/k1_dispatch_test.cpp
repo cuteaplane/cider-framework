@@ -25,6 +25,7 @@
 #include "signals.h"
 #include "trap.h"
 #include "upstream/dispatch/dispatch_bridge.h"
+#include "upstream/dispatch/sud_profile.h"
 
 namespace {
 
@@ -95,6 +96,7 @@ struct GuestMemory {
   uint8_t bytes[256] = {};
   bool fail = false;
   uint64_t reads = 0;
+  std::size_t bytes_read = 0;
 };
 
 GuestMemory g_mem;
@@ -178,6 +180,7 @@ void reset_state() {
 bool test_read_guest(void* /*context*/, uint64_t guest_address, void* host_dst,
                      std::size_t length) noexcept {
   ++g_mem.reads;
+  g_mem.bytes_read += length;
   if (g_mem.fail || host_dst == nullptr || guest_address < kGuestBase) {
     return false;
   }
@@ -327,7 +330,7 @@ void test_bsd_stack_args_direct_and_indirect() {
   CHECK(out.request.valid_arg_mask == 0xffu);
   CHECK(out.request.args[6] == 0xaaaa0001ull);
   CHECK(out.request.args[7] == 0xbbbb0002ull);
-  CHECK(g_mem.reads == 2);
+  CHECK(g_mem.reads == 1 && g_mem.bytes_read == 16);
 
   // Indirect BSD 0: RDI carries the syscall number, final args shift by one and
   // an 8-arg indirect call reads the third stack slot at [rsp + 24].
@@ -357,7 +360,7 @@ void test_bsd_stack_args_direct_and_indirect() {
   CHECK(g_bsd.a[5] == 0xcccc0003ull);
   CHECK(g_bsd.a[6] == 0xdddd0004ull);
   CHECK(g_bsd.a[7] == 0xeeee0005ull);
-  CHECK(g_mem.reads == 3);
+  CHECK(g_mem.reads == 1 && g_mem.bytes_read == 24);
 
   // Indirect call with an unknown number still reaches bsd() with no
   // speculative stack read.
@@ -534,7 +537,35 @@ void test_mach_dispatch() {
   CHECK(g_mach.a[6] == 0x0102030405060708ull);
   CHECK(g_mach.a[7] == 0x1112131415161718ull);
   CHECK(m2_out.request.valid_arg_mask == 0xffu);
-  CHECK(g_mem.reads == 2);
+  CHECK(g_mem.reads == 1 && g_mem.bytes_read == 16);
+
+  // Only the first stack word is readable. Do not dispatch a partial request.
+  reset_state();
+  regs = make_regs(0x0100002fu);
+  regs.rsp = kGuestBase + sizeof(g_mem.bytes) - 16;
+  const auto short_read =
+      cider::upstream::dispatch::dispatch_registers(regs, &th, nullptr, make_hooks());
+  CHECK(short_read.applied && g_mach.count == 0 && regs.rax == 1);
+  CHECK(g_mem.reads == 1 && g_mem.bytes_read == 16);
+  CHECK(short_read.request.valid_arg_mask == 0x3f);
+
+  // A predecoded final slot lets the same stack supply just one word.
+  reset_state();
+  put_stack_word(sizeof(g_mem.bytes) - 8, 123);
+  auto request = short_read.request;
+  request.valid_arg_mask |= 0x80;
+  request.args[7] = 456;
+  cider::upstream::dispatch::dispatch_request(request, nullptr, &th, nullptr, make_hooks());
+  CHECK(g_mach.count == 1 && g_mach.a[6] == 123 && g_mach.a[7] == 456);
+  CHECK(g_mem.reads == 1 && g_mem.bytes_read == 8);
+
+  reset_state();
+  regs = make_regs(0x0100002fu);
+  regs.rsp = UINT64_MAX - 15;
+  const auto wrapped =
+      cider::upstream::dispatch::dispatch_registers(regs, &th, nullptr, make_hooks());
+  CHECK(wrapped.applied && g_mach.count == 0 && regs.rax == 1);
+  CHECK(g_mem.reads == 0);
 
   // Stack read failure on a Mach trap returns KERN_INVALID_ADDRESS without CF.
   reset_state();
@@ -883,7 +914,30 @@ bool write_gs_base(uint64_t base, int* host_errno, GsBackend /*requested*/) noex
 
 }  // namespace cider::arch::x86_64::tsd
 
+static void test_sud_profile() {
+  namespace profile = cider::upstream::sud_profile;
+  using namespace idroid::gen;
+  constexpr auto mach = cider::api::kSyscallClassMach << 24;
+  constexpr auto bsd = cider::api::kSyscallClassBsd << 24;
+  CHECK(profile::counters == nullptr);
+  profile::Counters data{};
+  profile::counters = &data;
+  CHECK(profile::select("/usr/bin/FinderHelper", mach | M_mach_msg2_trap, 0) == nullptr);
+  CHECK(profile::select("WindowServer", mach | M_mach_msg2_trap, 0) ==
+        &data.process[0][profile::Msg2]);
+  CHECK(profile::select("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+                        bsd, B_kevent_qos) == &data.process[1][profile::Kevent]);
+  CHECK(profile::bucket(mach | M_thread_switch, 0) == profile::Switch);
+  CHECK(profile::bucket(mach | M_semaphore_wait_signal_trap, 0) == profile::Semaphore);
+  CHECK(profile::bucket(bsd | B_ulock_wait2, 0) == profile::UlockWait);
+  CHECK(profile::bucket(bsd | B_ulock_wake, 0) == profile::UlockWake);
+  CHECK(profile::bucket(bsd | B_read, B_kevent) == profile::OtherBsd);
+  CHECK(profile::bucket(0, 0) == profile::Other);
+  profile::counters = nullptr;
+}
+
 int main() {
+  test_sud_profile();
   test_names_and_frame_pointer();
   test_bsd_direct_success_and_error();
   test_bsd_stack_args_direct_and_indirect();

@@ -26,6 +26,7 @@
 #endif
 
 #include "upstream/boot/boot.h"
+#include "upstream/dispatch/sud_profile.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -41,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,7 @@
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 #endif
 #include "cpu_topo.h"
+#include "hybrid_cpu.h"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -927,6 +930,24 @@ int boot_main(const cider::runner::CliOptions& options) {
     }
   }
 
+  const char* sud_trace = std::getenv("CIDER_TRACE_SUD");
+  if (session_mode && sud_trace && std::strcmp(sud_trace, "1") == 0) {
+    using namespace cider::upstream::sud_profile;
+    const auto path = options.session_dir + "/sud.bin";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    void* map = MAP_FAILED;
+    if (fd >= 0) {
+      if (ftruncate(fd, sizeof(Counters)) == 0)
+        map = mmap(nullptr, sizeof(Counters), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      close(fd);
+    }
+    if (map == MAP_FAILED) {
+      idroid::logf("cider: cannot create SUD counters at %s", path.c_str());
+      return cider::runner::kExitExecutionError;
+    }
+    counters = new (map) Counters{};
+  }
+
   // 3. macOS identity, SSV policy and build platform must agree.
   const bool is_mac = idroid::identity::mac();
   if (!is_mac) {
@@ -950,6 +971,21 @@ int boot_main(const cider::runner::CliOptions& options) {
   // 在首次 fork 前初始化全局唯一的 kern.bootsessionuuid，避免 timed 等守护进程读到空 UUID 崩溃。
   idroid::device_id::init();
   idroid::cpu_topo::init();
+  const char* programs = cider::upstream::boot::intel_p_core_programs(
+      std::getenv("CIDER_INTEL_WS_P_CORES"));
+  if (session_mode && programs) {
+    // Before the first fork. Keep masks and perflevel counts consistent.
+    // proc::exec_affinity intersects with the original allowed set and
+    // restores it when a child replaces its image with another program.
+    auto& topo = idroid::cpu_topo::g_info;
+    if (cider::upstream::boot::linux_hybrid_masks(topo)) {
+      idroid::proc::g_p_core_programs = programs;
+      idroid::logf("cider: hybrid PMUs (%d P, %d E), requesting %s on P cores",
+                   topo.p_cpus, topo.e_cpus, programs);
+    } else {
+      idroid::logf("cider: incomplete hybrid CPU masks, keeping default scheduling");
+    }
+  }
   idroid::shm::init();
   idroid::sandbox::init();
   idroid::hostlink::init();

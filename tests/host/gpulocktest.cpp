@@ -315,7 +315,11 @@ struct MockHost {
           } else if (rq.selector == 8 && rq.scalars_in == 1) {
             if (delay_surface_release.load()) {
               surface_release_seen.store(true, std::memory_order_release);
-              while (!surface_release_go.load(std::memory_order_acquire) && !stop.load()) usleep(500);
+              // Bound failures if the ordered lane stalls behind our reply.
+              const auto deadline = now_ms() + 3000;
+              while (!surface_release_go.load(std::memory_order_acquire) && !stop.load() &&
+                     now_ms() < deadline) usleep(500);
+              if (!surface_release_go.load()) rp.result = -1;
             }
             if (reject_surface_release.load()) rp.result = -1;
           }
@@ -681,6 +685,13 @@ int main() {
     std::thread delayed_release([&] { release_rc = release_req(0x4000); });
     check(wait_until([&] { return host.surface_release_seen.load(); }, 1500),
           "the surface block release reaches the host");
+    // WindowServer must still be able to submit while writeback is pending.
+    const uint64_t bell_in[] = {1};
+    std::vector<uint64_t> bell_out;
+    std::vector<uint8_t> bell_bytes;
+    check(gpu::method(gpu::kBundleClient, 0, bell_in, "", 0, bell_out, bell_bytes) == 0,
+          "a doorbell can complete before a held release replies");
+    check(is_rw_shared(map_of(block)), "the pending release keeps its mapping");
     const uint64_t reuse_in[] = {0x4000, 0x4000};
     std::vector<uint64_t> reuse_out(1, 0);
     std::vector<uint8_t> reuse_bytes;

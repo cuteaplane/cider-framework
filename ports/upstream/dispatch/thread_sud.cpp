@@ -25,7 +25,30 @@
 #include "host/linux/sud/selector.h"
 #include "signals.h"
 #include "trap.h"
+#include "sud_profile.h"
 #include "upstream/signal/signal_delivery.h"
+
+namespace idroid {
+extern char g_exe_path[1024];
+}
+
+namespace {
+void profile_dispatch(ucontext_t* uc) noexcept {
+  using namespace cider::upstream::sud_profile;
+  auto& regs = uc->uc_mcontext.gregs;
+  auto* c = select(idroid::g_exe_path, regs[REG_RAX], regs[REG_RDI]);
+  if (!c) return idroid::trap::dispatch(uc);
+  c->entered.fetch_add(1, std::memory_order_relaxed);
+  const auto wall = now(CLOCK_MONOTONIC);
+  const auto cpu = now(CLOCK_THREAD_CPUTIME_ID);
+  idroid::trap::dispatch(uc);
+  const auto cpu_end = now(CLOCK_THREAD_CPUTIME_ID);
+  const auto wall_end = now(CLOCK_MONOTONIC);
+  if (cpu && cpu_end >= cpu) c->cpu_ns.fetch_add(cpu_end - cpu, std::memory_order_relaxed);
+  if (wall && wall_end >= wall) c->wall_ns.fetch_add(wall_end - wall, std::memory_order_relaxed);
+  c->returned.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
 
 // Shared production SUD callback (mounted builds). The boot process thread
 // (ports/upstream/boot/upstream_boot.cpp) and spawned guest threads both
@@ -36,7 +59,8 @@ extern "C" void cider_host_sud_dispatch_ucontext(
   if (uc == nullptr) {
     return;
   }
-  idroid::trap::dispatch(uc);
+  if (cider::upstream::sud_profile::counters) profile_dispatch(uc);
+  else idroid::trap::dispatch(uc);
 
   // Syscall-return delivery point: consume Darwin signals queued while this
   // thread was inside the host syscall and install a frame for a caught signal.

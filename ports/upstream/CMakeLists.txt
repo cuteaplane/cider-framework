@@ -280,6 +280,14 @@ if(_adapter_targets)
   endforeach()
 endif()
 
+if(CIDER_BUILD_TESTS)
+  add_executable(hybrid_cpu_test boot/hybrid_cpu_test.cpp)
+  target_include_directories(hybrid_cpu_test PRIVATE "${CIDER_UPSTREAM_KERNEL_DIR}")
+  target_compile_features(hybrid_cpu_test PRIVATE cxx_std_20)
+  target_compile_options(hybrid_cpu_test PRIVATE -UNDEBUG)
+  add_test(NAME hybrid_cpu_test COMMAND hybrid_cpu_test)
+endif()
+
 # --- Host boot executable (default production target) ---
 # `cider` directly links the upstream kernel objects + K1-K7 adapters and
 # never links the legacy B5/D3/D4/minimal bridge or cider_runner_core.

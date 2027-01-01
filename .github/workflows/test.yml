@@ -11,6 +11,7 @@ on:
       - 'tools/fwprep/**'
       - 'tests/host/test_gpu_*.py'
       - 'tests/host/test_display_*.py'
+      - 'tests/host/test_intel_frame_report.py'
       - 'tests/host/test_run_macos_desktop.py'
       - 'tests/host/test_event_signal_lifetime.py'
       - 'tests/host/*.cpp'
@@ -63,6 +64,7 @@ jobs:
               .github/workflows/test.yml|scripts/test_ci_plan.py) all ;;
               tools/fwprep/*|scripts/build-fwprep.sh|scripts/test_build_fwprep.py) fwprep=true ;;
               ui/*|scripts/cider-ui.sh) ui=true ;;
+              scripts/intel-frame-report.py|scripts/unrosetta2-frame-report.py) host_py=true ;;
               tests/host/*|gpu/host/*|gpu/sources.lock|gpu/patches/reims-vgpu/*|gpu/env.sh|scripts/gpu-sources.sh) host_py=true ;;
               kernel/*|ports/api/*|ports/upstream/devices/display/*|scripts/*desktop.sh|scripts/restore-dev-env.sh|scripts/*battery.py) host_py=true ;;
             esac
@@ -90,7 +92,7 @@ jobs:
         env:
           DISPLAY_SIGNAL_RVG: ${{ github.workspace }}/work/src/reims-vgpu
         run: |
-          python3 -B -m unittest tests/host/test_{gpu_*,display_*,run_macos_desktop,event_signal_lifetime}.py
+          python3 -B -m unittest tests/host/test_{gpu_*,display_*,intel_frame_report,run_macos_desktop,event_signal_lifetime}.py
           python3 -B -m unittest scripts/test_cider_battery.py
           scripts/run-macos27-arm64e-desktop.sh --help
       - name: Launcher Python tests

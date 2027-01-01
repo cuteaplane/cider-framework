@@ -47,6 +47,8 @@ class TestPlan(unittest.TestCase):
 
     def test_host_and_firmware_changes_are_independent(self):
         for path in ('kernel/gpu.cpp', 'gpu/host/control_wait.hpp', 'scripts/cider-battery.py',
+                     'tests/host/test_intel_frame_report.py', 'scripts/intel-frame-report.py',
+                     'scripts/unrosetta2-frame-report.py',
                      'tests/host/test_gpu_unconfirmed_swap.py', 'ports/api/guest_memory.h',
                      'gpu/sources.lock', 'gpu/patches/reims-vgpu/series', 'scripts/gpu-sources.sh'):
             with self.subTest(path=path):
