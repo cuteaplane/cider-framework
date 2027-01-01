@@ -587,6 +587,7 @@ sys.exit(0)
         gpu_args = self.read_json("gpu-host.args")["args"]
         self.assertEqual(gpu_args[gpu_args.index("--mode") + 1], "1440x900")
         self.assertNotIn("--trace-frames", gpu_args)
+        self.assertNotIn("CIDER_INTEL_WS_P_CORES", self.cider_call()[0])
         _, cmd = self.cider_call()
         self.assertEqual(self.opt(cmd, "--panel"), "1440x900@140")
         self.assertNotIn("--refresh", cmd)
@@ -598,7 +599,8 @@ sys.exit(0)
         self.assertIn("--trace-frames", result.stderr)
         result = self.run_launcher(
             "--trace-frames", "--gpu-direct", "--refresh-hz", "60",
-            env={"MOCK_EXPECT_FILES": "gpu-host.args", "CIDER_TRACE_SUD": "1"},
+            env={"MOCK_EXPECT_FILES": "gpu-host.args", "CIDER_TRACE_SUD": "1",
+                 "CIDER_INTEL_WS_P_CORES": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         gpu_args = self.read_json("gpu-host.args")["args"]
@@ -609,6 +611,8 @@ sys.exit(0)
         self.assertNotIn("--trace-frames", cmd)
         self.assertEqual(self.opt(cmd, "--log"), "frames")
         wrap, _ = self.cider_call()
+        i = wrap.index("CIDER_INTEL_WS_P_CORES")
+        self.assertEqual(wrap[i-1:i+2], ["--setenv", "CIDER_INTEL_WS_P_CORES", "1"])
         i = wrap.index("CIDER_TRACE_SUD")
         self.assertEqual(wrap[i-1:i+2], ["--setenv", "CIDER_TRACE_SUD", "1"])
 

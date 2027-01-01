@@ -55,6 +55,7 @@
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 #endif
 #include "cpu_topo.h"
+#include "hybrid_cpu.h"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -970,6 +971,20 @@ int boot_main(const cider::runner::CliOptions& options) {
   // 在首次 fork 前初始化全局唯一的 kern.bootsessionuuid，避免 timed 等守护进程读到空 UUID 崩溃。
   idroid::device_id::init();
   idroid::cpu_topo::init();
+  const char* ws_cores = std::getenv("CIDER_INTEL_WS_P_CORES");
+  if (session_mode && ws_cores && std::strcmp(ws_cores, "1") == 0) {
+    // Before the first fork. Keep masks and perflevel counts consistent.
+    // proc::exec_affinity intersects with the original allowed set and
+    // restores it when a child replaces its image with another program.
+    auto& topo = idroid::cpu_topo::g_info;
+    if (cider::upstream::boot::linux_hybrid_masks(topo)) {
+      idroid::proc::g_p_core_programs = "WindowServer";
+      std::fprintf(stderr, "cider: hybrid PMUs (%d P, %d E), requesting WindowServer on P cores\n",
+                   topo.p_cpus, topo.e_cpus);
+    } else {
+      std::fprintf(stderr, "cider: incomplete hybrid CPU masks, keeping default scheduling\n");
+    }
+  }
   idroid::shm::init();
   idroid::sandbox::init();
   idroid::hostlink::init();
