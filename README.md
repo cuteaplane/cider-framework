@@ -28,7 +28,7 @@ Cider 目前处于 **alpha 0.2** 阶段。Intel 和 ARM64e 的 macOS 桌面我�
 
 **Intel macOS** 是默认的构建选项。我们主要使用 macOS 15.8.3（24H241）进行测试，除了 `uname`、`sh` 和 `cat`，也跑过 Chrome 和 Ghostty。想试试的话，先[构建 Cider](#构建)，然后可以[跑个命令](#运行-macos-程序)，或者用[图形启动器](#图形启动器)启动桌面。
 
-**ARM64e macOS** 需要额外启用 [UnRosetta2](docs/unrosetta2.md)。我们在 macOS 27.2.1 上跑过 `echo`、`uname`、`ls` 和 `sh`。桌面也能启动了，不过离日用所需的流畅度还有一段距离，我们还在优化。想试桌面的朋友请用[独立启动脚本](docs/unrosetta2.md#桌面实验)，图形启动器暂时只支持运行 ARM64e 命令行程序。
+**ARM64e macOS** 需要额外启用 [UnRosetta2](docs/unrosetta2.md)。我们在 macOS 27.2.1 上跑过 `echo`、`uname`、`ls` 和 `sh`。桌面也能启动了，不过离日用所需的流畅度还有一段距离，我们还在优化。启动器默认用命令行验证 ARM64e。配好 GPU 宿主程序和 ARM 图形资源包后，也可以从启动器进入[桌面实验](docs/unrosetta2.md#桌面实验)。
 
 如果你常用的某个程序恰好跑不起来，欢迎提 Issue！提之前可以先看看[已知问题](KNOWN-ISSUES.md)。
 
@@ -57,7 +57,37 @@ ikernel 在用户态提供 BSD 系统调用、Mach IPC、MIG 和 IOKit 等接口
 
 如果你只想跑个命令，Qt 6 和 Quickshell 都可以不用装。想用图形启动器的话，请再看一下[启动器的依赖](#图形启动器)。
 
-macOS 根文件系统需要你自己准备。仓库里没有 macOS 镜像，也没有 Apple 的闭源二进制文件。
+仓库和软件包都不包含 macOS。你可以在启动器中选择从 Apple 下载，或导入自己有权使用的系统。
+
+## 从 Debian 包开始
+
+在 amd64 Linux 的 Wayland 会话里，确认 APT 源提供 Quickshell、Qt 6 和 bubblewrap 0.11 以上版本。进入只放了一个目标安装包的目录，执行以下命令。
+
+```bash
+sudo apt install ./cider-framework_*_amd64.deb
+cider-ui --install
+```
+
+「系统库」提供三个实验性入口，选择版本后点击「下载并安装」。启动器会从 Apple CDN 下载完整的 UniversalMac IPSW、核验 SHA-256、提取系统卷和 Cryptex，并检查系统版本、dyld 和对应架构的共享缓存。安装通过检查后自动选中。Intel 使用系统镜像内的 x86_64 组件。不同构建的缓存和桌面兼容性仍需实机验证。
+
+| 系统 | 架构 | 下载量 | 默认启动 |
+| --- | --- | --- | --- |
+| 15.6.1 (24G90) | x86_64 | 16.8 GB | 桌面 |
+| 26.6.2 (25G83) | x86_64 | 19.8 GB | 桌面 |
+| 27.2.1 (26B131) | ARM64e | 25.6 GB | `uname -m` |
+
+建议每个系统预留 60 GB，使用支持 Linux 权限、符号链接和扩展属性的文件系统。默认系统库位于 `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/systems`。「更换位置」会在所选目录使用 `Cider Systems` 子目录，原库保留。取消后重新选择同一版本可以续传。安装成功会清除本次下载缓存。本地导入支持[清单](ui/releases.json)中的 IPSW、已合并目录和兼容的 Intel APFS 容器镜像，后者需要 FUSE 3。每次安装使用独立目录。
+
+打开「设备与共享」或运行 `cider-ui --devices`，选择一个专用文件夹。Intel 系统可在 `/Users/Shared/Cider` 访问它。默认只读，允许写入后客体也能删除宿主文件。切换系统或重启启动器需重新授权。网络默认关闭。Intel 网络和音频分别需要额外提供 DNS 桥和音频驱动，ARM64e 桌面需要匹配的 GPU 组件。
+
+### 自行构建 Debian 包
+
+在下面的构建环境基础上准备 Go（版本见 `tools/fwprep/go.mod`）、CGO、zlib 开发文件、dpkg-dev、DCommon 及对应许可证。DCommon 不在默认位置时，设置 `CIDER_DCOMMON_DIR` 和 `CIDER_DCOMMON_LICENSE`。产物和校验文件位于 `build/deb/`。
+
+```bash
+cmake --preset arm64e
+packaging/debian/build.sh
+```
 
 ## 构建
 
@@ -146,7 +176,7 @@ CIDER_DCOMMON_DIR=/path/to/dux-qml-common/DCommon \
 
 显示 macOS 桌面还需要与本机 Qt 版本匹配的 Qt Wayland Compositor。在 Debian 和 Ubuntu 上，对应的软件包为 `qml6-module-qtwayland-compositor`。
 
-第一次打开启动器，请先到「设置」里选好 macOS 根文件系统和刚编译出来的 `cider`。如果你已经有了合并好的 APFS 根目录，直接选它就行。
+第一次打开启动器时，可在「系统库」安装系统。已有合并好的 APFS 根目录时，也可在「设置」直接选择架构、根目录和运行器，无需复制。
 
 回到「启动台」就可以启动 Intel macOS 桌面，或者运行单个程序了。如果点了启动却没看到窗口，先去「调试」看看日志和退出码。这里也可以查看环境信息和管理当前会话。
 
@@ -221,7 +251,7 @@ CIDER_UI_CONFIG=/path/to/config.json ./scripts/cider-ui.sh
 改了哪一部分，就先跑哪一部分的测试。如果你改的是启动器，下面这条命令就可以跑单元测试，连 Qt、图形环境和 macOS 根文件系统都不用准备。
 
 ```bash
-python3 -B -m unittest -v ui/test_launcher.py
+python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py
 ```
 
 如果你改到了 ikernel 或移植层，下面几条命令应该会用得上。各项检查具体做了什么，见[开发文档索引](docs/README.md)。

@@ -77,6 +77,10 @@ class TestPlan(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(classify(path)[:2], expected)
 
+    def test_debian_build_selects_installation_checks(self):
+        self.assertEqual(self.gates('packaging/debian/build.sh'),
+                         dict(fwprep='true', shell='true', host_py='false', ui='true'))
+
     def test_launcher_changes_select_launcher_tests(self):
         for path in ('ui/launcher.py', 'ui/shell.qml', 'ui/DesktopDisplay.qml', 'scripts/cider-ui.sh'):
             with self.subTest(path=path):

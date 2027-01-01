@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Cider Framework
+Comment=Install and run macOS user space on Linux
+Comment[zh_CN]=安装和运行 macOS 用户空间
+Exec=cider-ui
+Icon=cider-framework
+Terminal=false
+Categories=System;
+Actions=Install;Devices;
+
+[Desktop Action Install]
+Name=Install macOS
+Name[zh_CN]=安装 macOS
+Exec=cider-ui --install
+
+[Desktop Action Devices]
+Name=Devices and sharing
+Name[zh_CN]=设备与共享
+Exec=cider-ui --devices

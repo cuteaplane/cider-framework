@@ -8,6 +8,7 @@ on:
       - '.github/workflows/test.yml'
       - 'scripts/**'
       - 'ui/**'
+      - 'packaging/debian/**'
       - 'tools/fwprep/**'
       - 'tests/host/test_gpu_*.py'
       - 'tests/host/test_display_*.py'
@@ -62,6 +63,7 @@ jobs:
             case "$f" in
               .github/workflows/test.yml|scripts/test_ci_plan.py) all ;;
               tools/fwprep/*|scripts/build-fwprep.sh|scripts/test_build_fwprep.py) fwprep=true ;;
+              packaging/debian/*) fwprep=true; shell=true; ui=true ;;
               ui/*|scripts/cider-ui.sh) ui=true ;;
               tests/host/*|gpu/host/*|gpu/sources.lock|gpu/patches/reims-vgpu/*|gpu/env.sh|scripts/gpu-sources.sh) host_py=true ;;
               kernel/*|ports/api/*|ports/upstream/devices/display/*|scripts/*desktop.sh|scripts/restore-dev-env.sh|scripts/*battery.py) host_py=true ;;
@@ -81,7 +83,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Linux shell syntax
         if: needs.plan.outputs.shell == 'true'
-        run: git ls-files -z -- 'scripts/*.sh' 'gpu/*.sh' 'images/linux/*.sh' 'tools/fwprep/*.sh' | xargs -0 -n1 bash -n
+        run: git ls-files -z -- 'scripts/*.sh' 'gpu/*.sh' 'images/linux/*.sh' 'tools/fwprep/*.sh' 'packaging/debian/*.sh' | xargs -0 -n1 bash -n
       - name: Prepare pinned display protocol headers
         if: needs.plan.outputs.host_py == 'true'
         run: scripts/gpu-sources.sh reims-vgpu
@@ -95,7 +97,7 @@ jobs:
           scripts/run-macos27-arm64e-desktop.sh --help
       - name: Launcher Python tests
         if: needs.plan.outputs.ui == 'true'
-        run: python3 -B -m unittest -v ui/test_launcher.py
+        run: python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py
 
   fwprep:
     needs: plan

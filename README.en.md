@@ -28,7 +28,7 @@ Cider is at **alpha 0.2**. We've booted both the Intel and ARM64e macOS desktops
 
 **Intel macOS** is what you get with the default build. We mostly test with macOS 15.8.3 (24H241). We've run Chrome and Ghostty as well as `uname`, `sh` and `cat`. To try it yourself, [build Cider](#building-cider), then [run a command](#running-macos-programs) or use the [launcher](#graphical-launcher) to start the desktop.
 
-**ARM64e macOS** requires [UnRosetta2](docs/unrosetta2.md). We've run `echo`, `uname`, `ls` and `sh` on macOS 27.2.1. The desktop boots too, though it's still too sluggish for everyday use. We're working on it. Use the [standalone script](docs/unrosetta2.md#桌面实验) to try the desktop. For now, the graphical launcher can only run command-line programs in ARM64e mode.
+**ARM64e macOS** requires [UnRosetta2](docs/unrosetta2.md). We've run `echo`, `uname`, `ls` and `sh` on macOS 27.2.1. The desktop boots too, though it's still too sluggish for everyday use. We're working on it. The launcher initially selects CLI mode for ARM64e. Configure a GPU host and matching ARM graphics bundle to try the [experimental desktop](docs/unrosetta2.md#桌面实验).
 
 If your favorite app won't run, please check the [known issues](KNOWN-ISSUES.md) and feel free to open an issue. Some of the linked guides are in Chinese.
 
@@ -57,7 +57,37 @@ We regularly merge changes from iDroid. If a fix belongs upstream, please send t
 
 If you're only running commands, you can skip Qt 6 and Quickshell. Otherwise, check the [launcher dependencies](#graphical-launcher) too.
 
-You'll need to supply the macOS root filesystem yourself. We don't ship macOS images or Apple's proprietary binaries.
+The repository and packages contain no macOS images. Use the launcher to download from Apple or import a system you have permission to use.
+
+## Getting started with a Debian package
+
+On amd64 Linux with Wayland, make sure your APT repositories provide Quickshell, Qt 6 and bubblewrap 0.11 or newer. From a directory containing one Cider package, run the following commands.
+
+```bash
+sudo apt install ./cider-framework_*_amd64.deb
+cider-ui --install
+```
+
+In the system library (系统库), choose a version and click 下载并安装. The launcher downloads a UniversalMac IPSW from Apple, checks its SHA-256 digest, extracts the system and Cryptex volumes, then verifies the version, dyld and shared cache before selecting the new system. Intel uses the x86_64 components in the image. All three installation paths are experimental. Cache and desktop compatibility still need verification for each build.
+
+| System | Guest | Download | Initial mode |
+| --- | --- | --- | --- |
+| 15.6.1 (24G90) | x86_64 | 16.8 GB | Desktop |
+| 26.6.2 (25G83) | x86_64 | 19.8 GB | Desktop |
+| 27.2.1 (26B131) | ARM64e | 25.6 GB | `uname -m` |
+
+Allow around 60 GB per installation on a filesystem supporting Linux permissions, symlinks and extended attributes. The library defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/systems`. Changing location uses a `Cider Systems` subdirectory and leaves the previous library in place. Select the same release again to resume. Successful installation clears its cached download. You can also import [listed IPSWs](ui/releases.json), merged roots and compatible Intel APFS container images (requires FUSE 3). Each installation gets its own directory.
+
+Open Devices (设备与共享) or run `cider-ui --devices` to share a dedicated folder with an Intel guest at `/Users/Shared/Cider`. Sharing defaults to read-only. Write permission also allows deleting host files. Switching systems or restarting the launcher clears the grant. Networking starts disabled. Intel networking and audio need a DNS helper and an audio driver respectively. The ARM64e desktop needs separate GPU components.
+
+### Building a Debian package
+
+In addition to the build requirements below, install Go (see `tools/fwprep/go.mod`), CGO support, zlib development headers and dpkg-dev. Provide DCommon and its license using `CIDER_DCOMMON_DIR` and `CIDER_DCOMMON_LICENSE` if outside the default paths. The package and checksum appear in `build/deb/`.
+
+```bash
+cmake --preset arm64e
+packaging/debian/build.sh
+```
 
 ## Building Cider
 
@@ -146,7 +176,7 @@ You'll need Python 3, Quickshell, Qt 6 Quick Controls, Dialogs, Layouts, Shapes,
 
 To display the macOS desktop, you'll also need Qt Wayland Compositor matching your local Qt version. Debian and Ubuntu package it as `qml6-module-qtwayland-compositor`.
 
-On your first launch, open Settings (设置) and select your macOS root filesystem and the `cider` executable you just built. If you already have a merged APFS root, select it directly.
+Install a system from the library, or select an architecture, existing merged APFS root and runtime directly in Settings (设置) to avoid copying files.
 
 Go back to Launch (启动台) to start the Intel desktop or run a single program. Clicked Start and nothing happened? Check Debug (调试) for logs and exit codes. You can also inspect the environment and manage your session there.
 
@@ -219,7 +249,7 @@ Minimizing the window keeps the macOS session running.
 Start with the tests for whatever you changed. If you worked on the launcher, you can run its unit tests without Qt, a display or a macOS root filesystem.
 
 ```bash
-python3 -B -m unittest -v ui/test_launcher.py
+python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py
 ```
 
 If you touched ikernel or the port, these commands should come in handy. See the [documentation index](docs/README.md) for what each check covers.
