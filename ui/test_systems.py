@@ -172,6 +172,36 @@ class SystemsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 firmware.arguments(tool, "http://example.invalid", path)
 
+    def test_aria_connection_count_follows_cache_volume(self):
+        path = self.base / "drive with spaces" / "image.ipsw"
+        for fs, count in ((b"ntfs3\n", 1), (b"fuseblk", 1), (b"exfat", 1), (b"ext4", 8), (b"btrfs", 8)):
+            with patch.object(firmware.subprocess, "check_output", return_value=fs) as mount:
+                cmd = firmware.arguments("aria2c", self.item["url"], path)
+                self.assertEqual(mount.call_args.args[0][-1], path.parent)
+                self.assertIn(f"--split={count}", cmd)
+                self.assertIn(f"--max-connection-per-server={count}", cmd)
+                self.assertIn("--file-allocation=none", cmd)
+        with patch.object(firmware.subprocess, "check_output", side_effect=FileNotFoundError):
+            self.assertEqual(firmware.aria_connections(path.parent), 1)
+
+    def test_aria_reports_real_bytes_and_speed_even_with_a_large_gap(self):
+        path = self.base / "image.ipsw"
+        path.touch()
+        with path.open("r+b") as image:
+            image.truncate(self.item["filesize"])
+        report = Mock()
+        with patch.object(firmware, "aria_connections", return_value=1), \
+                patch.object(firmware.subprocess, "Popen") as proc:
+            child = proc.return_value.__enter__.return_value
+            child.stdout = [b"[#abc 3500000B/16814137790B(0%) CN:1 DL:2500000B ETA:2h]\n"]
+            child.wait.return_value = 0
+            firmware.transfer(self.item, path, report, "aria2c")
+        line = report.call_args_list[1].args[0]
+        self.assertIn("下载 0.02%", line)
+        self.assertIn("3.5 MB", line)
+        self.assertIn("2.5 MB/s", line)
+        self.assertIn("顺序下载", line)
+
     def test_old_and_segmented_downloads_can_be_discarded(self):
         targets = firmware.files(self.base, self.item)
         for target in targets:

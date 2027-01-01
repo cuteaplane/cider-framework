@@ -41,14 +41,27 @@ def downloaders():
     return [name for name in ("aria2c", "wget", "curl") if shutil.which(name)]
 
 
+def aria_connections(directory):
+    # Even with file-allocation=none, ntfs3 can zero-fill the gap to a
+    # distant piece synchronously. Avoid seeking ahead on such volumes.
+    try:
+        fs = subprocess.check_output(
+            ["findmnt", "--first-only", "--noheadings", "--raw", "--output", "FSTYPE",
+             "--target", directory], stderr=subprocess.DEVNULL, timeout=3).strip()
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return 1
+    return 1 if fs in (b"", b"ntfs", b"ntfs3", b"fuseblk", b"exfat", b"vfat", b"msdos") else 8
+
+
 def arguments(name, url, path):
     if not url.startswith("https://updates.cdn-apple.com/"):
         raise ValueError("Apple 下载地址异常。")
     if name == "aria2c":
+        count = aria_connections(path.parent)
         return [name, "--no-conf", "--continue=true", "--auto-file-renaming=false",
                 "--file-allocation=none", "--auto-save-interval=1", "--check-certificate=true",
-                "--follow-metalink=false", "--follow-torrent=false", "--max-connection-per-server=8",
-                "--split=8", "--min-split-size=16M", "--connect-timeout=20", "--timeout=45",
+                "--follow-metalink=false", "--follow-torrent=false", f"--max-connection-per-server={count}",
+                f"--split={count}", "--min-split-size=16M", "--connect-timeout=20", "--timeout=45",
                 "--max-tries=3", "--retry-wait=2", "--summary-interval=1", "--enable-color=false",
                 "--show-console-readout=false", "--human-readable=false",
                 "--dir=" + str(path.parent), "--out=" + path.name, url]
@@ -64,16 +77,23 @@ def arguments(name, url, path):
 
 def transfer(item, path, report, name):
     total = item["filesize"]
+    command = arguments(name, item["url"], path)
     label = "aria2" if name == "aria2c" else name
+    if "--split=1" in command:
+        label += "（顺序下载）"
 
-    def update(size):
+    def update(size, speed=None):
         if size > total:
             raise ValueError("下载内容超过预期大小，请清除缓存后重试。")
         amount = f"{size / 1e6:.1f} MB" if size < 1e9 else f"{size / 1e9:.2f} GB"
-        report(f"下载 {size * 100 / total:.1f}%   ·   {amount} / {total / 1e9:.2f} GB   ·   {label}")
+        percent = size * 100 / total
+        progress = f"{percent:.2f}" if percent < 1 else f"{percent:.1f}"
+        rate = ""
+        if speed is not None:
+            rate = f" · {speed / 1e6:.1f} MB/s" if speed >= 1e6 else f" · {speed / 1e3:.0f} KB/s"
+        report(f"下载 {progress}%  ·  {amount} / {total / 1e9:.2f} GB{rate}  ·  {label}")
 
     report(f"正在使用 {label} 连接 Apple…")
-    command = arguments(name, item["url"], path)
     output = subprocess.PIPE if name == "aria2c" else subprocess.DEVNULL
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
                           stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL="C")) as child:
@@ -83,7 +103,8 @@ def transfer(item, path, report, name):
                 for line in child.stdout:
                     match = re.search(rb"\[#[a-f0-9]+ (\d+)B/\d+B", line)
                     if match:
-                        update(int(match[1]))
+                        rate = re.search(rb" DL:(\d+)B", line)
+                        update(int(match[1]), int(rate[1]) if rate else None)
             else:
                 while child.poll() is None:
                     try:

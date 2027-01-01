@@ -20,6 +20,19 @@ Item {
     property bool failed: false
     property bool cancelling: false
     property real percent: -1
+    property bool waitingForData: false
+    onActivityChanged: {
+        waitingForData = false;
+        if (activity.startsWith("下载 "))
+            idleTimer.restart();
+        else
+            idleTimer.stop();
+    }
+    Timer {
+        id: idleTimer
+        interval: 10000
+        onTriggered: page.waitingForData = installer.running && !page.cancelling
+    }
     property var tools: []
     property var unfinished: []
     property string currentBuild: ""
@@ -110,7 +123,7 @@ Item {
         id: offer
         heading: "安装 aria2 下载器？"
         message: page.canInstall
-            ? "aria2 可以同时下载多个分片。安装需要系统授权。" +
+            ? "aria2 支持断点续传，会根据磁盘选择下载方式。安装需要系统授权。" +
               (page.fallback ? "也可以直接使用 " + page.fallback + " 下载。" : "")
             : "未找到图形授权工具。可运行 sudo apt install aria2 安装下载器。"
         action: page.canInstall ? "安装并下载" : "知道了"
@@ -245,7 +258,7 @@ Item {
                 Layout.fillWidth: true
                 StyledText { Layout.fillWidth: true; text: "安装 macOS"; font.pixelSize: 24; font.weight: Font.Bold }
                 DIcon { name: "download"; color: Style.primary; size: 18 }
-                Note { Layout.fillWidth: false; text: page.tools.includes("aria2c") ? "aria2 · 多线程" : "下载器 · " + (page.fallback || "待安装") }
+                Note { Layout.fillWidth: false; text: "下载器 · " + (page.tools.includes("aria2c") ? "aria2" : page.fallback || "待安装") }
             }
             Note { text: "从 Apple 下载，自动校验、解包并配置。建议每套预留 60 GB。更换系统库不会移动已安装的系统。" }
             RowLayout {
@@ -325,6 +338,10 @@ Item {
                     text: "取消并删除"; danger: true; variant: "text"
                     onClicked: page.confirmDiscard(page.currentBuild)
                 }
+            }
+            Note {
+                visible: page.waitingForData && installer.running && !page.cancelling
+                text: "进度暂未更新，正在等待磁盘写入或网络响应。暂停后可以继续下载。"
             }
             DLinearProgress {
                 Layout.fillWidth: true
