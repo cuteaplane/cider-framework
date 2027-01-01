@@ -10,6 +10,7 @@
 #include <memory>
 #include <string_view>
 #include <optional>
+#include <unordered_map>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -226,6 +227,34 @@ void OwnedFd::reset(int fd) {
   fd_ = fd;
 }
 
+// Inspired by x86sim/iDroid ddf792f2, bsd_fs.cpp (#45/#46). Here bulk
+// enumeration already has each item's stat and its guest name. Index those
+// pairs directly, without reopening and scanning a large directory on a miss.
+// Like slots_, this belongs to the serialized guest VFS. No global lock or
+// open directory stream is inherited by a fork child. Two bounded generations
+// avoid evicting a whole listing at a single capacity boundary.
+struct Vfs::ListedPaths {
+  struct Key {
+    uint32_t dev;
+    uint64_t ino;
+    bool operator==(const Key&) const = default;
+  };
+  struct Hash {
+    size_t operator()(Key key) const noexcept {
+      return std::hash<uint64_t>{}(key.ino ^ (uint64_t{key.dev} << 32));
+    }
+  };
+  using Index = std::unordered_map<Key, std::string, Hash>;
+  Index recent, previous;
+  void remember(uint32_t dev, uint64_t ino, const std::string& path) {
+    if (recent.size() >= 8192) {
+      previous.clear();
+      previous.swap(recent);
+    }
+    recent.insert_or_assign(Key{dev, ino}, path);
+  }
+};
+
 Vfs::Vfs() = default;
 Vfs::~Vfs() = default;
 
@@ -237,6 +266,7 @@ bool Vfs::init(int root, std::string& error) {
       return false;
     }
   }
+  listed_paths_.reset();
   root_ = root;
   writable_root_ = false;
   driver_hash_type_ = 0;
@@ -1390,6 +1420,18 @@ int Vfs::inode_path(uint32_t dev, uint64_t ino, std::string& path) const {
     return true;
   };
   if (matches(cwd_.get()) && !getcwd(candidate) && select()) return 0;
+  if (listed_paths_) {
+    for (auto* index : {&listed_paths_->recent, &listed_paths_->previous}) {
+      auto it = index->find({dev, ino});
+      if (it == index->end()) continue;
+      // Reopen through the same guest root. Never follow a replacement
+      // symlink, or report a stale name after a rename or mount change.
+      OwnedFd node;
+      if (!pin(it->second, O_NOFOLLOW, true, node) && matches(node.get()) &&
+          !relative_path(node.get(), candidate) && select()) return 0;
+      index->erase(it);
+    }
+  }
   for (int fd = 0; fd < 512; ++fd) {
     const auto* s = lookup(fd);
     if (s && s->kind == Kind::File && matches(s->fd.get()) &&
@@ -2572,6 +2614,10 @@ Result Vfs::getattrlistbulk(int fd, const AttrList& attrs, uint64_t options,
           entry.type == DT_DIR, record);
       if (!bytes) return finish(d::EOVERFLOW_, false);
       if (bytes > cap - used) return finish(d::ERANGE_, false);
+      if (!e && st.st_ino) {
+        if (!listed_paths_) listed_paths_ = std::make_unique<ListedPaths>();
+        listed_paths_->remember(metadata.stat.dev, st.st_ino, path);
+      }
       std::memcpy(out + used, record.bytes.data(), bytes);
       used += bytes;
       ++count;

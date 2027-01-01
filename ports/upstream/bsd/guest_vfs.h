@@ -146,9 +146,8 @@ class Vfs {
   bool register_gpu_driver(int host_fd);
   int check_library_validation(int fd, int64_t slice_offset, std::string& message) const;
   int getpath(int fd, std::string& path) const;
-  // Reverse lookup limited to descriptors currently open in this VFS (plus
-  // the root and current directory). Returns 0 and a guest path on a match,
-  // or ENOENT when the inode is not currently reachable through the VFS.
+  // Resolve open descriptors and recent directory entries in this VFS.
+  // Listed names are hints only and must still identify the same object.
   int inode_path(uint32_t dev, uint64_t ino, std::string& path) const;
   int getcwd(std::string& path) const;
   int chdir(int at, const std::string& name);
@@ -231,6 +230,8 @@ class Vfs {
   cider::upstream::bsd_abi::DescriptorTable<Slot, 512> slots_;
   int (*closing_)(int) = nullptr;
   void (*duplicated_)(int, int) = nullptr;
+  struct ListedPaths;
+  mutable std::unique_ptr<ListedPaths> listed_paths_;
   int root_ = -1;  // borrowed, never closed
   VolumeAttrPack volume_attr_pack_ = nullptr;
   OwnedFd cwd_;

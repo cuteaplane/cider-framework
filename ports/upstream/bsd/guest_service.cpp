@@ -1134,8 +1134,7 @@ struct GuestService::Impl {
       }
       case B_fsgetpath:
       case B_fsgetpath_ext: {
-        // Reverse lookup is limited to descriptors currently open in the
-        // guest VFS (plus its cwd and root); there is no volume-wide walk.
+        // Reverse lookup stays inside this VFS, including its recent listings.
         CopyRange fsid;
         if (!fsid.prepare(g, a[2], 8, Read)) return {.err = d::EFAULT_};
         uint8_t raw[8];

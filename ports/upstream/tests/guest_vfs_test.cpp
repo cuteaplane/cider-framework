@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace b = cider::upstream::bsd;
@@ -143,6 +144,49 @@ void paths_and_directory(b::Vfs& fs) {
   }
   assert(count == bulk.v0 && !fs.close(fd).err);
 }
+void listed_paths() {
+  Fixture f;
+  b::Vfs fs;
+  std::string error;
+  assert(fs.init(f.root.get(), error));
+  for (int i = 0; i < 600; ++i) {
+    auto name = "folder/item" + std::to_string(i);
+    assert(::mkdirat(f.root.get(), name.c_str(), 0700) == 0);
+  }
+  struct stat st{};
+  assert(!fs.stat(d::AT_FDCWD_, "/folder/item17", false, st));
+  auto listing = fs.open(d::AT_FDCWD_, "/folder", d::O_RDONLY_ | d::O_DIRECTORY_);
+  assert(!listing.err);
+  b::AttrList attr{5,0,abi::kReturned | abi::kAttrName,0,0,0,0};
+  std::array<uint8_t,4096> entries{};
+  size_t count = 0, written = 0;
+  for (;;) {
+    auto batch = fs.getattrlistbulk(listing.v0, attr, 0, entries.data(), entries.size(), &written);
+    assert(!batch.err);
+    if (!batch.v0) break;
+    count += batch.v0;
+  }
+  assert(count == 600 && !fs.close(listing.v0).err);
+  std::string path;
+  auto found = [&] {
+    return !fs.inode_path(st.st_dev, st.st_ino, path) && path == "/folder/item17";
+  };
+  assert(fs.inode_path(st.st_dev + 1, st.st_ino, path) == d::ENOENT_);
+  assert(found());
+  const pid_t child = ::fork();
+  assert(child >= 0);
+  if (!child) {
+    ::alarm(3);
+    fs.close_on_fork();
+    ::_exit(found() ? 0 : 1);
+  }
+  int status = 0;
+  assert(::waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  assert(!::renameat(f.root.get(), "folder/item17", f.root.get(), "folder/old"));
+  assert(!::symlinkat("old", f.root.get(), "folder/item17"));
+  assert(fs.inode_path(st.st_dev, st.st_ino, path) == d::ENOENT_);
+}
+
 void private_tmp(b::Vfs& fs, Fixture& f) {
   std::string error;
   assert(fs.enable_writable_tmp(f.scratch.get(), error));
@@ -193,6 +237,7 @@ int main() {
   assert(fs.init(fixture.root.get(), error));
   fd_io(fs);
   paths_and_directory(fs);
+  listed_paths();
   private_tmp(fs, fixture);
   profile_lookup(fs, fixture);
   std::puts("PASS guest-scoped VFS: paths, readonly root, offsets, FD lifecycle, attr ABI, isolated writable tmp");
