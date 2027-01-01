@@ -26,6 +26,8 @@ ShellRoot {
         value: ({
             isLightMode: !shell.dark,
             shapeMorph: true,
+            // DCommon's frame solver needs an optional Quickshell extension.
+            reduceMotion: typeof Quickshell.springFrameCoefficients !== "function",
             springPreset: name => {
                 const spec = Style.springSpecs?.[name] ?? [700, 42];
                 return { stiffness: spec[0], damping: spec[1], mass: 1 };
