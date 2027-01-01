@@ -1101,6 +1101,20 @@ wrap+=(
   --bind "$O/iso-mds" "$R/private/var/db/mds"
   --bind "$O/iso-dslocal" "$R/private/var/db/dslocal"
   --bind "$O/iso-fseventsd" "$R/.fseventsd"
+)
+if [[ -n "${CIDER_SHARE_DIR:-}" ]]; then
+  share="$(realpath -e -- "$CIDER_SHARE_DIR")"
+  target="$O/iso-Users/Shared/Cider"
+  if [[ ! -d "$share" || "$share" == / || "$share" == "$HOME" ||
+        -L "$O/iso-Users" || -L "$O/iso-Users/Shared" || -L "$target" ]]; then
+    echo "ERROR: invalid Cider shared directory" >&2
+    exit 2
+  fi
+  mount_flag=--ro-bind
+  if [[ "${CIDER_SHARE_WRITE:-0}" == 1 ]]; then mount_flag=--bind; fi
+  wrap+=("$mount_flag" "$share" "$R/Users/Shared/Cider")
+fi
+wrap+=(
   --clearenv
   --setenv PATH /usr/bin:/bin
   --chdir "$S"

@@ -70,6 +70,45 @@ class LauncherTest(unittest.TestCase):
         env = {"PATH": str(self.tmp / "bin"), "CIDER_STAGE_DIR": str(self.tmp / "stage")}
         return cfg, env, repo, panel, audio_bin
 
+    def test_share_is_explicit_and_intel_only(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        share = self.tmp / "shared folder"
+        share.mkdir()
+        env.update(CIDER_SHARE_DIR=str(share), CIDER_SHARE_WRITE="1")
+        self.assertNotIn("CIDER_SHARE_DIR", launcher.prepare(cfg, env, repo)[3])
+        for writable in (False, True):
+            config = dict(cfg, shareDir=str(share), shareWritable=writable)
+            issues, _, _, child = launcher.prepare(config, env, repo)
+            self.assertFalse(issues)
+            self.assertEqual(child["CIDER_SHARE_WRITE"], "1" if writable else "0")
+            issues, _, cmd, _ = launcher.prepare(dict(config, mode="cli"), env, repo)
+            self.assertFalse(issues)
+            target = cmd.index("/run/cider-cli/root/Users/Shared/Cider")
+            self.assertEqual(cmd[target - 2:target], ["--bind" if writable else "--ro-bind", str(share)])
+        for opts in (dict(shareDir=str(self.root)), dict(shareDir=str(self.tmp)),
+                     dict(shareDir=str(share), arch="arm64e"), dict(shareDir=str(Path.home()))):
+            issues, _, cmd, _ = launcher.prepare(dict(cfg, **opts), env, repo)
+            self.assertTrue(issues)
+            self.assertIsNone(cmd)
+
+    def test_arm_desktop_uses_cryptex_and_own_overlay(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        cfg.update(arch="arm64e", graphics="direct", network=True)
+        (self.root / "System/Library/dyld").rmdir()
+        (self.root / "System/Cryptexes/OS/System/Library/dyld").mkdir(parents=True)
+        script = write_executable(repo / "scripts/run-macos27-arm64e-desktop.sh")
+        self.assertTrue(launcher.prepare(cfg, env, repo)[0])
+        bundle = self.tmp / "reims-graphics.bundle"
+        write_executable(bundle / "Contents/MacOS/reims-graphics")
+        env.update(CIDER_GPU_HOST=str(write_executable(self.tmp / "host")), CIDER_GPU_BUNDLE=str(bundle))
+        issues, _, cmd, child = launcher.prepare(cfg, env, repo)
+        self.assertFalse(issues)
+        self.assertEqual(cmd[0], str(script))
+        self.assertIn("--gpu-direct", cmd)
+        self.assertIn("--net", cmd)
+        self.assertEqual(child["CIDER_ARM64E_BUNDLE"], str(bundle))
+        self.assertNotIn("CIDER_STATE_DIR", child)
+
     def test_ui_selects_local_preset_and_respects_explicit_paths(self):
         repo = self.tmp / "test repo"
         script = repo / "scripts/cider-ui.sh"

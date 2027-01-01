@@ -1,0 +1,26 @@
+[
+  {
+    "version": "15.6.1",
+    "buildid": "24G90",
+    "url": "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-10809/CFD6DD38-DAF0-40DA-854F-31AAD1294C6F/UniversalMac_15.6.1_24G90_Restore.ipsw",
+    "filesize": 16814137790,
+    "sha256sum": "3d87686b691ac765eb6a6b3082b2334e2af9710096a00432dd519af89ff2ea78",
+    "arch": "x86_64"
+  },
+  {
+    "version": "26.6.2",
+    "buildid": "25G83",
+    "url": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+    "filesize": 19772231540,
+    "sha256sum": "885503b7f4b06609e9a512f2befd40f59730640a3f1233e3892d60affdd51c95",
+    "arch": "x86_64"
+  },
+  {
+    "version": "27.2.1",
+    "buildid": "26B131",
+    "url": "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw",
+    "filesize": 25595954706,
+    "sha256sum": "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f",
+    "arch": "arm64e"
+  }
+]

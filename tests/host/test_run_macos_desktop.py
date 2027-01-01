@@ -447,6 +447,17 @@ sys.exit(0)
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_share_is_read_only_until_explicitly_writable(self):
+        folder = self.root / "shared folder"
+        folder.mkdir()
+        for writable, flag in (("0", "--ro-bind"), ("1", "--bind")):
+            result = self.run_launcher(env={"CIDER_SHARE_DIR": folder, "CIDER_SHARE_WRITE": writable})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call, _ = self.cider_call()
+            at = call.index(str(folder))
+            self.assertEqual(call[at - 1], flag)
+            self.assertTrue(call[at + 1].endswith("/root/Users/Shared/Cider"))
+
     def test_default_invocation_keeps_original_geometry_and_no_optional_services(self):
         result = self.run_launcher(env={"MOCK_EXPECT_FILES": "panel.args"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

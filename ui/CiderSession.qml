@@ -10,6 +10,8 @@ Scope {
 
     signal navigate(int page, int section)
     function home() { navigate(0, 0); }
+    function systems() { navigate(3, 0); }
+    function devices() { navigate(4, 0); }
     function environment() { navigate(1, 0); }
     function desktop() { navigate(1, 1); }
     function debug() { navigate(2, 0); }
@@ -24,7 +26,30 @@ Scope {
     readonly property alias config: options
     readonly property alias logs: output
     readonly property bool running: process.running
+    property bool installing: false
     property bool stopping: false
+    function selectArchitecture(arch) {
+        options.shareDir = "";
+        options.shareWritable = false;
+        options.arch = arch;
+        options.profile = arch === "x86_64" ? "MacBookPro16,2" : "";
+        options.seedDir = "";
+        options.audio = false;
+        options.battery = false;
+        options.network = false;
+        options.graphics = arch === "arm64e" ? "direct" : "panel";
+        options.mode = arch === "arm64e" ? "cli" : "desktop";
+    }
+    function selectSystem(item) {
+        if (running) return;
+        selectArchitecture(item.arch);
+        options.rootDir = item.root;
+        options.stateDir = item.state;
+        options.mode = item.arch === "x86_64" && item.desktop ? "desktop" : "cli";
+        options.command = "/usr/bin/uname -m";
+        check();
+        home();
+    }
     property bool checking: true
     property var issues: []
     property string preview: ""
@@ -52,6 +77,7 @@ Scope {
         : checking ? "正在检查" : ready ? "准备就绪" : "待配置"
     readonly property string repo: Quickshell.env("CIDER_UI_REPO")
     readonly property string request: JSON.stringify({
+        arch: options.arch, shareDir: options.shareDir, shareWritable: options.shareWritable,
         mode: options.mode, rootDir: options.rootDir, runner: options.runner,
         stateDir: options.stateDir, command: options.command, resolution: options.resolution,
         graphics: options.graphics, audio: options.audio, network: options.network, battery: options.battery,
@@ -61,6 +87,7 @@ Scope {
         renderScale: options.renderScale
     })
     onRequestChanged: check()
+    property bool firstCheck: true
     property bool startDesktop: Quickshell.env("CIDER_UI_START_DESKTOP") === "1"
     // Preferences also loads in Component.onCompleted. Defer the explicit
     // desktop selection until all children have restored their saved values.
@@ -72,6 +99,10 @@ Scope {
 
     QtObject {
         id: options
+        property string arch: "x86_64"
+        property string libraryDir: ""
+        property string shareDir: ""
+        property bool shareWritable: false
         property string mode: "desktop"
         property string rootDir: Quickshell.env("CIDER_FULLROOT") || "/tmp/mnt/fullroot"
         property string runner: Quickshell.env("CIDER_BIN")
@@ -147,6 +178,14 @@ Scope {
                 root.restoreDevice = "";
             }
             root.checking = false;
+            if (root.firstCheck && !root.startDesktop) {
+                if (Quickshell.env("CIDER_UI_PAGE") === "devices")
+                    root.devices();
+                else if (Quickshell.env("CIDER_UI_PAGE") === "systems" ||
+                         (!root.ready && !root.restoreDevice && root.facts.guest === "未识别"))
+                    root.systems();
+            }
+            root.firstCheck = false;
             if (root.startDesktop) {
                 root.startDesktop = false;
                 if (!root.configError && options.mode === "desktop" && (root.ready || root.restoreDevice))
@@ -166,7 +205,7 @@ Scope {
     }
 
     function start() {
-        if (running || checking || (!ready && !restoreDevice))
+        if (running || installing || checking || (!ready && !restoreDevice))
             return;
         output.clear();
         lastMode = options.mode;
