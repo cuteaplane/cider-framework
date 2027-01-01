@@ -64,22 +64,49 @@ def cadence(stamps, start, end):
                 trailing_ms=(end-times[-1])/1e6 if times else None)
 
 
-def report(session, start, end):
+def completion_gaps(done):
+    # Compare consecutive confirmed frames in completion order. A longer
+    # swap interval is evidence of uneven delivery to the host, but cannot
+    # distinguish guest CPU time, earlier GPU work and backpressure.
+    valid = long = slow_swap = 0
+    for prev, cur in zip(done, done[1:]):
+        if cur["end_ns"] - prev["end_ns"] <= 25_000_000:
+            continue
+        long += 1
+        if not (0 < prev["swap_ns"] <= prev["start_ns"] and
+                prev["swap_ns"] < cur["swap_ns"] <= cur["start_ns"]):
+            continue
+        valid += 1
+        slow_swap += cur["swap_ns"] - prev["swap_ns"] > 25_000_000
+    return dict(over_25ms=long, ordered_swap_pairs=valid, swap_also_over_25ms=slow_swap)
+
+
+def report(session, start, end, *, timeline=False):
     with (session/"logs"/"gpu-host.log").open(errors="replace") as stream:
         frames, records, inputs = gpu.read_log(stream, start, end)
+    frames = [f for f in frames if f["op"] == "present"]
     stats = gpu.summarize(frames, records, start, end, inputs)
-    done = [f for f in frames if f["op"] == "present" and f["surface"] and gpu.confirmed(f)]
-    submitted = [f["swap_ns"] for f in frames if f["op"] == "present" and f["surface"]
+    done = [f for f in frames if f["surface"] and gpu.confirmed(f)]
+    submitted = [f["swap_ns"] for f in frames if f["surface"]
                  and 0 < f["swap_ns"] <= f["start_ns"]]
     # Select both stages by the same request end. Keep in-flight jobs at
     # the bounds out of the interval distribution, including unmatched swaps.
     submitted.sort()
-    return dict(start_ns=start, end_ns=end, seconds=(end-start)/1e9,
+    data = dict(start_ns=start, end_ns=end, seconds=(end-start)/1e9,
                 submit_interval_ms=gpu.distribution(b-a for a, b in zip(submitted, submitted[1:])),
                 host_completion=cadence((f["end_ns"] for f in done), start, end),
+                long_gaps=completion_gaps(done),
                 outcomes=stats["outcomes"], log=records,
                 stage_ms={k: v for k, v in stats["confirmed_ms"].items() if v["n"]},
                 note="GPU host confirmations only. No inference of distinct pixels or scanout.")
+    if timeline:
+        fields = ("seq", "swap_id", "surface", "state", "result", "swap_ns", *gpu.STAMPS)
+        data["timeline"] = [
+            dict({key: frame[key] for key in fields},
+                 counted=bool(frame["surface"] and gpu.confirmed(frame)))
+            for frame in frames
+        ]
+    return data
 
 
 def main():
@@ -88,6 +115,8 @@ def main():
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--start-ns", type=int)
     parser.add_argument("--end-ns", type=int)
+    parser.add_argument("--timeline", action="store_true",
+                        help="include every present request and its monotonic stage timestamps")
     args = parser.parse_args()
     start, end = args.start_ns, args.end_ns
     before = None
@@ -103,7 +132,7 @@ def main():
             after = sud.read_bytes()
     elif start is None or end is None or start < 0 or start >= end:
         parser.error("provide --seconds or an ordered pair of monotonic bounds")
-    data = report(args.session, start, end)
+    data = report(args.session, start, end, timeline=args.timeline)
     if before is not None:
         data["sud"] = sud_delta(before, after, data["seconds"])
     print(json.dumps(data, indent=2))

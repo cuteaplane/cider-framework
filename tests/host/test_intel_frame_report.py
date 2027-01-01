@@ -47,3 +47,15 @@ class IntelReportTest(unittest.TestCase):
             r = intel.report(session, 0, 100)
             self.assertEqual(r["host_completion"]["count"], 1)
             self.assertEqual(r["log"]["requests"], 3)
+            self.assertNotIn("timeline", r)
+            trace = intel.report(session, 0, 100, timeline=True)["timeline"]
+            self.assertEqual([f["counted"] for f in trace], [False, False, True])
+            self.assertEqual(trace[-1]["end_ns"], 11)
+
+    def test_completion_gaps_require_ordered_swaps(self):
+        def frame(swap, end):
+            return dict(swap_ns=swap*10**6, start_ns=(end-1)*10**6, end_ns=end*10**6)
+        frames = [frame(10, 15), frame(35, 41), frame(70, 75), frame(69, 105),
+                  frame(0, 140), frame(157, 165)]
+        self.assertEqual(intel.completion_gaps(frames),
+                         dict(over_25ms=4, ordered_swap_pairs=2, swap_also_over_25ms=1))
