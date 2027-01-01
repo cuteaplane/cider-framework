@@ -275,8 +275,16 @@ PY
 fi
 
 unset CIDER_STATE_DIR
+RESOURCE_PID=""
 cleanup() {
   local rc=$?
+  if [[ -n "$RESOURCE_PID" ]]; then
+    # A desktop can outlive the worker by hours. Its PID may be reused.
+    if jobs -pr | grep -Fxq "$RESOURCE_PID"; then
+      kill "$RESOURCE_PID" 2>/dev/null || true
+    fi
+    wait "$RESOURCE_PID" 2>/dev/null || true
+  fi
   if [[ -n "${GPU_PID:-}" ]] && kill -0 "$GPU_PID" 2>/dev/null; then
     kill "$GPU_PID" 2>/dev/null || true
     wait "$GPU_PID" 2>/dev/null || true
@@ -285,6 +293,15 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+
+# Use the read-only firmware path only, never an earlier session's upperdir.
+# The guest still resolves its own files after overlay copy-up.
+if [[ -n "${CIDER_ARM64_RESOURCE_PLAN:-}" ]]; then
+  python3 -I -B "$REPO_ROOT/scripts/unrosetta2-resources.py" "$ROOT" "$CIDER_ARM64_RESOURCE_PLAN" \
+    >"$STATE/logs/resources.log" 2>&1 &
+  RESOURCE_PID=$!
+  unset CIDER_ARM64_RESOURCE_PLAN
+fi
 
 gpu_args=()
 if [[ "$ENABLE_GPU" == "1" ]]; then
@@ -352,6 +369,7 @@ wrap+=(
   --setenv HOME /var/root
   --setenv TMPDIR "$STATE/tmp"
   --setenv CIDER_ARM64E_WRITABLE_ROOT 1
+  --setenv CIDER_ARM64E_OVERLAY "$OVERLAY_ROOT"
 )
 # Give the VM the original cache directory as a possible snapshot source.
 # The overlay stays writable. File names alone never authorize reuse.

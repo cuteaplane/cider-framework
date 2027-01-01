@@ -1312,6 +1312,39 @@ bsd::Result call_sysctl(Guest& guest, uint64_t oldp_addr, uint64_t oldlenp_addr,
   return {.err = err};
 }
 
+// x86Sim 30b7e3bc services/prefetch.rs records mapped files in first-touch
+// order. Our private snapshots are anonymous by then, so ask the VFS while
+// the guest descriptor still names the source. No guest buffer is inspected.
+void record_resource_mapping(const uint64_t* args) {
+  static const bool enabled = [] {
+    const char* value = std::getenv("CIDER_ARM64_RECORD_RESOURCES");
+    return value && !std::strcmp(value, "1");
+  }();
+  if (!enabled || args[5] || args[2] != Read || !args[1] || args[1] > (1u << 20) ||
+      (args[3] & idroid::darwin::MAP_ANON_)) return;
+  auto* vfs = g_services && g_services->bsd_service
+                  ? g_services->bsd_service->vfs_for_exec() : nullptr;
+  const int fd = vfs ? vfs->host_fd_of_guest(static_cast<int>(args[4])) : -1;
+  const char* root = std::getenv("CIDER_ARM64E_OVERLAY");
+  if (fd < 0 || !root || *root != '/') return;
+  struct stat st{};
+  if (::fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      uint64_t(st.st_size) > args[1]) return;
+  char link[64], path[4096];
+  std::snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  const auto n = ::readlink(link, path, sizeof path);
+  if (n <= 0 || n >= ssize_t(sizeof path)) return;
+  std::string_view name(path, n);
+  if (!name.starts_with(root)) return;
+  name.remove_prefix(std::strlen(root));
+  if (!name.starts_with("/System/") || name.size() > 1024 ||
+      name.find("/Resources/") == std::string_view::npos ||
+      std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+    return;
+  name.remove_prefix(1);
+  std::fprintf(stderr, "resource-v1 %ld %.*s\n", st.st_size, int(name.size()), name.data());
+}
+
 bsd::Result shared_file_mmap(Guest& guest, const uint64_t* a) {
   namespace d = idroid::darwin;
   namespace api = cider::api;
@@ -2873,6 +2906,7 @@ void dispatch(Guest& guest, Trap& trap) {
                  static_cast<unsigned long>(guest.pid), static_cast<unsigned long>(number),
                  static_cast<int32_t>(args[0]), number == gen::B_kill ? int(args[1]) : 0,
                  result.err);
+  if (number == gen::B_mmap && !result.err) record_resource_mapping(args);
   const api::TrapResult completion = result.err ?
       api::TrapResult::fail(result.err) : api::TrapResult::ok(result.v0, result.v1);
   if (contract::encode_bsd_return(trap, completion) != api::ExecStatus::ok) {
