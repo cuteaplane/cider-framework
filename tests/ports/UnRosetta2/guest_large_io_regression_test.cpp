@@ -39,6 +39,16 @@ unsigned checks=0;
 static unsigned host_sync_calls;
 extern "C" void sync() noexcept { ++host_sync_calls; }
 
+// Observe the actual Linux calls and model a backing store declining hints.
+struct Hint { int fd; off_t offset, length; int advice; };
+static std::array<Hint,32> hints;
+static size_t hinted;
+extern "C" int posix_fadvise(int fd,off_t offset,off_t length,int advice) noexcept {
+  if(hinted>=hints.size()) std::abort();
+  hints[hinted++]={fd,offset,length,advice};
+  return ENOSYS;
+}
+
 void check(bool ok,const char* operation,int line) {
   ++checks;
   if(!ok) {std::fprintf(stderr,"FAIL line %d: %s\n",line,operation); std::abort();}
@@ -168,6 +178,47 @@ void sync_scope(Service& s) {
   s.close(fd);
   ERR(s.call(B_fsync,{fd}),d::EBADF_);
   ERR(s.call(B_fdatasync,{fd}),d::EBADF_);
+}
+
+void read_advice(Service& s,Memory& m) {
+  auto fd=s.open("/sample",d::O_RDONLY_);
+  s.seek(fd,37);
+  const auto arg=Base+Block-8; // both ABI structures cross the fixture boundary
+  struct {int64_t offset;int32_t count,reserved;} ra{17,2*MiB,0};
+  m.put(arg,{reinterpret_cast<const uint8_t*>(&ra),sizeof ra});
+  OK(s.call(B_fcntl,{fd,44,arg}),0);
+  CHECK(hinted==2 && hints[0].offset==17 && hints[0].length==MiB);
+  CHECK(hints[1].offset==MiB+17 && hints[1].length==CacheLike+1024-MiB-17);
+  CHECK(hints[0].fd==s.core.vfs_for_exec()->host_fd_of_guest(fd));
+  CHECK(hints[0].advice==POSIX_FADV_WILLNEED && hints[1].advice==POSIX_FADV_WILLNEED);
+  OK(s.call(B_fcntl,{fd,45,0}),0);
+  OK(s.call(B_fcntl,{fd,45,1}),0);
+  CHECK(hinted==4 && hints[2].advice==POSIX_FADV_RANDOM && hints[3].advice==POSIX_FADV_NORMAL);
+  ra.count=-1;
+  m.put(arg,{reinterpret_cast<const uint8_t*>(&ra),sizeof ra});
+  ERR(s.call(B_fcntl,{fd,44,arg}),d::EINVAL_);
+  ERR(s.call(B_fcntl,{fd,101,0}),d::EFAULT_);
+  s.position(fd,37);
+  s.close(fd);
+  ERR(s.call(B_fcntl,{fd,101,0}),d::EBADF_);
+  fd=s.open("/",d::O_RDONLY_);
+  ERR(s.call(B_fcntl,{fd,44,0}),d::EINVAL_);
+  ERR(s.call(B_fcntl,{fd,101,0}),d::EINVAL_);
+  s.close(fd);
+  CHECK(hinted==4);
+  fd=s.open("/tmp/advice",d::O_RDWR_|d::O_CREAT_|d::O_EXCL_);
+  OK(s.call(B_ftruncate,{fd,Cap+Extra}),0);
+  struct {uint32_t flags,reserved;int64_t offset,length;} sr{0,0,1,INT64_MAX};
+  m.put(arg,{reinterpret_cast<const uint8_t*>(&sr),sizeof sr});
+  OK(s.call(B_fcntl_nocancel,{fd,101,arg}),0);
+  CHECK(hinted==20);
+  for(size_t i=0;i<16;++i)
+    CHECK(hints[4+i].offset==off_t(i*MiB+1) && hints[4+i].length==MiB);
+  sr.offset=INT64_MAX;
+  m.put(arg,{reinterpret_cast<const uint8_t*>(&sr),sizeof sr});
+  OK(s.call(B_fcntl,{fd,101,arg}),0);
+  CHECK(hinted==20);
+  s.close(fd);
 }
 
 void source_reads(Service& s,Memory& m,Root& root,Bytes sample) {
@@ -300,6 +351,7 @@ int main(){
   auto data=pattern(Cap+Extra);const auto sample=Bytes(data).first(CacheLike+1024);
   {Root root(sample);Memory m;Service s(m,root);
    sync_scope(s);
+   read_advice(s,m);
    source_reads(s,m,root,sample);read_write_and_position(s,m,root,data);append(s,m,root,data);
    safe_error_paths(s,m,root,data);bounded_request(s,m,root,data);perf(s,m,root,data);
    root.verify(root.root.get(),"sample",sample);}

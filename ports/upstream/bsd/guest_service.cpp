@@ -7,6 +7,7 @@
 #include "ipc.h"
 #include "path.h"
 #include "proc.h"
+#include "readahead.h"
 #include "sem.h"
 #include "shm.h"
 #include "signals.h"
@@ -1009,21 +1010,47 @@ struct GuestService::Impl {
           }
           return {};
         }
-        if (op == 44) {  // F_RDADVISE: copy and validate struct radvisory.
+        if (op == 44 || op == 101) {  // F_RDADVISE / F_SPECULATIVE_READ
           // XNU validates the descriptor before touching the user pointer;
           // this also preserves EBADF for pipes and sockets.
           if (Result checked = fs.control(fd, op, 0); checked.err) return checked;
-          struct DarwinRadvisory {
-            int64_t ra_offset;
-            int32_t ra_count;
-            int32_t reserved;
-          } advice{};
-          static_assert(sizeof(DarwinRadvisory) == 16);
-          if (Result copied = read_guest_bytes(g, a[2], &advice, sizeof advice);
-              copied.err)
-            return copied;
-          if (advice.ra_offset < 0 || advice.ra_count < 0)
-            return {.err = d::EINVAL_};
+          const int host = fs.host_fd_of_guest(fd);
+          struct stat st{};
+          if (::fstat(host, &st)) return {.err = d::err(errno)};
+          if (S_ISDIR(st.st_mode)) return {.err = d::EINVAL_};
+          int64_t offset, count;
+          if (op == 44) {
+            struct { int64_t offset; int32_t count, reserved; } ra{};
+            static_assert(sizeof ra == 16);
+            if (auto r = read_guest_bytes(g, a[2], &ra, sizeof ra); r.err) return r;
+            offset = ra.offset;
+            count = ra.count;
+          } else {
+            struct { uint32_t flags, reserved; int64_t offset, length; } sr{};
+            static_assert(sizeof sr == 24);
+            if (auto r = read_guest_bytes(g, a[2], &sr, sizeof sr); r.err) return r;
+            offset = sr.offset;
+            count = sr.length;
+          }
+          if (offset < 0 || count < 0) return {.err = d::EINVAL_};
+          // x86Sim/iDroid ddf792f2 bsd.cpp. Keep the Cider guest copy checks
+          // above and never use a guest descriptor as a Linux descriptor.
+          const auto flags = fs.control(fd, 3 /* F_GETFL */, 0);
+          if (S_ISREG(st.st_mode) && offset < st.st_size && count &&
+              !flags.err && !(flags.v0 & d::O_SEARCH_) &&
+              (flags.v0 & d::O_ACCMODE_) != d::O_WRONLY_) {
+            // Subtract before clipping: offset + count need not fit off_t.
+            uint64_t accepted = 0;
+            idroid::readahead::advise_willneed_chunked(
+                offset, std::min<int64_t>(count, st.st_size - offset),
+                idroid::readahead::kMaxGuestMadvWillneed,
+                [&](uint64_t off, uint64_t n) {
+                  if (!::posix_fadvise(host, off, n, POSIX_FADV_WILLNEED)) accepted += n;
+                });
+            if (std::getenv("UNROSETTA2_TRACE_MAP"))
+              std::fprintf(stderr, "file-advice: host=%d op=%d requested=%ld accepted=%lu\n",
+                           getpid(), op, count, accepted);
+          }
           return {};
         }
         return fs.control(fd, op, a[2]);

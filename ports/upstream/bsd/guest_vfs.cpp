@@ -1756,13 +1756,19 @@ Result Vfs::control(int fd, int op, uint64_t arg) {
       return {};
     case 3: return {.v0 = s.flags};
     case 44:   // F_RDADVISE: validated and consumed by GuestService.
+    case 101:  // F_SPECULATIVE_READ
     case 45:   // F_RDAHEAD
     case 48:   // F_NOCACHE
     case 55:   // F_GLOBAL_NOCACHE
-      // XNU applies these advisory controls to vnode descriptors only. The
-      // host view intentionally remains unchanged; the hint is still accepted
-      // so callers do not depend on an implementation-specific cache policy.
+      // Apply read policy only to this open file description. Never evict
+      // unrelated host readers' cached pages for Darwin's no-cache controls.
       if (s.kind != Kind::File || s.socket) return {.err = d::EBADF_};
+      if (op == 45 && !(s.flags & d::O_SEARCH_) &&
+          (s.flags & d::O_ACCMODE_) != d::O_WRONLY_) {
+        struct stat st{};
+        if (!::fstat(s.fd.get(), &st) && S_ISREG(st.st_mode))
+          (void)::posix_fadvise(s.fd.get(), 0, 0, arg ? POSIX_FADV_NORMAL : POSIX_FADV_RANDOM);
+      }
       return {};
     case 63: return {.v0 = 4};  // F_GETPROTECTIONCLASS: class D (NSFileProtectionNone)
     case 64:  // F_SETPROTECTIONCLASS
