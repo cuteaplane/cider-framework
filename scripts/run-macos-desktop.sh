@@ -58,6 +58,7 @@ GPU_HOST="${CIDER_GPU_HOST:-$gpu_dir/bin/gpu-host}"
 GPU_BUNDLE="${CIDER_GPU_BUNDLE:-$gpu_dir/reims-graphics.bundle}"
 GPU_SURFACE_RAM="${CIDER_GPU_SURFACE_RAM:-512}"
 GPU_VERBOSE="${CIDER_GPU_VERBOSE:-0}"
+TRACE_FRAMES=0
 REFRESH_HZ="${CIDER_REFRESH_HZ:-}"
 refresh_explicit=0
 if [[ -n "$REFRESH_HZ" ]]; then refresh_explicit=1; fi
@@ -98,6 +99,7 @@ while (($#)); do
     --fresh) FRESH=1; shift ;;
     --gpu) ENABLE_GPU=1; shift ;;
     --gpu-direct) ENABLE_GPU=1; ENABLE_GPU_DIRECT=1; shift ;;
+    --trace-frames) TRACE_FRAMES=1; shift ;;
     --3k60) DIRECT_3K60=1; shift ;;
     --audio) ENABLE_AUDIO=1; shift ;;
     --battery) ENABLE_BATTERY=1; shift ;;
@@ -127,11 +129,13 @@ while (($#)); do
       ;;
     --net) ENABLE_NET=1; shift ;;
     -h|--help)
-      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--gpu-direct] [--3k60] [--refresh-hz HZ] [--audio] [--battery] [--profile 预设] [--seed 目录] [--net]"
+      echo "用法: $0 [--state-dir 目录] [--fresh] [--gpu] [--gpu-direct] [--trace-frames] [--3k60] [--refresh-hz HZ] [--audio] [--battery] [--profile 预设] [--seed 目录] [--net]"
       echo "状态目录默认由 CIDER_STATE_DIR 指定，否则为 CIDER_STAGE_DIR/state。"
       echo "--fresh 清除该目录内由本脚本管理的持久状态。"
       echo "--gpu   启用桌面 Linux Vulkan 1.4 硬件 GPU 加速（等价于 CIDER_GPU=1）。"
       echo "--gpu-direct 启用 GPU 加速并由 gpu-host 直接打开 Wayland/Vulkan 窗口（不启动 cider-panel-wayland；等价于 CIDER_GPU=1 CIDER_GPU_DIRECT=1）。"
+      echo "--trace-frames 记录 GPU 逐帧时间戳和 DisplayPipe 统计到 logs/gpu-host.log 与 logs/boot.err。用 CIDER_KEEP_SESSION=1 在退出后保留日志。"
+      echo "        CIDER_TRACE_SUD=1 额外统计 WindowServer 和 Finder 的陷入次数与分派耗时，写入会话目录下的 sud.bin。"
       echo "--3k60  一键 3K 60 直出验收入口：等价于 --gpu-direct 且默认 2880x1800、刷新率目标 60 Hz（不保证实测帧率）。"
       echo "        CIDER_WIDTH/CIDER_HEIGHT（如 3072x1920）与 --refresh-hz/CIDER_REFRESH_HZ 可覆盖预设；"
       echo "        CIDER_FPS_FILE 指定实时上屏 FPS 文件，未指定时写入本次会话日志 fps.txt。"
@@ -156,6 +160,10 @@ if [[ "$DIRECT_3K60" == "1" ]]; then
   [[ "$width_explicit" == "1" ]] || WIDTH=2880
   [[ "$height_explicit" == "1" ]] || HEIGHT=1800
   [[ "$refresh_explicit" == "1" ]] || REFRESH_HZ=60
+fi
+if [[ "$TRACE_FRAMES" == 1 && "$ENABLE_GPU" != 1 ]]; then
+  echo "ERROR: --trace-frames 需要 --gpu、--gpu-direct 或 --3k60" >&2
+  exit 2
 fi
 if [[ -z "$WIDTH" ]]; then WIDTH=1440; fi
 if [[ -z "$HEIGHT" ]]; then HEIGHT=900; fi
@@ -1103,6 +1111,11 @@ wrap+=(
   --bind "$O/iso-fseventsd" "$R/.fseventsd"
   --clearenv
   --setenv PATH /usr/bin:/bin
+)
+if [[ "${CIDER_TRACE_SUD:-0}" == 1 ]]; then
+  wrap+=(--setenv CIDER_TRACE_SUD 1)
+fi
+wrap+=(
   --chdir "$S"
   --
 )
@@ -1324,6 +1337,9 @@ fi
 gpu_args=()
 if [[ "$ENABLE_GPU" == "1" ]]; then
   gpu_host_args=(--guest-arch x86_64 --surface-ram "$GPU_SURFACE_RAM")
+  if [[ "$TRACE_FRAMES" == 1 ]]; then
+    gpu_host_args+=(--trace-frames)
+  fi
   if [[ "$GPU_VERBOSE" == "1" ]]; then
     gpu_host_args=(-v "${gpu_host_args[@]}")
   fi
@@ -1345,6 +1361,9 @@ if [[ "$ENABLE_GPU" == "1" ]]; then
     exit 1
   }
   gpu_args=(--gpu "$S/sockets/gpu.sock")
+  if [[ "$TRACE_FRAMES" == 1 ]]; then
+    gpu_args+=(--log frames)
+  fi
 fi
 
 refresh_args=()
