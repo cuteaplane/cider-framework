@@ -942,7 +942,7 @@ int boot_main(const cider::runner::CliOptions& options) {
       close(fd);
     }
     if (map == MAP_FAILED) {
-      std::fprintf(stderr, "cider: cannot create SUD counters at %s\n", path.c_str());
+      idroid::logf("cider: cannot create SUD counters at %s", path.c_str());
       return cider::runner::kExitExecutionError;
     }
     counters = new (map) Counters{};
@@ -979,10 +979,10 @@ int boot_main(const cider::runner::CliOptions& options) {
     auto& topo = idroid::cpu_topo::g_info;
     if (cider::upstream::boot::linux_hybrid_masks(topo)) {
       idroid::proc::g_p_core_programs = "WindowServer";
-      std::fprintf(stderr, "cider: hybrid PMUs (%d P, %d E), requesting WindowServer on P cores\n",
+      idroid::logf("cider: hybrid PMUs (%d P, %d E), requesting WindowServer on P cores",
                    topo.p_cpus, topo.e_cpus);
     } else {
-      std::fprintf(stderr, "cider: incomplete hybrid CPU masks, keeping default scheduling\n");
+      idroid::logf("cider: incomplete hybrid CPU masks, keeping default scheduling");
     }
   }
   idroid::shm::init();
