@@ -998,6 +998,9 @@ wrap+=(
   --bind "$STATE_DIR" "$STATE_DIR"
 )
 
+# Match fwprep's APFS Data resolver for SetupAssistant on a synthetic root.
+mkdir -m755 "$R/.resolve"
+ln -s .. "$R/.resolve/33"
 ln -sfn private/etc "$R/etc"
 ln -sfn private/var "$R/var"
 ln -sfn private/tmp "$R/tmp"
@@ -1304,8 +1307,10 @@ if os.path.exists(sv_path):
     except Exception:
         pass
 setup_done = os.path.join(root, 'private/var/db/.AppleSetupDone')
-if not os.path.exists(setup_done):
+if not os.path.lexists(setup_done):
     open(setup_done, 'wb').close()
+if not os.path.islink(setup_done):
+    os.chmod(setup_done, 0o644, follow_symlinks=False)
 sa_plist = {
     'DidSeeCloudSetup': True,
     'DidSeeSiriSetup': True,
