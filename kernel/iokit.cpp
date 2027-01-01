@@ -3,6 +3,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "../ports/upstream/memory/device_guest_access.h"
+#include "../ports/upstream/devices/hardware_control.h"
 #ifdef CIDER_TRANSLATED_DISPLAY
 #include "../ports/upstream/devices/display/display_kernel_adapter.h"
 #include "../ports/upstream/devices/display/translated_gpu_wait.h"
@@ -547,7 +548,8 @@ struct Node {
   std::string name, cls;
   std::vector<std::string> chain;
   uint64_t id = 0;
-  int planes = 0;  // 1 IOService, 2 IODeviceTree
+  uint32_t generation = 0;  // Intel host service, zero for a built-in node
+  int planes = 0;  // 1 IOService, 2 IODeviceTree, 4 IOUSB
   Value props;
   int parent = -1;
   int keyboard = -1;  // slot on the panel link, or not a keyboard
@@ -563,7 +565,7 @@ struct Node {
   std::string socket;  // a package's service (iokit_package.h): where its daemon listens
 };
 
-std::vector<Node> g_nodes;
+#include "../ports/upstream/devices/intel_registry.inc"
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
@@ -677,6 +679,7 @@ bool published(const Node& n) {
 // A registry slot survives unplug, but its service, sender ID and rights do not.
 uint64_t object_data(int node) {
   const Node& n = g_nodes[node];
+  if (n.generation) return uint64_t(n.generation) << 32 | node;
   if (!n.hotplug()) return node;
   shm::Hold hold(g_inputs->lock);
   return uint64_t(g_inputs->generation(n)) << 32 | node;
@@ -687,6 +690,7 @@ uint64_t registry_id(uint64_t data) {
 }
 
 bool current_input(const Node& n, uint32_t generation) {
+  if (n.generation) return generation == n.generation;
   if (!n.hotplug()) return true;
   shm::Hold hold(g_inputs->lock);
   return (g_inputs->device(n).flags & 1) && g_inputs->generation(n) == generation;
@@ -1364,6 +1368,8 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+#include "../ports/upstream/devices/intel_hardware.inc"
+
 void sync_display_timing() {
   if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
@@ -1838,6 +1844,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  intel_hardware::attach();
   // Reserve a separate slot after the built-in services so their IDs stay
   // unchanged. The slot only matches while airplayd has an attached display.
   if (int touch = identity::phone() ? hid_node_of(0x0d, 4) : -1; touch >= 0 && g_nodes[touch].parent >= 0) {
@@ -2206,6 +2213,11 @@ std::string volume_label(const Node& n) {
 const Value& node_properties(int node, Value& snapshot, const uint32_t* generation = nullptr,
                              bool sample_gpu = true) {
   const Value& props = g_nodes[node].props;
+  if (node == intel_hardware::display) {
+    snapshot = props;
+    intel_hardware::parameters(snapshot);
+    return snapshot;
+  }
   if (auto label = volume_label(g_nodes[node]); !label.empty()) {
     snapshot = props;
     Value name;
@@ -2354,11 +2366,12 @@ bool conforms(const Node& n, const std::string& cls) {
   return n.cls == cls;
 }
 
-int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : 1; }
+int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : plane == "IOUSB" ? 4 : 1; }
 
 int registered_plane_bit(const std::string& plane) {
   if (plane == "IOService") return 1;
   if (plane == "IODeviceTree") return 2;
+  if (plane == "IOUSB") return 4;
   return 0;
 }
 
@@ -2366,6 +2379,9 @@ std::vector<int> children_in(int i, int bit) {
   std::vector<int> r;
   for (int c : g_nodes[i].children)
     if ((g_nodes[c].planes & bit) && published(g_nodes[c])) r.push_back(c);
+  if (!i && intel_hardware::view)
+    for (int c : intel_hardware::view->roots)
+      if (g_nodes[c].planes & bit) r.push_back(c);
   return r;
 }
 
@@ -2615,6 +2631,8 @@ void service_changed(int node, bool attached) {
     return true;
   });
 }
+#include "../ports/upstream/devices/intel_hotplug.inc"
+
 struct CarTouchConn {
   int source = 0;
   carplay::TouchLayout layout{};
@@ -3981,7 +3999,7 @@ void reset_after_fork() {
   }
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
-    new (&g_nodes) std::vector<Node>();
+    new (&g_nodes) intel_hardware::NodeTable();
     new (&g_default_serial) std::string();
     g_dt_root = g_battery = -1;
   }
@@ -3990,6 +4008,10 @@ void reset_after_fork() {
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_iter_lock) std::mutex();
+  new (&intel_hardware::refresh_lock) std::mutex();
+  intel_hardware::watching = false;
+  intel_hardware::view = nullptr;
+  intel_hardware::next_check.store(0);
   g_matching.clear();
   g_interest.clear();
   new (&g_swaps_changed) std::condition_variable();
@@ -5083,7 +5105,7 @@ bool apply_hid_params(const Value& v) {
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
-void service_properties(int node, uint32_t generation, const Request& rq) {
+void service_properties(int node, uint32_t generation, const Request& rq, int32_t* result) {
   if (!(rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) || rq.size < 24 + 4 + 16) return;
   uint32_t count = 0;
   memcpy(&count, rq.body, 4);
@@ -5097,6 +5119,10 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
   Value v;
   if (!trap::copy_in(raw.data(), addr, size) || !parse_matching(raw, &v, true))
     return;
+  if (node == intel_hardware::display) {
+    *result = intel_hardware::set_parameters(v);
+    return;
+  }
   if (conforms(g_nodes[node], "IOHIDSystem")) {
     (void)apply_hid_params(v);
     return;
@@ -7134,8 +7160,22 @@ uint64_t user_client_trap(const uint64_t* a) {
 bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   load();
   Reader rd(rq);
+  intel_hardware::Pin hardware(kind == Kobj::kIoMain || kind == Kobj::kIoObject
+                                 ? intel_hardware::acquire() : nullptr);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   const uint32_t object_generation = rq.kobj_data >> 32;
+  if (node >= 0 && size_t(node) >= g_nodes.base_size() && intel_hardware::live) {
+    if (rq.id == 2871) {  // the termination iterator retains the departing registry ID
+      out.u64((rq.kobj_data & 0xffffffff00000000ull) + 0xf0000000u + (node - g_nodes.base_size()));
+      return true;
+    }
+    if (size_t(node) >= g_nodes.size() || !object_generation ||
+        object_generation != g_nodes[node].generation) {
+      out.ret = kIOReturnNoDevice;
+      return true;
+    }
+    if (rq.id == 2862) { out.ret = kIOReturnUnsupported; return true; }
+  }
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
   Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
   if (conn && dm::translated() && g_nodes[conn->node].cls == kLiveFSService &&
@@ -7181,9 +7221,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2860: {  // io_object_get_superclass(main, obj_name)
       std::string cls = rd.cstr();
       std::string sup;
-      for (const auto& nd : g_nodes)
+      for (size_t i = 0; i < g_nodes.size(); ++i) {
+        const auto& nd = g_nodes[i];
         for (size_t k = 0; k + 1 < nd.chain.size(); ++k)
           if (nd.chain[k] == cls) { sup = nd.chain[k + 1]; break; }
+      }
       if (sup.empty()) { out.ret = kIOReturnNotFound; return true; }
       out.cstr(sup.c_str(), sup.size() + 1);
       return true;
@@ -7242,6 +7284,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       std::lock_guard<std::mutex> hold(g_iter_lock);
+      intel_hardware::Pin latest(intel_hardware::published_tree);
       std::vector<uint64_t> found;
       if (header.type != 102) found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
@@ -7249,10 +7292,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const Value* provider = m.get("IOProviderClass");
       int hid = g_keyboards[0].node >= 0 ? g_keyboards[0].node :
                 g_mice[0].node >= 0 ? g_mice[0].node : g_gamepads[0].node;
-      if (hid >= 0 && (!provider || conforms(g_nodes[hid], provider->s)) &&
+      bool watch = intel_hardware::watches(provider);
+      if ((watch || (hid >= 0 && (!provider || conforms(g_nodes[hid], provider->s)))) &&
           rq.nports == 1 && rd.references(header.refs, rq.id == 2884 || rq.id == 2868)) {
         out.reply_notifier = ipc::io_matching_create(rq.ports[0], index);
         if (out.reply_notifier) {
+          if (watch) intel_hardware::monitor();
           g_iters.at(index)->live = true;
           g_matching.push_back({out.reply_notifier, index, header, std::move(m)});
         }
@@ -7268,13 +7313,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnBadArgument;
         return true;
       }
-      if (node >= 0 && g_nodes[node].hotplug() && type == "IOGeneralInterest") {
+      if (node >= 0 && (g_nodes[node].generation || g_nodes[node].hotplug()) && type == "IOGeneralInterest") {
         std::lock_guard<std::mutex> hold(g_iter_lock);
         if (!current_input(g_nodes[node], rq.kobj_data >> 32)) { out.ret = kIOReturnNoDevice; return true; }
         out.reply_notifier = ipc::io_interest_create(rq.ports[0], rq.kobj_data);
         if (!out.reply_notifier) { out.ret = kIOReturnBadArgument; return true; }
         Interest c{out.reply_notifier, node, {12, 160, {}}};
         memcpy(c.header.refs, refs, sizeof refs);
+        if (g_nodes[node].generation) intel_hardware::monitor();
         g_interest.push_back(c);
         out.ports.push_back(0);
         return true;
@@ -7381,7 +7427,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       int bit = plane_bit(plane);
       std::vector<int> items;
       if (rq.id == 2813 && node >= 0) items = children_in(node, bit);
-      if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0) items.push_back(g_nodes[node].parent);
+      if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0 &&
+          (bit != 4 || (g_nodes[node].planes & bit))) items.push_back(g_nodes[node].parent);
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
@@ -7710,7 +7757,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" ||
+        int32_t result = 0;
+        if (n >= 0 && (n == intel_hardware::display || g_nodes[n].cls == "AppleARMBacklight" ||
                        conforms(g_nodes[n], "IOHIDEventService") ||
                        conforms(g_nodes[n], "IOHIDSystem"))) {
           // The legacy mutable device-property handler consumes a raw
@@ -7721,9 +7769,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             return true;
           }
           uint32_t generation = rq.id == 2828 ? rq.kobj_data >> 32 : conn->generation;
-          service_properties(n, generation, rq);
+          if (n == intel_hardware::display) result = kIOReturnBadArgument;
+          service_properties(n, generation, rq, &result);
         }
-        out.u32(0);  // result
+        out.u32(result);
       }
       return true;
     case 2831:  // io_service_get_busy_state

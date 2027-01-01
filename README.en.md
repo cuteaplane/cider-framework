@@ -153,6 +153,8 @@ Once everything's set up, you can save yourself a click.
 ./scripts/cider-ui.sh --desktop
 ```
 
+Intel desktop sessions can opt into audio output, Wi-Fi status and scans, paired Bluetooth devices, display backlight control and USB transfers on a selected interface. See the [Linux device bridge guide (Chinese)](ports/host/linux/hardware/README.md).
+
 ## GPU acceleration
 
 First, build the Linux GPU backend and the macOS graphics bundle.

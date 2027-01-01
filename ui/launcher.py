@@ -32,6 +32,12 @@ CONFIG_KEYS = frozenset(
         "command",
         "audio",
         "network",
+        "wifi",
+        "wifiControl",
+        "usbEnumerate",
+        "bluetooth",
+        "brightness",
+        "usbInterface",
         "battery",
         "components",
         "refreshHz",
@@ -344,6 +350,11 @@ def prepare(config, environ=None, repo_root=None):
     for key, label in (
         ("audio", "音频"),
         ("network", "网络"),
+        ("wifi", "Wi-Fi"),
+        ("wifiControl", "Wi-Fi 控制"),
+        ("usbEnumerate", "USB 枚举"),
+        ("bluetooth", "蓝牙"),
+        ("brightness", "亮度"),
         ("battery", "电池"),
         ("verbose", "详细日志"),
         ("keepSession", "保留会话"),
@@ -371,7 +382,27 @@ def prepare(config, environ=None, repo_root=None):
             overrides[variable] = value
     env.update(overrides)
     script = repo / "scripts" / "run-macos-desktop.sh"
-    preview = shlex.join(["env", *(f"{key}={value}" for key, value in overrides.items()), str(script)])
+    cmd = [str(script)]
+    for key in ("wifi", "bluetooth", "brightness"):
+        if config.get(key) is True:
+            cmd.append("--" + key)
+    if config.get("usbEnumerate") is True:
+        cmd.append("--usb-enumerate")
+    if config.get("wifiControl") is True:
+        if config.get("wifi") is not True:
+            issues.append("Wi-Fi 控制需要开启 Wi-Fi 同步")
+        cmd.append("--wifi-control")
+    if config.get("wifi") is True and config.get("network") is not True:
+        issues.append("Wi-Fi 同步需要开启共享网络")
+    usb = config.get("usbInterface", "")
+    if usb != "":
+        if not isinstance(usb, str) or not re.fullmatch(r"[0-9]{3}:[0-9]{3}:[0-9]{1,3}", usb):
+            issues.append("USB 接口格式应为 BUS:DEVICE:INTERFACE")
+        else:
+            cmd.extend(["--usb", usb])
+    if len(cmd) > 1 and not _executable(f"{root}/usr/bin/nc"):
+        issues.append("硬件桥需要客体 /usr/bin/nc")
+    preview = shlex.join(["env", *(f"{key}={value}" for key, value in overrides.items()), *cmd])
 
     for label, directory in (("状态目录", state), ("暂存目录", env.get("CIDER_STAGE_DIR") or DEFAULT_STAGE)):
         if not isinstance(directory, str) or not directory:
@@ -405,6 +436,10 @@ def prepare(config, environ=None, repo_root=None):
         if not _executable(audio_bin):
             issues.append(f"未找到可执行的音频后端: {audio_bin}")
         audio_hal = env.get("CIDER_AUDIO_HAL") or DEFAULT_AUDIO_HAL
+        if not env.get("CIDER_AUDIO_HAL") and not os.path.isdir(audio_hal):
+            local_hal = repo / "build/hal/iDroidAudio.driver"
+            if local_hal.is_dir():
+                audio_hal = str(local_hal)
         if not os.path.isdir(audio_hal):
             issues.append(f"未找到 iDroidAudio 驱动目录: {audio_hal}")
     if config.get("network") is True:
@@ -415,7 +450,7 @@ def prepare(config, environ=None, repo_root=None):
             issues.append("不能在 macOS 根目录内构建 DNS 桥")
         elif not _executable(dns) and not _executable(str(repo / "scripts" / "build-idroid-dns-x86_64.sh")):
             issues.append(f"未找到 idroid-dns，且无法自动构建: {dns}")
-    return issues, preview, [str(script)], env
+    return issues, preview, cmd, env
 
 
 def _run_process(cmd, env):

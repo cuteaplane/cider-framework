@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 #include "audio_backend.h"
@@ -101,6 +102,8 @@ class PipeWireBackend final : public AudioBackend {
         PW_KEY_NODE_DESCRIPTION, "Cider guest speaker",
         static_cast<const char*>(nullptr));
     if (!props) return fail("pw_properties_new failed", error);
+    const char* target = std::getenv("CIDER_PIPEWIRE_TARGET");
+    if (target && *target) pw_properties_set(props, "target.object", target);
 
     pw_thread_loop_lock(loop_);
     // pw_stream_new takes ownership of props (also when it fails).

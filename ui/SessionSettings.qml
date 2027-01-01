@@ -48,6 +48,7 @@ Item {
         || keepSession || timeoutMinutes !== 0 || profile !== "" || seedDir !== ""
         || config.graphics !== "panel" || config.resolution !== "1440x900" || root.renderScale !== 0
         || config.audio || config.battery || config.network
+        || config.wifi || config.wifiControl || config.usbEnumerate || config.bluetooth || config.brightness || config.usbInterface !== ""
     readonly property var dimensions: ["1280x800", "1440x900", "1920x1080", "2560x1600", "2880x1800"]
     readonly property var refreshRates: [0, 60, 90, 120, 144]
     readonly property var refreshLabels: refreshRates.map(v => v === 0 ? "自动" : v + " Hz")
@@ -75,6 +76,9 @@ Item {
         setField("keepSession", false); setField("timeoutMinutes", 0);
         setField("profile", ""); setField("seedDir", "");
         setField("resolution", "1440x900"); setField("renderScale", 0); setField("graphics", "panel");
+        setField("wifiControl", false); setField("usbEnumerate", false);
+        setField("wifi", false); setField("bluetooth", false);
+        setField("brightness", false); setField("usbInterface", "");
         setField("audio", false); setField("network", false); setField("battery", false);
     }
 
@@ -252,7 +256,34 @@ Item {
                 icon: "devices"; heading: "宿主连接"
                 SwitchRow { field: "audio"; title: "音频"; hint: "通过 Linux 音频后端播放声音。" }
                 SwitchRow { field: "network"; title: "共享网络"; hint: "允许客体使用宿主网络与 DNS。重启启动器后关闭。" }
+                SwitchRow {
+                    field: "wifi"; title: "Wi-Fi 同步"; enabled: root.config.network
+                    hint: root.config.network ? "向客体提供当前连接和附近网络列表。" : "请先开启共享网络。"
+                }
+                SwitchRow {
+                    field: "wifiControl"; title: "Wi-Fi 控制"; enabled: root.config.wifi
+                    hint: "允许在 macOS 系统设置中开关宿主 Wi-Fi 或切换已保存的网络，可能中断连接。"
+                }
+                SwitchRow { field: "bluetooth"; title: "蓝牙"; hint: "允许客体连接和断开宿主已配对的蓝牙设备。" }
+                SwitchRow { field: "brightness"; title: "屏幕亮度"; hint: "允许客体修改宿主内置屏幕背光。" }
                 SwitchRow { field: "battery"; title: "电池"; hint: "同步宿主电量，需要支持电池的设备注册表。" }
+            }
+
+            GroupCard {
+                icon: "usb"; heading: "USB 接口直通"
+                SwitchRow { field: "usbEnumerate"; title: "枚举所有 USB 设备"; hint: "在 macOS 中同步设备和接口的插拔，读写仍需单独指定接口。" }
+                Hint { text: "在宿主运行 scripts/run-macos-desktop.sh --list-usb 查看接口。客体可独占读写指定的空闲接口。" }
+                DTextField {
+                    id: usbField
+                    Layout.fillWidth: true; expressive: true; enabled: !root.locked
+                    placeholderText: "总线:设备:接口，留空关闭"; showClearButton: true
+                    isError: text.length > 0 && !/^[0-9]{3}:[0-9]{3}:[0-9]{1,3}$/.test(text)
+                    supportingText: isError ? "格式示例 001:007:0" : "拔插后请重新核对编号，重启启动器后清空。"
+                    Accessible.name: "USB 接口编号"
+                    onTextEdited: root.setField("usbInterface", usbField.text)
+                    onCleared: root.setField("usbInterface", "")
+                }
+                Binding { target: usbField; property: "text"; value: root.config.usbInterface; restoreMode: Binding.RestoreNone }
             }
 
             GroupCard {

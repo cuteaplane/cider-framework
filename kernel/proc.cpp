@@ -669,6 +669,20 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = bluetooth::kTransport;
     return n;
   }
+  // Only the two Intel Settings extensions need the session's hardware adapters.
+  if (identity::mac() && getenv("CIDER_INTEL_HARDWARE")) {
+    const char* adapter = nullptr;
+    if (!strcmp(gpath, "/System/Library/ExtensionKit/Extensions/Wi-Fi.appex/Contents/MacOS/Wi-Fi"))
+      adapter = "DYLD_INSERT_LIBRARIES=/CiderHardware/CiderCoreWiFi.dylib";
+    if (!strcmp(gpath, "/System/Library/ExtensionKit/Extensions/DisplaysExt.appex/Contents/MacOS/DisplaysExt"))
+      adapter = "DYLD_INSERT_LIBRARIES=/CiderHardware/CiderDisplayServices.dylib";
+    if (adapter) {
+      for (int i = 0; i < n; ++i)
+        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+      char host[path::kMax];
+      if (!path::resolve(strchr(adapter, '=') + 1, true, host) && !access(host, R_OK)) out[n++] = adapter;
+    }
+  }
   // Keep IDROID_CAMERA_HOLE in SpringBoard's environment so the status bar library sees it.
   if (identity::phone() &&
       !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {

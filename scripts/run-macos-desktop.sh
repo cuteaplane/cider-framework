@@ -23,8 +23,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 FR="${CIDER_FULLROOT:-/tmp/mnt/fullroot}"
-CIDER="${CIDER_BIN:-/tmp/cider-ports-build/upstream/cider}"
-PANEL="${CIDER_PANEL_BIN:-/tmp/cider-ports-build/host/linux/panel/cider-panel-wayland}"
+ports_build="${CIDER_PORTS_BUILD_DIR:-/tmp/cider-ports-build}"
+if [[ -z "${CIDER_PORTS_BUILD_DIR:-}" && ! -x "$ports_build/upstream/cider" && -x "$REPO_ROOT/build/ports/upstream/cider" ]]; then
+  ports_build="$REPO_ROOT/build/ports"
+fi
+CIDER="${CIDER_BIN:-$ports_build/upstream/cider}"
+PANEL="${CIDER_PANEL_BIN:-$ports_build/host/linux/panel/cider-panel-wayland}"
 STAGE_DIR="${CIDER_STAGE_DIR:-/tmp/cider-m3-ws/stage}"
 IDROID_SEED_DIR="${CIDER_IDROID_SEED:-/tmp/cider-m2-launchd/m2daemons/cider-5421086fa5dcecb8/root/System/Library/Caches/idroid}"
 REGISTRY_BIN="${CIDER_REGISTRY_BIN:-/tmp/cider-m3-ws/registry-wake.bin}"
@@ -63,8 +67,20 @@ refresh_explicit=0
 if [[ -n "$REFRESH_HZ" ]]; then refresh_explicit=1; fi
 FPS_FILE="${CIDER_FPS_FILE:-}"
 ENABLE_AUDIO="${CIDER_AUDIO:-0}"
-AUDIO_BIN="${CIDER_AUDIO_BIN:-/tmp/cider-ports-build/host/linux/audio/cider-audio-linux}"
+AUDIO_BACKEND="${CIDER_AUDIO_BACKEND:-auto}"
+HARDWARE="$REPO_ROOT/ports/host/linux/hardware"
+hw_args=()
+wifi_args=()
+wifi=0
+wifi_control=0
+brightness=0
+backlight_socket=""
+usb=""
+AUDIO_BIN="${CIDER_AUDIO_BIN:-$ports_build/host/linux/audio/cider-audio-linux}"
 AUDIO_HAL="${CIDER_AUDIO_HAL:-/tmp/cider-p2f-hal/iDroidAudio.driver}"
+if [[ -z "${CIDER_AUDIO_HAL:-}" && ! -d "$AUDIO_HAL" && -d "$REPO_ROOT/build/hal/iDroidAudio.driver" ]]; then
+  AUDIO_HAL="$REPO_ROOT/build/hal/iDroidAudio.driver"
+fi
 ENABLE_BATTERY="${CIDER_BATTERY:-0}"
 BATTERY_SCRIPT="$REPO_ROOT/scripts/cider-battery.py"
 STATE_DIR="${CIDER_STATE_DIR:-$STAGE_DIR/state}"
@@ -100,6 +116,17 @@ while (($#)); do
     --gpu-direct) ENABLE_GPU=1; ENABLE_GPU_DIRECT=1; shift ;;
     --3k60) DIRECT_3K60=1; shift ;;
     --audio) ENABLE_AUDIO=1; shift ;;
+    --wifi) wifi=1; shift ;;
+    --wifi-control) wifi=1; wifi_control=1; hw_args+=(--wifi-control); shift ;;
+    --usb-enumerate) hw_args+=(--usb-enumerate); shift ;;
+    --bluetooth) hw_args+=(--bluetooth); shift ;;
+    --brightness) brightness=1; hw_args+=(--brightness); shift ;;
+    --list-usb) exec python3 -B "$HARDWARE/service.py" --list-usb ;;
+    --usb)
+      [[ -z "$usb" && ${2:-} =~ ^[0-9]{3}:[0-9]{3}:[0-9]{1,3}$ ]] || {
+        echo "ERROR: --usb 需要一个 BUS:DEVICE:INTERFACE，见 --list-usb" >&2; exit 2
+      }
+      usb="$2"; hw_args+=(--usb "$usb"); shift 2 ;;
     --battery) ENABLE_BATTERY=1; shift ;;
     --profile)
       [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --profile 需要 Intel profile 预设参数" >&2; exit 2; }
@@ -136,6 +163,14 @@ while (($#)); do
       echo "        CIDER_WIDTH/CIDER_HEIGHT（如 3072x1920）与 --refresh-hz/CIDER_REFRESH_HZ 可覆盖预设；"
       echo "        CIDER_FPS_FILE 指定实时上屏 FPS 文件，未指定时写入本次会话日志 fps.txt。"
       echo "--audio 启用 x86_64 iDroidAudio HAL（CIDER_AUDIO_HAL）与 Linux 音频端（CIDER_AUDIO_BIN）；仅本次会话挂载到 /Library/Audio/Plug-Ins/HAL（等价于 CIDER_AUDIO=1）。"
+      echo "        CIDER_AUDIO_BACKEND 选择 auto、pipewire、pipewire-cli、alsa 或 alsa-cli，CIDER_PIPEWIRE_TARGET / CIDER_ALSA_DEVICE 指定输出。"
+      echo "--wifi  配合 --net 同步 NetworkManager 的连接与扫描结果。"
+      echo "--wifi-control  配合 --net 允许在系统设置中开关宿主 Wi-Fi 并切换已保存网络。"
+      echo "--usb-enumerate  只读枚举 USB 设备及接口，热插拔时更新 IORegistry。"
+      echo "--bluetooth 允许客体列出、连接与断开 BlueZ 已配对设备。"
+      echo "--brightness 允许客体调节 Linux 背光，CIDER_BACKLIGHT 可指定设备名。"
+      echo "--list-usb 列出 USB 接口。--usb BUS:DEVICE:INTERFACE 独占一个未被占用的接口，允许读写。"
+      echo "        在 macOS 终端运行 /CiderHardware/cider-hw 查看可用命令。"
       echo "--battery 启用 Intel 电池桥（需配套含 AppleSmartBattery 的 Intel registry；等价于 CIDER_BATTERY=1）。"
       echo "        未显式指定 --seed 时会调用 fwprep prepare-session -battery 生成匹配的 identity/platform/registry.bin。"
       echo "--profile <预设> 选择 Intel PlatformInfo 预设（default 或 MacBookPro16,2 等，等价于 CIDER_PLATFORM_PROFILE）；"
@@ -150,6 +185,15 @@ while (($#)); do
   esac
 done
 
+if ((wifi)) && [[ "$ENABLE_NET" != 1 ]]; then
+  echo "ERROR: --wifi 需要显式指定 --net 或 CIDER_NET=1" >&2; exit 2
+fi
+if [[ "$ENABLE_AUDIO" == 1 ]]; then
+  case "$AUDIO_BACKEND" in
+    auto|pipewire|pipewire-cli|alsa|alsa-cli) ;;
+    *) echo "ERROR: 不支持的 CIDER_AUDIO_BACKEND=$AUDIO_BACKEND" >&2; exit 2 ;;
+  esac
+fi
 if [[ "$DIRECT_3K60" == "1" ]]; then
   ENABLE_GPU=1
   ENABLE_GPU_DIRECT=1
@@ -405,7 +449,12 @@ panel_pid=""
 gpu_pid=""
 audio_pid=""
 battery_pid=""
+hw_pid=""
 cleanup() {
+  if [[ -n "$hw_pid" ]]; then
+    kill "$hw_pid" 2>/dev/null || true
+    wait "$hw_pid" 2>/dev/null || true
+  fi
   if [[ -n "$panel_pid" ]]; then
     kill "$panel_pid" 2>/dev/null || true
     wait "$panel_pid" 2>/dev/null || true
@@ -1093,6 +1142,44 @@ if [[ "$ENABLE_AUDIO" == "1" ]]; then
   fi
 fi
 
+if ((wifi)); then
+  wifi_args=(--wifi-socket "$S/sockets/wifi.sock")
+  hw_args+=("${wifi_args[@]}")
+fi
+if ((${#hw_args[@]})); then
+  [[ -x "$FR/usr/bin/nc" ]] || { echo "ERROR: 硬件桥需要 macOS /usr/bin/nc" >&2; exit 2; }
+  mkdir "$S/hw"
+  install -m 0755 "$HARDWARE/cider-hw" "$S/hw/cider-hw"
+  wrap+=(--ro-bind "$S/hw" "$R/CiderHardware")
+  if ((brightness || wifi_control)); then
+    adapters="${CIDER_SETTINGS_DIR:-$REPO_ROOT/build/hardware}"
+    sdk="${CIDER_MACOS_SDK:-$FR/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
+    if [[ -z "${CIDER_SETTINGS_DIR:-}" && -d "$sdk" &&
+          (! -f "$adapters/CiderCoreWiFi.dylib" || ! -f "$adapters/CiderDisplayServices.dylib") ]]; then
+      adapters="$S/settings"
+      CIDER_MACOS_SDK="$sdk" "$SCRIPT_DIR/build-hardware-settings.sh" "$adapters" ||
+        echo "WARNING: 系统设置适配库构建失败" >&2
+    fi
+    for api in DisplayServices CoreWiFi; do
+      if [[ "$api" == DisplayServices && "$brightness" == 0 ]] ||
+         [[ "$api" == CoreWiFi && "$wifi_control" == 0 ]]; then continue; fi
+      if [[ -f "$adapters/Cider$api.dylib" ]]; then
+        install -m 0755 "$adapters/Cider$api.dylib" "$S/hw/"
+      elif [[ -n "${CIDER_SETTINGS_DIR:-}" ]]; then
+        echo "ERROR: CIDER_SETTINGS_DIR 缺少 Cider$api.dylib" >&2; exit 2
+      else
+        echo "WARNING: 缺少 Cider$api.dylib，原生设置适配未启用。请运行 scripts/build-hardware-settings.sh" >&2
+      fi
+    done
+  fi
+fi
+
+hw_env=()
+if ((${#hw_args[@]})); then
+  hw_env+=(--setenv CIDER_INTEL_HARDWARE "$S/hw")
+  if ((wifi_control)); then hw_env+=(--setenv CIDER_INTEL_WIFI_CONTROL 1); fi
+fi
+
 # 隐私与运行时隔离层（叠加在统一 overlay 之上）
 wrap+=(
   --bind "$O/iso-Users" "$R/Users"
@@ -1102,6 +1189,7 @@ wrap+=(
   --bind "$O/iso-dslocal" "$R/private/var/db/dslocal"
   --bind "$O/iso-fseventsd" "$R/.fseventsd"
   --clearenv
+  "${hw_env[@]}"
   --setenv PATH /usr/bin:/bin
   --chdir "$S"
   --
@@ -1309,10 +1397,26 @@ if not os.path.exists(sa_path):
     os.chmod(sa_path, 0o666)
 PY
 
+if ((${#hw_args[@]})); then
+  python3 -B "$HARDWARE/service.py" --socket "$S/hw/control.sock" "${hw_args[@]}" \
+    >"$L/hardware.log" 2>&1 &
+  hw_pid=$!
+  for _ in {1..100}; do
+    [[ ! -S "$S/hw/control.sock" ]] && kill -0 "$hw_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [[ ! -S "$S/hw/control.sock" ]] || ! kill -0 "$hw_pid" 2>/dev/null; then
+    echo "ERROR: 硬件桥启动失败" >&2
+    tail -n 8 "$L/hardware.log" >&2
+    exit 1
+  fi
+  if ((brightness)); then backlight_socket="$S/hw/control.sock.panel"; fi
+fi
+
 if [[ "$HEADLESS" != "1" && "$ENABLE_GPU_DIRECT" != "1" ]]; then
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
   export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
-  "$PANEL" \
+  CIDER_BACKLIGHT_SOCKET="${backlight_socket:-}" "$PANEL" \
     --socket "$S/sockets/panel.sock" \
     --width "$WIDTH" --height "$HEIGHT" \
     --title "$TITLE" \
@@ -1354,7 +1458,7 @@ fi
 
 audio_args=()
 if [[ "$ENABLE_AUDIO" == "1" ]]; then
-  "$AUDIO_BIN" --socket "$S/sockets/audio.sock" --backend auto \
+  "$AUDIO_BIN" --socket "$S/sockets/audio.sock" --backend "$AUDIO_BACKEND" --wait-ms forever \
     >"$L/cider-audio.log" 2>&1 &
   audio_pid=$!
   audio_args=(--audio-socket "$S/sockets/audio.sock")
@@ -1368,7 +1472,7 @@ if [[ "$ENABLE_BATTERY" == "1" ]]; then
   battery_args=(--battery-socket "$S/sockets/battery.sock")
 fi
 
-cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --panel "${PANEL_WIDTH}x${PANEL_HEIGHT}@${PANEL_PPI}" "${refresh_args[@]}" "${gpu_args[@]}" "${audio_args[@]}" "${battery_args[@]}" --dyld -- /sbin/launchd)
+cmd=("${wrap[@]}" "$CIDER" --boot-mode launchd --session-dir "$S" --panel-socket "$S/sockets/panel.sock" --panel "${PANEL_WIDTH}x${PANEL_HEIGHT}@${PANEL_PPI}" "${refresh_args[@]}" "${gpu_args[@]}" "${audio_args[@]}" "${battery_args[@]}" "${wifi_args[@]}" --dyld -- /sbin/launchd)
 rc=0
 if [[ -n "$TIMEOUT" ]]; then
   timeout -k 5s "$TIMEOUT" "${cmd[@]}" >"$L/boot.out" 2>"$L/boot.err" || rc=$?

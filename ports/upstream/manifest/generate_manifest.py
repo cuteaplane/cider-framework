@@ -90,7 +90,7 @@ SOURCES = [
         "name": "bsd.cpp",
         "classification": "patched",
         "owner": "K1",
-        "patch_reason": "c.x()[29] 换 frame_pointer()；隔离 rewrite_tpidrro、ISA、AVC，固定映射走 A4。 与 ARM64 共用 gettimeofday 壁钟采样及 Darwin LP64 timeval 编码。 与 ARM64 BSD/VFS 共用纯 host 返回值及 Darwin errno 转换（仍使用上游 darwin::err）。",
+        "patch_reason": "授权后将 Intel Apple80211 电源设置接入宿主；c.x()[29] 换 frame_pointer()；隔离 rewrite_tpidrro、ISA、AVC，固定映射走 A4。 与 ARM64 共用 gettimeofday 壁钟采样及 Darwin LP64 timeval 编码。 与 ARM64 BSD/VFS 共用纯 host 返回值及 Darwin errno 转换（仍使用上游 darwin::err）。",
         "verification_focus": "调用真实 idroid::trap::bsd/mach，与 K3 约定受管映射入口，与 K2 约定帧生命周期。 保留旧采样失败结果策略，核验双 ABI 编码等价。 双 ABI host-result 差分验证，宿主 syscall 及其权限路径不变。",
     },
     {
@@ -265,7 +265,7 @@ SOURCES = [
         "name": "proc.cpp",
         "classification": "patched",
         "owner": "K5",
-        "patch_reason": "末端改为中性进程入口，补充稀疏映射统计。共享 dyld 发布点在通知 NOTE_EXEC 前可安装启动挂起，并复用进程恢复等待。由 K5 识别映像持有的共享缓存描述符。",
+        "patch_reason": "为 Intel Wi-Fi 和显示器设置扩展选择会话适配库。末端改为中性进程入口，补充稀疏映射统计。共享 dyld 发布点在通知 NOTE_EXEC 前可安装启动挂起，并复用进程恢复等待。由 K5 识别映像持有的共享缓存描述符。",
         "verification_focus": "核对映像、缓存及进程表。初次 spawn 不发 NOTE_EXEC，挂起的 SETEXEC 发布映像后须等待恢复再进入客体。CLOEXEC_DEFAULT 保留封存的 dyld 基线，其他高位客体描述符仍按原规则关闭。",
     },
     {
@@ -279,7 +279,7 @@ SOURCES = [
         "name": "iokit.cpp",
         "classification": "patched",
         "owner": "cider",
-        "patch_reason": "适配 HID/AGDC/IOClassNameOverride/ReimsGraphics；翻译执行时校验 Registry、metadata、IOGPU、DisplayPipe 及异步方法的参数与客体缓冲区，按客体 Mach 时钟发布移动显示刷新间隔，延迟答复 GPU 完成等待，避免阻塞客体调度器。无 provider 时继续 native 服务。",
+        "patch_reason": "接入 Intel 会话的 USB、蓝牙枚举与热插拔通知及显示器背光；适配 HID/AGDC/IOClassNameOverride/ReimsGraphics；翻译执行时校验 Registry、metadata、IOGPU、DisplayPipe 及异步方法的参数与客体缓冲区，按客体 Mach 时钟发布移动显示刷新间隔，延迟答复 GPU 完成等待，避免阻塞客体调度器。无 provider 时继续 native 服务。",
         "verification_focus": "先验真实 Registry 服务、AGDC/DisplayPipe 与精准 16.16 HID 指针事件；合成校验同步普通 metadata guest 地址域、失败不回退宿主指针及未实现服务边界。",
     },
     {

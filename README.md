@@ -153,6 +153,8 @@ CIDER_DCOMMON_DIR=/path/to/dux-qml-common/DCommon \
 ./scripts/cider-ui.sh --desktop
 ```
 
+Intel 桌面可以按会话启用声卡输出、Wi-Fi 状态与扫描、已配对蓝牙设备、屏幕背光和单个 USB 接口直通。配置和客体命令见 [Linux 设备桥](ports/host/linux/hardware/README.md)。
+
 ## 图形加速
 
 要用 GPU 加速，先用下面的脚本编译 Linux GPU 后端和 macOS 图形资源包。
