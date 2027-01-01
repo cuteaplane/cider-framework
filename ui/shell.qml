@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//@ pragma AppId cider-framework
 pragma ComponentBehavior: Bound
 
 import QtQuick
