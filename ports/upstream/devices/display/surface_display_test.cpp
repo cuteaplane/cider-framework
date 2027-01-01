@@ -254,7 +254,7 @@ uint64_t payload_u64(const idroid::mig::ReplySpec& out) {
 
 // Find a registry node index by its class (walks nothing exotic; only the small
 // synthetic tree the test installs).  Returns -1 when not found.
-int find_node_by_class(const char* cls) {
+int find_node_by_class(const char* cls, int skip = 0) {
   // The synthetic registry keeps its nodes at fixed positions after the root:
   // 0 Root, 1 device-tree?no, then children in order.  Use 2800 to learn the
   // class of each object port instead -- but that needs a port.  Simpler: the
@@ -271,7 +271,7 @@ int find_node_by_class(const char* cls) {
     if (n == 0 || out.payload.size() < 8 + n) continue;
     std::string name(reinterpret_cast<char*>(out.payload.data() + 8), n);
     while (!name.empty() && name.back() == 0) name.pop_back();
-    if (name == cls) return i;
+    if (name == cls && skip-- == 0) return i;
   }
   return -1;
 }
@@ -785,24 +785,22 @@ void write_file(const char* path, const std::vector<uint8_t>& bytes) {
 
 // The HID section: the registry must already be installed and iokit::load done
 // (both happen in main before any iokit::serve call).
-void test_hid(const char* panel_path) {
-  // Modern registry services are IOHIDEventDriver nodes conforming to
-  // IOHIDEventService; the first one is the built-in keyboard (0x01/0x06).
-  int kb_node = find_node_by_class("IOHIDEventDriver");
-  check(kb_node >= 0, "the synthetic registry has a built-in IOHIDEventService keyboard");
-  if (kb_node < 0) return;
+void test_hid(const char* panel_path, int pointer_version = 0) {
+  // The synthetic registry lists keyboard then pointer, both IOHIDEventDriver.
+  const int node = find_node_by_class("IOHIDEventDriver", pointer_version ? 1 : 0);
+  check(node >= 0, "the synthetic registry has the requested HID driver");
+  if (node < 0) return;
 
-  // Open the keyboard service ('esuc').
   idroid::mig::ReplySpec open_out;
   InlineBuf open_buf;
   open_buf.u32(0x65737563u);  // kHidEventServiceClientType 'esuc'
-  idroid::mig::Request open_rq = make_request(2862, idroid::mig::Kobj::kIoObject, kb_node, &open_buf);
+  idroid::mig::Request open_rq = make_request(2862, idroid::mig::Kobj::kIoObject, node, &open_buf);
   check(idroid::iokit::serve(idroid::mig::Kobj::kIoObject, open_rq, open_out) && !open_out.ports.empty(),
-        "open IOHIDEventService keyboard succeeds");
+        "open IOHIDEventService succeeds");
   if (open_out.ports.empty()) return;
-  const uint32_t kb_conn_port = open_out.ports[0];
-  uint64_t kb_conn = ~0ull;
-  idroid::ipc::kobject_of(kb_conn_port, &kb_conn);
+  const uint32_t conn_port = open_out.ports[0];
+  uint64_t conn = ~0ull;
+  idroid::ipc::kobject_of(conn_port, &conn);
 
   // Map the event queue and set a notification port.
   uint64_t queue_addr = 0, queue_size = 0;
@@ -810,7 +808,7 @@ void test_hid(const char* panel_path) {
     InlineBuf b;
     b.u32(0);  // memory type 0
     idroid::mig::ReplySpec m;
-    idroid::mig::Request r = make_request(2863, idroid::mig::Kobj::kIoConnect, kb_conn, &b);
+    idroid::mig::Request r = make_request(2863, idroid::mig::Kobj::kIoConnect, conn, &b);
     check(idroid::iokit::serve(idroid::mig::Kobj::kIoConnect, r, m) && m.payload.size() >= 16 &&
               payload_u64(m) != 0,
           "io_connect_map_memory_into_task(2863) maps the HID event queue");
@@ -821,7 +819,7 @@ void test_hid(const char* panel_path) {
   {
     InlineBuf b;
     idroid::mig::ReplySpec m;
-    idroid::mig::Request r = make_request(2818, idroid::mig::Kobj::kIoConnect, kb_conn, &b);
+    idroid::mig::Request r = make_request(2818, idroid::mig::Kobj::kIoConnect, conn, &b);
     r.nports = 1;
     r.ports[0] = notify_recv;
     check(idroid::iokit::serve(idroid::mig::Kobj::kIoConnect, r, m),
@@ -834,10 +832,50 @@ void test_hid(const char* panel_path) {
   auto read_head = [&]() { return __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE); };
   int head = static_cast<int>(read_head());
 
-  // Feed input through the real panel link: a key down then up.
+  // Feed input through the real panel link.
   int in_fd = connect_panel(panel_path);
   check(in_fd >= 0, "HID input client connects to the panel socket");
   if (in_fd < 0) return;
+  if (pointer_version) {
+    // IDPT: primary button pressed at (0.25, 0.5), absolute coordinates.
+    uint32_t rec[5] = {0x54504449u, 1, 1, 0x3e800000, 0x3f000000};
+    check(send(in_fd, rec, sizeof rec, MSG_NOSIGNAL) == sizeof rec, "sent pointer down");
+    for (int i = 0; i < 400 && read_tail() == read_head(); ++i) usleep(5000);
+    const bool modern = pointer_version == 26;
+    const uint32_t axes = modern ? 48 : 32;
+    const uint32_t child = 28 + axes + (modern ? 28 : 0);
+    const auto* entry = reinterpret_cast<const uint8_t*>(queue + 3) + head;
+    const auto* ev = entry + 4;
+    auto u32 = [](const uint8_t* p) {
+      uint32_t v;
+      std::memcpy(&v, p, sizeof v);
+      return v;
+    };
+    check(read_tail() != read_head() && u32(entry) == child + 32, "pointer and button record size");
+    check(u32(ev + 24) == 2 && u32(ev + 28) == axes && u32(ev + 32) == 17 &&
+          u32(ev + 36) == 1, "absolute pointer with one child");
+    if (modern) {
+      double xy[2];
+      std::memcpy(xy, ev + 44, sizeof xy);
+      check(xy[0] == 0.25 && xy[1] == 0.5, "macOS 26 double coordinates");
+    } else {
+      check(u32(ev + 44) == 16384 && u32(ev + 48) == 32768, "macOS 15 fixed coordinates");
+    }
+    check(u32(ev + child + 4) == 2 && u32(ev + child + 28) == 1, "button child type and state");
+    // A disconnect releases the held button on the reader thread. Keep
+    // the mapped queue and its notification port alive until that report.
+    const uint32_t end = read_tail();
+    __atomic_store_n(&queue[1], end, __ATOMIC_RELEASE);
+    shutdown(in_fd, SHUT_WR);
+    for (int i = 0; i < 400 && read_tail() == end; ++i) usleep(5000);
+    const auto* release = reinterpret_cast<const uint8_t*>(queue + 3) + end;
+    check(read_tail() != end && u32(release) == child + 32 &&
+          u32(release + 4 + child + 28) == 0, "disconnect releases the held pointer button");
+    close(in_fd);
+    idroid::ipc::port_deallocate(notify_recv);
+    idroid::ipc::port_deallocate(conn_port);
+    return;
+  }
   auto send_key = [&](uint32_t page, uint32_t usage, uint32_t down) {
     uint32_t rec[5] = {0x594b4449u, page, usage, down, 0};  // 'IDKY'
     return send(in_fd, rec, sizeof rec, MSG_NOSIGNAL) == sizeof rec;
@@ -898,7 +936,7 @@ void test_hid(const char* panel_path) {
         "disconnect releases the held key with an up event (cleanup)");
 
   idroid::ipc::port_deallocate(notify_recv);
-  idroid::ipc::port_deallocate(kb_conn_port);
+  idroid::ipc::port_deallocate(conn_port);
 }
 
 // ---------------------------------------------------------------------------
@@ -1990,6 +2028,8 @@ void test_display_mig(idroid::trap::Ctx& ctx, const char* panel_path, uint32_t w
 }  // namespace
 
 int main(int argc, char** argv) {
+  const int pointer_version = argc == 2 && !std::strcmp(argv[1], "--pointer-26") ? 26 :
+                              argc == 2 && !std::strcmp(argv[1], "--pointer-15") ? 15 : 0;
   // Bind before loading the registry, as in the translated desktop runner.
   const bool fast = argc == 2 && !std::strcmp(argv[1], "--arm-refresh-120");
   const bool arm = fast || (argc == 2 && !std::strcmp(argv[1], "--arm-refresh"));
@@ -2014,6 +2054,12 @@ int main(int argc, char** argv) {
     char reg_path[600];
     std::snprintf(reg_path, sizeof reg_path, "%s/registry.bin", caches);
     write_file(reg_path, build_hid_registry());
+    if (pointer_version) {
+      const std::string identity = "machine=MacBookPro16,2\nos_version=" +
+                                   std::to_string(pointer_version) + ".1\n";
+      std::snprintf(reg_path, sizeof reg_path, "%s/identity", caches);
+      write_file(reg_path, {identity.begin(), identity.end()});
+    }
   }
 
   idroid::path::set_shm_parent(tmpdir);
@@ -2048,6 +2094,11 @@ int main(int argc, char** argv) {
   ucontext_t uc{};
   idroid::trap::Ctx ctx{&uc, nullptr};
 
+  if (pointer_version) {
+    test_hid(panel_path, pointer_version);
+    unlink(panel_path);
+    return g_failures ? 1 : 0;
+  }
   test_surface_lifecycle();
   test_connection_probe_loop();
   test_translated_livefs(ctx);

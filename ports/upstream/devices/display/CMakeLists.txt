@@ -189,6 +189,10 @@ if(CIDER_DISPLAY_STANDALONE OR (CIDER_UPSTREAM_MOUNTED AND CIDER_BUILD_DISPLAY_T
     -fno-exceptions -Wall -Wextra -Wno-unused-parameter)
   add_test(NAME surface_display_test COMMAND surface_display_test)
   set_tests_properties(surface_display_test PROPERTIES TIMEOUT 120)
+  foreach(version 15 26)
+    add_test(NAME intel_pointer_${version} COMMAND surface_display_test --pointer-${version})
+    set_tests_properties(intel_pointer_${version} PROPERTIES TIMEOUT 15 LABELS disp)
+  endforeach()
   set_tests_properties(intel_fb_test mobile_display_test hid_event_queue_test
     translated_fb_shared_test translated_surface_test surface_display_test
     PROPERTIES LABELS disp)

@@ -5666,13 +5666,9 @@ void pointer_report(HidService& d, const hostlink::Input& in) {
   pointer_from_host(d, in.x, in.y, in.time_ns, (in.b & 1) != 0);
 }
 
-void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute,
-                       uint32_t tap) {
-  uint32_t button_mask = tap | (g_trackpad.dragging ? 1u : 0u);
-  for (const auto& p : g_pointer_buttons) button_mask |= p.mask;
-  const uint32_t changed = d.pointer_buttons ^ button_mask;
-  d.pointer_buttons = button_mask;
 #if defined(__x86_64__)
+void fixed_pointer_report(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute,
+                          uint32_t button_mask, uint32_t changed) {
   // macOS 15 x86_64 IOHIDEventCreateWithBytesHelper 读取单个 28 字节 HidEventHeader，
   // 随后紧跟 32 字节 16.16 定点 HidPointerEventDataFixed 与连续的 32 字节 HidButtonEventData 子事件
   // （子事件前不重复 HidEventHeader）。
@@ -5718,7 +5714,23 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   }
   q.h.event_count += n;
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(HidButtonEventData));
-#else
+}
+#endif
+
+void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute,
+                       uint32_t tap) {
+  uint32_t button_mask = tap | (g_trackpad.dragging ? 1u : 0u);
+  for (const auto& p : g_pointer_buttons) button_mask |= p.mask;
+  const uint32_t changed = d.pointer_buttons ^ button_mask;
+  d.pointer_buttons = button_mask;
+#if defined(__x86_64__)
+  // Intel macOS 26 uses the same double axes and per-child headers as the
+  // modern ARM ABI. Feeding it the macOS 15 record pins the cursor at (0,0).
+  const char* version = identity::get().os_version;
+  if (!identity::mac() || (std::strcmp(version, "26") && std::strncmp(version, "26.", 3))) {
+    return fixed_pointer_report(d, dx, dy, time_ns, absolute, button_mask, changed);
+  }
+#endif
   struct Child {
     HidEventHeader h;
     HidButtonEventData e;
@@ -5762,7 +5774,6 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
     q.children[i].h.options = kHidOptAbsolute;
   }
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
-#endif
 }
 
 // User devices and the event system live in different guest processes. Deliver reports

@@ -280,7 +280,7 @@ SOURCES = [
         "classification": "patched",
         "owner": "cider",
         "patch_reason": "适配 HID/AGDC/IOClassNameOverride/ReimsGraphics；翻译执行时校验 Registry、metadata、IOGPU、DisplayPipe 及异步方法的参数与客体缓冲区，按客体 Mach 时钟发布移动显示刷新间隔，延迟答复 GPU 完成等待，避免阻塞客体调度器。无 provider 时继续 native 服务。",
-        "verification_focus": "先验真实 Registry 服务、AGDC/DisplayPipe 与精准 16.16 HID 指针事件；合成校验同步普通 metadata guest 地址域、失败不回退宿主指针及未实现服务边界。",
+        "verification_focus": "先验真实 Registry 服务、AGDC/DisplayPipe、Intel macOS 15 的 16.16 与 26 的双精度 HID 指针事件及按键子事件；合成校验同步普通 metadata guest 地址域、失败不回退宿主指针及未实现服务边界。",
     },
     {
         "name": "battery.cpp",
