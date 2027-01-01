@@ -74,22 +74,6 @@ const idroid::gen::TrapName* mach_entry(int n) noexcept {
   return entry.name != nullptr ? &entry : nullptr;
 }
 
-bool read_stack_slot(const DispatchHooks& hooks, uint64_t resume_rsp,
-                     uint32_t slot, uint64_t& out) noexcept {
-  // Raw argument slots 6, 7, 8... live at [rsp + 8], [rsp + 16], [rsp + 24]...
-  // (slot 6 is the first stack argument after the guest return address).
-  if (slot < 6 || hooks.read_guest == nullptr) {
-    return false;
-  }
-  const uint64_t offset =
-      kStackArgBaseOffset + static_cast<uint64_t>(slot - 6) * sizeof(uint64_t);
-  if (resume_rsp > std::numeric_limits<uint64_t>::max() - offset) {
-    return false;
-  }
-  out = 0;
-  return hooks.read_guest(hooks.context, resume_rsp + offset, &out, sizeof(out));
-}
-
 // Fill upstream `a[0..needed-1]` from a TrapRequest. For indirect BSD call 0,
 // `slot = i + 1` removes the leading syscall-number slot. Only `needed`
 // arguments are fetched; a missing register or failed checked stack read is
@@ -133,25 +117,31 @@ ArgFillStatus fill_args(TrapRequest& request, uint32_t needed, bool indirect,
   // missing for a required argument; `stack_start` is the first index whose
   // raw slot is >= 6.
   const uint32_t stack_start = 6u - shift;
-  for (uint32_t i = stack_start; i < needed; ++i) {
-    const uint32_t slot = i + shift;
-    if (request.has_arg(slot)) {
+  for (uint32_t i = stack_start; i < needed;) {
+    if (request.has_arg(i + shift)) {
+      ++i;
       continue;
     }
-    uint64_t value = 0;
-    if (!read_stack_slot(hooks, request.resume_rsp, slot, value)) {
+    // Each native copy_in enters Linux. Read adjacent missing slots in one
+    // checked transfer (e.g. both words for mach_msg2 and kevent_qos). Never
+    // touch a predecoded slot or fetch beyond the declared argument count.
+    const uint32_t first = i;
+    do {
+      ++i;
+    } while (i < needed && !request.has_arg(i + shift));
+    const uint64_t offset = kStackArgBaseOffset + (first - stack_start) * sizeof(uint64_t);
+    const auto bytes = (i - first) * sizeof(uint64_t);
+    if (!hooks.read_guest ||
+        request.resume_rsp > std::numeric_limits<uint64_t>::max() - offset - (bytes - 1) ||
+        !hooks.read_guest(hooks.context, request.resume_rsp + offset, &out[first], bytes)) {
       status.ok = false;
       status.missing_stack = true;
       return status;
     }
-    out[i] = value;
-    // Record the fetched slot back into the A3 request when it fits the fixed
-    // 8-slot contract (an 8-arg indirect call's third stack slot is slot 8 and
-    // remains bridge-local).
-    if (slot < kMaxSyscallArgs) {
-      request.args[slot] = value;
-      request.valid_arg_mask =
-          static_cast<uint8_t>(request.valid_arg_mask | (1u << slot));
+    // An indirect call's ninth raw slot remains bridge-local.
+    for (uint32_t j = first; j < i && j + shift < kMaxSyscallArgs; ++j) {
+      request.args[j + shift] = out[j];
+      request.valid_arg_mask |= static_cast<uint8_t>(1u << (j + shift));
     }
   }
   return status;
