@@ -37,7 +37,6 @@ if(Git_FOUND)
   endif()
 endif()
 message(STATUS "Cider: CIDER_GIT_HASH=${CIDER_GIT_HASH}")
-add_compile_definitions("CIDER_GIT_HASH=\"${CIDER_GIT_HASH}\"")
 
 # Versioned Phase 1A public contracts: #include "api/exec.h" etc.
 add_library(cider_ports_api INTERFACE)
@@ -68,6 +67,7 @@ option(CIDER_BUILD_LEGACY_BRIDGE
 # such as session and panel). Declared before the component mounts so each
 # component sees the value when it decides whether to register its CTest case.
 option(CIDER_BUILD_TESTS "Build Cider ports contract and component tests" ON)
+option(CIDER_BUILD_DISPLAY_TESTS "Include synthetic display tests in the ports build" OFF)
 
 # Core Phase 1A/1B components shared by the upstream-kernel adapters (K1-K7).
 # Order respects link dependencies: VM/image/cache/machine/TSD/SUD/threads/
@@ -112,18 +112,21 @@ if(CIDER_BUILD_LEGACY_BRIDGE)
   endforeach()
 endif()
 
-# Upstream kernel integration (K0): compiles the 34 selected upstream
+# Upstream kernel integration (K0): compiles the selected upstream
 # kernel/*.cpp sources in place and, with K1-K7 adapters mounted by default,
 # builds the default `cider` runner directly from them. The upstream target
 # never links the legacy B5/D3/D4/minimal bridge.
 cider_add_optional_subdirectory("upstream")
+if(CIDER_BUILD_DISPLAY_TESTS AND (NOT CIDER_BUILD_TESTS OR NOT TARGET surface_display_test))
+  message(FATAL_ERROR "Display tests require CIDER_BUILD_TESTS and CIDER_UPSTREAM_MOUNT_ADAPTERS")
+endif()
 
 option(CIDER_BUILD_UNROSETTA2 "Enable experimental ARM64e execution in cider (+ compatibility runner)" OFF)
 if(CIDER_BUILD_UNROSETTA2)
   if(NOT CIDER_UPSTREAM_MOUNT_ADAPTERS)
     message(FATAL_ERROR "UnRosetta2 requires CIDER_UPSTREAM_MOUNT_ADAPTERS=ON")
   endif()
-  add_subdirectory(unrosetta2)
+  add_subdirectory(unrosetta2 "${CMAKE_BINARY_DIR}/unrosetta2")
 endif()
 
 if(CIDER_BUILD_TESTS)
@@ -141,4 +144,10 @@ if(CIDER_BUILD_TESTS)
   else()
     message(FATAL_ERROR "Cider tests/ports/CMakeLists.txt is missing")
   endif()
+endif()
+
+# Standalone G3 and display fixtures also mount ports; keep them test-only.
+if(CIDER_UPSTREAM_MOUNT_ADAPTERS AND NOT CMAKE_SKIP_INSTALL_RULES AND
+   (CMAKE_SOURCE_DIR STREQUAL CIDER_REPO_ROOT OR CMAKE_SOURCE_DIR STREQUAL CIDER_PORTS_DIR))
+  include(cmake/runtime.cmake)
 endif()

@@ -70,6 +70,45 @@ class LauncherTest(unittest.TestCase):
         env = {"PATH": str(self.tmp / "bin"), "CIDER_STAGE_DIR": str(self.tmp / "stage")}
         return cfg, env, repo, panel, audio_bin
 
+    def test_ui_selects_local_preset_and_respects_explicit_paths(self):
+        repo = self.tmp / "test repo"
+        script = repo / "scripts/cider-ui.sh"
+        write_executable(script, (LAUNCHER.parents[1] / "scripts/cider-ui.sh").read_text())
+        for asset in ("ui/test.qml", "DCommon/Widgets/DButton.qml", "DCommon/Common/Style.qml"):
+            path = repo / asset
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        write_executable(repo / "bin/qs", '#!/bin/sh\necho "$CIDER_BIN"\n')
+        runner = write_executable(repo / "build/linux/upstream/cider")
+        env = dict(self.env, PATH=f"{repo}/bin:{self.env['PATH']}",
+                   XDG_RUNTIME_DIR=str(self.tmp), CIDER_DCOMMON_DIR=str(repo / "DCommon"),
+                   CIDER_UI_CONFIG=str(self.tmp / "launcher.json"))
+        for overrides, expected in (
+            ({}, runner),
+            ({"CIDER_PORTS_BUILD_DIR": "/custom"}, "/custom/upstream/cider"),
+            ({"CIDER_BIN": "/explicit", "CIDER_PORTS_BUILD_DIR": "/custom"}, "/explicit"),
+        ):
+            with self.subTest(overrides=overrides):
+                output = subprocess.check_output([script], env={**env, **overrides}, text=True)
+                self.assertEqual(output.strip(), str(expected))
+
+    def test_installed_runtime_companions(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        prefix = self.tmp / "installed"
+        info = prefix / "share/cider/build.txt"
+        info.parent.mkdir(parents=True)
+        info.write_text("panel=wayland\n")
+        cfg["runner"] = str(write_executable(prefix / "bin/cider"))
+        panel = write_executable(prefix / "bin/cider-panel-wayland")
+        audio = write_executable(prefix / "bin/cider-audio-linux")
+        issues, _, _, actual = launcher.prepare(cfg, env, repo)
+        self.assertEqual(issues, [])
+        self.assertEqual(actual["CIDER_PANEL_BIN"], str(panel))
+        self.assertEqual(actual["CIDER_AUDIO_BIN"], str(audio))
+        panel.unlink()
+        issues, *_ = launcher.prepare(cfg, env, repo)
+        self.assertTrue(any(str(panel) in issue for issue in issues))
+
     def test_cli_quoting_and_command_validation(self):
         cfg = dict(self.config, command="/bin/echo 'hello world' \"it's\" plain")
         issues, preview, cmd, _env = launcher.prepare(cfg, self.env)

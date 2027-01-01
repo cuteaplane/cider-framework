@@ -8,15 +8,8 @@
 #   cmake --build /tmp/cider-p2d-build
 #   ctest --test-dir /tmp/cider-p2d-build --output-on-failure
 #
-# Mounted by ports/upstream/CMakeLists.txt (K0) with CIDER_UPSTREAM_MOUNTED set,
-# or from ports/upstream/devices/CMakeLists.txt: only the portable Intel
-# IOFramebuffer / AppleGPUWrangler prototype (cider_display_devices) is defined
-# and registered as an adapter; no kernel sources are recompiled and no test
-# executable joins the main build.
-#
-# The full `surface_display_test` links the *real* upstream kernel objects the
-# production `cider` runner links (the same set K8's G3 test uses), so it is only
-# built in the standalone configuration.
+# Standalone and opt-in ports builds share the same tests and kernel objects.
+# The default ports build only adds the display libraries.
 
 cmake_minimum_required(VERSION 3.22)
 
@@ -89,8 +82,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 set_property(GLOBAL APPEND PROPERTY CIDER_KERNEL_ADAPTER_TARGETS cider_display_kernel_adapter)
 
-# ---- standalone: byte-table test + full surface test -----------------------
-if(CIDER_DISPLAY_STANDALONE)
+# ---- synthetic display tests ----------------------------------------------
+if(CIDER_DISPLAY_STANDALONE OR (CIDER_UPSTREAM_MOUNTED AND CIDER_BUILD_DISPLAY_TESTS))
   enable_testing()
   find_package(Threads REQUIRED)
 
@@ -169,12 +162,12 @@ if(CIDER_DISPLAY_STANDALONE)
   add_test(NAME translated_surface_test COMMAND translated_surface_test)
   set_tests_properties(translated_surface_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
-  # The real upstream kernel objects + K1-K7 adapters, exactly as `cider` links
-  # them.  Configure the ports build with adapters mounted and tests off, then
-  # link the surface test against cider_upstream_kernel_objs.
-  set(CIDER_UPSTREAM_MOUNT_ADAPTERS ON CACHE BOOL "Mount K1-K7 adapters for the surface test" FORCE)
-  set(CIDER_BUILD_TESTS OFF CACHE BOOL "Skip ports component tests in the surface build" FORCE)
-  add_subdirectory("${CIDER_PORTS_DIR}" "${CMAKE_BINARY_DIR}/ports_build")
+  # The mounted build already owns the kernel objects and adapters.
+  if(CIDER_DISPLAY_STANDALONE)
+    set(CIDER_UPSTREAM_MOUNT_ADAPTERS ON CACHE BOOL "Mount K1-K7 adapters for the surface test" FORCE)
+    set(CIDER_BUILD_TESTS OFF CACHE BOOL "Skip ports component tests in the surface build" FORCE)
+    add_subdirectory("${CIDER_PORTS_DIR}" "${CMAKE_BINARY_DIR}/ports_build")
+  endif()
 
   add_executable(surface_display_test "${CMAKE_CURRENT_SOURCE_DIR}/surface_display_test.cpp")
   target_sources(surface_display_test PRIVATE $<TARGET_OBJECTS:cider_upstream_kernel_objs>)
@@ -196,6 +189,9 @@ if(CIDER_DISPLAY_STANDALONE)
     -fno-exceptions -Wall -Wextra -Wno-unused-parameter)
   add_test(NAME surface_display_test COMMAND surface_display_test)
   set_tests_properties(surface_display_test PROPERTIES TIMEOUT 120)
+  set_tests_properties(intel_fb_test mobile_display_test hid_event_queue_test
+    translated_fb_shared_test translated_surface_test surface_display_test
+    PROPERTIES LABELS disp)
 
   if(CIDER_BUILD_UNROSETTA2)
     target_compile_definitions(surface_display_test PRIVATE CIDER_TRANSLATED_DISPLAY=1)

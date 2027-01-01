@@ -44,8 +44,12 @@ fi
 # Match restore-dev-env.sh and run-macos-desktop.sh, but also support a
 # standalone CMake build. Never substitute a user-specified runner.
 build=${CIDER_PORTS_BUILD_DIR:-/tmp/cider-ports-build}
-if [[ -z ${CIDER_PORTS_BUILD_DIR:-} && ! -x $build/upstream/cider && -x $repo/build/ports/upstream/cider ]]; then
-    build=$repo/build/ports
+if [[ -z ${CIDER_PORTS_BUILD_DIR:-} ]]; then
+    if [[ -x $repo/build/linux/upstream/cider ]]; then
+        build=$repo/build/linux
+    elif [[ ! -x $build/upstream/cider && -x $repo/build/ports/upstream/cider ]]; then
+        build=$repo/build/ports
+    fi
 fi
 export CIDER_BIN="${CIDER_BIN:-$build/upstream/cider}"
 if [[ ! -x $repo/build/ports/upstream/cider ]]; then

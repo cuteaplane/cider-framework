@@ -51,7 +51,7 @@ We regularly merge changes from iDroid. If a fix belongs upstream, please send t
 | CPU | `x86_64`, preferably with FSGSBASE |
 | Linux kernel | Intel guests need Linux 5.11 or later, Syscall User Dispatch and 4 KiB host pages |
 | Compiler | GCC 15 or later, or Clang 21 or later |
-| Build tools | CMake 3.22+, Ninja, Python 3, Git, pkg-config and xkbcommon development files |
+| Build tools | CMake 3.22+, Ninja, Python 3, Git, pkg-config, OpenSSL and xkbcommon development files |
 | Graphics | The default build needs Wayland client development files, wayland-protocols and wayland-scanner. Desktop sessions use bubblewrap. Hardware acceleration requires Vulkan |
 | Guest files | Your own macOS root filesystem matching the guest architecture |
 
@@ -61,24 +61,37 @@ You'll need to supply the macOS root filesystem yourself. We don't ship macOS im
 
 ## Building Cider
 
-Run these commands from the repository root. Make sure you point CMake at `ports`.
+From the repository root on x86_64 Linux, build and run the tests without Apple firmware.
 
 ```bash
-cmake -S ports -B build/ports -G Ninja \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build/ports
+cmake --preset linux
+cmake --build --preset linux --parallel 4
+ctest --preset linux
+./build/linux/upstream/cider --help
 ```
 
-You'll find `cider` in `build/ports/upstream/`. Have a look at the available options and run the tests while you're there.
+Use `cmake --list-presets` to see the choices. Replace `linux` in the first three commands with the same preset name. Each preset keeps its outputs and `compile_commands.json` under `build/<preset>/`.
 
-```bash
-./build/ports/upstream/cider --help
-ctest --test-dir build/ports --output-on-failure
-```
+| Preset | Use |
+| --- | --- |
+| `linux` / `headless` | Intel with or without a Wayland client. Both need xkbcommon |
+| `arm64e` / `unicorn` | Intel and ARM64e with Dynarmic or Unicorn 2. See [backend dependencies and offline setup](docs/unrosetta2.md) |
+| `ord` | Headless Dynarmic CI build. Run all tests by default or add `-L ord` for the translation suite |
+| `disp` | Build and run only the eight panel, framebuffer and display tests without a GPU or desktop |
 
-If you don't need a Wayland window, add `-DCIDER_PANEL_BUILD_WAYLAND=OFF` when configuring CMake. You'll still need xkbcommon for the panel protocol library.
+Existing `cmake -S ports -B build/ports` builds still work. Keep their directories separate from the root presets. Store machine-specific settings in the ignored `CMakeUserPresets.json`.
 
 We've kept our original compatibility bridge around for comparison. Add `-DCIDER_BUILD_LEGACY_BRIDGE=ON` if you'd like to build it. You can leave it off for normal use.
+
+### Installing and packaging
+
+```bash
+cmake --install build/linux --component CiderRuntime --prefix "$PWD/build/stage"
+./build/stage/bin/cider --help
+cmake --build --preset linux --target cider-package
+```
+
+The `.tar.gz` and SHA-256 checksum appear in `build/linux/`. The archive contains `cider`, the audio helper, the Wayland panel when enabled, licenses and `share/cider/build.txt`. Reconfigure before packaging to refresh the recorded Git revision and working tree status. The target system needs the host shared libraries, including a loader-visible `libunicorn.so.2` for Unicorn builds. Supply the launcher, GPU bundle and macOS files separately. Extract each version into its own directory and select its `bin/cider` in the launcher to switch versions.
 
 ### UnRosetta2 (experimental ARM64 support)
 
@@ -91,7 +104,7 @@ No macOS root filesystem handy? The guide includes a Hello World example you can
 Replace `/path/to/macos-rootfs` with the path to your Intel macOS root filesystem and try `uname` first.
 
 ```bash
-./build/ports/upstream/cider \
+./build/linux/upstream/cider \
     --root /path/to/macos-rootfs \
     --dyld -- /usr/bin/uname -m
 ```
@@ -105,7 +118,7 @@ x86_64
 Now try a pipe. The macOS version of `/bin/sh` runs everything inside the quotes. Even `cat` comes from macOS.
 
 ```bash
-./build/ports/upstream/cider \
+./build/linux/upstream/cider \
     --root /path/to/macos-rootfs \
     --dyld -- /bin/sh -c '/usr/bin/uname -m | /bin/cat'
 ```

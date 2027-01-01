@@ -51,7 +51,7 @@ ikernel 在用户态提供 BSD 系统调用、Mach IPC、MIG 和 IOKit 等接口
 | CPU | `x86_64`，建议支持 FSGSBASE |
 | Linux 内核 | Intel 路径需要 Linux 5.11+、Syscall User Dispatch 和 4 KiB 宿主页 |
 | 编译器 | GCC 15 或 Clang 21 及以上 |
-| 构建工具 | CMake 3.22+、Ninja、Python 3、Git、pkg-config、xkbcommon 开发包 |
+| 构建工具 | CMake 3.22+、Ninja、Python 3、Git、pkg-config、OpenSSL 和 xkbcommon 开发包 |
 | 图形环境 | 默认构建需要 Wayland 客户端开发包、wayland-protocols 和 wayland-scanner。桌面会话需要 bubblewrap，硬件加速需要 Vulkan |
 | 系统材料 | 自备与客体架构匹配的 macOS 根文件系统 |
 
@@ -61,24 +61,37 @@ macOS 根文件系统需要你自己准备。仓库里没有 macOS 镜像，也�
 
 ## 构建
 
-以下命令都在仓库根目录下执行。请注意，传给 CMake 的源码目录是 `ports`。
+在 x86_64 Linux 上，从仓库根目录构建并测试。编译和以下测试不需要 macOS 固件。
 
 ```bash
-cmake -S ports -B build/ports -G Ninja \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build/ports
+cmake --preset linux
+cmake --build --preset linux --parallel 4
+ctest --preset linux
+./build/linux/upstream/cider --help
 ```
 
-编译出来的 `cider` 在 `build/ports/upstream/` 下。可以先看看它接受哪些参数，顺便跑一下测试。
+运行 `cmake --list-presets` 可以查看所有配置。把前三条命令里的 `linux` 换成同一个预设名，产物会写到各自的 `build/<预设名>/` 目录。编译数据库 `compile_commands.json` 也在里面。
 
-```bash
-./build/ports/upstream/cider --help
-ctest --test-dir build/ports --output-on-failure
-```
+| 预设 | 适用场景 |
+| --- | --- |
+| `linux` / `headless` | Intel 运行器，分别带或不带 Wayland 客户端。两者都需要 xkbcommon |
+| `arm64e` / `unicorn` | 同时支持 Intel 和 ARM64e，分别使用 Dynarmic 和 Unicorn 2。[依赖及离线配置](docs/unrosetta2.md#选择后端) |
+| `ord` | CI 的无窗口 Dynarmic 构建。默认跑完整回归，加 `-L ord` 可只跑翻译器测试 |
+| `disp` | 只编译和运行 8 项面板、帧缓冲和显示测试，无需 GPU 或桌面 |
 
-不需要 Wayland 窗口的话，在配置 CMake 时加上 `-DCIDER_PANEL_BUILD_WAYLAND=OFF` 即可。xkbcommon 还是要装，面板协议库会用到它。
+已有 `cmake -S ports -B build/ports` 构建可以继续使用。新预设从仓库根目录配置，请保留各自的构建目录。机器专用的路径可以放在已忽略的 `CMakeUserPresets.json` 里。
 
 仓库里还留着我们早期自己写的兼容桥。如果你想拿它做对照测试，可以加上 `-DCIDER_BUILD_LEGACY_BRIDGE=ON`。正常使用 Cider 不需要开这个选项。
+
+### 安装和打包
+
+```bash
+cmake --install build/linux --component CiderRuntime --prefix "$PWD/build/stage"
+./build/stage/bin/cider --help
+cmake --build --preset linux --target cider-package
+```
+
+`build/linux/` 下会生成 `.tar.gz` 和 SHA-256 校验文件。包中有 `cider`、音频程序、启用时的 Wayland 面板、许可证和 `share/cider/build.txt`。构建记录反映配置时的 Git 状态，打包前请重新运行配置命令。运行时仍需宿主动态库，使用 Unicorn 时需让动态链接器找到 `libunicorn.so.2`。启动器、GPU 资源包和 macOS 材料单独准备。每个版本解压到单独目录，启动器里选择对应的 `bin/cider` 就可以切换版本。
 
 ### UnRosetta2（实验性 ARM64 执行器）
 
@@ -91,7 +104,7 @@ ctest --test-dir build/ports --output-on-failure
 把下面的 `/path/to/macos-rootfs` 换成你准备好的 Intel macOS 根目录，先跑一下 `uname`。
 
 ```bash
-./build/ports/upstream/cider \
+./build/linux/upstream/cider \
     --root /path/to/macos-rootfs \
     --dyld -- /usr/bin/uname -m
 ```
@@ -105,7 +118,7 @@ x86_64
 再试试管道。这次我们把引号里的整条命令交给 macOS 的 `/bin/sh`，连后面的 `cat` 也是 macOS 自带的。
 
 ```bash
-./build/ports/upstream/cider \
+./build/linux/upstream/cider \
     --root /path/to/macos-rootfs \
     --dyld -- /bin/sh -c '/usr/bin/uname -m | /bin/cat'
 ```

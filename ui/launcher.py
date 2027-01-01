@@ -81,6 +81,10 @@ def _infer_tool(runner, relative):
     if not isinstance(runner, str) or not runner:
         return None
     parent = os.path.dirname(runner)
+    if os.path.basename(parent) == "bin" and (Path(parent).parent / "share/cider/build.txt").is_file():
+        # Keep panel/audio paired with the installed runtime, even if a
+        # headless package has no panel. Never borrow a stale build from /tmp.
+        return os.path.join(parent, os.path.basename(relative))
     root = os.path.dirname(parent) if os.path.basename(parent) == "upstream" else parent
     candidate = os.path.join(root, relative)
     return candidate if os.path.basename(parent) == "upstream" or os.path.exists(candidate) else None

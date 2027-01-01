@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 cmake_minimum_required(VERSION 3.22)
-project(idroid LANGUAGES CXX ASM)
+project(Cider LANGUAGES CXX ASM)
 
-# Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
+# Check the target after project() has loaded the toolchain. An Android NDK
+# build on an x86_64 host and the arm64 Linux Docker image still use ikernel.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  enable_testing()
+  add_subdirectory(ports)
+  return()
+elseif(DEFINED CIDER_BUILD_TESTS)
+  message(FATAL_ERROR "Cider ports presets require a Linux x86_64 target")
+endif()
+
+# Native arm64 ikernel (scripts/build.sh or Dockerfile).
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 

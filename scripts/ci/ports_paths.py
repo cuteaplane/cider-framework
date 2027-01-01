@@ -4,7 +4,7 @@
 
 ORD selects the ordinary guest/regression CTest group (``ctest -L ord``) in a
 ports build with ``CIDER_BUILD_UNROSETTA2=ON``. DISP selects the synthetic
-display tests: the headless host panel tests and the standalone Intel
+display tests: the headless host panel tests and the integrated Intel
 display/surface tests, built without an ARM engine. Desktop acceptance (DESK)
 paths are intentionally not selected; this script never enables desktop,
 Wayland, GPU, or Apple service tests.
@@ -25,6 +25,7 @@ import sys
 SHARED_PREFIXES = (
     "kernel/",
     "ports/api/",
+    "ports/cmake/",
     "ports/arch/arm64/contract/",
     "ports/arch/arm64/vm/",
     "guest/installer/",
@@ -33,6 +34,8 @@ SHARED_PREFIXES = (
     "scripts/ci/",
 )
 SHARED_EXACT = (
+    "CMakeLists.txt",
+    "CMakePresets.json",
     ".github/workflows/ports.yml",
     "ports/CMakeLists.txt",
     "ports/host/linux/platform_clock.h",

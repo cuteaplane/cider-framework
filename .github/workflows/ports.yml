@@ -2,17 +2,10 @@
 
 # Synthetic ports CI: two independent, non-desktop suites.
 #
-#   ORD  - ordinary guest/regression CTest group (`ctest -L ord`) in a ports
-#          build with CIDER_BUILD_UNROSETTA2=ON. No Apple firmware, guest
-#          image, or desktop session is used.
-#   DISP - synthetic display tests: the headless host panel (`panel`,
-#          `panel_e2e_test`) and standalone Intel display/surface tests
-#          (`intel_fb_test`, `surface_display_test`). The display build forces
-#          CIDER_BUILD_TESTS=OFF and CIDER_BUILD_UNROSETTA2=OFF; the Wayland
-#          window client is disabled. No compositor, GPU, or desktop service
-#          is started. The synthetic surface-lifecycle model
-#          (`unrosetta2_surface_lifecycle`) lives in the ORD build tree and
-#          carries the `ord;disp` labels (`ctest -L disp` there).
+#   ORD  - Dynarmic guest regressions, architecture entry and shared services.
+#   DISP - Two host panel and six display tests, using the real kernel objects.
+# Both presets disable Wayland and need no firmware, compositor or GPU. The
+# synthetic surface-lifecycle model is also exercised in ORD.
 #
 # Desktop acceptance (DESK) is deliberately not selected. On pull requests,
 # `plan` classifies changed paths with scripts/ci/ports_paths.py; pushes to
@@ -24,6 +17,8 @@ name: Ports (ORD / DISP)
 on:
   pull_request:
     paths:
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
       - 'ports/**'
       - 'tests/ports/**'
       - 'guest/installer/**'
@@ -33,6 +28,8 @@ on:
   push:
     branches: [main, 'ci/**']
     paths:
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
       - 'ports/**'
       - 'tests/ports/**'
       - 'guest/installer/**'
@@ -111,30 +108,22 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q cmake ninja-build clang-21 pkg-config libxkbcommon-dev libssl-dev libboost-dev
       - name: Configure ORD ports build
-        run: |
-          cmake -S ports -B build/ports-ord -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++-21 \
-            -DCIDER_BUILD_TESTS=ON \
-            -DCIDER_BUILD_UNROSETTA2=ON \
-            -DCIDER_UNROSETTA2_BACKEND=dynarmic \
-            -DCIDER_BUILD_LEGACY_BRIDGE=OFF \
-            -DCIDER_UPSTREAM_MOUNT_ADAPTERS=ON \
-            -DCIDER_PANEL_BUILD_WAYLAND=OFF
+        run: cmake --preset ord
+      - name: Build ORD targets
+        run: cmake --build --preset ord --parallel 4
       - name: Check ORD test registration
         run: |
-          ctest --test-dir build/ports-ord -N -L ord > ord-tests.txt
-          cat ord-tests.txt
-          grep -q 'unrosetta2_dynamic_guest' ord-tests.txt
-          grep -q 'unrosetta2_runtime_sched' ord-tests.txt
-      - name: Build ORD targets
-        run: cmake --build build/ports-ord --parallel 4
+          ctest --preset ord -N -L '^ord$' | tee ord-tests.txt
+          grep -Eq 'Test +#[0-9]+: unrosetta2_dynamic_guest$' ord-tests.txt
+          grep -Eq 'Test +#[0-9]+: unrosetta2_runtime_sched$' ord-tests.txt
       - name: ORD ordinary regression tests
-        run: ctest --test-dir build/ports-ord -L ord --no-tests=error --output-on-failure
+        run: ctest --preset ord -L '^ord$'
       - name: CLI architecture entry regression
-        run: ctest --test-dir build/ports-ord -R '^cider_guest_arch_entry$' --no-tests=error --output-on-failure
+        run: ctest --preset ord -R '^cider_guest_arch_entry$'
       - name: Shared services and native ports
-        run: ctest --test-dir build/ports-ord -LE ord -E '^cider_guest_arch_entry$' --no-tests=error --output-on-failure
+        run: ctest --preset ord -LE '^ord$' -E '^cider_guest_arch_entry$'
+      - name: Package host runtime
+        run: cmake --build --preset ord --target cider-package --parallel 4
 
   disp:
     needs: plan
@@ -147,41 +136,17 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake ninja-build clang-21 pkg-config libxkbcommon-dev libssl-dev
-      - name: Configure headless panel tests (Wayland client OFF)
+      - name: Configure synthetic display tests
+        run: CXX=clang++-21 cmake --preset disp
+      - name: Build panel and display targets
+        run: cmake --build --preset disp --parallel 4
+      - name: Check DISP test registration
         run: |
-          cmake -S ports/host/linux/panel -B build/ports-disp-panel -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++-21 \
-            -DCIDER_PANEL_BUILD_WAYLAND=OFF
-      - name: Build headless panel tests
-        run: cmake --build build/ports-disp-panel --parallel 4
-      - name: DISP headless panel tests
-        run: |
-          ctest --test-dir build/ports-disp-panel -N -R '^(panel|panel_e2e_test)$' > panel-tests.txt
-          cat panel-tests.txt
-          grep -q 'panel_e2e_test' panel-tests.txt
-          grep -q 'Total Tests: 2' panel-tests.txt
-          ctest --test-dir build/ports-disp-panel -R '^(panel|panel_e2e_test)$' --output-on-failure
-      - name: Configure standalone display tests (no UnRosetta2, Wayland OFF)
-        run: |
-          cmake -S ports/upstream/devices/display -B build/ports-disp-display -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++-21 \
-            -DCIDER_PANEL_BUILD_WAYLAND=OFF \
-            -DCIDER_BUILD_UNROSETTA2=OFF \
-            -DCIDER_BUILD_TESTS=OFF \
-            -DCIDER_BUILD_LEGACY_BRIDGE=OFF
-      - name: Build standalone display tests
-        run: cmake --build build/ports-disp-display --parallel 4 --target intel_fb_test mobile_display_test hid_event_queue_test translated_fb_shared_test translated_surface_test surface_display_test
-      - name: DISP standalone display tests
-        run: |
-          ctest --test-dir build/ports-disp-display -N -R '^(intel_fb_test|mobile_display_test|hid_event_queue_test|translated_fb_shared_test|translated_surface_test|surface_display_test)$' > display-tests.txt
-          cat display-tests.txt
-          grep -q 'intel_fb_test' display-tests.txt
-          grep -q 'mobile_display_test' display-tests.txt
-          grep -q 'hid_event_queue_test' display-tests.txt
-          grep -q 'translated_fb_shared_test' display-tests.txt
-          grep -q 'translated_surface_test' display-tests.txt
-          grep -q 'surface_display_test' display-tests.txt
-          grep -q 'Total Tests: 6' display-tests.txt
-          ctest --test-dir build/ports-disp-display -R '^(intel_fb_test|mobile_display_test|hid_event_queue_test|translated_fb_shared_test|translated_surface_test|surface_display_test)$' --output-on-failure
+          ctest --preset disp -N | tee disp-tests.txt
+          for test in panel panel_e2e_test intel_fb_test mobile_display_test hid_event_queue_test \
+                      translated_fb_shared_test translated_surface_test surface_display_test; do
+            grep -Eq "Test +#[0-9]+: $test$" disp-tests.txt
+          done
+          grep -qx 'Total Tests: 8' disp-tests.txt
+      - name: DISP synthetic display tests
+        run: ctest --preset disp

@@ -63,6 +63,9 @@ class TestPlan(unittest.TestCase):
     def test_ports_suites(self):
         from scripts.ci.ports_paths import classify
         for path, expected in (
+            ('CMakeLists.txt', (True, True)),
+            ('CMakePresets.json', (True, True)),
+            ('ports/cmake/runtime.cmake', (True, True)),
             ('tests/ports/A1/entry.cpp', (True, False)),
             ('ports/arch/x86_64/image/image.cpp', (True, False)),
             ('ports/arch/arm64/vm/guest_memory.cpp', (True, True)),
