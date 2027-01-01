@@ -154,8 +154,6 @@ def main():
     if not devices and not args.usb_enumerate:
         parser.error("no hardware selected")
     native_registry.publish(directory, nodes, args.brightness)
-    devices["capabilities"] = lambda _: {"brightness": args.brightness,
-                                         "wifi": bool(args.wifi_socket and args.wifi_control)}
     with socketserver.UnixStreamServer(args.socket, Command) as server:
         server.devices = devices
         server.serve_forever()

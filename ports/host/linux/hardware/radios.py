@@ -185,7 +185,9 @@ def wifi_control(bus, args):
             continue  # private or removed since enumeration
         info = settings["connection"]
         if info["type"] == "802-11-wireless":
-            profiles.append((path, {"name": str(info["id"]), "uuid": str(info["uuid"])}))
+            ssid = bytes(settings.get("802-11-wireless", {}).get("ssid", b""))
+            profiles.append((path, {"name": str(info["id"]), "uuid": str(info["uuid"]),
+                                    "ssid": ssid.decode(errors="replace")}))
     if args == ["networks"]:
         return [info for _, info in profiles]
     for path, info in profiles:
@@ -202,12 +204,12 @@ def wifi_command(bus, args, control=False):
     if args not in ([], ["scan"]):
         raise ValueError("wifi [scan]")
     _, report, points, _ = snapshot(bus, bool(args))
-    _, on, connected, rssi, freq, speed, ip, _, _, size, ssid, *_ = REPORT.unpack(report)
+    _, on, connected, rssi, freq, speed, ip, _, _, size, ssid, bssid, _ = REPORT.unpack(report)
     if args:
         return [dict(ssid=s.decode(errors="replace"), bssid=b.hex(":"), MHz=f, dBm=r)
                 for r, f, _, s, b in points]
     return dict(powered=bool(on), connected=bool(connected), ssid=ssid[:size].decode(errors="replace"),
-                IPv4=socket.inet_ntoa(ip), MHz=freq, Mbps=speed, dBm=rssi)
+                bssid=bssid.hex(":") if connected else None, IPv4=socket.inet_ntoa(ip), MHz=freq, Mbps=speed, dBm=rssi)
 
 
 def bluetooth(bus, args):

@@ -4,7 +4,6 @@ import ctypes
 import json
 import os
 from pathlib import Path
-import plistlib
 import socket
 import struct
 import subprocess
@@ -90,15 +89,17 @@ class Hardware(unittest.TestCase):
             radios.bluetooth(None, ["disconnect", "AA"])
             proxy.return_value.Disconnect.assert_called_once()
 
-    def test_settings_bundle(self):
+    def test_apple_settings_extensions(self):
         repo = HW.parents[3]
-        guest = repo / "guest/hardware"
-        info = plistlib.loads((guest / "Info.plist").read_bytes())
-        source = (guest / "CiderHardware.m").read_text()
-        self.assertIn("@interface " + info["NSPrincipalClass"] + " : NSPreferencePane", source)
-        self.assertEqual(info["CFBundlePackageType"], "BNDL")
-        script = (repo / "scripts/build-hardware-pane.sh").read_text()
-        self.assertIn("MacOS/" + info["CFBundleExecutable"], script)
+        source = (repo / "guest/hardware/CiderHardware.m").read_text()
+        script = (repo / "scripts/build-hardware-settings.sh").read_text()
+        proc = (repo / "kernel/proc.cpp").read_text()
+        for name, api in (("Wi-Fi", "CoreWiFi"), ("DisplaysExt", "DisplayServices")):
+            self.assertIn(f"Extensions/{name}.appex/Contents/MacOS/{name}", proc)
+            self.assertIn(f"/CiderHardware/Cider{api}.dylib", proc)
+            self.assertIn(api, script)
+            self.assertIn("CIDER_" + api, source)
+        self.assertNotIn("NSPreferencePane", source)
         self.assertIn("/CiderHardware/control.sock", source)
 
     def test_usb_registry_scope(self):
@@ -172,7 +173,7 @@ class Hardware(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     radios.wifi_command(None, args)
             bus.Set.assert_not_called()
-            self.assertEqual(radios.wifi_command(None, ["networks"], True), [{"name": "saved", "uuid": "wlan"}])
+            self.assertEqual(radios.wifi_command(None, ["networks"], True), [{"name": "saved", "uuid": "wlan", "ssid": ""}])
             for uuid in ["wired", "unknown", "/wlan"]:
                 with self.assertRaises(ValueError):
                     radios.wifi_command(None, ["join", uuid], True)

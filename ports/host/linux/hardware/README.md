@@ -4,7 +4,7 @@
 
 ## 启动
 
-先按仓库说明准备只读 Intel macOS 根目录和 fwprep。以下示例从仓库根目录执行，使用本工作目录的构建。音频 HAL、设置面板和 DNS 桥需要外部 macOS SDK，脚本默认从 `CIDER_FULLROOT` 下的 Command Line Tools 查找。
+先按仓库说明准备只读 Intel macOS 根目录和 fwprep。以下示例从仓库根目录执行，使用本工作目录的构建。音频 HAL、系统设置适配库和 DNS 桥需要外部 macOS SDK，脚本默认从 `CIDER_FULLROOT` 下的 Command Line Tools 查找。
 
 ```bash
 export CIDER_FULLROOT=/path/to/fullroot
@@ -14,7 +14,7 @@ export CIDER_AUDIO_BIN="$PWD/build/ports/host/linux/audio/cider-audio-linux"
 export CIDER_AUDIO_HAL_OUT="$PWD/build/hal"
 export CIDER_AUDIO_HAL="$CIDER_AUDIO_HAL_OUT/iDroidAudio.driver"
 ./scripts/cider-audio/build-x86_64-hal.sh
-./scripts/build-hardware-pane.sh
+./scripts/build-hardware-settings.sh
 ./scripts/run-macos-desktop.sh --profile default --audio --net --wifi-control --bluetooth --brightness --usb-enumerate
 ```
 
@@ -25,13 +25,15 @@ export CIDER_AUDIO_HAL="$CIDER_AUDIO_HAL_OUT/iDroidAudio.driver"
 
 ## macOS 系统设置
 
-启用 `--brightness` 或 `--net --wifi-control` 后，启动器将 `Cider Hardware.prefPane` 放入本次会话的 `/Library/PreferencePanes` 临时叠加层。默认使用 `build/hardware` 下的构建，也可设置 `CIDER_HARDWARE_PANE` 指向预编译的 `.prefPane` 目录。未预编译时，有 SDK 的 Linux 主机会尝试在临时目录中用 Clang 和 ld64.lld 构建。缺少 SDK 时仍可使用 IOKit 和命令行。
+启用 `--brightness` 或 `--net --wifi-control` 后，直接使用 macOS 15 自带的「系统设置 → 显示器」或「系统设置 → Wi-Fi」。启动器按授权把 x86_64 适配库安装到本次会话的 `/CiderHardware`，仅为对应的 `DisplaysExt.appex` 和 `Wi-Fi.appex` 选择库。保留显式的 dyld 开发者覆盖。不会安装偏好设置面板，也不会修改 Apple 的应用或共享缓存。
 
-在系统设置中选择「Cider 硬件」，也可尝试 `open "/Library/PreferencePanes/Cider Hardware.prefPane"`。这是独立的 AppKit 面板。尚未验证系统设置的侧栏发现及 Apple 自带 Wi-Fi、显示器页面的完整交互。
+默认使用 `build/hardware` 下的构建，可设置 `CIDER_SETTINGS_DIR` 指向预编译库目录。未预编译时，有外部 SDK 的 Linux 主机会尝试在临时目录中用 Clang 和 ld64.lld 构建。缺少 SDK 和预编译库时会输出警告，只保留 IOKit 和命令行接口。
 
-- 亮度滑块调节 1–100%。原生 `AppleBacklightDisplay` 提供 `IODisplayParameters`，支持 `IODisplayGetFloatParameter` 和 `IODisplaySetFloatParameter`。在宿主修改后，点「刷新」获取最新值。
-- `--wifi-control` 包含 `--wifi`。可开关 NetworkManager Wi-Fi 和选择当前网卡可用的已保存无线配置。连接异步完成，可刷新查看实际 SSID。服务不接收密码，不读取密钥。新网络请先在 Linux 上配置。原生 Apple80211 对 en0 的 POWER 写请求也会传到宿主，包括客体后台服务的请求。NetworkManager 权限和物理射频开关仍然有效。退出会话不恢复网络。
-- 仅开启启动器的「Wi-Fi 同步」不授予写权限。需要控制时，在「共享网络」和「Wi-Fi 同步」下再打开「Wi-Fi 控制」。
+- 显示器页面的 `DisplayServices` 亮度能力查询、读数、步长及设置请求连接到主显示器背光。调节范围 1–100%。另外可通过 `AppleBacklightDisplay` 的 `IODisplayParameters` 调用 `IODisplayGetFloatParameter` 和 `IODisplaySetFloatParameter`。
+- `--wifi-control` 包含 `--wifi`。通过 `CWFInterface` 开关宿主 Wi-Fi、扫描并切换到可用的已保存网络。关联请求异步提交，实际连接以随后收到的状态为准。只在 SSID 对应唯一可用配置时切换。新网络及同名配置请先在 Linux 上处理。桥不接收密码，不读取密钥。en0 上的 Apple80211 POWER 请求也会传到宿主，包括客体后台服务的请求。宿主权限和硬件射频开关仍然有效。退出会话不恢复网络。
+- 启动器的「Wi-Fi 同步」只读。写权限需要同时开启「共享网络」「Wi-Fi 同步」和「Wi-Fi 控制」。
+
+已在 macOS 客体中确认原版扩展加载了对应库，并通过同路径下的测试程序验证框架调用。写操作使用模拟宿主服务。扩展需要系统设置的 XPC 宿主，单独执行不能验证完整界面交互。
 
 ## 原生枚举
 

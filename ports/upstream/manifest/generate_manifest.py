@@ -265,7 +265,7 @@ SOURCES = [
         "name": "proc.cpp",
         "classification": "patched",
         "owner": "K5",
-        "patch_reason": "末端改为中性进程入口，补充稀疏映射统计。共享 dyld 发布点在通知 NOTE_EXEC 前可安装启动挂起，并复用进程恢复等待。由 K5 识别映像持有的共享缓存描述符。",
+        "patch_reason": "为 Intel Wi-Fi 和显示器设置扩展选择会话适配库。末端改为中性进程入口，补充稀疏映射统计。共享 dyld 发布点在通知 NOTE_EXEC 前可安装启动挂起，并复用进程恢复等待。由 K5 识别映像持有的共享缓存描述符。",
         "verification_focus": "核对映像、缓存及进程表。初次 spawn 不发 NOTE_EXEC，挂起的 SETEXEC 发布映像后须等待恢复再进入客体。CLOEXEC_DEFAULT 保留封存的 dyld 基线，其他高位客体描述符仍按原规则关闭。",
     },
     {

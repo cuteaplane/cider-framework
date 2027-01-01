@@ -1152,24 +1152,25 @@ if ((${#hw_args[@]})); then
   install -m 0755 "$HARDWARE/cider-hw" "$S/hw/cider-hw"
   wrap+=(--ro-bind "$S/hw" "$R/CiderHardware")
   if ((brightness || wifi_control)); then
-    pane="${CIDER_HARDWARE_PANE:-$REPO_ROOT/build/hardware/Cider Hardware.prefPane}"
+    adapters="${CIDER_SETTINGS_DIR:-$REPO_ROOT/build/hardware}"
     sdk="${CIDER_MACOS_SDK:-$FR/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
-    if [[ -z "${CIDER_HARDWARE_PANE:-}" && -d "$sdk" && ! -f "$pane/Contents/Info.plist" ]]; then
-      pane="$S/pane/Cider Hardware.prefPane"
-      CIDER_MACOS_SDK="$sdk" "$SCRIPT_DIR/build-hardware-pane.sh" "$S/pane" ||
-        echo "WARNING: Cider 硬件面板构建失败" >&2
+    if [[ -z "${CIDER_SETTINGS_DIR:-}" && -d "$sdk" &&
+          (! -f "$adapters/CiderCoreWiFi.dylib" || ! -f "$adapters/CiderDisplayServices.dylib") ]]; then
+      adapters="$S/settings"
+      CIDER_MACOS_SDK="$sdk" "$SCRIPT_DIR/build-hardware-settings.sh" "$adapters" ||
+        echo "WARNING: 系统设置适配库构建失败" >&2
     fi
-    if [[ -f "$pane/Contents/Info.plist" && -x "$pane/Contents/MacOS/CiderHardware" ]]; then
-      mkdir -p "$S/prefs.upper" "$S/prefs.work"
-      cp -R "$pane" "$S/prefs.upper/Cider Hardware.prefPane"
-      set_audio_overlay_permissions "$S/prefs.upper"
-      wrap+=(--overlay-src "$FR/Library/PreferencePanes"
-             --overlay "$S/prefs.upper" "$S/prefs.work" "$R/Library/PreferencePanes")
-    elif [[ -n "${CIDER_HARDWARE_PANE:-}" ]]; then
-      echo "ERROR: CIDER_HARDWARE_PANE 无效" >&2; exit 2
-    else
-      echo "WARNING: 未安装 Cider 硬件面板。请先运行 scripts/build-hardware-pane.sh" >&2
-    fi
+    for api in DisplayServices CoreWiFi; do
+      if [[ "$api" == DisplayServices && "$brightness" == 0 ]] ||
+         [[ "$api" == CoreWiFi && "$wifi_control" == 0 ]]; then continue; fi
+      if [[ -f "$adapters/Cider$api.dylib" ]]; then
+        install -m 0755 "$adapters/Cider$api.dylib" "$S/hw/"
+      elif [[ -n "${CIDER_SETTINGS_DIR:-}" ]]; then
+        echo "ERROR: CIDER_SETTINGS_DIR 缺少 Cider$api.dylib" >&2; exit 2
+      else
+        echo "WARNING: 缺少 Cider$api.dylib，原生设置适配未启用。请运行 scripts/build-hardware-settings.sh" >&2
+      fi
+    done
   fi
 fi
 

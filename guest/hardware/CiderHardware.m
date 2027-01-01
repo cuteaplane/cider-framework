@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#import <Cocoa/Cocoa.h>
-#import <PreferencePanes/PreferencePanes.h>
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <objc/runtime.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-// Each command owns a connection. Never wait for NetworkManager on the UI thread.
+// Each command owns a connection. Scans and association run off the UI thread.
 static id request(NSString *command) {
     struct sockaddr_un address = {.sun_len = sizeof(address), .sun_family = AF_UNIX,
                                   .sun_path = "/CiderHardware/control.sock"};
@@ -31,113 +32,311 @@ static id request(NSString *command) {
     return data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
 }
 
-@interface CiderHardwarePane : NSPreferencePane
+#ifdef CIDER_DisplayServices
+
+// macOS 15 DisplaysExt asks DisplayServices before offering the brightness slider.
+// The Intel guest exposes one built-in display. Other displays keep their own APIs.
+extern int DisplayServicesCanChangeBrightness(uint32_t);
+extern int DisplayServicesIsBuiltInDisplay(uint32_t);
+extern int DisplayServicesGetBrightness(uint32_t, float *);
+extern int DisplayServicesGetBrightnessIncrement(uint32_t, float *);
+extern int DisplayServicesSetBrightness(uint32_t, float);
+extern int DisplayServicesSetBrightnessWithType(uint32_t, float, uint32_t);
+
+static BOOL internal(uint32_t display) {
+    return display == CGMainDisplayID();
+}
+
+static int canChange(uint32_t d) {
+    return internal(d) ? 1 : DisplayServicesCanChangeBrightness(d);
+}
+
+static int builtIn(uint32_t d) {
+    return internal(d) ? 1 : DisplayServicesIsBuiltInDisplay(d);
+}
+
+static int getBrightness(uint32_t d, float *level) {
+    if (!internal(d)) return DisplayServicesGetBrightness(d, level);
+    if (!level) return kCGErrorIllegalArgument;
+    @autoreleasepool {
+        NSNumber *value = request(@"brightness")[@"percent"];
+        if (!value) return kCGErrorFailure;
+        *level = value.floatValue / 100.f;
+        return 0;
+    }
+}
+
+static int increment(uint32_t d, float *step) {
+    if (!internal(d)) return DisplayServicesGetBrightnessIncrement(d, step);
+    if (!step) return kCGErrorIllegalArgument;
+    *step = .01f;
+    return 0;
+}
+
+static int setBrightness(uint32_t d, float level) {
+    if (!internal(d)) return DisplayServicesSetBrightness(d, level);
+    if (!isfinite(level) || level < 0 || level > 1) return kCGErrorIllegalArgument;
+    @autoreleasepool {
+        NSString *command = [NSString stringWithFormat:@"brightness %ld", MAX(1L, lroundf(level * 100))];
+        return request(command)[@"percent"] ? 0 : kCGErrorFailure;
+    }
+}
+
+static int setTyped(uint32_t d, float level, uint32_t type) {
+    return internal(d) ? setBrightness(d, level) : DisplayServicesSetBrightnessWithType(d, level, type);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement, *original; } displayMethods[] = {
+    {canChange, DisplayServicesCanChangeBrightness}, {builtIn, DisplayServicesIsBuiltInDisplay},
+    {getBrightness, DisplayServicesGetBrightness}, {increment, DisplayServicesGetBrightnessIncrement},
+    {setBrightness, DisplayServicesSetBrightness}, {setTyped, DisplayServicesSetBrightnessWithType},
+};
+#elif defined(CIDER_CoreWiFi)
+
+// The Wi-Fi extension uses CoreWiFi directly. Keep its actual model objects and
+// callbacks, with NetworkManager responsible for authentication and association.
+@interface CWFScanResult : NSObject
+- (instancetype)initWithScanRecord:(NSDictionary *)record includeProperties:(id)properties;
+@property(readonly) NSString *networkName;
+@end
+@interface CWFNetworkProfile : NSObject
+@property(copy) NSData *SSID;
+@property(readonly) NSString *networkName;
+@end
+@interface CWFAssocParameters : NSObject
+@property(readonly) CWFScanResult *scanResult;
+@property(readonly) CWFNetworkProfile *knownNetworkProfile;
 @end
 
-@implementation CiderHardwarePane {
-    NSSwitch *_power;
-    NSPopUpButton *_profiles;
-    NSSlider *_light;
-    NSTextField *_connection, *_level, *_status;
-    NSButton *_refresh;
-    dispatch_queue_t _queue;
-    BOOL _busy;
+static NSError *failure(id reply) {
+    NSString *message = reply ? reply[@"error"] : @"Host Wi-Fi unavailable";
+    return message ? [NSError errorWithDomain:@"dev.cider.WiFi" code:1
+                                     userInfo:@{NSLocalizedDescriptionKey: message}] : nil;
 }
 
-- (NSTextField *)label:(NSString *)text frame:(NSRect)frame {
-    NSTextField *field = [NSTextField labelWithString:text];
-    field.frame = frame;
-    field.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self.mainView addSubview:field];
-    return field;
+static CWFNetworkProfile *profile(NSString *ssid) {
+    if (!ssid.length) return nil;
+    CWFNetworkProfile *p = [CWFNetworkProfile new];
+    p.SSID = [ssid dataUsingEncoding:NSUTF8StringEncoding];
+    return p;
 }
 
-- (NSView *)loadMainView {
-    _queue = dispatch_queue_create("dev.cider.hardware", DISPATCH_QUEUE_SERIAL);
-    self.mainView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 514, 268)];
-    [self label:@"Wi-Fi" frame:NSMakeRect(24, 213, 88, 22)];
-    _power = [[NSSwitch alloc] initWithFrame:NSMakeRect(441, 213, 48, 26)];
-    _power.target = self;
-    _power.action = @selector(powerChanged:);
-    _power.accessibilityLabel = @"Wi-Fi";
-    [self.mainView addSubview:_power];
-    _connection = [self label:@"正在读取…" frame:NSMakeRect(124, 213, 306, 22)];
-    _profiles = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(121, 171, 370, 30) pullsDown:NO];
-    _profiles.target = self;
-    _profiles.action = @selector(join:);
-    _profiles.accessibilityLabel = @"已保存的网络";
-    [self.mainView addSubview:_profiles];
-    [self label:@"屏幕亮度" frame:NSMakeRect(24, 115, 90, 22)];
-    _light = [NSSlider sliderWithValue:1 minValue:1 maxValue:100 target:self action:@selector(lightChanged:)];
-    _light.frame = NSMakeRect(123, 113, 302, 26);
-    _light.continuous = NO;
-    _light.accessibilityLabel = @"屏幕亮度";
-    [self.mainView addSubview:_light];
-    _level = [self label:@"—" frame:NSMakeRect(437, 115, 56, 22)];
-    [self label:@"更改会同时影响 Linux 宿主机。" frame:NSMakeRect(24, 71, 460, 22)].textColor =
-        NSColor.secondaryLabelColor;
-    _status = [self label:@"" frame:NSMakeRect(24, 25, 372, 22)];
-    _refresh = [NSButton buttonWithTitle:@"刷新" target:self action:@selector(reload:)];
-    _refresh.frame = NSMakeRect(402, 19, 90, 32);
-    [self.mainView addSubview:_refresh];
-    [self reload:nil];
-    return self.mainView;
+static CWFScanResult *result(NSDictionary *info) {
+    NSString *name = info[@"ssid"];
+    if (!name.length) return nil;
+    NSMutableDictionary *record = [@{@"SSID": [name dataUsingEncoding:NSUTF8StringEncoding],
+                                     @"SSID_STR": name, @"RSSI": info[@"dBm"] ?: @(-100)} mutableCopy];
+    if (info[@"bssid"]) record[@"BSSID"] = info[@"bssid"];
+    int mhz = [info[@"MHz"] intValue];
+    if (mhz) record[@"CHANNEL"] = @(mhz == 2484 ? 14 : (mhz - (mhz < 2500 ? 2407 :
+                                                    mhz < 5950 ? 5000 : 5950)) / 5);
+    return [[CWFScanResult alloc] initWithScanRecord:record includeProperties:nil];
 }
 
-- (void)didSelect { [self reload:nil]; }
-- (void)reload:(id)sender { [self update:nil]; }
-- (void)powerChanged:(id)sender {
-    [self update:_power.state == NSControlStateValueOn ? @"wifi power on" : @"wifi power off"];
-}
-- (void)lightChanged:(id)sender {
-    [self update:[NSString stringWithFormat:@"brightness %ld", (long)_light.integerValue]];
-}
-- (void)join:(id)sender {
-    NSString *uuid = _profiles.selectedItem.representedObject;
-    if (uuid) [self update:[@"wifi join " stringByAppendingString:uuid]];
+static NSError *join(CWFAssocParameters *params) {
+    NSString *name = params.scanResult.networkName ?: params.knownNetworkProfile.networkName;
+    id saved = request(@"wifi networks");
+    if (![saved isKindOfClass:NSArray.class]) return failure(saved);
+    NSString *uuid = nil;
+    for (NSDictionary *item in saved) {
+        if (![item[@"ssid"] isEqual:name]) continue;
+        if (uuid) return failure(@{@"error": @"Multiple saved Wi-Fi profiles for this network"});
+        uuid = item[@"uuid"];
+    }
+    if (!uuid) return failure(@{@"error": @"Save this network in NetworkManager first"});
+    return failure(request([@"wifi join " stringByAppendingString:uuid]));
 }
 
-- (void)update:(NSString *)command {
-    if (_busy) return;
-    _busy = YES;
-    _refresh.enabled = _light.enabled = _power.enabled = _profiles.enabled = NO;
-    _status.stringValue = command ? @"正在应用…" : @"正在刷新…";
-    dispatch_async(_queue, ^{
-        NSDictionary *reply = command ? request(command) : @{};
-        NSDictionary *caps = request(@"capabilities");
-        BOOL wifi = [caps[@"wifi"] boolValue], brightness = [caps[@"brightness"] boolValue];
-        NSDictionary *radio = wifi ? request(@"wifi") : nil;
-        NSDictionary *light = brightness ? request(@"brightness") : nil;
-        id networks = radio[@"powered"] && [radio[@"powered"] boolValue] ? request(@"wifi networks") : @[];
-        NSString *error = reply[@"error"] ?: caps[@"error"] ?: radio[@"error"] ?: light[@"error"];
-        if ([networks isKindOfClass:NSDictionary.class]) error = error ?: networks[@"error"];
-        if (!reply || !caps || (wifi && !radio) || (brightness && !light) || !networks)
-            error = @"无法连接到硬件服务";
+@interface CWFEventID : NSObject
+@property NSInteger type;
+@property(copy) NSString *interfaceName;
+@end
+@interface CWFEvent : NSObject
+@property(strong) CWFEventID *eventID;
+@property(strong) NSDate *timestamp;
+@property(copy) NSDictionary *info;
+@end
+
+// A Settings window can stay open while the host switches access points.
+// Deliver the same CoreWiFi event types used by the extension to reread state.
+@interface CiderWiFiMonitor : NSObject
+@property(copy) void (^handler)(CWFEvent *);
+@property(strong) NSMutableIndexSet *subscriptions;
+@property(strong) dispatch_source_t timer;
+@property(copy) NSDictionary *last;
+- (void)start;
+- (void)stop;
+@end
+
+@implementation CiderWiFiMonitor
+- (instancetype)init {
+    if ((self = [super init])) _subscriptions = [NSMutableIndexSet indexSet];
+    return self;
+}
+- (void)send:(NSInteger)type {
+    void (^handler)(CWFEvent *) = self.handler;
+    @synchronized(_subscriptions) {
+        if (!handler || ![_subscriptions containsIndex:type]) return;
+    }
+    CWFEventID *key = [CWFEventID new];
+    key.type = type;
+    key.interfaceName = @"en0";
+    CWFEvent *event = [CWFEvent new];
+    event.eventID = key;
+    event.timestamp = [NSDate date];
+    event.info = @{};
+    handler(event);
+}
+- (void)start {
+    if (_timer) return;
+    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                    dispatch_queue_create("dev.cider.radio", DISPATCH_QUEUE_SERIAL));
+    dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    __weak CiderWiFiMonitor *weak = self;
+    dispatch_source_set_event_handler(_timer, ^{
+        NSDictionary *next = request(@"wifi");
+        if (!next[@"powered"]) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_busy = NO;
-            self->_refresh.enabled = YES;
-            self->_power.enabled = radio[@"powered"] != nil;
-            self->_power.state = [radio[@"powered"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
-            self->_connection.stringValue = !wifi ? @"启动时未授权 Wi-Fi 控制" :
-                [radio[@"connected"] boolValue] ? radio[@"ssid"] :
-                [radio[@"powered"] boolValue] ? @"未连接" : @"已关闭";
-            [self->_profiles removeAllItems];
-            [self->_profiles addItemWithTitle:@"切换已保存的网络…"];
-            if ([networks isKindOfClass:NSArray.class]) {
-                for (NSDictionary *profile in networks) {
-                    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:profile[@"name"] action:nil keyEquivalent:@""];
-                    item.representedObject = profile[@"uuid"];
-                    [self->_profiles.menu addItem:item];
-                }
-            }
-            self->_profiles.enabled = self->_profiles.numberOfItems > 1;
-            self->_light.enabled = light[@"percent"] != nil;
-            self->_light.integerValue = [light[@"percent"] integerValue];
-            self->_level.stringValue = light[@"percent"] ?
-                [NSString stringWithFormat:@"%@%%", light[@"percent"]] : @"未启用";
-            self->_status.stringValue = error ?: ([reply[@"pending"] boolValue] ? @"正在连接，稍后刷新查看状态" : @"");
-            self->_status.toolTip = error;
+            CiderWiFiMonitor *monitor = weak;
+            if (!monitor.timer) return;
+            NSDictionary *old = monitor.last;
+            monitor.last = next;
+            if (!old) return;
+            if (![old[@"powered"] isEqual:next[@"powered"]]) [monitor send:1];
+            if (![old[@"ssid"] isEqual:next[@"ssid"]]) [monitor send:2];
+            if (![old[@"bssid"] isEqual:next[@"bssid"]]) [monitor send:3];
+            if (![old[@"connected"] isEqual:next[@"connected"]]) [monitor send:6];
         });
+    });
+    dispatch_resume(_timer);
+}
+- (void)stop {
+    if (_timer) dispatch_source_cancel(_timer);
+    _timer = nil;
+    _last = nil;
+}
+- (void)dealloc { [self stop]; }
+@end
+
+static CiderWiFiMonitor *monitor(id interface) {
+    static char key;
+    @synchronized(interface) {
+        CiderWiFiMonitor *m = objc_getAssociatedObject(interface, &key);
+        if (!m) {
+            m = [CiderWiFiMonitor new];
+            objc_setAssociatedObject(interface, &key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return m;
+    }
+}
+
+@interface CiderRadio : NSObject
+@end
+@implementation CiderRadio
+- (void)activate { [monitor(self) start]; }
+- (BOOL)isActivated { return monitor(self).timer != nil; }
+- (void)invalidate { [monitor(self) stop]; }
+- (void)setEventHandler:(void (^)(CWFEvent *))handler { monitor(self).handler = handler; }
+- (void (^)(CWFEvent *))eventHandler { return monitor(self).handler; }
+- (BOOL)startMonitoringEventType:(NSInteger)type error:(NSError **)outError {
+    if (type < 0) return NO;
+    NSMutableIndexSet *subscriptions = monitor(self).subscriptions;
+    @synchronized(subscriptions) { [subscriptions addIndex:type]; }
+    [monitor(self) start];
+    return YES;
+}
+- (void)stopMonitoringEventType:(NSInteger)type {
+    NSMutableIndexSet *subscriptions = monitor(self).subscriptions;
+    @synchronized(subscriptions) { if (type >= 0) [subscriptions removeIndex:type]; }
+}
+- (void)stopMonitoringAllEvents {
+    NSMutableIndexSet *subscriptions = monitor(self).subscriptions;
+    @synchronized(subscriptions) { [subscriptions removeAllIndexes]; }
+}
+- (NSString *)networkServiceID { return @"dev.idroid.en0"; }
+- (NSString *)networkServiceName { return @"Wi-Fi"; }
+- (NSString *)interfaceName { return @"en0"; }
+- (NSArray *)interfaceNames { return @[@"en0"]; }
+- (BOOL)isNetworkServiceEnabled { return YES; }
+- (BOOL)powerOn { return [request(@"wifi")[@"powered"] boolValue]; }
+- (int)state {
+    NSDictionary *info = request(@"wifi");
+    return [info[@"connected"] boolValue] ? 4 : [info[@"powered"] boolValue] ? 1 : 0;
+}
+- (BOOL)setPower:(BOOL)on error:(NSError **)outError {
+    NSError *error = failure(request(on ? @"wifi power on" : @"wifi power off"));
+    if (outError) *outError = error;
+    return !error;
+}
+- (NSString *)networkName {
+    NSDictionary *info = request(@"wifi");
+    return [info[@"connected"] boolValue] ? info[@"ssid"] : nil;
+}
+- (NSData *)SSID { return [self.networkName dataUsingEncoding:NSUTF8StringEncoding]; }
+- (NSString *)BSSID {
+    NSDictionary *info = request(@"wifi");
+    return [info[@"connected"] boolValue] ? info[@"bssid"] : nil;
+}
+- (NSInteger)RSSI { return [request(@"wifi")[@"dBm"] integerValue]; }
+- (CWFScanResult *)currentScanResult { return result(request(@"wifi")); }
+- (CWFNetworkProfile *)currentKnownNetworkProfile { return profile(self.networkName); }
+- (NSArray *)knownNetworkProfilesWithProperties:(id)properties {
+    NSMutableArray *profiles = [NSMutableArray array];
+    id saved = request(@"wifi networks");
+    if ([saved isKindOfClass:NSArray.class]) {
+        for (NSDictionary *item in saved) {
+            CWFNetworkProfile *p = profile(item[@"ssid"]);
+            if (p) [profiles addObject:p];
+        }
+    }
+    return profiles;
+}
+- (CWFNetworkProfile *)knownNetworkProfileMatchingScanResult:(CWFScanResult *)scan {
+    for (CWFNetworkProfile *p in [self knownNetworkProfilesWithProperties:nil])
+        if ([p.networkName isEqual:scan.networkName]) return p;
+    return nil;
+}
+- (CWFNetworkProfile *)knownNetworkProfileMatchingNetworkProfile:(CWFNetworkProfile *)network {
+    for (CWFNetworkProfile *p in [self knownNetworkProfilesWithProperties:nil])
+        if ([p.networkName isEqual:network.networkName]) return p;
+    return nil;
+}
+- (void)performScanWithParameters:(id)params reply:(void (^)(NSError *, NSArray *))reply {
+    if (!reply) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        id points = request(@"wifi scan");
+        NSMutableArray *networks = [NSMutableArray array];
+        NSError *error = nil;
+        if ([points isKindOfClass:NSArray.class]) {
+            for (NSDictionary *point in points) {
+                CWFScanResult *scan = result(point);
+                if (scan) [networks addObject:scan];
+            }
+        } else error = failure(points);
+        dispatch_async(dispatch_get_main_queue(), ^{ reply(error, networks); });
+    });
+}
+- (void)associateWithParameters:(CWFAssocParameters *)params reply:(void (^)(NSError *))reply {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = join(params);
+        if (reply) dispatch_async(dispatch_get_main_queue(), ^{ reply(error); });
     });
 }
 @end
+
+__attribute__((constructor)) static void installRadio(void) {
+    Class target = objc_getClass("CWFInterface");
+    if (!target) return;
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(objc_getClass("CiderRadio"), &count);
+    for (unsigned i = 0; i < count; ++i) {
+        SEL name = method_getName(methods[i]);
+        Method original = class_getInstanceMethod(target, name);
+        const char *signature = method_getTypeEncoding(methods[i]);
+        if (original && !strcmp(signature, method_getTypeEncoding(original)))
+            class_replaceMethod(target, name, method_getImplementation(methods[i]), signature);
+    }
+    free(methods);
+}
+#endif

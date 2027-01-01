@@ -694,20 +694,22 @@ sock.listen()
         self._write_exec(self.fr / "usr/bin/nc", "")
         dns = self.root / "dns"
         self._write_exec(dns, "")
-        pane = self.root / "Cider Hardware.prefPane"
-        (pane / "Contents/MacOS").mkdir(parents=True)
-        (pane / "Contents/Info.plist").touch()
-        self._write_exec(pane / "Contents/MacOS/CiderHardware", "")
+        adapters = self.root / "Settings Libraries"
+        adapters.mkdir()
+        for api in ("CoreWiFi", "DisplayServices"):
+            self._write_exec(adapters / f"Cider{api}.dylib", "")
         result = self.run_launcher("--net", "--wifi-control", "--usb-enumerate", "--bluetooth", "--brightness",
                                    "--usb", "001:002:0", env={"CIDER_IDROID_DNS_BIN": dns,
-                                   "CIDER_HARDWARE_PANE": pane,
+                                   "CIDER_SETTINGS_DIR": adapters, "CIDER_KEEP_SESSION": "1",
                                    "MOCK_EXPECT_FILES": "hw.args", "CIDER_HEADLESS": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
         wrap, cmd = self.cider_call()
         session = Path(self.opt(cmd, "--session-dir"))
         self.assertEqual(self.opt(cmd, "--wifi-socket"), str(session / "sockets/wifi.sock"))
         self.assertIn(str(session / "root/CiderHardware"), wrap)
-        self.assertIn(str(session / "root/Library/PreferencePanes"), wrap)
+        self.assertNotIn(str(session / "root/Library/PreferencePanes"), wrap)
+        for api in ("CoreWiFi", "DisplayServices"):
+            self.assertTrue((session / f"hw/Cider{api}.dylib").is_file())
         self.assertIn("CIDER_INTEL_HARDWARE", wrap)
         self.assertIn("CIDER_INTEL_WIFI_CONTROL", wrap)
         self.assertNotIn("/dev/bus/usb", wrap)

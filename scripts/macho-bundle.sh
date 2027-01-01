@@ -12,6 +12,7 @@ PAGE = 4096
 PAGE_SHIFT = 12
 MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_X86_64 = 0x01000007
+MH_DYLIB = 0x6
 MH_BUNDLE = 0x8
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
@@ -28,7 +29,7 @@ def fail(message):
     sys.exit(1)
 
 
-def parse_macho(data):
+def parse_macho(data, expected=MH_BUNDLE):
     if len(data) < 32:
         fail("Mach-O file too short")
     (magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds,
@@ -37,8 +38,8 @@ def parse_macho(data):
         fail(f"expected thin 64-bit little-endian Mach-O (0xfeedfacf), got 0x{magic:08x}")
     if cputype != CPU_TYPE_X86_64:
         fail(f"expected x86_64 Mach-O, got cputype 0x{cputype:08x}")
-    if filetype != MH_BUNDLE:
-        fail(f"expected MH_BUNDLE (8), got filetype {filetype}")
+    if filetype != expected:
+        fail(f"expected Mach-O filetype {expected}, got {filetype}")
     if 32 + sizeofcmds > len(data):
         fail("load commands extend past end of file")
 
@@ -238,19 +239,19 @@ def verify_bundle(driver_dir):
 
 def main():
     if len(sys.argv) < 3:
-        fail("usage: macho_tool {align|verify} MACHO | verify-bundle DRIVER")
+        fail("usage: macho_tool {align|align-dylib|verify} MACHO | verify-bundle DRIVER")
     mode, path = sys.argv[1], sys.argv[2]
     if mode == "verify-bundle":
         verify_bundle(path)
         return
-    if mode not in ("align", "verify"):
+    if mode not in ("align", "verify", "align-dylib"):
         fail(f"unknown mode: {mode}")
 
     with open(path, "rb") as handle:
         data = bytearray(handle.read())
-    macho = parse_macho(data)
+    macho = parse_macho(data, MH_DYLIB if mode == 'align-dylib' else MH_BUNDLE)
 
-    if mode == "align":
+    if mode in ("align", "align-dylib"):
         changed = []
         for seg in macho["segments"]:
             if seg["vmsize"] == 0:
@@ -276,7 +277,7 @@ def main():
         validate_segments(data, macho)
         cd = verify_signature(data, macho)
 
-    print(f"cider-bundle: verified x86_64 MH_BUNDLE: {len(macho['segments'])} segments, "
+    print(f"cider-bundle: verified x86_64 Mach-O: {len(macho['segments'])} segments, "
           f"ad-hoc {cd['hash_label']} signature valid ({cd['n_code']} pages, "
           f"id={cd['ident']})")
 
