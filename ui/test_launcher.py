@@ -131,6 +131,22 @@ class LauncherTest(unittest.TestCase):
                 output = subprocess.check_output([script], env={**env, **overrides}, text=True)
                 self.assertEqual(output.strip(), str(expected))
 
+        write_executable(repo / "bin/qs", '#!/bin/sh\necho "$QT_PLUGIN_PATH"\n')
+        data = self.tmp / "user data"
+        plugins = data / "cider-framework/qt-plugins"
+        lib = "wayland-graphics-integration-server/libqt-wayland-compositor-linux-dmabuf-unstable-v1.so"
+        env.update(XDG_DATA_HOME=str(data), QT_PLUGIN_PATH="/explicit")
+
+        def plugin_path():
+            return subprocess.check_output([script], env=env, text=True).strip()
+
+        self.assertEqual(plugin_path(), "/explicit")
+        write_executable(plugins / lib)
+        self.assertEqual(plugin_path(), f"/explicit:{plugins}")
+        local = repo / "build/cider-ui-qt/plugins"
+        write_executable(local / lib)
+        self.assertEqual(plugin_path(), f"{local}:/explicit")
+
     def test_installed_runtime_migrates_only_development_defaults(self):
         cfg, env, repo, *_ = self.make_desktop()
         old = "/tmp/cider-ports-build/"

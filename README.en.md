@@ -222,7 +222,7 @@ If your distribution doesn't ship the plugin, install the Qt 6, Wayland, libdrm,
 ./scripts/build-cider-dmabuf.sh /path/to/qtwayland
 ```
 
-The launcher loads the plugin from `build/cider-ui-qt/plugins/` automatically. There's no need to install it system-wide.
+The source launcher loads the plugin from `build/cider-ui-qt/plugins/`. For the deb, run `./scripts/build-cider-dmabuf.sh --install-user /path/to/qtwayland` to install the plugin in `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/qt-plugins/`, then reopen the launcher. Rebuild against matching sources after updating Qt.
 
 ## Configuration
 

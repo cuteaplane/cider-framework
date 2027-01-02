@@ -81,8 +81,13 @@ fi
 # The nested Vulkan presenter needs linux-dmabuf, not Qt's default
 # wayland-egl integration. Shared-memory panel clients work with either.
 plugins=$repo/build/cider-ui-qt/plugins
-if [[ -d $plugins/wayland-graphics-integration-server ]]; then
+data_home=${XDG_DATA_HOME:-${HOME:+$HOME/.local/share}}
+user_plugins=$data_home/cider-framework/qt-plugins
+dmabuf=wayland-graphics-integration-server/libqt-wayland-compositor-linux-dmabuf-unstable-v1.so
+if [[ -f $plugins/$dmabuf ]]; then
     export QT_PLUGIN_PATH="$plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+elif [[ $data_home == /* && $data_home != *:* && -f $user_plugins/$dmabuf ]]; then
+    export QT_PLUGIN_PATH="${QT_PLUGIN_PATH:+$QT_PLUGIN_PATH:}$user_plugins"
 fi
 export QT_WAYLAND_HARDWARE_INTEGRATION="${QT_WAYLAND_HARDWARE_INTEGRATION:-linux-dmabuf-unstable-v1}"
 # A nested compositor imports EGLImages directly. Mesa no longer exposes

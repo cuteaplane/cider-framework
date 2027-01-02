@@ -222,7 +222,7 @@ CIDER_DCOMMON_DIR=/path/to/dux-qml-common/DCommon \
 ./scripts/build-cider-dmabuf.sh /path/to/qtwayland
 ```
 
-生成的插件位于 `build/cider-ui-qt/plugins/`，启动器会自动加载，无需安装到系统目录。
+源码版启动器会从 `build/cider-ui-qt/plugins/` 自动加载插件。使用 deb 时，运行 `./scripts/build-cider-dmabuf.sh --install-user /path/to/qtwayland` 将插件装入 `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/qt-plugins/`，再重新打开启动器。升级 Qt 后请用匹配的源码重新构建。
 
 ## 配置文件
 
