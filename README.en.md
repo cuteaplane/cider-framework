@@ -28,7 +28,7 @@ Cider is at **alpha 0.2**. We've booted both the Intel and ARM64e macOS desktops
 
 **Intel macOS** is what you get with the default build. We mostly test with macOS 15.8.3 (24H241). We've run Chrome and Ghostty as well as `uname`, `sh` and `cat`. To try it yourself, [build Cider](#building-cider), then [run a command](#running-macos-programs) or use the [launcher](#graphical-launcher) to start the desktop.
 
-**ARM64e macOS** requires [UnRosetta2](docs/unrosetta2.md). We've run `echo`, `uname`, `ls` and `sh` on macOS 27.2.1. The desktop boots too, though it's still too sluggish for everyday use. We're working on it. Use the [standalone script](docs/unrosetta2.md#桌面实验) to try the desktop. For now, the graphical launcher can only run command-line programs in ARM64e mode.
+**ARM64e macOS** requires [UnRosetta2](docs/unrosetta2.md). We've run `echo`, `uname`, `ls` and `sh` on macOS 27.2.1. The desktop boots too, though it's still too sluggish for everyday use. We're working on it. The launcher initially selects CLI mode for ARM64e. Configure a GPU host and matching ARM graphics bundle to try the [experimental desktop](docs/unrosetta2.md#桌面实验).
 
 If your favorite app won't run, please check the [known issues](KNOWN-ISSUES.md) and feel free to open an issue. Some of the linked guides are in Chinese.
 
@@ -51,34 +51,87 @@ We regularly merge changes from iDroid. If a fix belongs upstream, please send t
 | CPU | `x86_64`, preferably with FSGSBASE |
 | Linux kernel | Intel guests need Linux 5.11 or later, Syscall User Dispatch and 4 KiB host pages |
 | Compiler | GCC 15 or later, or Clang 21 or later |
-| Build tools | CMake 3.22+, Ninja, Python 3, Git, pkg-config and xkbcommon development files |
+| Build tools | CMake 3.22+, Ninja, Python 3, Git, pkg-config, OpenSSL and xkbcommon development files |
 | Graphics | The default build needs Wayland client development files, wayland-protocols and wayland-scanner. Desktop sessions use bubblewrap. Hardware acceleration requires Vulkan |
 | Guest files | Your own macOS root filesystem matching the guest architecture |
 
 If you're only running commands, you can skip Qt 6 and Quickshell. Otherwise, check the [launcher dependencies](#graphical-launcher) too.
 
-You'll need to supply the macOS root filesystem yourself. We don't ship macOS images or Apple's proprietary binaries.
+The repository and packages contain no macOS images. Use the launcher to download from Apple or import a system you have permission to use.
+
+## Getting started with a Debian package
+
+On amd64 Linux with Wayland, make sure your APT repositories provide Quickshell, Qt 6 and bubblewrap 0.11 or newer. From a directory containing one Cider package, run the following commands.
+
+```bash
+sudo apt install ./cider-framework_*_amd64.deb
+cider-ui --install
+```
+
+In the system library (系统库), choose a version and click 下载并安装. The launcher downloads a UniversalMac IPSW from Apple, checks its SHA-256 digest, extracts the system and Cryptex volumes, then verifies the version, dyld and shared cache before selecting the new system. Intel uses the x86_64 components in the image. All three installation paths are experimental. Cache and desktop compatibility still need verification for each build.
+
+| System | Guest | Download | Initial mode |
+| --- | --- | --- | --- |
+| 15.6.1 (24G90) | x86_64 | 16.8 GB | Desktop |
+| 26.6.2 (25G83) | x86_64 | 19.8 GB | Desktop |
+| 27.2.1 (26B131) | ARM64e | 25.6 GB | `uname -m` |
+
+Allow around 60 GB per installation on a filesystem supporting Linux permissions, symlinks and extended attributes. The library defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/systems`. Changing location uses a `Cider Systems` subdirectory and leaves the previous library in place. Successful installation clears its cached download. You can also import [listed IPSWs](ui/releases.json), merged roots and compatible Intel APFS container images (requires FUSE 3). Each installation gets its own directory.
+
+The deb launcher replaces legacy temporary build defaults with the packaged binaries. For Intel installations on NTFS, an empty default desktop state directory is redirected to `~/.local/state/cider-framework/desktops/` on first launch. The system files stay on the original drive. Existing data and custom state paths are preserved.
+
+Downloads prefer aria2. On NTFS, FAT and exFAT volumes, a single connection avoids large zero-filled gaps between pieces. If missing, the launcher offers to install it with system authorization or use wget (curl if wget is unavailable). Pause keeps progress. Cancel and delete removes the selected archive and its download control files after confirmation. Resume or clear previous downloads in the original library. Sequential transfers use a separate file when an incomplete segmented transfer exists.
+
+Open Devices (设备与共享) or run `cider-ui --devices` to share a dedicated folder with an Intel guest at `/Users/Shared/Cider`. Sharing defaults to read-only. Write permission also allows deleting host files. Switching systems or restarting the launcher clears the grant. Networking starts disabled. Intel networking and audio need a DNS helper and an audio driver respectively. The ARM64e desktop needs separate GPU components.
+
+### Keeping or removing macOS
+
+Run `sudo apt remove cider-framework` or `sudo apt purge cider-framework` in a terminal. When Cider finds idle installations in your libraries, it asks whether to delete them and shows their count and your user ID. The default is **No**. Choosing **Yes** permanently deletes those copies and their saved data. Back up important files and stop guests first.
+
+Upgrades, unattended removal, an unknown requesting user or no explicit answer leave the systems in place. Other users’ systems, original images, external roots, shared folders, cached downloads and launcher settings are kept. Disconnected drives and installations in use by the launcher are skipped.
+
+### Building a Debian package
+
+In addition to the build requirements below, install Go (see `tools/fwprep/go.mod`), CGO support, zlib development headers and dpkg-dev. Provide DCommon and its license using `CIDER_DCOMMON_DIR` and `CIDER_DCOMMON_LICENSE` if outside the default paths. The package and checksum appear in `build/deb/`.
+
+```bash
+cmake --preset arm64e
+packaging/debian/build.sh
+```
 
 ## Building Cider
 
-Run these commands from the repository root. Make sure you point CMake at `ports`.
+From the repository root on x86_64 Linux, build and run the tests without Apple firmware.
 
 ```bash
-cmake -S ports -B build/ports -G Ninja \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build/ports
+cmake --preset linux
+cmake --build --preset linux --parallel 4
+ctest --preset linux
+./build/linux/upstream/cider --help
 ```
 
-You'll find `cider` in `build/ports/upstream/`. Have a look at the available options and run the tests while you're there.
+Use `cmake --list-presets` to see the choices. Replace `linux` in the first three commands with the same preset name. Each preset keeps its outputs and `compile_commands.json` under `build/<preset>/`.
 
-```bash
-./build/ports/upstream/cider --help
-ctest --test-dir build/ports --output-on-failure
-```
+| Preset | Use |
+| --- | --- |
+| `linux` / `headless` | Intel with or without a Wayland client. Both need xkbcommon |
+| `arm64e` / `unicorn` | Intel and ARM64e with Dynarmic or Unicorn 2. See [backend dependencies and offline setup](docs/unrosetta2.md) |
+| `ord` | Headless Dynarmic CI build. Run all tests by default or add `-L ord` for the translation suite |
+| `disp` | Build and run only the eight panel, framebuffer and display tests without a GPU or desktop |
 
-If you don't need a Wayland window, add `-DCIDER_PANEL_BUILD_WAYLAND=OFF` when configuring CMake. You'll still need xkbcommon for the panel protocol library.
+Existing `cmake -S ports -B build/ports` builds still work. Keep their directories separate from the root presets. Store machine-specific settings in the ignored `CMakeUserPresets.json`.
 
 We've kept our original compatibility bridge around for comparison. Add `-DCIDER_BUILD_LEGACY_BRIDGE=ON` if you'd like to build it. You can leave it off for normal use.
+
+### Installing and packaging
+
+```bash
+cmake --install build/linux --component CiderRuntime --prefix "$PWD/build/stage"
+./build/stage/bin/cider --help
+cmake --build --preset linux --target cider-package
+```
+
+The `.tar.gz` and SHA-256 checksum appear in `build/linux/`. The archive contains `cider`, the audio helper, the Wayland panel when enabled, licenses and `share/cider/build.txt`. Reconfigure before packaging to refresh the recorded Git revision and working tree status. The target system needs the host shared libraries, including a loader-visible `libunicorn.so.2` for Unicorn builds. Supply the launcher, GPU bundle and macOS files separately. Extract each version into its own directory and select its `bin/cider` in the launcher to switch versions.
 
 ### UnRosetta2 (experimental ARM64 support)
 
@@ -91,7 +144,7 @@ No macOS root filesystem handy? The guide includes a Hello World example you can
 Replace `/path/to/macos-rootfs` with the path to your Intel macOS root filesystem and try `uname` first.
 
 ```bash
-./build/ports/upstream/cider \
+./build/linux/upstream/cider \
     --root /path/to/macos-rootfs \
     --dyld -- /usr/bin/uname -m
 ```
@@ -105,7 +158,7 @@ x86_64
 Now try a pipe. The macOS version of `/bin/sh` runs everything inside the quotes. Even `cat` comes from macOS.
 
 ```bash
-./build/ports/upstream/cider \
+./build/linux/upstream/cider \
     --root /path/to/macos-rootfs \
     --dyld -- /bin/sh -c '/usr/bin/uname -m | /bin/cat'
 ```
@@ -133,7 +186,7 @@ You'll need Python 3, Quickshell, Qt 6 Quick Controls, Dialogs, Layouts, Shapes,
 
 To display the macOS desktop, you'll also need Qt Wayland Compositor matching your local Qt version. Debian and Ubuntu package it as `qml6-module-qtwayland-compositor`.
 
-On your first launch, open Settings (设置) and select your macOS root filesystem and the `cider` executable you just built. If you already have a merged APFS root, select it directly.
+Install a system from the library, or select an architecture, existing merged APFS root and runtime directly in Settings (设置) to avoid copying files.
 
 Go back to Launch (启动台) to start the Intel desktop or run a single program. Clicked Start and nothing happened? Check Debug (调试) for logs and exit codes. You can also inspect the environment and manage your session there.
 
@@ -169,7 +222,7 @@ If your distribution doesn't ship the plugin, install the Qt 6, Wayland, libdrm,
 ./scripts/build-cider-dmabuf.sh /path/to/qtwayland
 ```
 
-The launcher loads the plugin from `build/cider-ui-qt/plugins/` automatically. There's no need to install it system-wide.
+The source launcher loads the plugin from `build/cider-ui-qt/plugins/`. For the deb, run `./scripts/build-cider-dmabuf.sh --install-user /path/to/qtwayland` to install the plugin in `${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/qt-plugins/`, then reopen the launcher. Rebuild against matching sources after updating Qt.
 
 ## Configuration
 
@@ -206,7 +259,7 @@ Minimizing the window keeps the macOS session running.
 Start with the tests for whatever you changed. If you worked on the launcher, you can run its unit tests without Qt, a display or a macOS root filesystem.
 
 ```bash
-python3 -B -m unittest -v ui/test_launcher.py
+python3 -B -m unittest -v ui/test_launcher.py ui/test_systems.py ui/test_removal.py
 ```
 
 If you touched ikernel or the port, these commands should come in handy. See the [documentation index](docs/README.md) for what each check covers.

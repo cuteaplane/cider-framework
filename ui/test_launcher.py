@@ -70,6 +70,121 @@ class LauncherTest(unittest.TestCase):
         env = {"PATH": str(self.tmp / "bin"), "CIDER_STAGE_DIR": str(self.tmp / "stage")}
         return cfg, env, repo, panel, audio_bin
 
+    def test_share_is_explicit_and_intel_only(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        share = self.tmp / "shared folder"
+        share.mkdir()
+        env.update(CIDER_SHARE_DIR=str(share), CIDER_SHARE_WRITE="1")
+        self.assertNotIn("CIDER_SHARE_DIR", launcher.prepare(cfg, env, repo)[3])
+        for writable in (False, True):
+            config = dict(cfg, shareDir=str(share), shareWritable=writable)
+            issues, _, _, child = launcher.prepare(config, env, repo)
+            self.assertFalse(issues)
+            self.assertEqual(child["CIDER_SHARE_WRITE"], "1" if writable else "0")
+            issues, _, cmd, _ = launcher.prepare(dict(config, mode="cli"), env, repo)
+            self.assertFalse(issues)
+            target = cmd.index("/run/cider-cli/root/Users/Shared/Cider")
+            self.assertEqual(cmd[target - 2:target], ["--bind" if writable else "--ro-bind", str(share)])
+        for opts in (dict(shareDir=str(self.root)), dict(shareDir=str(self.tmp)),
+                     dict(shareDir=str(share), arch="arm64e"), dict(shareDir=str(Path.home()))):
+            issues, _, cmd, _ = launcher.prepare(dict(cfg, **opts), env, repo)
+            self.assertTrue(issues)
+            self.assertIsNone(cmd)
+
+    def test_arm_desktop_uses_cryptex_and_own_overlay(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        cfg.update(arch="arm64e", graphics="direct", network=True)
+        (self.root / "System/Library/dyld").rmdir()
+        (self.root / "System/Cryptexes/OS/System/Library/dyld").mkdir(parents=True)
+        script = write_executable(repo / "scripts/run-macos27-arm64e-desktop.sh")
+        self.assertTrue(launcher.prepare(cfg, env, repo)[0])
+        bundle = self.tmp / "reims-graphics.bundle"
+        write_executable(bundle / "Contents/MacOS/reims-graphics")
+        env.update(CIDER_GPU_HOST=str(write_executable(self.tmp / "host")), CIDER_GPU_BUNDLE=str(bundle))
+        issues, _, cmd, child = launcher.prepare(cfg, env, repo)
+        self.assertFalse(issues)
+        self.assertEqual(cmd[0], str(script))
+        self.assertIn("--gpu-direct", cmd)
+        self.assertIn("--net", cmd)
+        self.assertEqual(child["CIDER_ARM64E_BUNDLE"], str(bundle))
+        self.assertNotIn("CIDER_STATE_DIR", child)
+
+    def test_ui_selects_local_preset_and_respects_explicit_paths(self):
+        repo = self.tmp / "test repo"
+        script = repo / "scripts/cider-ui.sh"
+        write_executable(script, (LAUNCHER.parents[1] / "scripts/cider-ui.sh").read_text())
+        for asset in ("ui/test.qml", "DCommon/Widgets/DButton.qml", "DCommon/Common/Style.qml"):
+            path = repo / asset
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        write_executable(repo / "bin/qs", '#!/bin/sh\necho "$CIDER_BIN"\n')
+        runner = write_executable(repo / "build/linux/upstream/cider")
+        env = dict(self.env, PATH=f"{repo}/bin:{self.env['PATH']}",
+                   XDG_RUNTIME_DIR=str(self.tmp), CIDER_DCOMMON_DIR=str(repo / "DCommon"),
+                   CIDER_UI_CONFIG=str(self.tmp / "launcher.json"))
+        for overrides, expected in (
+            ({}, runner),
+            ({"CIDER_PORTS_BUILD_DIR": "/custom"}, "/custom/upstream/cider"),
+            ({"CIDER_BIN": "/explicit", "CIDER_PORTS_BUILD_DIR": "/custom"}, "/explicit"),
+        ):
+            with self.subTest(overrides=overrides):
+                output = subprocess.check_output([script], env={**env, **overrides}, text=True)
+                self.assertEqual(output.strip(), str(expected))
+
+        write_executable(repo / "bin/qs", '#!/bin/sh\necho "$QT_PLUGIN_PATH"\n')
+        data = self.tmp / "user data"
+        plugins = data / "cider-framework/qt-plugins"
+        lib = "wayland-graphics-integration-server/libqt-wayland-compositor-linux-dmabuf-unstable-v1.so"
+        env.update(XDG_DATA_HOME=str(data), QT_PLUGIN_PATH="/explicit")
+
+        def plugin_path():
+            return subprocess.check_output([script], env=env, text=True).strip()
+
+        self.assertEqual(plugin_path(), "/explicit")
+        write_executable(plugins / lib)
+        self.assertEqual(plugin_path(), f"/explicit:{plugins}")
+        local = repo / "build/cider-ui-qt/plugins"
+        write_executable(local / lib)
+        self.assertEqual(plugin_path(), f"{local}:/explicit")
+
+    def test_installed_runtime_migrates_only_development_defaults(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        old = "/tmp/cider-ports-build/"
+        cfg.update(runner=old + "upstream/cider", components={
+            "CIDER_PANEL_BIN": old + launcher.PANEL_REL, "CIDER_AUDIO_HAL": "/chosen/hal"})
+        self.assertFalse(launcher.runtime_defaults(cfg, repo))
+        info = repo / "share/cider/build.txt"
+        info.parent.mkdir(parents=True)
+        info.write_text("panel=wayland")
+        runner = write_executable(repo / "bin/cider")
+        panel = write_executable(repo / "bin/cider-panel-wayland")
+        cfg.update(launcher.runtime_defaults(cfg, repo))
+        self.assertEqual(cfg["runner"], str(runner))
+        self.assertEqual(cfg["components"], {"CIDER_AUDIO_HAL": "/chosen/hal"})
+        issues, _, _, child = launcher.prepare(cfg, env, repo)
+        self.assertFalse(issues)
+        self.assertEqual(child["CIDER_PANEL_BIN"], str(panel))
+        self.assertFalse(launcher.runtime_defaults(cfg, repo))
+        cfg.update(runner="/custom/cider", components={"CIDER_PANEL_BIN": "/custom/panel"})
+        self.assertFalse(launcher.runtime_defaults(cfg, repo))
+
+    def test_installed_runtime_companions(self):
+        cfg, env, repo, *_ = self.make_desktop()
+        prefix = self.tmp / "installed"
+        info = prefix / "share/cider/build.txt"
+        info.parent.mkdir(parents=True)
+        info.write_text("panel=wayland\n")
+        cfg["runner"] = str(write_executable(prefix / "bin/cider"))
+        panel = write_executable(prefix / "bin/cider-panel-wayland")
+        audio = write_executable(prefix / "bin/cider-audio-linux")
+        issues, _, _, actual = launcher.prepare(cfg, env, repo)
+        self.assertEqual(issues, [])
+        self.assertEqual(actual["CIDER_PANEL_BIN"], str(panel))
+        self.assertEqual(actual["CIDER_AUDIO_BIN"], str(audio))
+        panel.unlink()
+        issues, *_ = launcher.prepare(cfg, env, repo)
+        self.assertTrue(any(str(panel) in issue for issue in issues))
+
     def test_cli_quoting_and_command_validation(self):
         cfg = dict(self.config, command="/bin/echo 'hello world' \"it's\" plain")
         issues, preview, cmd, _env = launcher.prepare(cfg, self.env)

@@ -19,7 +19,8 @@ FileView {
 
     // Explicit allowlist: never restore command arguments or session permissions.
     readonly property var preferences: ({
-        mode: options.mode, dark: options.dark,
+        mode: options.mode, arch: options.arch, dark: options.dark,
+        libraryDir: options.libraryDir,
         rootDir: options.rootDir, runner: options.runner, stateDir: options.stateDir,
         graphics: options.graphics, resolution: options.resolution, renderScale: options.renderScale,
         refreshHz: options.refreshHz,

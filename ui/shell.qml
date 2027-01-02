@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//@ pragma AppId cider-framework
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -14,7 +15,9 @@ ShellRoot {
     readonly property var pages: [
         { name: "启动台", icon: "space_dashboard" },
         { name: "设置", icon: "tune" },
-        { name: "调试", icon: "terminal" }
+        { name: "调试", icon: "terminal" },
+        { name: "系统库", icon: "download_for_offline" },
+        { name: "设备与共享", icon: "devices" }
     ]
 
     Component.onCompleted: Quickshell.watchFiles = false
@@ -24,6 +27,12 @@ ShellRoot {
         value: ({
             isLightMode: !shell.dark,
             shapeMorph: true,
+            // DCommon's frame solver needs an optional Quickshell extension.
+            reduceMotion: typeof Quickshell.springFrameCoefficients !== "function",
+            springPreset: name => {
+                const spec = Style.springSpecs?.[name] ?? [700, 42];
+                return { stiffness: spec[0], damping: spec[1], mass: 1 };
+            },
             pillControls: true,
             primary: shell.dark ? "#ffb29d" : "#ae3e26",
             primaryText: shell.dark ? "#581808" : "#ffffff",
@@ -94,7 +103,10 @@ ShellRoot {
         visible: true
         color: Style.surface
         onClosing: event => {
-            if (controller.running) {
+            if (controller.installing) {
+                event.accepted = false;
+                controller.systems();
+            } else if (controller.running) {
                 event.accepted = false;
                 confirmClose.open();
             } else {
@@ -105,6 +117,8 @@ ShellRoot {
         Shortcut { sequence: "Ctrl+1"; onActivated: controller.home() }
         Shortcut { sequence: "Ctrl+2"; onActivated: stack.currentIndex = 1 }
         Shortcut { sequence: "Ctrl+3"; onActivated: stack.currentIndex = 2 }
+        Shortcut { sequence: "Ctrl+4"; onActivated: controller.systems() }
+        Shortcut { sequence: "Ctrl+5"; onActivated: controller.devices() }
         Shortcut { sequence: "Ctrl+M"; onActivated: window.showMinimized() }
 
         RowLayout {
@@ -137,20 +151,23 @@ ShellRoot {
                         }
                     }
                     Repeater {
-                        model: shell.pages
-                        delegate: StyledButton {
+                        model: [0, 3, 4, 1, 2].map(i => Object.assign({ page: i }, shell.pages[i]))
+                        delegate: DListItem {
                             id: nav
                             required property int index
                             required property var modelData
-                            readonly property bool current: stack.currentIndex === index
+                            readonly property bool current: stack.currentIndex === modelData.page
+                            isSelected: current
+                            surfaceColor: "transparent"
                             Layout.fillWidth: true
                             Layout.preferredHeight: 48
                             Accessible.name: modelData.name
                             Accessible.role: Accessible.PageTab
                             Accessible.selected: current
-                            onClicked: stack.currentIndex = index
+                            onClicked: stack.currentIndex = modelData.page
                             radius: pressed ? Style.cornerRadiusM : 24
-                            color: current ? Style.primaryContainer : hovered ? Style.surfaceContainerHigh : "transparent"
+                            topLeftRadius: radius; bottomLeftRadius: radius
+                            color: current ? Style.primaryContainer : "transparent"
                             Behavior on radius {
                                 enabled: !Style.reduceMotion
                                 DAnim { easing.bezierCurve: Style.expressiveCurves.expressiveFastSpatial }
@@ -192,7 +209,7 @@ ShellRoot {
                         DIcon { name: "science"; size: 18; color: Style.surfaceVariantText }
                         StyledText {
                             visible: !window.compact
-                            text: "Alpha 0.1  /  Linux"
+                            text: "Alpha 0.2  /  Linux"
                             font.pixelSize: 13
                             color: Style.surfaceVariantText
                         }
@@ -325,6 +342,8 @@ ShellRoot {
                         }
                     }
                     LogPage { session: controller }
+                    SystemsPage { session: controller }
+                    DevicesPage { session: controller }
                 }
             }
         }
@@ -350,29 +369,15 @@ ShellRoot {
             }
         }
 
-        Dialog {
+        CiderDialog {
             id: confirmClose
-            anchors.centerIn: parent
-            modal: true
-            padding: 24
-            background: Rectangle { radius: 22; color: Style.surfaceContainer }
-            contentItem: ColumnLayout {
-                spacing: 16
-                StyledText { text: "停止会话并退出？"; font.pixelSize: 19; font.weight: Font.DemiBold }
-                StyledText { text: "正在运行的程序将被终止，未保存的更改可能会丢失。"; color: Style.surfaceVariantText }
-                RowLayout {
-                    Layout.alignment: Qt.AlignRight
-                    DButton { text: "取消"; variant: "text"; onClicked: confirmClose.close() }
-                    DButton {
-                        text: "停止并退出"
-                        danger: true
-                        onClicked: {
-                            window.quitAfterStop = true;
-                            confirmClose.close();
-                            controller.stop();
-                        }
-                    }
-                }
+            heading: "停止会话并退出？"
+            message: "正在运行的程序将被终止，未保存的更改可能会丢失。"
+            action: "停止并退出"
+            destructive: true
+            onConfirmed: {
+                window.quitAfterStop = true;
+                controller.stop();
             }
         }
     }

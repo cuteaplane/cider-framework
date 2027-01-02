@@ -19,6 +19,7 @@ Item {
     Accessible.name: "启动台"
 
     readonly property bool isCli: session.config.mode === "cli"
+    readonly property bool needsSystem: !session.ready && !canRestore && session.facts.guest === "未识别"
     readonly property bool hasIssues: !session.checking && session.issues.length > 0
     readonly property bool invalidCommand: isCli && hasIssues && !session.preview
     readonly property bool canRestore: !isCli && hasIssues && !!session.restoreDevice
@@ -125,7 +126,7 @@ Item {
                         }
 
                         StyledText {
-                            text: "INTEL  /  x86_64"
+                            text: root.config.arch === "arm64e" ? "APPLE  /  arm64e" : "INTEL  /  x86_64"
                             font.pixelSize: 11
                             font.weight: Style.shiftedFontWeight(Font.DemiBold)
                             font.letterSpacing: 1.1
@@ -155,17 +156,19 @@ Item {
 
                     DButton {
                         readonly property bool activeSession: root.session.running
-                        text: activeSession ? "停止会话" : root.invalidCommand ? "编辑命令" : root.canRestore ? "准备并启动" : !root.session.ready ? "检查环境"
+                        text: activeSession ? "停止会话" : root.needsSystem ? "安装 macOS" : root.invalidCommand ? "编辑命令" : root.canRestore ? "准备并启动" : !root.session.ready ? "检查环境"
                             : root.isCli ? "执行命令" : "启动桌面"
                         iconName: activeSession ? "stop_circle" : root.invalidCommand ? "edit" : root.canRestore ? "build" : !root.session.ready ? "fact_check"
                             : root.isCli ? "terminal" : "play_arrow"
                         danger: activeSession
                         buttonHeight: Style.buttonHeightM
                         busy: root.session.stopping || root.session.checking
-                        enabled: !busy
+                        enabled: !busy && !root.session.installing
                         onClicked: {
                             if (activeSession)
                                 root.session.stop();
+                            else if (root.needsSystem)
+                                root.session.systems();
                             else if (root.invalidCommand)
                                 commandField.setFocus(true);
                             else if (root.session.ready || root.canRestore)
@@ -218,11 +221,12 @@ Item {
             }
 
             // Launch options card
-            Rectangle {
+            DCard {
+                pad: 0
                 width: parent.width
                 implicitHeight: cardColumn.implicitHeight + 40
                 height: implicitHeight
-                radius: Style.cornerRadiusXL
+                restRadius: Style.cornerRadiusXL
                 color: Style.surfaceContainer
 
                 Column {
@@ -284,9 +288,9 @@ Item {
                     SummaryRow {
                         title: root.session.facts.guest && root.session.facts.guest !== "未识别"
                             ? "macOS " + root.session.facts.guest + "  ·  " + root.session.facts.build : "运行环境"
-                        value: root.config.rootDir || "选择 macOS 只读根目录"
+                        value: root.needsSystem ? "打开系统库，选择要安装的版本" : root.config.rootDir
                         icon: "folder_open"
-                        onClicked: root.session.environment()
+                        onClicked: root.session.systems()
                     }
                     SummaryRow {
                         visible: !root.isCli

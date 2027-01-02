@@ -5,8 +5,13 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+install_user=0
+if [[ ${1:-} == --install-user ]]; then
+    install_user=1
+    shift
+fi
 if [[ $# != 1 || ! -d $1/src/hardwareintegration/compositor/linux-dmabuf-unstable-v1 ]]; then
-    echo "用法: $0 /path/to/qtwayland（与系统 Qt 版本匹配的源码）" >&2
+    echo "用法: $0 [--install-user] /path/to/qtwayland（与系统 Qt 版本匹配的源码）" >&2
     exit 2
 fi
 src=$(realpath -- "$1/src")
@@ -18,6 +23,10 @@ xml=$(pkg-config --variable=pkgdatadir wayland-protocols)/unstable/linux-dmabuf/
 impl=$src/hardwareintegration/compositor/$protocol
 plugin=$src/plugins/hardwareintegration/compositor/$protocol
 out=$repo/build/cider-ui-qt/plugins/wayland-graphics-integration-server
+if (( install_user )); then
+    out=${XDG_DATA_HOME:-$HOME/.local/share}/cider-framework/qt-plugins/wayland-graphics-integration-server
+    [[ $out == /* && $out != *:* ]] || { echo "XDG_DATA_HOME 必须是不含冒号的绝对路径" >&2; exit 2; }
+fi
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.build.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT

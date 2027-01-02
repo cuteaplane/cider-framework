@@ -447,6 +447,43 @@ sys.exit(0)
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_share_is_read_only_until_explicitly_writable(self):
+        folder = self.root / "shared folder"
+        folder.mkdir()
+        for writable, flag in (("0", "--ro-bind"), ("1", "--bind")):
+            result = self.run_launcher(env={"CIDER_SHARE_DIR": folder, "CIDER_SHARE_WRITE": writable})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call, _ = self.cider_call()
+            at = call.index(str(folder))
+            self.assertEqual(call[at - 1], flag)
+            self.assertTrue(call[at + 1].endswith("/root/Users/Shared/Cider"))
+
+    def test_ipsw_data_template_and_intel_boot_overlay(self):
+        template = self.fr / "System/Library/Templates/Data"
+        (template / "private/etc").mkdir(parents=True)
+        (template / "Library").mkdir()
+        shim = self.fr / "usr/libexec/init_data_protection"
+        shim.parent.mkdir(parents=True)
+        shim.symlink_to("seputil")
+        result = self.run_launcher(env={"CIDER_KEEP_SESSION": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call, cmd = self.cider_call()
+        self.assertIn(str(template / "private"), call)
+        self.assertIn(str(template / "Library"), call)
+        session = Path(self.opt(cmd, "--session-dir"))
+        self.assertEqual((session / "root/.resolve/33").resolve(), session / "root")
+        self.assertIn(str(session / "libexec.upper"), call)
+        self.assertTrue(shim.is_symlink())
+        shim.unlink()
+        shim.write_bytes(b"real Intel program")
+        (self.fr / "private/etc").mkdir(parents=True)
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call, _ = self.cider_call()
+        self.assertIn(str(self.fr / "private"), call)
+        self.assertNotIn(str(shim.parent), call)
+        self.assertEqual(shim.read_bytes(), b"real Intel program")
+
     def test_default_invocation_keeps_original_geometry_and_no_optional_services(self):
         result = self.run_launcher(env={"MOCK_EXPECT_FILES": "panel.args"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

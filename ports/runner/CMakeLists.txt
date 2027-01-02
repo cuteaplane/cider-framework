@@ -2,9 +2,15 @@
 #
 # Cider Framework shared CLI front-end and optional legacy runner.
 # Mounted by ports/CMakeLists.txt. The default `cider` executable is built by
-# ports/upstream from the 34 upstream kernel sources plus K1-K7 adapters; this
+# ports/upstream from the manifest-listed kernel sources plus K1-K7 adapters; this
 # directory always provides the pure-host `cider_runner_cli` library and only
 # builds the old self-bridge runner when CIDER_BUILD_LEGACY_BRIDGE=ON.
+
+# Only the CLI and legacy runner include banner.h. Keep revision changes
+# out of the kernel, architecture libraries and third-party compile commands.
+if(DEFINED CIDER_GIT_HASH)
+  add_compile_definitions("CIDER_GIT_HASH=\"${CIDER_GIT_HASH}\"")
+endif()
 
 # Shared pure-host CLI front-end (banner, argument parsing, --root validation).
 # Contains no bridge or kernel dependencies so both the legacy `cider-legacy`

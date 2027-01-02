@@ -31,13 +31,14 @@ DCard {
         StyledText { Layout.fillWidth: true; text: head.detail; font.pixelSize: 12; color: Style.surfaceVariantText; elide: Text.ElideRight }
     }
 
-    component Fact: Rectangle {
+    component Fact: DCard {
+        pad: 0
         id: tile
         property string icon: ""
         property string label: ""
         property string value: ""
         implicitHeight: content.implicitHeight + 20
-        radius: Style.cornerRadiusM
+        restRadius: Style.cornerRadiusM
         color: Style.surfaceContainerHigh
         Accessible.role: Accessible.StaticText
         Accessible.name: tile.label + "：" + tile.value

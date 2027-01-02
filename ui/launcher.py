@@ -18,12 +18,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from . import firmware, removal
+else:
+    import firmware, removal
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_KEYS = frozenset(
     (
         "mode",
         "arch",
         "sessionDir",
+        "shareDir",
+        "shareWritable",
         "rootDir",
         "runner",
         "stateDir",
@@ -81,6 +88,10 @@ def _infer_tool(runner, relative):
     if not isinstance(runner, str) or not runner:
         return None
     parent = os.path.dirname(runner)
+    if os.path.basename(parent) == "bin" and (Path(parent).parent / "share/cider/build.txt").is_file():
+        # Keep panel/audio paired with the installed runtime, even if a
+        # headless package has no panel. Never borrow a stale build from /tmp.
+        return os.path.join(parent, os.path.basename(relative))
     root = os.path.dirname(parent) if os.path.basename(parent) == "upstream" else parent
     candidate = os.path.join(root, relative)
     return candidate if os.path.basename(parent) == "upstream" or os.path.exists(candidate) else None
@@ -237,6 +248,43 @@ def restore_device(config, env):
     return device if os.access(device, os.R_OK) else ""
 
 
+def runtime_defaults(config, repo=REPO_ROOT):
+    """Repair only known defaults. Never replace an arbitrary configured path."""
+    changes = {}
+    if not isinstance(config, dict):
+        return changes
+    legacy = "/tmp/cider-ports-build/"
+    installed = repo / "bin/cider"
+    if (repo / "share/cider/build.txt").is_file() and _executable(str(installed)):
+        if config.get("runner") in ("", legacy + "upstream/cider"):
+            changes["runner"] = str(installed)
+        components = config.get("components")
+        if isinstance(components, dict):
+            clean = components.copy()
+            for key, relative in (("CIDER_PANEL_BIN", PANEL_REL), ("CIDER_AUDIO_BIN", AUDIO_REL)):
+                if clean.get(key) == legacy + relative:
+                    del clean[key]
+            if clean != components:
+                changes["components"] = clean
+
+    # NTFS cannot reliably copy up or whiteout files in the desktop overlay.
+    # Only redirect empty, automatically assigned state for a managed Intel root.
+    root = config.get("rootDir")
+    if (config.get("mode") == "desktop" and config.get("arch", "x86_64") == "x86_64"
+            and isinstance(root, str) and os.path.isabs(root) and Path(root).name == "root"):
+        folder = Path(root).parent
+        state = folder / "state"
+        if (config.get("stateDir") == str(state) and removal.SYSTEM.fullmatch(folder.name)
+                and (folder / "system.json").is_file() and state.is_dir() and not state.is_symlink()
+                and firmware.filesystem_type(state) in firmware.NON_NATIVE):
+            try:
+                if not any(state.iterdir()):
+                    changes["stateDir"] = str(removal.local_state(folder))
+            except OSError:
+                pass
+    return changes
+
+
 def prepare(config, environ=None, repo_root=None):
     """Validate config once and build the command, environment and preview."""
     env = dict(os.environ if environ is None else environ)
@@ -250,8 +298,31 @@ def prepare(config, environ=None, repo_root=None):
     session = config.get("sessionDir") or ""
     if arch not in ("x86_64", "arm64e"):
         return [*issues, "架构必须为 x86_64 或 arm64e"], "", None, env
-    if mode == "desktop" and arch == "arm64e":
-        return [*issues, "ARM64e 暂仅支持命令行，尚不支持 launchd / 图形桌面"], "", None, env
+    if mode == "desktop" and arch == "arm64e" and session:
+        return [*issues, "ARM64e 桌面需要完整系统目录，不能复用 CLI 会话"], "", None, env
+    # Sharing is session-only. Never inherit a mount or writable permission.
+    env.pop("CIDER_SHARE_DIR", None)
+    env.pop("CIDER_SHARE_WRITE", None)
+    share = config.get("shareDir", "")
+    writable = config.get("shareWritable", False)
+    if type(writable) is not bool or not isinstance(share, str):
+        return [*issues, "无效的共享设置"], "", None, env
+    if share:
+        if arch != "x86_64" or session:
+            return [*issues, "共享目录仅供 Intel 系统使用"], "", None, env
+        folder = Path(share)
+        if not folder.is_absolute() or not folder.is_dir() or folder.is_symlink():
+            return [*issues, "请选择本机的真实目录进行共享"], "", None, env
+        folder = folder.resolve()
+        protected = [root, state, env.get("CIDER_STAGE_DIR") or DEFAULT_STAGE]
+        if Path.home().is_relative_to(folder) or any(
+            isinstance(path, str) and path and (_within(folder, path) or _within(path, folder))
+            for path in protected
+        ):
+            return [*issues, "请选择单独的共享目录，不能共享整个主目录、系统根或状态目录"], "", None, env
+        if not os.access(folder, os.R_OK | os.X_OK | (os.W_OK if writable else 0)):
+            return [*issues, "共享目录权限不足"], "", None, env
+        share = str(folder)
     if session and mode != "cli":
         return [*issues, "现成会话目录仅用于 CLI"], "", None, env
     if mode not in ("desktop", "cli"):
@@ -278,7 +349,10 @@ def prepare(config, environ=None, repo_root=None):
         elif mode == "cli" and not os.path.isfile(f"{root}/usr/lib/dyld"):
             issues.append(f"根目录不是有效的 macOS 用户态根（缺少 usr/lib/dyld）: {root}")
         elif mode == "desktop" and not (
-            os.path.isdir(f"{root}/System/Library/dyld") and os.path.isfile(f"{root}/sbin/launchd")
+            os.path.isfile(f"{root}/sbin/launchd") and (
+                os.path.isdir(f"{root}/System/Library/dyld")
+                or (arch == "arm64e" and os.path.isdir(f"{root}/System/Cryptexes/OS/System/Library/dyld"))
+            )
         ):
             issues.append(
                 f"根目录不是有效的 macOS 桌面根（缺少 System/Library/dyld 或 sbin/launchd）: {root}"
@@ -301,7 +375,7 @@ def prepare(config, environ=None, repo_root=None):
         if isinstance(runner, str) and isinstance(session, str) and session:
             cmd = [runner, *arch_args, "--session-dir", session, "--dyld", "--", *guest]
         elif isinstance(runner, str) and isinstance(root, str):
-            if os.path.ismount(root):
+            if os.path.ismount(root) or share:
                 # The legacy --root mirror would copy a whole FUSE volume into
                 # /tmp. Use the same private overlay model as the desktop.
                 if shutil.which("bwrap", path=env.get("PATH")) is None:
@@ -313,6 +387,8 @@ def prepare(config, environ=None, repo_root=None):
                     "--dev", "/dev", "--tmpfs", "/run", "--perms", "0700", "--dir", session,
                     "--overlay-src", root, "--tmp-overlay", f"{session}/root",
                     "--tmpfs", f"{session}/root/Users",
+                    *(["--bind" if writable else "--ro-bind", share, f"{session}/root/Users/Shared/Cider"]
+                      if share else []),
                     runner, *arch_args, "--session-dir", session, "--dyld", "--", *guest,
                 ]
             else:
@@ -363,6 +439,9 @@ def prepare(config, environ=None, repo_root=None):
         "CIDER_AUDIO": "1" if config.get("audio") is True else "0",
         "CIDER_BATTERY": "1" if config.get("battery") is True else "0",
     }
+    if share:
+        overrides["CIDER_SHARE_DIR"] = share
+        overrides["CIDER_SHARE_WRITE"] = "1" if writable else "0"
     overrides = {key: value for key, value in overrides.items() if isinstance(value, str) and value}
     overrides.update(_desktop_settings(config, issues))
     for variable, relative in (("CIDER_PANEL_BIN", PANEL_REL), ("CIDER_AUDIO_BIN", AUDIO_REL)):
@@ -370,6 +449,8 @@ def prepare(config, environ=None, repo_root=None):
         if value:
             overrides[variable] = value
     env.update(overrides)
+    if arch == "arm64e":
+        return arm_desktop(config, repo, env, issues)
     script = repo / "scripts" / "run-macos-desktop.sh"
     preview = shlex.join(["env", *(f"{key}={value}" for key, value in overrides.items()), str(script)])
 
@@ -418,6 +499,32 @@ def prepare(config, environ=None, repo_root=None):
     return issues, preview, [str(script)], env
 
 
+def arm_desktop(config, repo, env, issues):
+    script = repo / "scripts/run-macos27-arm64e-desktop.sh"
+    if not _executable(str(script)) or not shutil.which("bwrap", path=env.get("PATH")):
+        issues.append("ARM64e 桌面需要桌面脚本及 bubblewrap")
+    host = env.get("CIDER_GPU_HOST") or str(repo / "build/gpu-linux/bin/gpu-host")
+    bundle = env.get("CIDER_ARM64E_BUNDLE") or env.get("CIDER_GPU_BUNDLE", "")
+    if (not os.path.isabs(host) or not os.path.isabs(bundle) or not _executable(host)
+            or not os.path.isfile(os.path.join(bundle, "Contents/MacOS/reims-graphics"))):
+        issues.append("ARM64e 桌面需要 GPU 宿主程序与 ARM 图形资源包，请在运行环境中选择，或切换到命令行")
+    if config.get("audio") or config.get("battery"):
+        issues.append("此版 ARM64e 桌面暂不支持音频和电池桥")
+    if issues:
+        return issues, "", None, env
+    # The ARM launcher owns its temporary overlay. Never pass it the Intel state tree.
+    env.pop("CIDER_STATE_DIR", None)
+    env["CIDER_ARM64E_BUNDLE"] = bundle
+    cmd = [str(script), "--root", config["rootDir"], "--cider", config["runner"],
+           "--gpu", host, "--gpu-direct", "--panel-size", config["resolution"],
+           "--timeout", str(config.get("timeoutMinutes", 0) * 60)]
+    if config.get("refreshHz"):
+        cmd.extend(["--refresh", str(config["refreshHz"])])
+    if config.get("network"):
+        cmd.append("--net")
+    return [], shlex.join(cmd), cmd, env
+
+
 def _run_process(cmd, env):
     # The desktop script waits on bwrap and has its own EXIT cleanup. Signal the
     # entire launch group so neither that wait nor a guest child can outlive Stop.
@@ -457,11 +564,15 @@ def main():
         print("用法: launcher.py check|restore|run <json-string>", file=sys.stderr)
         return 2
     config = None
+    changes = {}
     try:
         config = json.loads(sys.argv[2])
     except json.JSONDecodeError as exc:
         issues, preview = [f"配置 JSON 无效: {exc}"], ""
     else:
+        changes = runtime_defaults(config)
+        if changes:
+            config.update(changes)
         issues, preview, cmd, env = prepare(config)
     if sys.argv[1] == "check":
         from system_facts import facts
@@ -470,7 +581,7 @@ def main():
         details = facts(root if isinstance(root, str) and os.path.isabs(root) else "")
         device = restore_device(config, os.environ) if issues else ""
         display = display_metrics_for(config)
-        print(json.dumps({"issues": issues, "preview": preview, "facts": details,
+        print(json.dumps({"issues": issues, "preview": preview, "defaults": changes, "facts": details,
                           "restoreDevice": device, "guestScale": display["scale"],
                           "display": display}))
         return 0
@@ -485,7 +596,11 @@ def main():
     if sys.argv[1] == "restore":
         return 0
     try:
-        return _run_process(cmd, env)
+        with removal.session(config.get("rootDir")):
+            return _run_process(cmd, env)
+    except BlockingIOError:
+        print("系统库正在清理，请稍后再试。", file=sys.stderr)
+        return 2
     except OSError as exc:
         print(f"错误: 无法执行: {exc}", file=sys.stderr)
         return 2

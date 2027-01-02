@@ -13,7 +13,7 @@ Item {
     required property var session
     readonly property var config: session.config
     readonly property bool cliMode: config.mode === "cli"
-    readonly property bool locked: session.running
+    readonly property bool locked: session.running || session.installing
     readonly property bool checking: session.checking
     readonly property bool ready: session.ready
     readonly property var issues: session.issues
@@ -47,6 +47,10 @@ Item {
                 delete paths[field];
             config.components = paths;
         } else {
+            if (field === "rootDir") {
+                config.shareDir = "";
+                config.shareWritable = false;
+            }
             config[field] = text;
         }
         savedTimer.restart();
@@ -177,9 +181,19 @@ Item {
                         }
                     }
 
+                    DButtonGroup {
+                        model: ["Intel x86_64", "ARM64e"]
+                        currentIndex: root.config.arch === "arm64e" ? 1 : 0
+                        enabled: !root.locked
+                        checkEnabled: false
+                        onSelectionChanged: (index, selected) => {
+                            if (selected && (index === 1) !== (root.config.arch === "arm64e"))
+                                root.session.selectArchitecture(index ? "arm64e" : "x86_64");
+                        }
+                    }
                     PathRow { Layout.fillWidth: true; page: root; field: "rootDir"; label: "macOS 只读根目录"; placeholder: "/path/to/macos-root"; kind: "folder" }
                     PathRow { Layout.fillWidth: true; page: root; field: "runner"; label: "cider 可执行文件"; placeholder: "/usr/local/bin/cider"; kind: "file" }
-                    PathRow { Layout.fillWidth: true; visible: !root.cliMode; page: root; field: "stateDir"; label: "状态目录"; placeholder: "/home/user/.local/state/cider"; kind: "folder" }
+                    PathRow { Layout.fillWidth: true; visible: !root.cliMode && root.config.arch === "x86_64"; page: root; field: "stateDir"; label: "状态目录"; placeholder: "/home/user/.local/state/cider"; kind: "folder" }
                 }
             }
 

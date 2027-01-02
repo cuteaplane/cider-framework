@@ -433,7 +433,7 @@ trap cleanup EXIT
 python3 - "$O" <<'PY'
 import os, re, shutil, stat, sys
 root = sys.argv[1]
-targets = [f'{layer}.work' for layer in ('private', 'Library', 'sys-caches', 'sys-xpc', 'usr-libexec', 'ld')]
+targets = [f'{layer}.work' for layer in ('private', 'Library', 'sys-caches', 'sys-xpc', 'sys-preboot', 'usr-libexec', 'ld')]
 targets += ['private.upper/tmp', 'private.upper/var/run']
 with open('/proc/self/mountinfo', encoding='utf-8') as mounts:
     mountpoints = [re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), line.split()[4]) for line in mounts]
@@ -478,15 +478,6 @@ done
 [[ ! -L "$O/ld.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/ld.upper" >&2; exit 2; }
 mkdir -p "$O/ld.upper" "$O/ld.work"
 chmod 0755 "$O/ld.upper"
-if [[ "$ENABLE_NET" == "1" ]]; then
-  # --net 模式：为 /usr/libexec（注入 idroid-dns）准备独立 overlay 层。
-  [[ ! -L "$O/usr-libexec.upper" ]] || { echo "ERROR: upper 目录不能是符号链接: $O/usr-libexec.upper" >&2; exit 2; }
-  mkdir -p "$O/usr-libexec.upper" "$O/usr-libexec.work"
-  chmod 0755 "$O/usr-libexec.upper"
-  cp -f "$IDROID_DNS_BIN" "$O/usr-libexec.upper/idroid-dns"
-  chmod 0755 "$O/usr-libexec.upper/idroid-dns"
-fi
-
 # 隐私与运行时隔离目录（覆盖在 overlay 之上，绝不透传原盘用户数据与密钥）
 mkdir -p \
   "$O/iso-Users/darwin"/{Desktop,Documents,Downloads,Library/Preferences,Library/Caches} \
@@ -501,8 +492,18 @@ chmod 0755 "$O/iso-Keychains" "$O/iso-trustd" "$O/iso-fseventsd" "$O/iso-Users"
 chmod 1777 "$O/iso-mds" "$O/iso-Users/Shared"
 chmod 0777 "$O/iso-Users/darwin"
 
+# IPSW contains a system volume and a separate initial Data template.
+# Use that template as the read-only lower layer for an unpopulated Data volume.
+data_private="$FR/private"
+data_library="$FR/Library"
+template="$FR/System/Library/Templates/Data"
+if [[ ! -d "$data_private/etc" && -d "$template/private/etc" ]]; then
+  data_private="$template/private"
+  if [[ -d "$template/Library" ]]; then data_library="$template/Library"; fi
+fi
+
 # 仅复制原盘系统账户（uid < 500）与全部系统组，排除真实用户
-python3 - "$FR/private/var/db/dslocal/nodes/Default" "$O/iso-dslocal/nodes/Default" <<'PY'
+python3 - "$data_private/var/db/dslocal/nodes/Default" "$O/iso-dslocal/nodes/Default" <<'PY'
 import glob, os, plistlib, shutil, sys
 src, dst = sys.argv[1], sys.argv[2]
 for kind in ('users', 'groups'):
@@ -997,6 +998,9 @@ wrap+=(
   --bind "$STATE_DIR" "$STATE_DIR"
 )
 
+# Match fwprep's APFS Data resolver for SetupAssistant on a synthetic root.
+mkdir -m755 "$R/.resolve"
+ln -s .. "$R/.resolve/33"
 ln -sfn private/etc "$R/etc"
 ln -sfn private/var "$R/var"
 ln -sfn private/tmp "$R/tmp"
@@ -1004,11 +1008,19 @@ for p in System usr bin sbin Library Applications opt cores Volumes private; do
   mkdir -p "$R/$p"
   wrap+=(--ro-bind "$FR/$p" "$R/$p")
 done
-if [[ "$ENABLE_NET" == "1" ]]; then
-  # --net 模式：通过 overlay 注入 /usr/libexec/idroid-dns。
+# Match fwprep's Intel view of the optional Apple Silicon boot helper.
+# The whiteout and optional DNS executable must stay in this session only.
+shim="$FR/usr/libexec/init_data_protection"
+hide_shim=0
+if [[ -L "$shim" && "$(basename -- "$(readlink -- "$shim")")" == seputil ]]; then
+  hide_shim=1
+fi
+if [[ "$ENABLE_NET" == 1 || "$hide_shim" == 1 ]]; then
+  mkdir -m 755 "$S/libexec.upper" "$S/libexec.work"
+  if [[ "$ENABLE_NET" == 1 ]]; then install -m755 "$IDROID_DNS_BIN" "$S/libexec.upper/idroid-dns"; fi
   wrap+=(
     --overlay-src "$FR/usr/libexec"
-    --overlay "$O/usr-libexec.upper" "$O/usr-libexec.work" "$R/usr/libexec"
+    --overlay "$S/libexec.upper" "$S/libexec.work" "$R/usr/libexec"
   )
 fi
 # LaunchDaemons overlay 始终挂载（用于裁剪 analyticsd 的 messagetracer MachService；--net 时也用于 DNS plist）。
@@ -1019,8 +1031,8 @@ wrap+=(
 
 # 统一可写 Darwin Data 叠加层（替代原先 20+ 条零散手写 --bind）
 wrap+=(
-  --overlay-src "$FR/private" --overlay "$O/private.upper" "$O/private.work" "$R/private"
-  --overlay-src "$FR/Library" --overlay "$O/Library.upper" "$O/Library.work" "$R/Library"
+  --overlay-src "$data_private" --overlay "$O/private.upper" "$O/private.work" "$R/private"
+  --overlay-src "$data_library" --overlay "$O/Library.upper" "$O/Library.work" "$R/Library"
   --overlay-src "$FR/System/Library/Caches" --overlay "$O/sys-caches.upper" "$O/sys-caches.work" "$R/System/Library/Caches"
   --overlay-src "$FR/System/Library/xpc" --overlay "$O/sys-xpc.upper" "$O/sys-xpc.work" "$R/System/Library/xpc"
 )
@@ -1101,6 +1113,20 @@ wrap+=(
   --bind "$O/iso-mds" "$R/private/var/db/mds"
   --bind "$O/iso-dslocal" "$R/private/var/db/dslocal"
   --bind "$O/iso-fseventsd" "$R/.fseventsd"
+)
+if [[ -n "${CIDER_SHARE_DIR:-}" ]]; then
+  share="$(realpath -e -- "$CIDER_SHARE_DIR")"
+  target="$O/iso-Users/Shared/Cider"
+  if [[ ! -d "$share" || "$share" == / || "$share" == "$HOME" ||
+        -L "$O/iso-Users" || -L "$O/iso-Users/Shared" || -L "$target" ]]; then
+    echo "ERROR: invalid Cider shared directory" >&2
+    exit 2
+  fi
+  mount_flag=--ro-bind
+  if [[ "${CIDER_SHARE_WRITE:-0}" == 1 ]]; then mount_flag=--bind; fi
+  wrap+=("$mount_flag" "$share" "$R/Users/Shared/Cider")
+fi
+wrap+=(
   --clearenv
   --setenv PATH /usr/bin:/bin
   --chdir "$S"
@@ -1108,10 +1134,14 @@ wrap+=(
 )
 
 # 在容器内完成一次性会话初始化（不依赖宿主机写原盘；passwd/group 采用读-改-原子替换避免 FUSE copy-up 权限限制）
-"${wrap[@]}" python3 - "$R" <<'PY'
+"${wrap[@]}" python3 - "$R" "$hide_shim" <<'PY'
 import os, sys
 R = sys.argv[1]
-for d in ('private/var/run', 'private/var/log/com.apple.xpc.launchd', 'private/var/db/hidd'):
+if sys.argv[2] == '1':
+    shim = os.path.join(R, 'usr/libexec/init_data_protection')
+    if os.path.islink(shim) and os.path.basename(os.readlink(shim)) == 'seputil':
+        os.unlink(shim)
+for d in ('private/etc', 'private/var/run', 'private/var/log/com.apple.xpc.launchd', 'private/var/db/hidd'):
     os.makedirs(os.path.join(R, d), exist_ok=True)
 
 def ensure_lines(rel, entries):
@@ -1277,8 +1307,10 @@ if os.path.exists(sv_path):
     except Exception:
         pass
 setup_done = os.path.join(root, 'private/var/db/.AppleSetupDone')
-if not os.path.exists(setup_done):
+if not os.path.lexists(setup_done):
     open(setup_done, 'wb').close()
+if not os.path.islink(setup_done):
+    os.chmod(setup_done, 0o644, follow_symlinks=False)
 sa_plist = {
     'DidSeeCloudSetup': True,
     'DidSeeSiriSetup': True,

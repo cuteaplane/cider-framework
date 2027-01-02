@@ -12,7 +12,8 @@ Item {
     required property var session
 
     readonly property var config: session.config
-    readonly property bool locked: session.running
+    readonly property bool locked: session.running || session.installing
+    readonly property bool intel: config.arch === "x86_64"
     readonly property string graphics: config.graphics || "panel"
     readonly property bool titleLocked: locked || graphics === "direct"
     readonly property int refreshHz: config.refreshHz || 0
@@ -47,7 +48,7 @@ Item {
     readonly property bool dirty: refreshHz !== 0 || config.windowTitle !== "Cider macOS Desktop"
         || keepSession || timeoutMinutes !== 0 || profile !== "" || seedDir !== ""
         || config.graphics !== "panel" || config.resolution !== "1440x900" || root.renderScale !== 0
-        || config.audio || config.battery || config.network
+
     readonly property var dimensions: ["1280x800", "1440x900", "1920x1080", "2560x1600", "2880x1800"]
     readonly property var refreshRates: [0, 60, 90, 120, 144]
     readonly property var refreshLabels: refreshRates.map(v => v === 0 ? "自动" : v + " Hz")
@@ -74,8 +75,7 @@ Item {
         setField("refreshHz", 0); setField("windowTitle", "Cider macOS Desktop");
         setField("keepSession", false); setField("timeoutMinutes", 0);
         setField("profile", ""); setField("seedDir", "");
-        setField("resolution", "1440x900"); setField("renderScale", 0); setField("graphics", "panel");
-        setField("audio", false); setField("network", false); setField("battery", false);
+        setField("resolution", "1440x900"); setField("renderScale", 0); setField("graphics", intel ? "panel" : "direct");
     }
 
     component Label: StyledText {
@@ -122,17 +122,18 @@ Item {
         }
     }
 
-    component GroupCard: Rectangle {
+    component GroupCard: DCard {
+        pad: 0
         id: card
         property string icon: ""
         property string heading: ""
-        default property alias content: body.data
+        default property alias rows: body.data
         Layout.fillWidth: true; implicitHeight: body.implicitHeight + 32
-        radius: Style.cornerRadiusXL; color: Style.surfaceContainer
+        restRadius: Style.cornerRadiusXL; color: Style.surfaceContainer
         border.width: Style.layerOutlineWidth; border.color: Style.outlineMedium
         Accessible.role: Accessible.Pane; Accessible.name: card.heading
 
-        ColumnLayout {
+        content: ColumnLayout {
             id: body
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16
             spacing: 12
@@ -182,9 +183,10 @@ Item {
             GroupCard {
                 icon: "monitor"; heading: "显示与图形"
 
-                Label { text: "图形输出" }
+                Label { text: root.intel ? "图形输出" : "ARM64e 桌面实验  ·  GPU 直出" }
                 Segments {
                     Layout.fillWidth: true
+                    visible: root.intel
                     field: "graphics"
                     values: ["panel", "gpu", "direct"]
                     model: ["Wayland 面板", "GPU 加速", "GPU 直出"]
@@ -211,10 +213,11 @@ Item {
                     onTextEdited: root.setField("resolution", dimensionField.text)
                 }
                 Binding { target: dimensionField; property: "text"; value: root.config.resolution; restoreMode: Binding.RestoreNone }
-                Hint { visible: root.backingSummary !== ""; text: root.backingSummary }
+                Hint { visible: root.intel && root.backingSummary !== ""; text: root.backingSummary }
 
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 6
+                    visible: root.intel
                     Label { text: "渲染缩放" }
                     Segments {
                         Layout.fillWidth: true
@@ -234,6 +237,7 @@ Item {
 
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 6
+                    visible: root.intel
                     Label { text: "窗口标题" }
                     DTextField {
                         id: titleField
@@ -250,9 +254,10 @@ Item {
 
             GroupCard {
                 icon: "devices"; heading: "宿主连接"
-                SwitchRow { field: "audio"; title: "音频"; hint: "通过 Linux 音频后端播放声音。" }
-                SwitchRow { field: "network"; title: "共享网络"; hint: "允许客体使用宿主网络与 DNS。重启启动器后关闭。" }
-                SwitchRow { field: "battery"; title: "电池"; hint: "同步宿主电量，需要支持电池的设备注册表。" }
+                DButton {
+                    iconName: "devices"; text: "设备与共享"; variant: "tonal"
+                    onClicked: root.session.devices()
+                }
             }
 
             GroupCard {
@@ -260,12 +265,14 @@ Item {
 
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 6
+                    visible: root.intel
                     Label { text: "机型标识" }
                     Segments { Layout.fillWidth: true; field: "profile"; values: root.profileValues; model: root.profileLabels }
                 }
 
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 6
+                    visible: root.intel
                     Label { text: "自定义种子目录" }
                     DTextField {
                         id: seedField
@@ -282,6 +289,7 @@ Item {
                 }
 
                 SwitchRow {
+                    visible: root.intel
                     field: "keepSession"
                     title: "保留会话临时目录"
                     forced: root.config.verbose

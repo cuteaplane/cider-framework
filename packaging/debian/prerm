@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Only a normal removal can ask. Never reuse a previous affirmative answer.
+[ "$#" -eq 1 ] && [ "$1" = remove ] || exit 0
+[ -z "$DPKG_ROOT" ] && [ "$DEBIAN_FRONTEND" != noninteractive ] || exit 0
+[ -r /usr/share/debconf/confmodule ] || exit 0
+
+uid=$SUDO_UID
+[ -n "$uid" ] || uid=$PKEXEC_UID
+[ -n "$uid" ] || uid=$(cat /proc/self/loginuid 2>/dev/null)
+case "$uid" in ''|0|4294967295|*[!0-9]*) exit 0 ;; esac
+gid=$(id -g "$uid") || exit 0
+helper=/usr/lib/cider-framework/ui/removal.py
+[ -r "$helper" ] || exit 0
+as_owner() {
+    /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+        --reset-env /usr/bin/python3 -I -B "$helper" "$@" </dev/null 3>&-
+}
+
+. /usr/share/debconf/confmodule
+plan=$(as_owner plan) || exit 0
+[ -n "$plan" ] || exit 0
+count=$(printf '%s' "$plan" | cut -d ' ' -f 1)
+digest=$(printf '%s' "$plan" | cut -d ' ' -f 2)
+case "$count" in ''|0|*[!0-9]*) exit 0 ;; esac
+case "$digest" in ''|*[!0-9a-f]*) exit 0 ;; esac
+[ "${#digest}" -eq 64 ] || exit 0
+
+question=cider-framework/remove-systems
+answer=false
+if db_set "$question" false && db_fset "$question" seen false &&
+   db_subst "$question" COUNT "$count" && db_subst "$question" UID "$uid" &&
+   db_input critical "$question" && db_go && db_get "$question"; then
+    answer=$RET
+fi
+db_purge || true
+db_stop
+if [ "$answer" = true ]; then
+    as_owner delete "$digest" || echo 'Cider: could not remove all systems.' >&2
+fi
+exit 0

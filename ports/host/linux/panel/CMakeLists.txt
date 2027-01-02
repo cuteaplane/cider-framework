@@ -55,6 +55,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR CIDER_BUILD_TESTS)
   endif()
   add_test(NAME panel_e2e_test COMMAND panel_e2e_test)
   set_tests_properties(panel_e2e_test PROPERTIES TIMEOUT 180)
+  set_tests_properties(panel panel_e2e_test PROPERTIES LABELS disp)
 endif()
 
 option(CIDER_PANEL_BUILD_WAYLAND "Build the cider-panel-wayland window client" ON)

@@ -63,6 +63,9 @@ class TestPlan(unittest.TestCase):
     def test_ports_suites(self):
         from scripts.ci.ports_paths import classify
         for path, expected in (
+            ('CMakeLists.txt', (True, True)),
+            ('CMakePresets.json', (True, True)),
+            ('ports/cmake/runtime.cmake', (True, True)),
             ('tests/ports/A1/entry.cpp', (True, False)),
             ('ports/arch/x86_64/image/image.cpp', (True, False)),
             ('ports/arch/arm64/vm/guest_memory.cpp', (True, True)),
@@ -73,6 +76,10 @@ class TestPlan(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual(classify(path)[:2], expected)
+
+    def test_debian_build_selects_installation_checks(self):
+        self.assertEqual(self.gates('packaging/debian/build.sh'),
+                         dict(fwprep='true', shell='true', host_py='false', ui='true'))
 
     def test_launcher_changes_select_launcher_tests(self):
         for path in ('ui/launcher.py', 'ui/shell.qml', 'ui/DesktopDisplay.qml', 'scripts/cider-ui.sh'):

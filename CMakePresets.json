@@ -1,0 +1,96 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 22, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "linux",
+      "displayName": "Intel macOS · Wayland",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CIDER_BUILD_TESTS": "ON",
+        "CIDER_BUILD_LEGACY_BRIDGE": "OFF",
+        "CIDER_UPSTREAM_MOUNT_ADAPTERS": "ON",
+        "CIDER_BUILD_UNROSETTA2": "OFF",
+        "CIDER_PANEL_BUILD_WAYLAND": "ON"
+      }
+    },
+    {
+      "name": "headless",
+      "displayName": "Intel macOS · no Wayland",
+      "inherits": "linux",
+      "cacheVariables": { "CIDER_PANEL_BUILD_WAYLAND": "OFF" }
+    },
+    {
+      "name": "disp",
+      "displayName": "CI · synthetic panel and display",
+      "inherits": "headless",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CIDER_BUILD_DISPLAY_TESTS": "ON"
+      }
+    },
+    {
+      "name": "arm64e",
+      "displayName": "Intel + ARM64e · Dynarmic JIT",
+      "inherits": "linux",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CIDER_BUILD_UNROSETTA2": "ON",
+        "CIDER_UNROSETTA2_BACKEND": "dynarmic"
+      }
+    },
+    {
+      "name": "unicorn",
+      "displayName": "Intel + ARM64e · Unicorn 2",
+      "inherits": "linux",
+      "cacheVariables": {
+        "CIDER_BUILD_UNROSETTA2": "ON",
+        "CIDER_UNROSETTA2_BACKEND": "unicorn"
+      }
+    },
+    {
+      "name": "ord",
+      "displayName": "CI · Dynarmic regression without Wayland",
+      "inherits": "arm64e",
+      "cacheVariables": { "CIDER_PANEL_BUILD_WAYLAND": "OFF" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "linux", "configurePreset": "linux" },
+    { "name": "headless", "configurePreset": "headless" },
+    {
+      "name": "disp",
+      "configurePreset": "disp",
+      "targets": [
+        "panel", "panel_e2e_test", "intel_fb_test", "mobile_display_test",
+        "hid_event_queue_test", "translated_fb_shared_test", "translated_surface_test",
+        "surface_display_test"
+      ]
+    },
+    { "name": "arm64e", "configurePreset": "arm64e" },
+    { "name": "unicorn", "configurePreset": "unicorn" },
+    { "name": "ord", "configurePreset": "ord" }
+  ],
+  "testPresets": [
+    {
+      "name": "checks",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "linux", "inherits": "checks", "configurePreset": "linux" },
+    { "name": "headless", "inherits": "checks", "configurePreset": "headless" },
+    {
+      "name": "disp",
+      "inherits": "checks",
+      "configurePreset": "disp",
+      "filter": { "include": { "label": "^disp$" } }
+    },
+    { "name": "arm64e", "inherits": "checks", "configurePreset": "arm64e" },
+    { "name": "unicorn", "inherits": "checks", "configurePreset": "unicorn" },
+    { "name": "ord", "inherits": "checks", "configurePreset": "ord" }
+  ]
+}

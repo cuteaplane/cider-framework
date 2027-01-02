@@ -29,9 +29,7 @@ endif()
 set(CIDER_K7_KERNEL_DIR "${CIDER_REPO_ROOT}/kernel")
 
 # Phase 2 task D: portable Intel IOFramebuffer / AppleGPUWrangler prototype.
-# Mounted builds only define cider_display_devices (pure ABI, no kernel) and
-# append it to CIDER_KERNEL_ADAPTER_TARGETS; the full surface_display_test is
-# standalone-only. Must be added before the CIDER_UPSTREAM_MOUNTED early return.
+# Register display adapters and any requested display tests before returning.
 # Skip when display is itself the top-level standalone source, otherwise its own
 # internal `add_subdirectory(ports)` would re-enter here and duplicate targets.
 if(NOT CMAKE_SOURCE_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/display")
